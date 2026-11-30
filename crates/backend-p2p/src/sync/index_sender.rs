@@ -69,6 +69,9 @@ pub struct IndexSession {
     announced: AtomicU64,
     /// Whether rows from the peer were set aside during this session.
     set_aside: AtomicBool,
+    /// The highest sequence of the peer's index among the rows taken from it
+    /// in this session.
+    taken_through: AtomicU64,
 }
 
 impl IndexSession {
@@ -89,6 +92,7 @@ impl IndexSession {
             frame_budget,
             announced: AtomicU64::new(0),
             set_aside: AtomicBool::new(false),
+            taken_through: AtomicU64::new(0),
         });
         (session, rx)
     }
@@ -120,14 +124,24 @@ impl IndexSession {
         self.set_aside.store(true, Ordering::Release);
     }
 
-    /// Whether this session's peer is sending its rows again from at or
-    /// below `held_from`: the session reported holding less than it, and set
-    /// no row aside itself. Rows arrive in sequence order, so once one is
-    /// taken in such a session, every row set aside before it is resent.
-    pub fn resends_from(&self, held_from: u64) -> bool {
+    /// Note that rows up to `sequence` of the peer's index were taken from
+    /// it in this session.
+    pub fn note_taken(&self, sequence: u64) {
+        self.taken_through.fetch_max(sequence, Ordering::AcqRel);
+    }
+
+    /// Whether the rows set aside from `held_from` on have since been sent
+    /// again and taken: this session reported holding less than `held_from`,
+    /// set no row aside itself, and has taken rows reaching `held_from`. The
+    /// peer sends its rows in sequence order, so every row it holds from the
+    /// reported sequence up to that point has been taken. An empty `Index`
+    /// (the peer will not let this node read) or a session that drops before
+    /// reaching `held_from` leaves the hold in place.
+    pub fn has_resent(&self, held_from: u64) -> bool {
         held_from != 0
             && self.announced.load(Ordering::Acquire) < held_from
             && !self.set_aside.load(Ordering::Acquire)
+            && self.taken_through.load(Ordering::Acquire) >= held_from
     }
 
     /// Whether `entry` is a row this peer sent, stored unchanged. Any row at

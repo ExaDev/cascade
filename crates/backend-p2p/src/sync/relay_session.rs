@@ -928,10 +928,13 @@ impl SyncEngine {
                     // Rows stored here unchanged reach every other peer through
                     // its own index sender; this peer's sender passes them over.
                     self.merge_files(peer_device_id, &files, Some(index_session))?;
-                    // Rows set aside earlier in another session are taken
-                    // once a session resends from below them.
+                    // Rows set aside in an earlier session count as taken once
+                    // this session has taken rows reaching them.
+                    if let Some(highest) = files.iter().map(|f| f.sequence).max() {
+                        index_session.note_taken(highest);
+                    }
                     let held = self.index.peer_index(peer_device_id)?.held_from;
-                    if index_session.resends_from(held) {
+                    if index_session.has_resent(held) {
                         self.index.release_peer_hold(peer_device_id)?;
                     }
                 } else {

@@ -1763,6 +1763,23 @@ async fn rows_set_aside_from_a_write_denied_peer_are_asked_for_again() {
     authority.write_allowed.store(true, Ordering::SeqCst);
     deliver(&engine, "peer-x", update(vec![row("b.txt", 9)]), &first).await;
     assert_eq!(reported(&engine), 4, "the set-aside row is asked for again");
+    // A session whose peer will not let this node read opens with an empty
+    // Index: no row is taken, so the hold stays.
+    let (empty, _rx) = IndexSession::new();
+    empty.note_announced(reported(&engine));
+    let index = BepMessage::Index {
+        folder: "f".into(),
+        files: Vec::new(),
+    };
+    deliver(&engine, "peer-x", index, &empty).await;
+    assert_eq!(reported(&engine), 4, "an empty Index releases nothing");
+    // A session that drops after a first frame ending below the held row
+    // keeps the hold too.
+    let (dropped, _rx) = IndexSession::new();
+    dropped.note_announced(reported(&engine));
+    deliver(&engine, "peer-x", update(vec![row("c.txt", 3)]), &dropped).await;
+    assert_eq!(reported(&engine), 4, "rows below the hold release nothing");
+    // A session that resends through the held row releases it.
     let (second, _rx) = IndexSession::new();
     second.note_announced(reported(&engine));
     deliver(
