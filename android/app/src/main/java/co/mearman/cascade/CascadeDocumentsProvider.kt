@@ -267,7 +267,10 @@ internal object DocIdLogic {
  *
  * @param readSide the read end of a pipe from [ParcelFileDescriptor.createReliablePipe].
  * @param upload receives the content; the pipe is still open while it runs, so it can report a failure to the writer.
- * @throws IOException when the pipe cannot be read.
+ *
+ * Nothing is uploaded when the writer reports an error or dies before closing. [ParcelFileDescriptor.AutoCloseInputStream] checks the pipe's status on reaching the end of the stream; a plain `FileInputStream` would not, and a partial write would be uploaded.
+ *
+ * @throws IOException when the pipe cannot be read, or the writer reported an error or died.
  */
 internal fun drainWriteBack(readSide: ParcelFileDescriptor, upload: (ByteArray) -> Unit) {
     ParcelFileDescriptor.AutoCloseInputStream(readSide).use { input ->
