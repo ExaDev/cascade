@@ -165,13 +165,16 @@ impl FolderIndex {
     /// The per-file `version` vector is persisted verbatim — callers
     /// are responsible for bumping the local device's counter before
     /// calling this when the change originates locally.
+    ///
+    /// The new sequence is drawn and written in one statement under the
+    /// connection lock, so concurrent writers never share a sequence: the
+    /// delta index exchange relies on every row having its own.
     pub fn upsert(&self, entry: &IndexEntry) -> Result<i64> {
-        let next_row_version = self.next_row_version()?;
         let version_blob = encode_version_blob(&entry.version);
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        conn.execute(
+        let row_version = conn.query_row(
             "INSERT INTO files (path, is_dir, size, modified, block_hashes, deleted, version, version_blob)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COALESCE(MAX(version), 0) + 1 FROM files), ?7)
              ON CONFLICT(path) DO UPDATE SET
                is_dir = excluded.is_dir,
                size = excluded.size,
@@ -179,7 +182,8 @@ impl FolderIndex {
                block_hashes = excluded.block_hashes,
                deleted = excluded.deleted,
                version = excluded.version,
-               version_blob = excluded.version_blob",
+               version_blob = excluded.version_blob
+             RETURNING version",
             params![
                 entry.path,
                 i64::from(entry.is_dir),
@@ -187,11 +191,11 @@ impl FolderIndex {
                 entry.modified,
                 entry.block_hashes,
                 i64::from(entry.deleted),
-                next_row_version,
                 version_blob,
             ],
+            |r| r.get(0),
         )?;
-        Ok(next_row_version)
+        Ok(row_version)
     }
 
     /// Mark an entry as deleted (tombstone). Returns the new row
@@ -204,14 +208,18 @@ impl FolderIndex {
     /// remote-driven deletes where the peer's version vector is
     /// supplied directly through `upsert`.
     pub fn mark_deleted(&self, path: &str) -> Result<i64> {
-        let next_row_version = self.next_row_version()?;
         let now = chrono::Utc::now().timestamp();
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        conn.execute(
-            "UPDATE files SET deleted = 1, modified = ?2, version = ?3 WHERE path = ?1",
-            params![path, now, next_row_version],
+        let row_version = conn.query_row(
+            "UPDATE files
+             SET deleted = 1, modified = ?2,
+                 version = (SELECT COALESCE(MAX(version), 0) + 1 FROM files)
+             WHERE path = ?1
+             RETURNING version",
+            params![path, now],
+            |r| r.get(0),
         )?;
-        Ok(next_row_version)
+        Ok(row_version)
     }
 
     /// Get a single entry by path.
@@ -313,10 +321,6 @@ impl FolderIndex {
             params![peer_device_id, stored],
         )?;
         Ok(())
-    }
-
-    fn next_row_version(&self) -> Result<i64> {
-        Ok(self.max_version()? + 1)
     }
 
     fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexEntry> {
@@ -584,6 +588,31 @@ mod tests {
         idx.set_peer_max_sequence("peer-a", 5).unwrap();
         idx.set_peer_max_sequence("peer-a", 9).unwrap();
         assert_eq!(idx.get_peer_max_sequence("peer-a").unwrap(), 9);
+    }
+
+    /// Concurrent writers must each get their own row sequence: the delta
+    /// index exchange skips a row whose sequence another row already holds.
+    #[test]
+    fn concurrent_upserts_get_distinct_sequences() {
+        let dir = tempdir().unwrap();
+        let idx = std::sync::Arc::new(FolderIndex::open(&dir.path().join("t.db")).unwrap());
+        let mut writers = Vec::new();
+        for w in 0..8 {
+            let idx = idx.clone();
+            writers.push(std::thread::spawn(move || {
+                (0..50)
+                    .map(|i| idx.upsert(&entry(&format!("w{w}-{i}"), false, 1)).unwrap())
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut seen: Vec<i64> = Vec::new();
+        for writer in writers {
+            seen.extend(writer.join().unwrap());
+        }
+        let total = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), total, "two upserts shared a sequence");
     }
 
     #[test]
