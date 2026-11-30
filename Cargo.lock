@@ -817,6 +817,7 @@ dependencies = [
  "chrono",
  "dirs",
  "http-body-util",
+ "nix 0.31.3",
  "rcgen",
  "reqwest",
  "rustls-pemfile",

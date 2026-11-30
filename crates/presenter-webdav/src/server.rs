@@ -792,9 +792,9 @@ async fn write_cache_file(
     tokio::fs::rename(&temporary.path, cache_path).await
 }
 
-/// Remove the temporary files of cache writes that never finished, left by a process that was killed while writing.
+/// Remove the temporary files of cache writes whose process has ended, left by a process that was killed while writing.
 ///
-/// Runs before the server accepts requests, so no write of its own is under way; the cache directory belongs to one server. A missing directory holds nothing to remove.
+/// Several servers may share the cache directory (two daemons with different configurations, or a server restarted in the same process), so a file whose writing process is still running is left alone, as is any name this server did not produce. A missing directory holds nothing to remove.
 async fn sweep_partial_cache_files(cache_dir: &Path) -> std::io::Result<()> {
     let mut entries = match tokio::fs::read_dir(cache_dir).await {
         Ok(entries) => entries,
@@ -802,16 +802,35 @@ async fn sweep_partial_cache_files(cache_dir: &Path) -> std::io::Result<()> {
         Err(error) => return Err(error),
     };
     while let Some(entry) = entries.next_entry().await? {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(PARTIAL_CACHE_PREFIX)
-        {
+        let ended = partial_cache_file_owner(&entry.file_name().to_string_lossy())
+            .is_some_and(|pid| !process_may_be_running(pid));
+        if ended {
             tracing::info!(path = %entry.path().display(), "removing an unfinished cache write");
             remove_cache_file(&entry.path());
         }
     }
     Ok(())
+}
+
+/// The process id in a temporary cache file name written by [`write_cache_file`] (`.partial-<pid>-<n>`), or `None` for any other name.
+fn partial_cache_file_owner(name: &str) -> Option<u32> {
+    let (pid, _write) = name.strip_prefix(PARTIAL_CACHE_PREFIX)?.split_once('-')?;
+    pid.parse().ok()
+}
+
+/// False only when no process with `pid` exists: a process this user may not signal still exists.
+#[cfg(unix)]
+fn process_may_be_running(pid: u32) -> bool {
+    i32::try_from(pid).map_or(true, |pid| {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+            != Err(nix::errno::Errno::ESRCH)
+    })
+}
+
+/// Without a liveness check on this platform every owner may be running, so temporary files are never swept.
+#[cfg(not(unix))]
+const fn process_may_be_running(_pid: u32) -> bool {
+    true
 }
 
 /// Stream the cache file as the response body, honouring an optional
