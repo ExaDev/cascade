@@ -357,11 +357,12 @@ fn conflict_copy_path_splits_on_last_dot() {
 #[tokio::test]
 async fn persist_conflict_copy_names_the_copy_after_the_loser() {
     let (_dir, engine) = make_engine("f");
-    seed_doc(&engine, 1_000_000_000, vec![(2, 1)], 7);
+    seed_doc(&engine, 1_000_000_000, vec![(2, 1)], 7).await;
     engine
         .merge_files(
             "peer-test",
-            &[concurrent_row(2_000_000_000, vec![(1, 1)], 1)], None,
+            &[concurrent_row(2_000_000_000, vec![(1, 1)], 1)],
+            None,
         )
         .unwrap();
     let expected = conflict_copy_path("doc.txt", &conflict_content_id(&[7u8; 32]), 1_000_000_000);
@@ -443,6 +444,7 @@ async fn merge_files_concurrent_edit_accepts_incoming() {
             version: vec![(1, 1)],
         })
         .unwrap();
+    hold(&engine, &[0u8; 32]).await;
     engine
         .merge_files(
             "peer-test",
@@ -500,8 +502,36 @@ fn concurrent_row(modified: i64, version: Vec<(u64, u64)>, marker: u8) -> FileIn
     }
 }
 
-/// Seed `doc.txt` locally with content `marker`, modified at `modified`.
-fn seed_doc(engine: &SyncEngine, modified: i64, version: Vec<(u64, u64)>, marker: u8) {
+impl SyncEngine {
+    /// Write the conflict copy [`SyncEngine::plan_conflict_copy`] plans for
+    /// `loser`, as conflict resolution does, and return it.
+    fn persist_conflict_copy(
+        &self,
+        original_path: &str,
+        loser: &IndexEntry,
+    ) -> Result<Option<IndexEntry>> {
+        let written = self.index.write_atomically(|lookup| {
+            Ok(self
+                .plan_conflict_copy(original_path, loser, lookup)?
+                .into_iter()
+                .collect())
+        })?;
+        Ok(written.into_iter().next())
+    }
+}
+
+/// Store a stand-in block under each 32-byte hash in `hashes`, so the
+/// version they belong to counts as held here.
+async fn hold(engine: &SyncEngine, hashes: &[u8]) {
+    for chunk in hashes.chunks_exact(32) {
+        let hash = BlockHash(chunk.try_into().unwrap());
+        engine.blocks.store_block(&hash, b"held").await.unwrap();
+    }
+}
+
+/// Seed `doc.txt` locally with content `marker`, its block held here.
+async fn seed_doc(engine: &SyncEngine, modified: i64, version: Vec<(u64, u64)>, marker: u8) {
+    hold(engine, &[marker; 32]).await;
     engine
         .index
         .upsert(&IndexEntry {
@@ -517,13 +547,13 @@ fn seed_doc(engine: &SyncEngine, modified: i64, version: Vec<(u64, u64)>, marker
         .unwrap();
 }
 
-/// On equal modified times the tie is broken at the lowest device id whose
-/// counters differ: there the incoming row (device 1) is ahead, so it wins,
-/// the local row becomes a conflict copy, and the row takes both histories.
+/// On equal modified times the tie is broken on the content: the incoming
+/// row's is the greater, so it wins, the local row becomes a conflict copy,
+/// and the row takes both histories.
 #[tokio::test]
 async fn merge_files_merges_version_vectors_when_incoming_wins_tie() {
     let (_dir, engine) = make_engine("f");
-    seed_doc(&engine, 100, vec![(2, 1)], 0);
+    seed_doc(&engine, 100, vec![(2, 1)], 0).await;
     let resolved = engine
         .merge_files("peer-test", &[concurrent_row(100, vec![(1, 1)], 1)], None)
         .unwrap()
@@ -552,20 +582,23 @@ async fn merge_files_merges_version_vectors_when_incoming_wins_tie() {
 /// supersedes the loser on every node, and both rows go out.
 #[tokio::test]
 async fn merge_files_local_winner_keeps_the_incoming_loser_as_a_copy() {
-    for (local_modified, incoming_modified, local_version, incoming_version) in [
+    for (local_modified, incoming_modified) in [
         // Newer local modification time.
-        (200, 100, vec![(2, 1)], vec![(1, 1)]),
-        // Equal times, local ahead at the lowest differing device id.
-        (100, 100, vec![(1, 1)], vec![(2, 1)]),
+        (200, 100),
+        // Equal times: the local content (marker 2) is the greater.
+        (100, 100),
     ] {
         let (_dir, engine) = make_engine("f");
-        seed_doc(&engine, local_modified, local_version.clone(), 0);
+        let local_version = vec![(2, 1)];
+        let incoming_version = vec![(1, 1)];
+        seed_doc(&engine, local_modified, local_version.clone(), 2).await;
+        hold(&engine, &[1u8; 32]).await;
         let incoming = concurrent_row(incoming_modified, incoming_version.clone(), 1);
         let outcome = engine.merge_files("peer-test", &[incoming], None).unwrap();
         let row = engine.index.get("doc.txt").unwrap().unwrap();
-        assert_eq!(row.block_hashes, vec![0u8; 32], "the local content wins");
+        assert_eq!(row.block_hashes, vec![2u8; 32], "the local content wins");
         let mut merged = Version {
-            counters: local_version.clone(),
+            counters: local_version,
         };
         merged.merge(&Version {
             counters: incoming_version,
@@ -658,12 +691,12 @@ async fn merge_files_same_content_conflict_makes_no_copy() {
 #[tokio::test]
 async fn conflict_copies_of_different_losers_in_one_second_both_survive() {
     let (_dir, engine) = make_engine("f");
-    seed_doc(&engine, 100, vec![(2, 1)], 7);
+    seed_doc(&engine, 100, vec![(2, 1)], 7).await;
     engine
         .merge_files("peer-test", &[concurrent_row(200, vec![(1, 1)], 1)], None)
         .unwrap();
     // A second, unrelated loser at the same path with the same modified time.
-    seed_doc(&engine, 100, vec![(3, 1)], 8);
+    seed_doc(&engine, 100, vec![(3, 1)], 8).await;
     engine
         .merge_files("peer-test", &[concurrent_row(200, vec![(4, 1)], 2)], None)
         .unwrap();
@@ -703,6 +736,170 @@ async fn conflict_copy_path_depends_only_on_the_loser() {
 
 /// The rule picks exactly one winner for any concurrent pair, whichever
 /// side evaluates it.
+/// Three concurrent versions of one path with the same modification time,
+/// met in every order. Their vectors are chosen so that a tie-break on
+/// version vectors picks different winners depending on which two meet
+/// first (merging raises a counter below the one that decided the other
+/// pair); every order must end with the same content and the same copies.
+#[tokio::test]
+async fn concurrent_edits_pick_one_winner_whatever_the_arrival_order() {
+    let versions: [(Vec<(u64, u64)>, u8); 3] = [
+        (vec![(1, 1), (4, 1)], 10),
+        (vec![(2, 5)], 20),
+        (vec![(1, 1), (3, 1)], 30),
+    ];
+    let orders = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut outcomes = Vec::new();
+    for order in orders {
+        let (_dir, engine) = make_engine("f");
+        for (_, marker) in &versions {
+            hold(&engine, &[*marker; 32]).await;
+        }
+        let [first, second, third] = order.map(|i| &versions[i]);
+        seed_doc(&engine, 100, first.0.clone(), first.1).await;
+        for (version, marker) in [second, third] {
+            engine
+                .merge_files(
+                    "peer-test",
+                    &[concurrent_row(100, version.clone(), *marker)],
+                    None,
+                )
+                .unwrap();
+        }
+        let doc = engine.index.get("doc.txt").unwrap().unwrap().block_hashes;
+        let mut copies: Vec<Vec<u8>> = engine
+            .index
+            .list_children("")
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.path.starts_with("doc.conflict-"))
+            .map(|e| e.block_hashes)
+            .collect();
+        copies.sort();
+        outcomes.push((order, doc, copies));
+    }
+    let (_, first_doc, first_copies) = &outcomes[0];
+    for (order, doc, copies) in &outcomes {
+        assert_eq!(
+            (doc, copies),
+            (first_doc, first_copies),
+            "arrival order {order:?} picked another winner",
+        );
+    }
+}
+
+/// A conflict whose loser's blocks are not held here is not resolved: no
+/// copy row is written and the winner does not supersede the loser. The
+/// peer row waits, across a restart, until the blocks are held, and is then
+/// resolved with the copy's content held here.
+#[tokio::test]
+async fn a_conflict_waits_for_the_losers_blocks() {
+    let dir = tempdir().unwrap();
+    let open = || {
+        let index = Arc::new(FolderIndex::open(&dir.path().join("idx.db")).unwrap());
+        let blocks = Arc::new(BlockStore::new(&dir.path().join("blocks")).unwrap());
+        SyncEngine::new(
+            "f".into(),
+            index,
+            blocks,
+            DeviceIdentity::generate().unwrap(),
+        )
+    };
+    let engine = open();
+    seed_doc(&engine, 200, vec![(2, 1)], 2).await;
+    let outcome = engine
+        .merge_files("peer-test", &[concurrent_row(100, vec![(1, 1)], 1)], None)
+        .unwrap();
+    assert!(outcome.accepted.is_empty() && outcome.resolved.is_empty());
+    let row = engine.index.get("doc.txt").unwrap().unwrap();
+    assert_eq!(row.version, vec![(2, 1)], "the loser is not superseded yet");
+    assert_eq!(
+        engine.index.list_children("").unwrap().len(),
+        1,
+        "no copy row"
+    );
+    drop(engine);
+
+    let engine = open();
+    assert_eq!(engine.index.pending_conflicts().unwrap().len(), 1);
+    engine.retry_pending_conflicts().await.unwrap();
+    assert_eq!(
+        engine.index.pending_conflicts().unwrap().len(),
+        1,
+        "still waiting: no peer has the blocks"
+    );
+    hold(&engine, &[1u8; 32]).await;
+    assert!(engine.retry_pending_conflicts().await.unwrap());
+    assert!(engine.index.pending_conflicts().unwrap().is_empty());
+    let copy = engine
+        .index
+        .list_children("")
+        .unwrap()
+        .into_iter()
+        .find(|e| e.path.starts_with("doc.conflict-"))
+        .expect("the loser is kept once its blocks are held");
+    assert!(engine.holds_blocks(&copy));
+    assert_eq!(
+        engine.index.get("doc.txt").unwrap().unwrap().version,
+        vec![(1, 1), (2, 1)]
+    );
+}
+
+/// A decision made under `write_atomically` cannot be overtaken: a write
+/// attempted while it runs waits, and lands after it, so the decision never
+/// overwrites a row it did not see.
+#[tokio::test]
+async fn a_write_waits_for_an_atomic_decision_in_progress() {
+    let (_dir, engine) = make_engine("f");
+    let index = engine.index.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        started_rx.recv().unwrap();
+        index
+            .upsert(&IndexEntry {
+                path: "doc.txt".into(),
+                is_dir: false,
+                size: 1,
+                modified: 0,
+                block_hashes: vec![9u8; 32],
+                deleted: false,
+                row_version: 0,
+                version: vec![(9, 1)],
+            })
+            .unwrap()
+    });
+    let written = engine
+        .index
+        .write_atomically(|lookup| {
+            started_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(lookup("doc.txt")?.is_none(), "the other write waited");
+            Ok(vec![IndexEntry {
+                path: "doc.txt".into(),
+                is_dir: false,
+                size: 1,
+                modified: 0,
+                block_hashes: vec![1u8; 32],
+                deleted: false,
+                row_version: 0,
+                version: vec![(1, 1)],
+            }])
+        })
+        .unwrap();
+    let later = writer.join().unwrap();
+    assert!(
+        later > written[0].row_version,
+        "the other write landed after"
+    );
+}
+
 #[test]
 fn incoming_wins_conflict_is_antisymmetric() {
     let cases: [(i64, Vec<(u64, u64)>, i64, Vec<(u64, u64)>); 4] = [
@@ -712,23 +909,23 @@ fn incoming_wins_conflict_is_antisymmetric() {
         (300, vec![(1, 1), (2, 3)], 300, vec![(1, 2), (2, 4)]),
     ];
     for (a_modified, a_version, b_modified, b_version) in cases {
-        let as_entry = |modified, version: &Vec<(u64, u64)>| IndexEntry {
+        let as_entry = |modified, version: &Vec<(u64, u64)>, marker: u8| IndexEntry {
             path: "doc.txt".into(),
             is_dir: false,
             size: 1,
             modified,
-            block_hashes: vec![0u8; 32],
+            block_hashes: vec![marker; 32],
             deleted: false,
             row_version: 0,
             version: version.clone(),
         };
         let a_wins_at_b = incoming_wins_conflict(
-            &as_entry(b_modified, &b_version),
-            &concurrent_row(a_modified, a_version.clone(), 0),
+            &as_entry(b_modified, &b_version, 2),
+            &concurrent_row(a_modified, a_version.clone(), 1),
         );
         let b_wins_at_a = incoming_wins_conflict(
-            &as_entry(a_modified, &a_version),
-            &concurrent_row(b_modified, b_version.clone(), 0),
+            &as_entry(a_modified, &a_version, 1),
+            &concurrent_row(b_modified, b_version.clone(), 2),
         );
         assert_ne!(
             a_wins_at_b, b_wins_at_a,

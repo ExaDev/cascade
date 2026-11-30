@@ -1,15 +1,14 @@
 //! `SyncEngine` methods that merge peer index rows into the local index and
-//! preserve conflict copies, split out of
-//! `sync.rs` to keep that file under the source-length cap. Declared from
-//! there via `mod merge;`, so this is a child module of the parent and the
-//! methods stay part of the same `impl SyncEngine` surface with full private
-//! access.
+//! preserve conflict copies, split out of `sync.rs` to keep that file under
+//! the source-length cap. Declared from there via `mod merge;`, so this is a
+//! child module of the parent and the methods stay part of the same
+//! `impl SyncEngine` surface with full private access.
 
 use std::cmp::Ordering;
 
 use super::{
     BlockHash, FILE_TYPE_DIR, FILE_TYPE_FILE, FileInfo, IndexEntry, Result, SyncEngine, Version,
-    conflict_content_id, conflict_copy_path, debug, info, warn,
+    conflict_content_id, conflict_copy_path, debug, info,
 };
 
 /// The rows [`SyncEngine::merge_files`] wrote to the local index, each
@@ -29,6 +28,21 @@ pub struct MergeOutcome {
     pub resolved: Vec<IndexEntry>,
 }
 
+/// What merging one peer row did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Merged {
+    /// The local row dominates or equals the peer's; nothing was written.
+    Unchanged,
+    /// The peer's row was stored as it was.
+    Accepted,
+    /// A conflict was resolved: the loser kept as a copy, the winner written
+    /// under the merged vector.
+    Resolved,
+    /// A conflict whose loser's blocks are not held here; nothing was
+    /// written, and the peer row waits in the index's pending conflicts.
+    Deferred,
+}
+
 impl SyncEngine {
     /// Merge a peer-provided file list into the local index using
     /// per-file version vector dominance. The local row wins if it
@@ -36,14 +50,20 @@ impl SyncEngine {
     /// dominates the local. Equal vectors are no-ops.
     ///
     /// When neither dominates (concurrent edits), every node picks the same
-    /// winner with [`incoming_wins_conflict`]: the newer modification time,
-    /// then a tie-break on the version vectors, as Syncthing does. Whichever
+    /// winner with [`incoming_wins_conflict`], which looks only at what
+    /// travels unchanged with a version (its modification time and content),
+    /// never at version vectors that earlier resolutions merged. Whichever
     /// side loses, this node preserves the loser as a conflict copy (unless
     /// its content equals the winner's) and writes the winner under the
     /// merged vector, which then dominates both sides' versions. A node
-    /// supersedes only a loser it has preserved, and the loser survives here
-    /// even when its sender never receives the winner (a peer that may write
-    /// this folder but not read it).
+    /// supersedes only a loser it has preserved, with its blocks: when the
+    /// loser's blocks are not held here, the peer row is deferred (see
+    /// [`Self::retry_pending_conflicts`]) and nothing is written until they
+    /// are.
+    ///
+    /// Each row is read, decided and written in one step (see
+    /// [`crate::index::FolderIndex::write_atomically`]), so a local write
+    /// landing in between cannot be overwritten without a copy.
     ///
     /// A peer row with `FileInfo.deleted` set marks the local entry
     /// as a tombstone rather than overwriting its blocks.
@@ -51,17 +71,15 @@ impl SyncEngine {
     /// After processing the batch, the highest `FileInfo::sequence`
     /// observed is recorded as held of `peer_device_id`'s index (see
     /// [`crate::index::FolderIndex::advance_peer_max_sequence`]), so the next
-    /// `ClusterConfig` asks that peer only for rows beyond it. The recorded
-    /// value never moves backwards.
+    /// `ClusterConfig` asks that peer only for rows beyond it; deferred rows
+    /// are kept in the index, so moving past them loses nothing.
     ///
     /// When `session` is the peer's own session, each row stored exactly as
     /// the peer sent it is recorded there before it is written, so that
     /// session's sender passes it over.
     ///
     /// Returns the rows written, split into those accepted from the peer and
-    /// those conflict resolution wrote; see [`MergeOutcome`]. The resolved
-    /// rows reach every peer, the sender included, so the winner's holders
-    /// adopt the merged vector and every node gains the conflict copy.
+    /// those conflict resolution wrote; see [`MergeOutcome`].
     pub(super) fn merge_files(
         &self,
         peer_device_id: &str,
@@ -69,6 +87,7 @@ impl SyncEngine {
         session: Option<&super::IndexSession>,
     ) -> Result<MergeOutcome> {
         let mut outcome = MergeOutcome::default();
+        let mut deferred = false;
         for file in files {
             if file.file_type == FILE_TYPE_DIR {
                 continue;
@@ -87,98 +106,90 @@ impl SyncEngine {
                 );
                 continue;
             }
-            let local = self.index.get(&file.name)?;
-            let incoming_version = file.version.clone();
-            // The version vector to persist alongside the incoming row.
-            // When there's no local row, or when the incoming row strictly
-            // dominates, the incoming counters are correct as-is. On a
-            // concurrent edit we must merge the two vectors so that a third
-            // peer later receiving this row sees the union of history —
-            // otherwise the local device's counter is silently dropped and
-            // a subsequent dominance check against that peer regresses.
-            let mut persisted_version = incoming_version.clone();
-            let mut resolved_conflict = false;
-            if let Some(local_entry) = &local {
-                let local_version = Version {
-                    counters: local_entry.version.clone(),
-                };
-                if local_version == incoming_version {
-                    // Identical version vectors — nothing to do.
-                    continue;
+            let (merged, rows) = self.merge_one(file, session)?;
+            match merged {
+                Merged::Unchanged => {}
+                Merged::Accepted => outcome.accepted.extend(rows),
+                Merged::Resolved => outcome.resolved.extend(rows),
+                Merged::Deferred => {
+                    self.index.defer_conflict(&entry_from_file_info(
+                        file,
+                        file.version.counters.clone(),
+                    ))?;
+                    deferred = true;
                 }
-                if local_version.dominates(&incoming_version) {
-                    // Local row is strictly newer; ignore incoming.
-                    continue;
-                }
-                if !incoming_version.dominates(&local_version) {
-                    // Neither dominates: concurrent edits. The winner is
-                    // the same on every node.
-                    if !incoming_wins_conflict(local_entry, file) {
-                        // The incoming row loses. Its sender may never
-                        // receive the winner (a peer that may write here but
-                        // not read), so keep its content here as a conflict
-                        // copy, then give the local row the union of both
-                        // histories so it supersedes the loser everywhere.
-                        if !same_content(local_entry, file) {
-                            let loser = entry_from_file_info(file, file.version.counters.clone());
-                            outcome
-                                .resolved
-                                .extend(self.persist_conflict_copy(&file.name, &loser)?);
-                        }
-                        let mut merged = local_version;
-                        merged.merge(&incoming_version);
-                        let mut winner = local_entry.clone();
-                        winner.version = merged.counters;
-                        outcome.resolved.push(self.upsert_returning(winner)?);
-                        continue;
-                    }
-                    // The local row loses. Keep its content as a conflict
-                    // copy, then take the incoming row under the union of
-                    // both histories so it supersedes both versions.
-                    persisted_version.merge(&local_version);
-                    if !same_content(local_entry, file) {
-                        outcome
-                            .resolved
-                            .extend(self.persist_conflict_copy(&file.name, local_entry)?);
-                    }
-                    resolved_conflict = true;
-                }
-            }
-            // A row with `deleted` set becomes a tombstone rather than
-            // overwriting the local blocks.
-            let entry = entry_from_file_info(file, persisted_version.counters);
-            if !resolved_conflict
-                && let Some(session) = session
-                && entry.version == file.version.counters
-            {
-                session.expect_echo(&entry);
-            }
-            let entry = self.upsert_returning(entry)?;
-            if resolved_conflict {
-                outcome.resolved.push(entry);
-            } else {
-                outcome.accepted.push(entry);
             }
         }
         if let Some(max_seq) = files.iter().map(|f| f.sequence).max() {
             self.index
                 .advance_peer_max_sequence(peer_device_id, max_seq)?;
         }
+        if deferred {
+            self.wake_conflict_worker();
+        }
         Ok(outcome)
     }
 
-    /// Write `entry` to the index and return it carrying the sequence it was
-    /// written at.
-    fn upsert_returning(&self, mut entry: IndexEntry) -> Result<IndexEntry> {
-        entry.row_version = self.index.upsert(&entry)?;
-        Ok(entry)
+    /// Merge one peer row, reading, deciding and writing in one step, and
+    /// return what it did with the rows it wrote.
+    pub(super) fn merge_one(
+        &self,
+        file: &FileInfo,
+        session: Option<&super::IndexSession>,
+    ) -> Result<(Merged, Vec<IndexEntry>)> {
+        let mut merged = Merged::Unchanged;
+        let rows = self.index.write_atomically(|lookup| {
+            let incoming = entry_from_file_info(file, file.version.counters.clone());
+            let Some(local) = lookup(&file.name)? else {
+                merged = Merged::Accepted;
+                return Ok(take_unchanged(incoming, session));
+            };
+            let local_version = Version {
+                counters: local.version.clone(),
+            };
+            if local_version == file.version || local_version.dominates(&file.version) {
+                return Ok(Vec::new());
+            }
+            if file.version.dominates(&local_version) {
+                merged = Merged::Accepted;
+                return Ok(take_unchanged(incoming, session));
+            }
+            // Concurrent edits: the same winner on every node.
+            let mut union = local_version;
+            union.merge(&file.version);
+            let differ = !same_content(&local, file);
+            let (mut winner, loser) = if incoming_wins_conflict(&local, file) {
+                (incoming, local)
+            } else {
+                (local, incoming)
+            };
+            let mut rows = Vec::with_capacity(2);
+            if differ {
+                if !self.holds_blocks(&loser) {
+                    merged = Merged::Deferred;
+                    return Ok(Vec::new());
+                }
+                rows.extend(self.plan_conflict_copy(&file.name, &loser, lookup)?);
+            }
+            winner.version = union.counters;
+            rows.push(winner);
+            merged = Merged::Resolved;
+            Ok(rows)
+        })?;
+        Ok((merged, rows))
     }
 
-    /// Persist `loser`, the version of `original_path` that lost a
-    /// conflict (the local row or an incoming one), as a conflict copy at a
-    /// sibling path, and return the copy's row (with the sequence it was
-    /// written at) so it reaches every peer. Starts fetching any of its
-    /// blocks this node lacks (see [`Self::hold_copy_blocks`]).
+    /// Whether every block of `entry` is in this node's block store.
+    pub(super) fn holds_blocks(&self, entry: &IndexEntry) -> bool {
+        entry
+            .block_hashes
+            .chunks_exact(32)
+            .filter_map(|chunk| chunk.try_into().ok().map(BlockHash))
+            .all(|hash| self.blocks.has_block(&hash))
+    }
+
+    /// The conflict-copy row to write for `loser`, the version of
+    /// `original_path` that lost a conflict, or `None` when none is needed.
     ///
     /// The copy is a new file in its own right, synced like any other (as
     /// Syncthing treats its conflict copies): same content and modified time
@@ -188,17 +199,18 @@ impl SyncEngine {
     /// loser writes the same path (their rows then merge as concurrent rows
     /// with equal content) and different losers never overwrite each other.
     /// When a row already at that path holds the loser's content, or is a
-    /// tombstone (the copy was deliberately removed), nothing is written.
-    /// When it holds other content (a file a user gave that name, or a
-    /// content id collision), the next numbered path is tried, so the loser
-    /// is never dropped.
+    /// tombstone (the copy was deliberately removed), none is needed. When
+    /// it holds other content (a file a user gave that name, or a content id
+    /// collision), the next numbered path is tried, so the loser is never
+    /// dropped.
     ///
-    /// A row whose content is empty (zero size, no block hashes) is
-    /// skipped: there is nothing meaningful to preserve.
-    pub(super) fn persist_conflict_copy(
+    /// A row whose content is empty (zero size, no block hashes) needs none:
+    /// there is nothing meaningful to preserve.
+    pub(super) fn plan_conflict_copy(
         &self,
         original_path: &str,
         loser: &IndexEntry,
+        lookup: &dyn Fn(&str) -> Result<Option<IndexEntry>>,
     ) -> Result<Option<IndexEntry>> {
         if loser.size == 0 && loser.block_hashes.is_empty() {
             return Ok(None);
@@ -212,7 +224,7 @@ impl SyncEngine {
                 format!("{content_id}-{attempt}")
             };
             let path = conflict_copy_path(original_path, &id, loser.modified);
-            match self.index.get(&path)? {
+            match lookup(&path)? {
                 None => break path,
                 Some(existing)
                     if existing.deleted
@@ -226,8 +238,14 @@ impl SyncEngine {
         };
         let mut version = Version::default();
         version.bump(self.device_short_id());
-        let conflict_entry = self.upsert_returning(IndexEntry {
-            path: conflict_path.clone(),
+        info!(
+            target: "cascade::backend::p2p",
+            path = %original_path,
+            conflict_copy = %conflict_path,
+            "preserving losing version as conflict copy",
+        );
+        Ok(Some(IndexEntry {
+            path: conflict_path,
             is_dir: false,
             size: loser.size,
             modified: loser.modified,
@@ -235,63 +253,22 @@ impl SyncEngine {
             deleted: false,
             row_version: 0,
             version: version.counters,
-        })?;
-        info!(
-            target: "cascade::backend::p2p",
-            path = %original_path,
-            conflict_copy = %conflict_path,
-            "preserved losing version as conflict copy",
-        );
-        self.hold_copy_blocks(&conflict_entry);
-        Ok(Some(conflict_entry))
+        }))
     }
+}
 
-    /// Fetch the blocks of conflict copy `copy` that this node lacks from
-    /// the connected peers and store them, so the version it preserves stays
-    /// readable here after the peer that holds it goes. Index rows otherwise
-    /// arrive ahead of their blocks, which are fetched on first read; a loser
-    /// whose sender never receives the winner would then live nowhere once
-    /// that sender is gone.
-    ///
-    /// Runs in a task of its own: a block's response arrives through a
-    /// session's read loop, which may be the one merging this row.
-    fn hold_copy_blocks(&self, copy: &IndexEntry) {
-        let missing: Vec<(usize, BlockHash)> = copy
-            .block_hashes
-            .chunks_exact(32)
-            .enumerate()
-            .filter_map(|(index, chunk)| Some((index, BlockHash(chunk.try_into().ok()?))))
-            .filter(|(_, hash)| !self.blocks.has_block(hash))
-            .collect();
-        if missing.is_empty() {
-            return;
-        }
-        let engine = self.clone();
-        let path = copy.path.clone();
-        let block_size = cascade_p2p::block::block_size_for_file(copy.size);
-        tokio::spawn(async move {
-            for (index, hash) in missing {
-                let held = match engine.fetch_block(&path, index, block_size, hash.0).await {
-                    Some(data) => engine.blocks.store_block(&hash, &data).await,
-                    None => Err(anyhow::anyhow!("no connected peer has it")),
-                };
-                if let Err(e) = held {
-                    warn!(
-                        target: "cascade::backend::p2p",
-                        path = %path,
-                        block = index,
-                        error = %e,
-                        "could not fetch a block of a conflict copy",
-                    );
-                }
-            }
-        });
+/// The row to write for a peer row stored as it was, recorded first on the
+/// peer's own session so its sender passes it over.
+fn take_unchanged(incoming: IndexEntry, session: Option<&super::IndexSession>) -> Vec<IndexEntry> {
+    if let Some(session) = session {
+        session.expect_echo(&incoming);
     }
+    vec![incoming]
 }
 
 /// The local index row for a peer's `file` under version vector `version`:
 /// a tombstone with no blocks when the peer deleted it.
-fn entry_from_file_info(file: &FileInfo, version: Vec<(u64, u64)>) -> IndexEntry {
+pub(super) fn entry_from_file_info(file: &FileInfo, version: Vec<(u64, u64)>) -> IndexEntry {
     let (size, block_hashes) = if file.deleted {
         (0, Vec::new())
     } else {
@@ -312,37 +289,26 @@ fn entry_from_file_info(file: &FileInfo, version: Vec<(u64, u64)>) -> IndexEntry
 /// Whether `incoming` wins a conflict with the concurrent `local` row.
 ///
 /// Every node evaluates the same rule on the same pair, so all of them pick
-/// the same winner. Following Syncthing's `FileInfo.WinsConflict`, the newer
-/// modification time wins; on equal times the version vectors break the tie:
-/// at the lowest device id whose counters differ, the side with the higher
-/// counter wins. Two concurrent vectors always differ somewhere, so the rule
-/// is antisymmetric: exactly one side of any conflicting pair wins.
+/// the same winner. The rule looks only at what travels unchanged with a
+/// version wherever it goes, so it is a total order over versions however
+/// their vectors have been merged since: the newer modification time wins
+/// (as in Syncthing); on equal times a live version beats a deletion, then
+/// the greater content wins (its block hashes compared in order, then its
+/// size). Two versions equal in all of these have the same content and need
+/// no copy, and the local one is kept.
 pub(super) fn incoming_wins_conflict(local: &IndexEntry, incoming: &FileInfo) -> bool {
-    match incoming.modified.cmp(&local.modified) {
-        Ordering::Greater => true,
-        Ordering::Less => false,
-        Ordering::Equal => {
-            first_differing_counter(&incoming.version.counters, &local.version) == Ordering::Greater
-        }
-    }
-}
-
-/// Compare two version vectors (each sorted ascending by device id, absent
-/// devices counting zero) at the lowest device id where their counters
-/// differ. `Equal` only when the vectors are equal.
-fn first_differing_counter(a: &[(u64, u64)], b: &[(u64, u64)]) -> Ordering {
-    let mut ids: Vec<u64> = a.iter().chain(b).map(|(id, _)| *id).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let counter = |v: &[(u64, u64)], id: u64| {
-        v.iter()
-            .find(|(device, _)| *device == id)
-            .map_or(0, |(_, c)| *c)
-    };
-    ids.into_iter()
-        .map(|id| counter(a, id).cmp(&counter(b, id)))
-        .find(|o| *o != Ordering::Equal)
-        .unwrap_or(Ordering::Equal)
+    let incoming_hashes = incoming.block_hashes.concat();
+    incoming
+        .modified
+        .cmp(&local.modified)
+        .then_with(|| local.deleted.cmp(&incoming.deleted))
+        .then_with(|| {
+            incoming_hashes
+                .as_slice()
+                .cmp(local.block_hashes.as_slice())
+        })
+        .then_with(|| incoming.size.cmp(&local.size))
+        == Ordering::Greater
 }
 
 /// Whether `local` and `incoming` hold the same content: both deleted, or

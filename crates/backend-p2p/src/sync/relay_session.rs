@@ -542,6 +542,9 @@ impl SyncEngine {
             );
         }
 
+        // A new peer may hold blocks a deferred conflict waits for.
+        self.wake_conflict_worker();
+
         // Writer task — pump outbound messages.
         let device_for_writer = device_id.clone();
         // Control frames (block responses among them) go first; index frames
