@@ -1233,6 +1233,9 @@ impl Backend for P2pBackend {
             row_version: 0,
             version: version.counters,
         };
+        // A row no index frame can carry would never reach a peer, so the
+        // write is refused rather than kept here alone.
+        self.sync.check_row_fits_frame(&entry)?;
         // Each peer session's index sender picks the row up from the index.
         entry.row_version = self.index.upsert(&entry)?;
         Ok(self.entry_to_file(&entry))
@@ -1352,6 +1355,7 @@ impl Backend for P2pBackend {
             row_version: 0,
             version: dst_version.counters,
         };
+        self.sync.check_row_fits_frame(&new_entry)?;
         new_entry.row_version = self.index.upsert(&new_entry)?;
 
         // The source row becomes a tombstone with its own counter

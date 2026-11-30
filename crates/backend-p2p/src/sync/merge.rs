@@ -32,14 +32,26 @@ impl SyncEngine {
     /// Returns the rows taken from the peer and written to the local index,
     /// each with the local sequence it was written at. They reach every other
     /// peer through that peer's index sender, which reads them back from the
-    /// index; the sender's own session passes them over (see
-    /// [`super::IndexSession::expect_echoes`]).
+    /// index. When `session` is the peer's own session, each row stored
+    /// exactly as the peer sent it is recorded there before it is written,
+    /// so that session's sender passes it over (see
+    /// [`super::IndexSession::expect_echo`]).
     pub(super) fn merge_files(
         &self,
         peer_device_id: &str,
         files: &[FileInfo],
+        session: Option<&super::IndexSession>,
     ) -> Result<Vec<IndexEntry>> {
         let mut accepted = Vec::new();
+        let mut take = |entry: IndexEntry, incoming: &FileInfo| -> Result<()> {
+            if let Some(session) = session
+                && entry.version == incoming.version.counters
+            {
+                session.expect_echo(&entry);
+            }
+            accepted.push(self.upsert_returning(entry)?);
+            Ok(())
+        };
         for file in files {
             if file.file_type == FILE_TYPE_DIR {
                 continue;
@@ -102,7 +114,7 @@ impl SyncEngine {
                     row_version: 0,
                     version: persisted_version.counters,
                 };
-                accepted.push(self.upsert_returning(entry)?);
+                take(entry, file)?;
                 continue;
             }
             let mut hash_blob = Vec::with_capacity(file.block_hashes.len() * 32);
@@ -119,7 +131,7 @@ impl SyncEngine {
                 row_version: 0,
                 version: persisted_version.counters,
             };
-            accepted.push(self.upsert_returning(entry)?);
+            take(entry, file)?;
         }
         if let Some(max_seq) = files.iter().map(|f| f.sequence).max() {
             self.index

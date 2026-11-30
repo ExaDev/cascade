@@ -218,6 +218,7 @@ async fn merge_files_skips_when_local_dominates() {
                 },
                 block_hashes: vec![[1u8; 32]],
             }],
+            None,
         )
         .unwrap();
     let after = engine.index.get("doc.txt").unwrap().unwrap();
@@ -260,6 +261,7 @@ async fn merge_files_takes_dominating_peer() {
                 },
                 block_hashes: vec![[1u8; 32]],
             }],
+            None,
         )
         .unwrap();
     let after = engine.index.get("doc.txt").unwrap().unwrap();
@@ -303,6 +305,7 @@ async fn merge_files_noop_on_equal_vector() {
                 },
                 block_hashes: vec![[1u8; 32]],
             }],
+            None,
         )
         .unwrap();
     let after = engine.index.get("doc.txt").unwrap().unwrap();
@@ -424,6 +427,7 @@ async fn persist_conflict_copy_uses_friendly_name_when_set() {
                 },
                 block_hashes: vec![[1u8; 32]],
             }],
+            None,
         )
         .unwrap();
     // The displaced local row should be persisted at a sibling
@@ -490,6 +494,7 @@ async fn persist_conflict_copy_falls_back_to_short_id_without_name() {
                 },
                 block_hashes: vec![[1u8; 32]],
             }],
+            None,
         )
         .unwrap();
     let conflict_row = engine
@@ -550,6 +555,7 @@ async fn persist_conflict_copy_falls_back_when_friendly_name_sanitises_to_empty(
                 },
                 block_hashes: vec![[1u8; 32]],
             }],
+            None,
         )
         .unwrap();
     let conflict_row = engine
@@ -621,6 +627,7 @@ async fn merge_files_concurrent_edit_accepts_incoming() {
                 },
                 block_hashes: vec![[1u8; 32]],
             }],
+            None,
         )
         .unwrap();
     let after = engine.index.get("doc.txt").unwrap().unwrap();
@@ -677,6 +684,7 @@ async fn merge_files_merges_version_vectors_on_conflict() {
                 },
                 block_hashes: vec![[1u8; 32]],
             }],
+            None,
         )
         .unwrap();
     // After merge, the row must contain BOTH counters.
@@ -710,6 +718,7 @@ async fn merge_files_ignores_directory_entries() {
                 version: Version::default(),
                 block_hashes: vec![],
             }],
+            None,
         )
         .unwrap();
     assert!(engine.index.get("subdir").unwrap().is_none());
@@ -751,6 +760,7 @@ async fn merge_files_applies_dominating_tombstone() {
                 },
                 block_hashes: vec![],
             }],
+            None,
         )
         .unwrap();
     let after = engine.index.get("doc.txt").unwrap().unwrap();
@@ -780,6 +790,7 @@ async fn merge_files_creates_tombstone_for_unknown_path() {
                     counters: vec![(7, 1)],
                 },
             }],
+            None,
         )
         .unwrap();
     let row = engine
@@ -811,6 +822,7 @@ async fn merge_files_skips_unknown_file_type() {
                 version: Version::default(),
                 block_hashes: vec![[0u8; 32]],
             }],
+            None,
         )
         .unwrap();
     assert!(engine.index.get("weird").unwrap().is_none());
@@ -1188,6 +1200,7 @@ async fn merge_files_advances_peer_max_sequence() {
                     block_hashes: vec![[0u8; 32]],
                 },
             ],
+            None,
         )
         .unwrap();
     assert_eq!(engine.index.peer_index("peer-x").unwrap().max_sequence, 15);
@@ -1222,6 +1235,7 @@ async fn merge_files_does_not_regress_peer_max_sequence() {
                 },
                 block_hashes: vec![[0u8; 32]],
             }],
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -1399,7 +1413,7 @@ async fn opening_index_restarts_held_sequence_when_peer_index_changes() {
 /// runs, and whose first answer can be held back to reorder racing callers.
 struct SwitchableAuthority {
     read: AtomicBool,
-    write: bool,
+    write_allowed: AtomicBool,
     hold_first: AtomicBool,
 }
 
@@ -1407,7 +1421,7 @@ impl SwitchableAuthority {
     fn new(read: bool, write: bool) -> Arc<Self> {
         Arc::new(Self {
             read: AtomicBool::new(read),
-            write,
+            write_allowed: AtomicBool::new(write),
             hold_first: AtomicBool::new(false),
         })
     }
@@ -1427,7 +1441,7 @@ impl DataAuthority for SwitchableAuthority {
         }
         Ok(DataAccess {
             read: self.read.load(Ordering::SeqCst),
-            write: self.write,
+            write: self.write_allowed.load(Ordering::SeqCst),
         })
     }
 
@@ -1643,12 +1657,14 @@ async fn opening_index_of_large_rows_fits_the_frame_limit() {
     }
 }
 
-/// A row no frame can carry is passed over with a warning, and the rows
-/// after it still go.
+/// A row no frame can carry is never passed over: the rows before it are
+/// sent, and sending stops there rather than move the peer's sequence past a
+/// row it never received.
 #[tokio::test]
-async fn a_row_too_large_for_any_frame_does_not_stop_the_rows_after_it() {
+async fn a_row_too_large_for_any_frame_stops_sending_before_it() {
     const BUDGET: usize = 512;
     let (_dir, engine) = make_engine("f");
+    write_row(&engine, "before.txt");
     engine
         .index
         .upsert(&IndexEntry {
@@ -1662,9 +1678,130 @@ async fn a_row_too_large_for_any_frame_does_not_stop_the_rows_after_it() {
             version: vec![(1, 1)],
         })
         .unwrap();
-    seed_rows(&engine, 1);
+    write_row(&engine, "after.txt");
     let (_session, mut rx) = start_sender(&engine, "peer-x", &[], BUDGET);
-    assert_eq!(frame_sequences(&next_frame(&mut rx).await), vec![2]);
+    assert_eq!(frame_sequences(&next_frame(&mut rx).await), vec![1]);
+    assert!(no_frame(&mut rx).await, "nothing past the unsendable row");
+}
+
+/// A local write whose row no frame could carry is refused.
+#[tokio::test]
+async fn a_row_too_large_for_any_frame_is_refused() {
+    let (_dir, engine) = make_engine("f");
+    let mut entry = IndexEntry {
+        path: "fits.bin".into(),
+        is_dir: false,
+        size: 1,
+        modified: 0,
+        block_hashes: vec![0u8; 32],
+        deleted: false,
+        row_version: 0,
+        version: vec![(1, 1)],
+    };
+    engine.check_row_fits_frame(&entry).unwrap();
+    entry.block_hashes = vec![0u8; 32 * (MAX_FRAME_BODY / 36 + 1)];
+    assert!(engine.check_row_fits_frame(&entry).is_err());
+}
+
+/// Read access is checked before every frame, not once per pass: once it
+/// is withdrawn, the frames not yet queued are not sent.
+#[tokio::test]
+async fn read_access_withdrawn_mid_pass_stops_the_frames_after_it() {
+    const ROWS: usize = 12;
+    let (_dir, engine) = make_engine("f");
+    let authority = SwitchableAuthority::new(true, true);
+    engine.set_data_authority(authority.clone()).await;
+    seed_rows(&engine, ROWS);
+    // One row per frame, so the bounded queue fills after a few frames and
+    // the sender waits there mid-pass.
+    let (_session, mut rx) = start_sender(&engine, "peer-x", &[], 200);
+    let first = next_frame(&mut rx).await;
+    authority.read.store(false, Ordering::SeqCst);
+    let mut rows = frame_sequences(&first).len();
+    while let Ok(Some(frame)) = tokio::time::timeout(QUIET, rx.recv()).await {
+        rows += frame_sequences(&frame).len();
+    }
+    assert!(
+        rows < ROWS,
+        "only frames checked before the withdrawal go, got {rows}"
+    );
+}
+
+/// A row set aside because its peer could not write is sent again once it
+/// can: the sequence reported back stays below it even after a later row
+/// from that peer is taken, and the hold clears when a session that asked
+/// from below it takes rows.
+#[tokio::test]
+async fn rows_set_aside_from_a_write_denied_peer_are_asked_for_again() {
+    let (_dir, engine) = make_engine("f");
+    let authority = SwitchableAuthority::new(true, false);
+    engine.set_data_authority(authority.clone()).await;
+    let reported = |engine: &SyncEngine| {
+        engine
+            .index_states_for("peer-x")
+            .unwrap()
+            .into_iter()
+            .find(|s| s.device_id == "peer-x")
+            .unwrap()
+            .max_sequence
+    };
+    let row = |name: &str, sequence: u64| {
+        let mut file = sample_file(name);
+        file.sequence = sequence;
+        file.version = Version {
+            counters: vec![(7, sequence)],
+        };
+        file
+    };
+    let (first, _rx) = IndexSession::new();
+    first.note_announced(0);
+    let update = |files| BepMessage::IndexUpdate {
+        folder: "f".into(),
+        files,
+    };
+    deliver(&engine, "peer-x", update(vec![row("a.txt", 5)]), &first).await;
+    authority.write_allowed.store(true, Ordering::SeqCst);
+    deliver(&engine, "peer-x", update(vec![row("b.txt", 9)]), &first).await;
+    assert_eq!(reported(&engine), 4, "the set-aside row is asked for again");
+    let (second, _rx) = IndexSession::new();
+    second.note_announced(reported(&engine));
+    deliver(
+        &engine,
+        "peer-x",
+        update(vec![row("a.txt", 5), row("b.txt", 9)]),
+        &second,
+    )
+    .await;
+    assert!(engine.index.get("a.txt").unwrap().is_some());
+    assert_eq!(reported(&engine), 9);
+}
+
+/// Only rows stored exactly as the peer sent them are remembered as its
+/// echoes; a row the merge passes over leaves nothing behind.
+#[tokio::test]
+async fn rows_the_merge_passes_over_are_not_remembered_as_echoes() {
+    let (_dir, engine) = make_engine("f");
+    write_row(&engine, "a.txt");
+    let mut newer = engine.index.get("a.txt").unwrap().unwrap();
+    newer.version = vec![(1, 5)];
+    engine.index.upsert(&newer).unwrap();
+    let (session, _rx) = IndexSession::new();
+    deliver(
+        &engine,
+        "peer-x",
+        update_from("a.txt", vec![(1, 2)]),
+        &session,
+    )
+    .await;
+    assert_eq!(session.echoes_held(), 0);
+    deliver(
+        &engine,
+        "peer-x",
+        update_from("b.txt", vec![(7, 1)]),
+        &session,
+    )
+    .await;
+    assert_eq!(session.echoes_held(), 1);
 }
 
 /// Deliver `msg` from `peer` on the session `session`.
@@ -1802,6 +1939,7 @@ async fn merge_files_skips_invalid_entries() {
                 },
                 block_hashes: vec![[1u8; 32]],
             }],
+            None,
         )
         .unwrap();
     assert!(
@@ -1831,6 +1969,7 @@ async fn merge_files_skips_no_permissions_entries() {
                 },
                 block_hashes: vec![[1u8; 32]],
             }],
+            None,
         )
         .unwrap();
     assert!(
