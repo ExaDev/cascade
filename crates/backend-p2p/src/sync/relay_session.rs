@@ -695,7 +695,7 @@ impl SyncEngine {
             // --token` path), and is consulted on the side serving the bearer.
             // A bare sync session asserts no token.
             data_token: None,
-            index_states: self.index_states_for(&device_id)?,
+            index_states: self.announce_index_states(&device_id, &index_session)?,
         })
         .ok();
 
@@ -807,7 +807,8 @@ impl SyncEngine {
 
     /// The index states this node announces in its `ClusterConfig` to
     /// `peer_device_id`: this index's own id and highest sequence, and the id
-    /// and highest sequence held here of the peer's index.
+    /// and highest sequence held here of the peer's index, kept below any of
+    /// its rows set aside (see [`crate::index::PeerIndex::reported`]).
     pub(crate) fn index_states_for(&self, peer_device_id: &str) -> Result<Vec<IndexState>> {
         let held = self.index.peer_index(peer_device_id)?;
         Ok(vec![
@@ -822,9 +823,23 @@ impl SyncEngine {
                 folder: self.folder_id.clone(),
                 device_id: peer_device_id.to_string(),
                 index_id: held.index_id,
-                max_sequence: held.max_sequence,
+                max_sequence: held.reported(),
             },
         ])
+    }
+
+    /// [`Self::index_states_for`] `peer_device_id`, noting on `session` the
+    /// sequence of the peer's index it reports holding.
+    pub(crate) fn announce_index_states(
+        &self,
+        peer_device_id: &str,
+        session: &IndexSession,
+    ) -> Result<Vec<IndexState>> {
+        let states = self.index_states_for(peer_device_id)?;
+        if let Some(theirs) = states.iter().find(|s| s.device_id == peer_device_id) {
+            session.note_announced(theirs.max_sequence);
+        }
+        Ok(states)
     }
 
     /// Remove `device_id`'s session handle if it is still the one this
@@ -912,10 +927,21 @@ impl SyncEngine {
                 {
                     // Rows stored here unchanged reach every other peer through
                     // its own index sender; this peer's sender passes them over.
-                    index_session.expect_echoes(&files);
-                    self.merge_files(peer_device_id, &files)?;
+                    self.merge_files(peer_device_id, &files, Some(index_session))?;
+                    // Rows set aside earlier in another session are taken
+                    // once a session resends from below them.
+                    let held = self.index.peer_index(peer_device_id)?.held_from;
+                    if index_session.resends_from(held) {
+                        self.index.release_peer_hold(peer_device_id)?;
+                    }
                 } else {
                     self.quarantine_received(peer_device_id, &files).await;
+                    // Keep the sequence reported back to the peer below these
+                    // rows, so it sends them again once it may write.
+                    if let Some(lowest) = files.iter().map(|f| f.sequence).min() {
+                        self.index.hold_peer_sequence(peer_device_id, lowest)?;
+                        index_session.note_set_aside();
+                    }
                 }
                 Ok(())
             }

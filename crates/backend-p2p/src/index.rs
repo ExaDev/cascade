@@ -41,7 +41,7 @@ pub struct IndexEntry {
 
 /// The `PRAGMA user_version` the newest migration in [`FolderIndex::open`]
 /// leaves a database at.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// What one index holds of a peer's index; see [`FolderIndex::peer_index`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -50,6 +50,24 @@ pub struct PeerIndex {
     pub index_id: u64,
     /// The highest sequence of the peer index held here.
     pub max_sequence: u64,
+    /// The lowest sequence of the peer index whose row was set aside
+    /// (quarantined because the peer could not write) and not yet taken, or
+    /// zero when there is none. The sequence reported back to the peer stays
+    /// below it, so the peer sends that row again; see [`Self::reported`].
+    pub held_from: u64,
+}
+
+impl PeerIndex {
+    /// The sequence to report to the peer as held of its index: the highest
+    /// received, kept below any row set aside so that row is sent again.
+    #[must_use]
+    pub fn reported(&self) -> u64 {
+        if self.held_from == 0 {
+            self.max_sequence
+        } else {
+            self.max_sequence.min(self.held_from.saturating_sub(1))
+        }
+    }
 }
 
 /// SQLite-backed folder index.
@@ -182,13 +200,25 @@ impl FolderIndex {
             // sequence gains the id of the peer index it counts; rows from
             // before this migration take 0, so the first exchange with such
             // a peer is a full index and later ones are deltas.
-            tx.execute_batch(&format!(
+            tx.execute_batch(
                 "ALTER TABLE peer_sequences ADD COLUMN index_id INTEGER NOT NULL DEFAULT 0;
                  INSERT OR IGNORE INTO meta (key, value)
                    VALUES ('index_id', CAST((random() & 9223372036854775807) | 1 AS TEXT));
+                 PRAGMA user_version = 3;",
+            )
+            .context("migrate to delta-index identity")?;
+        }
+
+        if current_version < 4 {
+            // Migration 4: rows set aside from a peer. A peer's rows that
+            // could not be taken (it lacked write access) hold the sequence
+            // reported back to it below the lowest of them, so it sends them
+            // again once it may write.
+            tx.execute_batch(&format!(
+                "ALTER TABLE peer_sequences ADD COLUMN held_from INTEGER NOT NULL DEFAULT 0;
                  PRAGMA user_version = {SCHEMA_VERSION};",
             ))
-            .context("migrate to delta-index identity")?;
+            .context("migrate to held peer sequences")?;
         }
 
         tx.commit().context("commit schema transaction")?;
@@ -377,17 +407,21 @@ impl FolderIndex {
     /// id is zero for a peer recorded before index ids existed.
     pub fn peer_index(&self, peer_device_id: &str) -> Result<PeerIndex> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let row: Option<(i64, i64)> = conn
+        let row: Option<(i64, i64, i64)> = conn
             .query_row(
-                "SELECT index_id, max_sequence FROM peer_sequences WHERE peer_device_id = ?1",
+                "SELECT index_id, max_sequence, held_from FROM peer_sequences
+                 WHERE peer_device_id = ?1",
                 params![peer_device_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         Ok(
-            row.map_or_else(PeerIndex::default, |(index_id, max_sequence)| PeerIndex {
-                index_id: index_id.cast_unsigned(),
-                max_sequence: max_sequence.cast_unsigned(),
+            row.map_or_else(PeerIndex::default, |(index_id, max_sequence, held_from)| {
+                PeerIndex {
+                    index_id: index_id.cast_unsigned(),
+                    max_sequence: max_sequence.cast_unsigned(),
+                    held_from: held_from.cast_unsigned(),
+                }
             }),
         )
     }
@@ -422,6 +456,35 @@ impl FolderIndex {
              ON CONFLICT(peer_device_id) DO UPDATE SET
                max_sequence = MAX(max_sequence, excluded.max_sequence)",
             params![peer_device_id, stored],
+        )?;
+        Ok(())
+    }
+
+    /// Record that `peer_device_id`'s row at `sequence` was set aside, so
+    /// the sequence reported back to the peer stays below the lowest such
+    /// row until [`Self::release_peer_hold`].
+    pub fn hold_peer_sequence(&self, peer_device_id: &str, sequence: u64) -> Result<()> {
+        let stored = i64::try_from(sequence)
+            .with_context(|| format!("peer sequence {sequence} exceeds i64::MAX"))?;
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        conn.execute(
+            "INSERT INTO peer_sequences (peer_device_id, max_sequence, held_from)
+             VALUES (?1, 0, ?2)
+             ON CONFLICT(peer_device_id) DO UPDATE SET
+               held_from = CASE WHEN held_from = 0 THEN excluded.held_from
+                                ELSE MIN(held_from, excluded.held_from) END",
+            params![peer_device_id, stored],
+        )?;
+        Ok(())
+    }
+
+    /// Clear the hold [`Self::hold_peer_sequence`] placed: the rows set aside
+    /// have been sent again and taken.
+    pub fn release_peer_hold(&self, peer_device_id: &str) -> Result<()> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        conn.execute(
+            "UPDATE peer_sequences SET held_from = 0 WHERE peer_device_id = ?1",
+            params![peer_device_id],
         )?;
         Ok(())
     }
@@ -701,7 +764,8 @@ mod tests {
             idx.peer_index("peer-a").unwrap(),
             PeerIndex {
                 index_id: 7,
-                max_sequence: 30
+                max_sequence: 30,
+                held_from: 0
             }
         );
         idx.set_peer_index_id("peer-a", 8).unwrap();
@@ -709,7 +773,8 @@ mod tests {
             idx.peer_index("peer-a").unwrap(),
             PeerIndex {
                 index_id: 8,
-                max_sequence: 0
+                max_sequence: 0,
+                held_from: 0
             }
         );
     }
@@ -825,7 +890,8 @@ mod tests {
             idx.peer_index("peer-a").unwrap(),
             PeerIndex {
                 index_id: 0,
-                max_sequence: 50
+                max_sequence: 50,
+                held_from: 0
             }
         );
         assert_ne!(idx.index_id().unwrap(), 0);
