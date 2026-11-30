@@ -400,6 +400,27 @@ struct RecordingBackend {
     /// assert exactly which bytes reached the backend.
     writes: Arc<StdMutex<Vec<Vec<u8>>>>,
     children: HashMap<String, Vec<FileEntry>>,
+    /// When set, every `upload` and `update` records its content, signals
+    /// `entered` and then waits for `release` before returning, so a test can
+    /// act while the backend holds the write.
+    gate: Option<Gate>,
+    /// When set, `download` writes `content` to `path` (another writer
+    /// completing that cache entry while the download runs) and then fails.
+    download_races: Option<(PathBuf, Vec<u8>)>,
+}
+
+/// Lets a test hold a backend write open: see [`RecordingBackend::gate`].
+#[derive(Debug, Clone, Default)]
+struct Gate {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl Gate {
+    async fn pass(&self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
 }
 
 impl RecordingBackend {
@@ -410,6 +431,8 @@ impl RecordingBackend {
             upload_parents: Arc::new(StdMutex::new(Vec::new())),
             writes: Arc::new(StdMutex::new(Vec::new())),
             children: HashMap::new(),
+            gate: None,
+            download_races: None,
         }
     }
 
@@ -438,6 +461,10 @@ impl Backend for RecordingBackend {
         anyhow::bail!("no metadata")
     }
     async fn download(&self, _file: &FileEntry) -> anyhow::Result<Vec<u8>> {
+        if let Some((path, content)) = &self.download_races {
+            std::fs::write(path, content)?;
+            anyhow::bail!("download failed");
+        }
         Ok(b"recording-backend-contents".to_vec())
     }
     async fn list_children(&self, parent_native_id: &str) -> anyhow::Result<Vec<FileEntry>> {
@@ -454,6 +481,9 @@ impl Backend for RecordingBackend {
         parent_id: &FileId,
     ) -> anyhow::Result<FileEntry> {
         self.writes.lock().unwrap().push(data.to_vec());
+        if let Some(gate) = &self.gate {
+            gate.pass().await;
+        }
         self.uploads
             .lock()
             .unwrap()
@@ -473,6 +503,9 @@ impl Backend for RecordingBackend {
     }
     async fn update(&self, file_id: &FileId, data: &[u8]) -> anyhow::Result<FileEntry> {
         self.writes.lock().unwrap().push(data.to_vec());
+        if let Some(gate) = &self.gate {
+            gate.pass().await;
+        }
         Ok(FileEntry::file(
             ItemId(file_id.0.clone()),
             ItemId::new(&self.id, "root"),
@@ -1256,4 +1289,86 @@ async fn put_with_content_range_is_refused_without_writing() {
             "existing={existing}"
         );
     }
+}
+
+/// A request body source that never yields: the client stops sending.
+#[derive(Debug, Clone, Copy)]
+struct StalledReader;
+
+impl tokio::io::AsyncRead for StalledReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// Names of the files in `dir`, sorted.
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|found| found.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A cache write abandoned part way (its request dropped when the client
+/// disconnects) leaves no temporary file behind.
+#[tokio::test]
+async fn abandoned_cache_write_leaves_no_temporary_file() {
+    let cache = tempfile::tempdir().unwrap();
+    let entry = cache.path().join("drive_big");
+    let reader = tokio::io::AsyncReadExt::chain(&b"partial"[..], StalledReader);
+    tokio::time::timeout(Duration::from_millis(100), write_cache_file(&entry, reader))
+        .await
+        .unwrap_err();
+    assert_eq!(file_names(cache.path()), Vec::<String>::new());
+}
+
+/// Once a `PUT` has handed new content to the backend, the old cache entry is
+/// gone even if the request is dropped before it finishes, so a later `GET`
+/// cannot serve the content the backend has replaced.
+#[tokio::test]
+async fn put_dropped_during_the_backend_write_leaves_no_old_entry() {
+    let mut backend = RecordingBackend::new("drive");
+    let gate = Gate::default();
+    backend.gate = Some(gate.clone());
+    let (state, cache) = put_state(Arc::new(backend), true, DEFAULT_MAX_BODY_BYTES).await;
+    let entry = cache.path().join("drive_big");
+    std::fs::write(&entry, b"previous").unwrap();
+
+    tokio::select! {
+        response = handle_put(&state, "/drive/big.bin", put_request(Body::from("new"))) => {
+            panic!("the gated backend write returned {}", response.status());
+        }
+        () = gate.entered.notified() => {}
+    }
+
+    assert_eq!(file_names(cache.path()), Vec::<String>::new());
+}
+
+/// Temporary files a killed process left in the cache directory are removed
+/// when the server starts; finished entries stay.
+#[tokio::test]
+async fn server_start_removes_leftover_temporary_files() {
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::write(cache.path().join(".partial-1-0"), b"half").unwrap();
+    std::fs::write(cache.path().join("drive_big"), b"whole").unwrap();
+
+    let server = WebDavServer::start(
+        "127.0.0.1:0",
+        Arc::new(RwLock::new(HashMap::new())),
+        cache.path().to_path_buf(),
+        backend_list(vec![]),
+        mount_table(vec![]),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(file_names(cache.path()), ["drive_big"]);
+    server.stop().unwrap();
 }
