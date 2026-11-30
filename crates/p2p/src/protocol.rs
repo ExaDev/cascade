@@ -141,6 +141,30 @@ pub struct Folder {
     pub label: String,
 }
 
+/// One device's index in one folder, as a `ClusterConfig` sender knows it.
+///
+/// An index is identified by `index_id`, a non-zero random number its owner
+/// draws when the index is created and redraws if it is ever reset, so the
+/// pair `(index_id, max_sequence)` names one point in that index's history.
+/// An `index_id` of zero means the sender holds nothing it can vouch for of
+/// that index, and the owner must send the index in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexState {
+    /// The folder the index belongs to.
+    pub folder: String,
+    /// The device that owns the index.
+    pub device_id: String,
+    /// The index's identity, or zero when unknown.
+    pub index_id: u64,
+    /// The highest [`FileInfo::sequence`] of that index the sender holds.
+    pub max_sequence: u64,
+}
+
+/// Upper bound on [`IndexState`] entries in one `ClusterConfig`, bounding the
+/// receiver's allocation; a sender lists one entry per device it shares a
+/// folder with, plus its own.
+const MAX_INDEX_STATES: u32 = 4096;
+
 /// A version vector — one `(device_short_id, counter)` entry per device
 /// that has ever modified the file. An empty vector means the row has
 /// never been written.
@@ -235,17 +259,12 @@ pub struct FileInfo {
     /// Last modification time (Unix timestamp seconds).
     pub modified: i64,
     /// Per-row monotonic sequence number assigned by the sending peer's
-    /// folder index. The receiver records the maximum sequence it has
-    /// seen from each peer so that on reconnect only entries with a
-    /// sequence greater than the last-seen value need to be sent — the
-    /// delta-sync optimisation described in BEP.
-    ///
-    /// Sequence space is per-INDEX (i.e. per backend instance) on the
-    /// sender, not strictly per-DEVICE. Since each device runs exactly
-    /// one `FolderIndex` (defined in `cascade-backend-p2p`) in the
-    /// current implementation, the two are equivalent here, but a
-    /// future multi-folder-per-device design would need a per-(device,
-    /// folder) tracking key.
+    /// folder index. Each index numbers its own rows, so a sequence is
+    /// meaningful only against the index that assigned it. The receiver
+    /// records the highest sequence it holds of each peer's index and
+    /// reports it back, with that index's id, in its next
+    /// [`BepMessage::ClusterConfig`] as an [`IndexState`]; the peer then
+    /// sends only rows above it (the BEP v1 delta index exchange).
     pub sequence: u64,
     /// Block size used for this file.
     pub block_size: u32,
@@ -770,6 +789,15 @@ pub enum BepMessage {
         /// An optional signed capability token authorising directional data
         /// access for the sync session, in its JSON form.
         data_token: Option<String>,
+        /// The delta-index state the sender holds per folder and device: its
+        /// own index's id and highest sequence, and the id and highest
+        /// sequence it has received of the recipient's index. The recipient
+        /// sends its index from just above that sequence when the id matches
+        /// its own index id, and in full otherwise (BEP v1 delta index
+        /// exchange). Empty from a peer that predates the field, which the
+        /// recipient answers with its full index. Encoded after `data_token`
+        /// so a decoder that predates it reads the frame unchanged.
+        index_states: Vec<IndexState>,
     },
     /// Announce files and blocks.
     Index {
@@ -1175,6 +1203,7 @@ pub fn encode_message(msg: &BepMessage) -> Result<Vec<u8>> {
         BepMessage::ClusterConfig {
             folders,
             data_token,
+            index_states,
         } => {
             encode_u32(
                 &mut body,
@@ -1185,6 +1214,17 @@ pub fn encode_message(msg: &BepMessage) -> Result<Vec<u8>> {
                 encode_string(&mut body, &folder.label)?;
             }
             encode_opt_string(&mut body, data_token.as_deref())?;
+            let count = u32::try_from(index_states.len())
+                .ok()
+                .filter(|n| *n <= MAX_INDEX_STATES)
+                .ok_or_else(|| anyhow::anyhow!("too many index states"))?;
+            encode_u32(&mut body, count);
+            for state in index_states {
+                encode_string(&mut body, &state.folder)?;
+                encode_string(&mut body, &state.device_id)?;
+                encode_u64(&mut body, state.index_id);
+                encode_u64(&mut body, state.max_sequence);
+            }
         }
         BepMessage::Index { folder, files } | BepMessage::IndexUpdate { folder, files } => {
             encode_string(&mut body, folder)?;
@@ -2145,11 +2185,40 @@ fn decode_cluster_config(data: &[u8]) -> Result<BepMessage> {
         folders.push(Folder { id, label });
         data = rest;
     }
-    let (data_token, _) = decode_opt_string(data)?;
+    let (data_token, data) = decode_opt_string(data)?;
+    // A frame from a peer that predates the index-state section ends here.
+    let index_states = if data.is_empty() {
+        Vec::new()
+    } else {
+        decode_index_states(data)?
+    };
     Ok(BepMessage::ClusterConfig {
         folders,
         data_token,
+        index_states,
     })
+}
+
+fn decode_index_states(data: &[u8]) -> Result<Vec<IndexState>> {
+    let (count, mut data) = decode_u32(data)?;
+    if count > MAX_INDEX_STATES {
+        anyhow::bail!("index state count {count} exceeds {MAX_INDEX_STATES}");
+    }
+    let mut states = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let (folder, rest) = decode_string(data)?;
+        let (device_id, rest) = decode_string(rest)?;
+        let (index_id, rest) = decode_u64(rest)?;
+        let (max_sequence, rest) = decode_u64(rest)?;
+        states.push(IndexState {
+            folder,
+            device_id,
+            index_id,
+            max_sequence,
+        });
+        data = rest;
+    }
+    Ok(states)
 }
 
 fn decode_index(data: &[u8]) -> Result<BepMessage> {

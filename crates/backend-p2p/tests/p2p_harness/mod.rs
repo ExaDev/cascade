@@ -1,0 +1,225 @@
+//! Shared harness for multi-peer sync tests: real [`P2pBackend`] nodes over
+//! loopback TCP and mutual TLS, with links that can be cut and restored like a
+//! network outage, and polling assertions bounded by a deadline.
+//!
+//! Each test binary that declares `mod p2p_harness;` uses a different subset
+//! of these helpers, so the module allows `dead_code`: an unused helper in one
+//! binary is used by another.
+#![allow(dead_code)]
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cascade_backend_p2p::index::FolderIndex;
+use cascade_backend_p2p::sync::Peer;
+use cascade_backend_p2p::{P2pBackend, P2pBackendConfig};
+use cascade_engine::backend::Backend;
+use cascade_engine::types::FileId;
+use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, JoinSet};
+
+/// Upper bound for any one observable state to appear. Every wait in these
+/// tests covers a handful of frames and at most a few block fetches over
+/// loopback, which complete in well under a second on an idle machine; the
+/// rest is margin for a loaded CI runner. A wait that runs out is a failure,
+/// never a skip.
+pub const DEADLINE: Duration = Duration::from_secs(20);
+
+/// Interval between polls of a waited-for condition.
+const POLL: Duration = Duration::from_millis(50);
+
+/// Folder id shared by every node, so all of them sync the same folder.
+const FOLDER: &str = "shared";
+
+/// One backend instance with its own temporary directory and, once
+/// [`Node::listen`] has run, a listener other nodes can dial.
+pub struct Node {
+    dir: TempDir,
+    pub backend: Arc<P2pBackend>,
+    listener: Option<(SocketAddr, watch::Sender<bool>)>,
+}
+
+impl Node {
+    pub fn new(name: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = P2pBackend::open(P2pBackendConfig {
+            instance_id: format!("p2p-{name}"),
+            folder_id: FOLDER.into(),
+            display_name: name.into(),
+            index_path: dir.path().join("index.db"),
+            block_store_root: dir.path().join("blocks"),
+            identity_dir: dir.path().join("identity"),
+            ..Default::default()
+        })
+        .unwrap();
+        Self {
+            dir,
+            backend: Arc::new(backend),
+            listener: None,
+        }
+    }
+
+    pub fn id(&self) -> String {
+        self.backend.sync().device_id().to_string()
+    }
+
+    /// Start this node's listener on first call and return its address.
+    pub async fn listen(&mut self) -> SocketAddr {
+        if let Some((addr, _)) = &self.listener {
+            return *addr;
+        }
+        let (cancel, rx) = watch::channel(false);
+        let (addr, _) = self
+            .backend
+            .sync()
+            .start_listener("127.0.0.1:0".parse().unwrap(), rx)
+            .await
+            .unwrap();
+        self.listener = Some((addr, cancel));
+        addr
+    }
+
+    fn root(&self) -> FileId {
+        FileId(format!("{}:root", self.backend.id()))
+    }
+
+    pub async fn put(&self, path: &str, body: &str) {
+        self.backend
+            .upload(Path::new(path), body.as_bytes(), &self.root())
+            .await
+            .unwrap();
+    }
+
+    pub async fn remove(&self, path: &str) {
+        let entry = self.backend.metadata(Path::new(path)).await.unwrap();
+        self.backend.delete(&entry).await.unwrap();
+    }
+
+    pub async fn rename(&self, src: &str, dst: &str) {
+        self.backend
+            .move_entry(Path::new(src), Path::new(dst))
+            .await
+            .unwrap();
+    }
+
+    /// Whether `path` is live (present and not a tombstone) in this node's
+    /// index, regardless of whether its blocks are held locally.
+    pub async fn has(&self, path: &str) -> bool {
+        self.backend.metadata(Path::new(path)).await.is_ok()
+    }
+
+    /// The content of `path`, fetching blocks from connected peers when they
+    /// are not held locally. `None` when the path is absent or unreadable.
+    pub async fn read(&self, path: &str) -> Option<String> {
+        let entry = self.backend.metadata(Path::new(path)).await.ok()?;
+        let bytes = self.backend.download(&entry).await.ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
+    /// Sorted names of the live files at the folder root.
+    pub async fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .backend
+            .list_children("root")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The version vector stored for `path`, read from the index file.
+    pub fn version(&self, path: &str) -> Option<Vec<(u64, u64)>> {
+        FolderIndex::open(&self.dir.path().join("index.db"))
+            .unwrap()
+            .get(path)
+            .unwrap()
+            .map(|e| e.version)
+    }
+}
+
+/// Trust every pair among `nodes` in both directions.
+pub async fn trust_all(nodes: &[&Node]) {
+    for a in nodes {
+        for b in nodes {
+            if a.id() != b.id() {
+                a.backend.sync().trust(b.id()).await;
+            }
+        }
+    }
+}
+
+/// A live connection between two nodes through a TCP forwarder, so it can be
+/// cut the way a network outage would cut it.
+pub struct Link {
+    forwarder: JoinHandle<()>,
+}
+
+/// Connect `dialler` to `listener` through a forwarder and wait until both
+/// sides register the session.
+pub async fn link(dialler: &Node, listener: &mut Node) -> Link {
+    let target = listener.listen().await;
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let forwarder = tokio::spawn(async move {
+        let mut pipes = JoinSet::new();
+        loop {
+            let (mut inbound, _) = socket.accept().await.unwrap();
+            pipes.spawn(async move {
+                let mut outbound = TcpStream::connect(target).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            });
+        }
+    });
+    dialler
+        .backend
+        .sync()
+        .connect_to(Peer {
+            device_id: listener.id(),
+            address: addr,
+        })
+        .await
+        .unwrap();
+    let listener: &Node = listener;
+    assert_eventually("link to come up", || async {
+        dialler.backend.sync().has_peer(&listener.id()).await
+            && listener.backend.sync().has_peer(&dialler.id()).await
+    })
+    .await;
+    Link { forwarder }
+}
+
+/// Cut `link` between `a` and `b` and wait until neither side holds the
+/// session any more.
+pub async fn cut(a: &Node, b: &Node, link: Link) {
+    link.forwarder.abort();
+    let _ = link.forwarder.await;
+    assert_eventually("link to go down", || async {
+        !a.backend.sync().has_peer(&b.id()).await && !b.backend.sync().has_peer(&a.id()).await
+    })
+    .await;
+}
+
+/// Poll `condition` until it holds, panicking with `what` once
+/// [`DEADLINE`] passes.
+pub async fn assert_eventually<F, Fut>(what: &str, mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while tokio::time::Instant::now() < deadline {
+        if condition().await {
+            return;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    panic!("timed out after {DEADLINE:?} waiting for {what}");
+}

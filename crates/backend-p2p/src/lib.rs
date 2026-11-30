@@ -1223,7 +1223,7 @@ impl Backend for P2pBackend {
         };
         version.bump(self.sync.device_short_id());
 
-        let entry = IndexEntry {
+        let mut entry = IndexEntry {
             path: path_str.clone(),
             is_dir: false,
             size,
@@ -1233,7 +1233,7 @@ impl Backend for P2pBackend {
             row_version: 0,
             version: version.counters,
         };
-        self.index.upsert(&entry)?;
+        entry.row_version = self.index.upsert(&entry)?;
         self.sync.broadcast_update(&entry).await;
         Ok(self.entry_to_file(&entry))
     }
@@ -1298,7 +1298,7 @@ impl Backend for P2pBackend {
             counters: existing.version,
         };
         version.bump(self.sync.device_short_id());
-        let tombstone = IndexEntry {
+        let mut tombstone = IndexEntry {
             path: existing.path,
             is_dir: existing.is_dir,
             size: 0,
@@ -1308,7 +1308,7 @@ impl Backend for P2pBackend {
             row_version: 0,
             version: version.counters,
         };
-        self.index.upsert(&tombstone)?;
+        tombstone.row_version = self.index.upsert(&tombstone)?;
         // Broadcast the tombstone so peers can mirror the delete.
         self.sync.broadcast_update(&tombstone).await;
         Ok(())
@@ -1342,7 +1342,7 @@ impl Backend for P2pBackend {
             });
         }
         dst_version.bump(short_id);
-        let new_entry = IndexEntry {
+        let mut new_entry = IndexEntry {
             path: dst_str.to_string(),
             is_dir: existing.is_dir,
             size: existing.size,
@@ -1352,7 +1352,7 @@ impl Backend for P2pBackend {
             row_version: 0,
             version: dst_version.counters,
         };
-        self.index.upsert(&new_entry)?;
+        new_entry.row_version = self.index.upsert(&new_entry)?;
 
         // The source row becomes a tombstone with its own counter
         // bumped so peers see the delete as causally newer than the
@@ -1361,7 +1361,7 @@ impl Backend for P2pBackend {
             counters: existing.version,
         };
         src_version.bump(short_id);
-        let tombstone = IndexEntry {
+        let mut tombstone = IndexEntry {
             path: src_str.to_string(),
             is_dir: false,
             size: 0,
@@ -1371,7 +1371,12 @@ impl Backend for P2pBackend {
             row_version: 0,
             version: src_version.counters,
         };
-        self.index.upsert(&tombstone)?;
+        tombstone.row_version = self.index.upsert(&tombstone)?;
+        // Peers learn of a rename as the new row plus the old path's
+        // tombstone, in the order they were written.
+        self.sync
+            .broadcast_entries(&[new_entry.clone(), tombstone], None)
+            .await;
         Ok(self.entry_to_file(&new_entry))
     }
 

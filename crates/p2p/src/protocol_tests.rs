@@ -26,6 +26,7 @@ fn encode_decode_cluster_config() {
             },
         ],
         data_token: None,
+        index_states: Vec::new(),
     });
 }
 
@@ -37,6 +38,7 @@ fn encode_decode_cluster_config_with_data_token() {
             label: "Documents".into(),
         }],
         data_token: Some("{\"signed\":\"token-json\"}".into()),
+        index_states: Vec::new(),
     });
 }
 
@@ -45,7 +47,101 @@ fn encode_decode_cluster_config_empty() {
     round_trip(BepMessage::ClusterConfig {
         folders: vec![],
         data_token: None,
+        index_states: Vec::new(),
     });
+}
+
+#[test]
+fn encode_decode_cluster_config_with_index_states() {
+    round_trip(BepMessage::ClusterConfig {
+        folders: vec![Folder {
+            id: "folder-1".into(),
+            label: "Documents".into(),
+        }],
+        data_token: Some("{\"signed\":\"token-json\"}".into()),
+        index_states: vec![
+            IndexState {
+                folder: "folder-1".into(),
+                device_id: "SENDER".into(),
+                index_id: 0x0123_4567_89ab_cdef,
+                max_sequence: 42,
+            },
+            IndexState {
+                folder: "folder-1".into(),
+                device_id: "RECIPIENT".into(),
+                index_id: 0,
+                max_sequence: 0,
+            },
+        ],
+    });
+}
+
+/// The `ClusterConfig` body as encoded before the index-state section
+/// existed: folder count, folders, then the optional data token.
+fn legacy_cluster_config_frame(folder: &str, data_token: Option<&str>) -> Vec<u8> {
+    let mut body = Vec::new();
+    encode_u32(&mut body, MSG_CLUSTER_CONFIG);
+    encode_u32(&mut body, 1);
+    encode_string(&mut body, folder).unwrap();
+    encode_string(&mut body, folder).unwrap();
+    encode_opt_string(&mut body, data_token).unwrap();
+    let mut frame = Vec::new();
+    encode_u32(&mut frame, u32::try_from(body.len()).unwrap());
+    frame.extend_from_slice(&body);
+    frame
+}
+
+/// A peer that predates the index-state section sends no tail; the frame
+/// decodes with no index states, which the receiver answers with its full
+/// index.
+#[test]
+fn cluster_config_without_index_states_decodes_as_empty() {
+    let decoded = decode_message(&legacy_cluster_config_frame("f", Some("tok"))).unwrap();
+    assert_eq!(
+        decoded,
+        BepMessage::ClusterConfig {
+            folders: vec![Folder {
+                id: "f".into(),
+                label: "f".into(),
+            }],
+            data_token: Some("tok".into()),
+            index_states: Vec::new(),
+        }
+    );
+}
+
+/// The index-state section only appends to the body, so a decoder that
+/// predates it, which reads the folders and the data token and stops, sees
+/// exactly what it saw before.
+#[test]
+fn cluster_config_index_states_only_append_to_the_legacy_body() {
+    let legacy = legacy_cluster_config_frame("f", None);
+    let current = encode_message(&BepMessage::ClusterConfig {
+        folders: vec![Folder {
+            id: "f".into(),
+            label: "f".into(),
+        }],
+        data_token: None,
+        index_states: vec![IndexState {
+            folder: "f".into(),
+            device_id: "D".into(),
+            index_id: 7,
+            max_sequence: 9,
+        }],
+    })
+    .unwrap();
+    let (_, legacy_body) = legacy.split_at(4);
+    let (_, current_body) = current.split_at(4);
+    assert!(current_body.starts_with(legacy_body));
+}
+
+#[test]
+fn cluster_config_rejects_index_state_count_over_bound() {
+    let mut frame = legacy_cluster_config_frame("f", None);
+    encode_u32(&mut frame, MAX_INDEX_STATES + 1);
+    let body_len = u32::try_from(frame.len() - 4).unwrap();
+    frame.splice(0..4, body_len.to_be_bytes());
+    assert!(decode_message(&frame).is_err());
 }
 
 #[test]

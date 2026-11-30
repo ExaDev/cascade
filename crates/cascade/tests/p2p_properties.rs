@@ -8,7 +8,7 @@
 
 use cascade_p2p::block::{BlockHash, reassemble_blocks, split_data};
 use cascade_p2p::protocol::{
-    BepMessage, FileInfo, Folder, Version, decode_message, encode_message,
+    BepMessage, FileInfo, Folder, IndexState, Version, decode_message, encode_message,
 };
 use cascade_p2p::wan::{GossipMessage, GossipPeer, PeerBook};
 use proptest::prelude::*;
@@ -157,14 +157,27 @@ fn bep_message_strategy() -> impl Strategy<Value = BepMessage> {
             },
         );
 
+    let index_state = (".{0,20}", ".{0,20}", any::<u64>(), any::<u64>()).prop_map(
+        |(folder, device_id, index_id, max_sequence)| IndexState {
+            folder,
+            device_id,
+            index_id,
+            max_sequence,
+        },
+    );
+
     let cluster_config = (
         prop::collection::vec(folder, 0..3),
         prop::option::of(".{0,40}"),
+        prop::collection::vec(index_state, 0..3),
     )
-        .prop_map(|(folders, data_token)| BepMessage::ClusterConfig {
-            folders,
-            data_token,
-        });
+        .prop_map(
+            |(folders, data_token, index_states)| BepMessage::ClusterConfig {
+                folders,
+                data_token,
+                index_states,
+            },
+        );
 
     let index = (".{0,20}", prop::collection::vec(file_info.clone(), 0..3))
         .prop_map(|(folder, files)| BepMessage::Index { folder, files });

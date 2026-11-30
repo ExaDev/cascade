@@ -6,11 +6,11 @@
 use super::{
     Arc, AtomicU64, BepMessage, BlockHash, ByteMeter, CallerAuthentication, CapabilityDomain,
     ConnectionManager, Context, DeviceId, DiscoveredPeer, FileInfo, Folder, FramedHalfReader,
-    FramedHalfWriter, FramedPeer, FramedSession, HashMap, ManageCommand, ManageErrorKind,
-    ManageResult, ManageScope, Mutex, PROTOCOL_VERSION, Peer, PeerHandle, RelayTransport, Result,
-    SessionReaderBoxed, SessionWriterBoxed, SocketAddr, SyncEngine, SyncPunchAgreement, Transport,
-    debug, entry_to_file_info, gather_local_candidates, info, mpsc, oneshot, peer_relay,
-    unix_timestamp_seconds,
+    FramedHalfWriter, FramedPeer, FramedSession, HashMap, IndexState, ManageCommand,
+    ManageErrorKind, ManageResult, ManageScope, Mutex, PROTOCOL_VERSION, Peer, PeerHandle,
+    RelayTransport, Result, SessionReaderBoxed, SessionWriterBoxed, SocketAddr, SyncEngine,
+    SyncPunchAgreement, Transport, debug, entry_to_file_info, gather_local_candidates, info, mpsc,
+    oneshot, peer_relay, unix_timestamp_seconds,
 };
 
 impl SyncEngine {
@@ -534,6 +534,7 @@ impl SyncEngine {
                     pending: pending.clone(),
                     manage_pending: manage_pending.clone(),
                     next_request_id: next_request_id.clone(),
+                    index_sent: false,
                 },
             );
         }
@@ -662,7 +663,9 @@ impl SyncEngine {
             }
         }
 
-        // Post-handshake exchange: ClusterConfig then Index.
+        // Post-handshake exchange: ClusterConfig now, Index once the peer's
+        // ClusterConfig says how much of our index it already holds (see the
+        // `ClusterConfig` arm of `handle_message`).
         tx.send(BepMessage::ClusterConfig {
             folders: vec![Folder {
                 id: self.folder_id.clone(),
@@ -673,37 +676,7 @@ impl SyncEngine {
             // --token` path), and is consulted on the side serving the bearer.
             // A bare sync session asserts no token.
             data_token: None,
-        })
-        .ok();
-        // Read gate: only serve our index to a peer that may read this folder.
-        // A `data:read`-denied peer (write-only / no-share) is sent an empty
-        // Index — the honest no-share surface — never the snapshot. We never
-        // skip the frame silently: an empty Index keeps the handshake shape and
-        // tells a write-only peer it has nothing to pull. Default-open when the
-        // authority port is unset, so a trusted peer with no data grant still
-        // receives the full snapshot.
-        let snapshot = if self.data_access_for(&device_id, caller_auth).await.read {
-            // Delta sync: only send rows whose row_version exceeds the
-            // highest sequence we have previously sent to this peer (which
-            // we approximate by the highest sequence the peer has reported
-            // back to us — they are equal once the previous session
-            // completed cleanly, and a conservative lower bound otherwise).
-            // First connect to a peer sees `0` and falls through to a full
-            // enumeration.
-            let last_seen = self.index.get_peer_max_sequence(&device_id).unwrap_or(0);
-            self.snapshot_since(last_seen)?
-        } else {
-            debug!(
-                target: "cascade::backend::p2p",
-                peer = %device_id,
-                folder = %self.folder_id,
-                "data:read denied — serving empty index to peer",
-            );
-            Vec::new()
-        };
-        tx.send(BepMessage::Index {
-            folder: self.folder_id.clone(),
-            files: snapshot,
+            index_states: self.index_states_for(&device_id)?,
         })
         .ok();
 
@@ -815,6 +788,92 @@ impl SyncEngine {
         result
     }
 
+    /// The index states this node announces in its `ClusterConfig` to
+    /// `peer_device_id`: this index's own id and highest sequence, and the id
+    /// and highest sequence held here of the peer's index.
+    pub(crate) fn index_states_for(&self, peer_device_id: &str) -> Result<Vec<IndexState>> {
+        let held = self.index.peer_index(peer_device_id)?;
+        Ok(vec![
+            IndexState {
+                folder: self.folder_id.clone(),
+                device_id: self.device_id().to_string(),
+                index_id: self.index.index_id()?,
+                max_sequence: u64::try_from(self.index.max_version()?)
+                    .context("negative row sequence in index")?,
+            },
+            IndexState {
+                folder: self.folder_id.clone(),
+                device_id: peer_device_id.to_string(),
+                index_id: held.index_id,
+                max_sequence: held.max_sequence,
+            },
+        ])
+    }
+
+    /// Answer a peer's `ClusterConfig` with this session's opening `Index`.
+    ///
+    /// Follows the BEP v1 delta index exchange: the peer's entry for its own
+    /// index records that index's id here (restarting the held sequence when
+    /// the id changed, as after a reset), and its entry for this node's index
+    /// says how much of it the peer holds. Rows above that sequence are sent
+    /// when the peer's id for this index matches this index's id; otherwise,
+    /// or when the peer announced nothing (a peer that predates index
+    /// states), the whole index is sent.
+    ///
+    /// The `Index` is queued under the peer-map lock together with marking
+    /// the session as indexed, so no live `IndexUpdate` (see
+    /// [`Self::broadcast_entries`]) can be queued ahead of it.
+    pub(crate) async fn send_opening_index(
+        &self,
+        peer_device_id: &str,
+        caller_auth: CallerAuthentication,
+        index_states: &[IndexState],
+        outbound: &mpsc::UnboundedSender<BepMessage>,
+    ) -> Result<()> {
+        let ours = self.device_id().to_string();
+        let mut since = 0;
+        for state in index_states.iter().filter(|s| s.folder == self.folder_id) {
+            if state.device_id == peer_device_id && state.index_id != 0 {
+                self.index
+                    .set_peer_index_id(peer_device_id, state.index_id)?;
+            } else if state.device_id == ours && state.index_id == self.index.index_id()? {
+                since = state.max_sequence;
+            }
+        }
+        // Read gate: only serve our index to a peer that may read this folder.
+        // A `data:read`-denied peer (write-only / no-share) is sent an empty
+        // Index — the honest no-share surface — never the snapshot. We never
+        // skip the frame silently: an empty Index keeps the handshake shape and
+        // tells a write-only peer it has nothing to pull. Default-open when the
+        // authority port is unset, so a trusted peer with no data grant still
+        // receives the full snapshot.
+        let readable = self.data_access_for(peer_device_id, caller_auth).await.read;
+        if !readable {
+            debug!(
+                target: "cascade::backend::p2p",
+                peer = %peer_device_id,
+                folder = %self.folder_id,
+                "data:read denied — serving empty index to peer",
+            );
+        }
+        let mut peers = self.peers.lock().await;
+        let files = if readable {
+            self.snapshot_since(since)?
+        } else {
+            Vec::new()
+        };
+        if let Some(handle) = peers.get_mut(peer_device_id) {
+            handle.index_sent = true;
+        }
+        outbound
+            .send(BepMessage::Index {
+                folder: self.folder_id.clone(),
+                files,
+            })
+            .ok();
+        Ok(())
+    }
+
     /// Build a [`Vec<FileInfo>`] describing every row whose
     /// `row_version` exceeds `since`, including tombstones. Pass `0`
     /// for a full snapshot. Directory rows are skipped — BEP carries
@@ -862,22 +921,29 @@ impl SyncEngine {
     ) -> Result<()> {
         match msg {
             BepMessage::Ping => Ok(()),
-            BepMessage::ClusterConfig { data_token, .. } => {
+            BepMessage::ClusterConfig {
+                data_token,
+                index_states,
+                ..
+            } => {
                 // Capture any data-verb capability token the peer presented for
                 // this session. It is folded into every subsequent data-access
                 // decision for this peer (read and write gates) exactly as an
                 // on-node grant is. A `None` clears any prior token so a peer
                 // cannot retain stale authority by reconnecting without one.
-                let mut tokens = self.presented_data_tokens.lock().await;
-                match data_token {
-                    Some(token) => {
-                        tokens.insert(peer_device_id.to_string(), token);
-                    }
-                    None => {
-                        tokens.remove(peer_device_id);
+                {
+                    let mut tokens = self.presented_data_tokens.lock().await;
+                    match data_token {
+                        Some(token) => {
+                            tokens.insert(peer_device_id.to_string(), token);
+                        }
+                        None => {
+                            tokens.remove(peer_device_id);
+                        }
                     }
                 }
-                Ok(())
+                self.send_opening_index(peer_device_id, caller_auth, &index_states, outbound)
+                    .await
             }
             BepMessage::Index { folder, files } | BepMessage::IndexUpdate { folder, files } => {
                 if folder != self.folder_id {
@@ -899,7 +965,9 @@ impl SyncEngine {
                     .await
                     .write
                 {
-                    self.merge_files(peer_device_id, &files)?;
+                    let accepted = self.merge_files(peer_device_id, &files)?;
+                    self.broadcast_entries(&accepted, Some(peer_device_id))
+                        .await;
                 } else {
                     self.quarantine_received(peer_device_id, &files).await;
                 }

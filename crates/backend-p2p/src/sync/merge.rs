@@ -8,7 +8,7 @@
 use super::{
     BepMessage, CallerAuthentication, FILE_TYPE_DIR, FILE_TYPE_FILE, FileInfo, IndexEntry, Result,
     SyncEngine, Version, conflict_copy_path, debug, entry_to_file_info, info,
-    local_short_device_id, sanitise_for_path, unix_timestamp_seconds,
+    local_short_device_id, sanitise_for_path, unix_timestamp_seconds, warn,
 };
 
 impl SyncEngine {
@@ -24,12 +24,20 @@ impl SyncEngine {
     /// as a tombstone rather than overwriting its blocks.
     ///
     /// After processing the batch, the highest `FileInfo::sequence`
-    /// observed is persisted via
-    /// [`FolderIndex::set_peer_max_sequence`] for `peer_device_id`, so
-    /// the next reconnect can request only the delta beyond what we
-    /// have already seen. The stored value is `max(prior, observed)` —
-    /// frames arriving out of order never regress the cursor.
-    pub(super) fn merge_files(&self, peer_device_id: &str, files: &[FileInfo]) -> Result<()> {
+    /// observed is recorded as held of `peer_device_id`'s index (see
+    /// [`crate::index::FolderIndex::advance_peer_max_sequence`]), so the next
+    /// `ClusterConfig` asks that peer only for rows beyond it. The recorded
+    /// value never moves backwards.
+    ///
+    /// Returns the rows written to the local index, each with the local
+    /// sequence it was written at, so the caller can pass them on to other
+    /// peers.
+    pub(super) fn merge_files(
+        &self,
+        peer_device_id: &str,
+        files: &[FileInfo],
+    ) -> Result<Vec<IndexEntry>> {
+        let mut accepted = Vec::new();
         for file in files {
             if file.file_type == FILE_TYPE_DIR {
                 continue;
@@ -92,7 +100,7 @@ impl SyncEngine {
                     row_version: 0,
                     version: persisted_version.counters,
                 };
-                self.index.upsert(&entry)?;
+                accepted.push(self.upsert_returning(entry)?);
                 continue;
             }
             let mut hash_blob = Vec::with_capacity(file.block_hashes.len() * 32);
@@ -109,23 +117,20 @@ impl SyncEngine {
                 row_version: 0,
                 version: persisted_version.counters,
             };
-            self.index.upsert(&entry)?;
+            accepted.push(self.upsert_returning(entry)?);
         }
-        // Persist the highest sequence observed for this peer so the
-        // next reconnect can ask only for the delta beyond it. Empty
-        // batches are no-ops. The stored value is `max(prior, observed)`
-        // — out-of-order delivery never regresses the cursor.
         if let Some(max_seq) = files.iter().map(|f| f.sequence).max() {
-            let prior = self
-                .index
-                .get_peer_max_sequence(peer_device_id)
-                .unwrap_or(0);
-            let updated = prior.max(max_seq);
-            if updated != prior {
-                self.index.set_peer_max_sequence(peer_device_id, updated)?;
-            }
+            self.index
+                .advance_peer_max_sequence(peer_device_id, max_seq)?;
         }
-        Ok(())
+        Ok(accepted)
+    }
+
+    /// Write `entry` to the index and return it carrying the sequence it was
+    /// written at.
+    fn upsert_returning(&self, mut entry: IndexEntry) -> Result<IndexEntry> {
+        entry.row_version = self.index.upsert(&entry)?;
+        Ok(entry)
     }
 
     /// Persist the local row at `original_path` as a conflict copy at
@@ -178,24 +183,44 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// Broadcast an `IndexUpdate` for a single locally-changed entry.
-    /// Tombstones (`entry.deleted`) are sent so peers can mirror the
-    /// delete. Directory rows are still skipped — BEP carries
-    /// directories implicitly via the parent path of each file.
+    /// Broadcast an `IndexUpdate` for a single locally-changed entry to
+    /// every connected peer; see [`Self::broadcast_entries`].
     pub async fn broadcast_update(&self, entry: &IndexEntry) {
-        if entry.is_dir {
+        self.broadcast_entries(std::slice::from_ref(entry), None)
+            .await;
+    }
+
+    /// Broadcast an `IndexUpdate` carrying `entries` to every connected peer
+    /// except `except`, which is the peer the entries came from when they are
+    /// being passed on. Each entry must carry the local sequence it was
+    /// written at. Tombstones (`entry.deleted`) are sent so peers can mirror
+    /// the delete. Directory rows are skipped: BEP carries directories
+    /// implicitly via the parent path of each file. A session whose opening
+    /// `Index` has not been queued yet is skipped too; that `Index`, built
+    /// after these rows were written, already carries them.
+    pub(crate) async fn broadcast_entries(&self, entries: &[IndexEntry], except: Option<&str>) {
+        let mut files = Vec::with_capacity(entries.len());
+        for entry in entries.iter().filter(|e| !e.is_dir) {
+            match entry_to_file_info(entry) {
+                Ok(file_info) => files.push(file_info),
+                Err(e) => warn!(
+                    target: "cascade::backend::p2p",
+                    path = %entry.path,
+                    error = %e,
+                    "could not encode index row for broadcast",
+                ),
+            }
+        }
+        if files.is_empty() {
             return;
         }
-        let Ok(file_info) = entry_to_file_info(entry) else {
-            return;
-        };
         let msg = BepMessage::IndexUpdate {
             folder: self.folder_id.clone(),
-            files: vec![file_info],
+            files,
         };
         // Per-peer read gate: an `IndexUpdate` advertises a local change, so it
         // must only reach peers that may read this folder. A `data:read`-denied
-        // peer (write-only / no-share) is skipped — it never learns of our edits.
+        // peer (write-only / no-share) is skipped: it never learns of our edits.
         // Snapshot the peer ids and their session authentication first, then
         // evaluate access per peer outside the peers lock, because
         // `data_access_for` may itself take other locks (the authority port, the
@@ -205,6 +230,7 @@ impl SyncEngine {
             let peers = self.peers.lock().await;
             peers
                 .iter()
+                .filter(|(id, _)| Some(id.as_str()) != except)
                 .map(|(id, handle)| (id.clone(), handle.caller_auth))
                 .collect()
         };
@@ -219,7 +245,7 @@ impl SyncEngine {
                 continue;
             }
             let peers = self.peers.lock().await;
-            if let Some(handle) = peers.get(&peer_id) {
+            if let Some(handle) = peers.get(&peer_id).filter(|h| h.index_sent) {
                 let _ = handle.outbound.send(msg.clone());
             }
         }

@@ -59,8 +59,9 @@ use cascade_p2p::nat::{
 };
 use cascade_p2p::pipe::ByteMeter;
 use cascade_p2p::protocol::{
-    BepMessage, CapabilityDomain, FileInfo, Folder, GossipPeer, MAX_RELAY_OFFER_ADDRESSES,
-    ManageCommand, ManageErrorKind, ManageResult, ManageScope, PROTOCOL_VERSION, Version,
+    BepMessage, CapabilityDomain, FileInfo, Folder, GossipPeer, IndexState,
+    MAX_RELAY_OFFER_ADDRESSES, ManageCommand, ManageErrorKind, ManageResult, ManageScope,
+    PROTOCOL_VERSION, Version,
 };
 use cascade_p2p::store::BlockStore;
 use cascade_p2p::transport::{
@@ -452,6 +453,13 @@ struct PeerHandle {
     /// `ManageRequest` frames. Shared across both frame families so a manage
     /// request can never collide with a concurrent block request id.
     next_request_id: Arc<AtomicU64>,
+    /// Whether this session's opening `Index` has been queued. Live
+    /// `IndexUpdate` broadcasts skip the session until it has, so the peer
+    /// receives this index in increasing sequence order: an update queued
+    /// ahead of the `Index` could raise the peer's recorded sequence past
+    /// rows the `Index` has yet to deliver, and a drop in between would lose
+    /// them for good.
+    index_sent: bool,
 }
 
 impl PeerHandle {
@@ -2058,6 +2066,7 @@ impl SyncEngine {
                             pending: h.pending.clone(),
                             manage_pending: h.manage_pending.clone(),
                             next_request_id: h.next_request_id.clone(),
+                            index_sent: h.index_sent,
                         },
                     )
                 })
@@ -2120,6 +2129,7 @@ impl SyncEngine {
                 pending: h.pending.clone(),
                 manage_pending: h.manage_pending.clone(),
                 next_request_id: h.next_request_id.clone(),
+                index_sent: h.index_sent,
             })
         };
         let Some(handle) = handle else {

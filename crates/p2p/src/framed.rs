@@ -265,6 +265,7 @@ mod tests {
                 label: "Folder One".into(),
             }],
             data_token: None,
+            index_states: Vec::new(),
         };
         cw.send(&cluster).await.unwrap();
         let got = sr.recv().await.unwrap().unwrap();
@@ -325,6 +326,7 @@ mod tests {
                 label: "Shared".into(),
             }],
             data_token: None,
+            index_states: Vec::new(),
         };
         client_w.send(&hello).await.unwrap();
         let got = server_r.recv().await.unwrap().unwrap();

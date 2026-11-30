@@ -686,6 +686,7 @@ mod tests {
                 label: "Relay Test".into(),
             }],
             data_token: None,
+            index_states: Vec::new(),
         };
         writer.send(&msg).await.unwrap();
         let got = reader.recv().await.unwrap().unwrap();
