@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::RwLock;
 
 use axum::Router;
@@ -707,10 +708,12 @@ async fn populate_cache(
 
     match download_result {
         Ok(data) => {
-            tokio::fs::write(cache_path, &data).await.map_err(|e| {
-                tracing::error!(error = %e, "failed to write cache file");
-                empty_response(StatusCode::INTERNAL_SERVER_ERROR)
-            })?;
+            write_cache_file(cache_path, data.as_slice())
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "failed to write cache file");
+                    empty_response(StatusCode::INTERNAL_SERVER_ERROR)
+                })?;
             Ok(())
         }
         Err(e) => {
@@ -726,6 +729,48 @@ async fn populate_cache(
             ))
         }
     }
+}
+
+/// Replace the cache entry at `cache_path` with the whole of `content`.
+///
+/// `GET` serves whatever file is at that path, so the content is written to a temporary sibling and renamed into place.
+///
+/// # Errors
+///
+/// Returns the first I/O error from reading `content` or writing the entry. The temporary file and any earlier entry are removed, leaving the next `GET` to download the file.
+async fn write_cache_file(
+    cache_path: &Path,
+    mut content: impl tokio::io::AsyncRead + Unpin,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    // Distinct per write, so concurrent writers of one entry never share a temporary file.
+    static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
+    let temporary = cache_path.with_file_name(format!(
+        ".partial-{}-{}",
+        std::process::id(),
+        NEXT_WRITE.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let written = async {
+        let mut file = tokio::fs::File::create(&temporary).await?;
+        tokio::io::copy(&mut content, &mut file).await?;
+        file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&temporary, cache_path).await
+    }
+    .await;
+
+    if written.is_err() {
+        for stale in [temporary.as_path(), cache_path] {
+            if let Err(error) = tokio::fs::remove_file(stale).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::error!(%error, path = %stale.display(), "could not remove a cache file");
+            }
+        }
+    }
+    written
 }
 
 /// Stream the cache file as the response body, honouring an optional
@@ -1030,7 +1075,10 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
             if let Some(parent) = cache_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
-            let _ = tokio::fs::write(&cache_path, &bytes).await;
+            if let Err(error) = write_cache_file(&cache_path, bytes.as_ref()).await {
+                // The backend holds the content, so the PUT stands and the next GET downloads it.
+                tracing::warn!(%error, "stored the upload but could not cache it");
+            }
             {
                 let mut items = state.items.write().await;
                 items.insert(key, vfs_item);
