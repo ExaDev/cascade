@@ -1094,17 +1094,6 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
             .map(|item| cascade_engine::types::FileId(item.id.0.clone()))
     };
 
-    // The backend may store the new content even if this request is dropped before the backend call returns, so the old cache entry goes first: otherwise a later `GET` could serve the content the backend has replaced.
-    if let Some(file_id) = &existing_file_id {
-        let old_entry = state.cache_dir.join(safe_filename(&file_id.0));
-        if let Err(error) = tokio::fs::remove_file(&old_entry).await
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::error!(%error, path = %old_entry.display(), "could not remove the cache entry a PUT replaces");
-            return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    }
-
     let parent_id_str = parent_id.0.clone();
     let relative_path_owned = relative_path.to_path_buf();
     let upload_bytes = bytes.clone();
@@ -1122,6 +1111,11 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
     // isolate. (The earlier `run_isolated_blocking` workaround, which ran the
     // upload in a transient current-thread runtime, was the very thing that
     // could strand the driver; it has been removed.)
+    //
+    // From here the backend may store the new content, so the cached copy of the old content is removed unless the backend refuses the write or the new content replaces it in the cache. That includes this request being dropped while the backend call runs.
+    let mut stale_entry = existing_file_id
+        .as_ref()
+        .map(|file_id| StaleCacheEntry::new(state.cache_dir.join(safe_filename(&file_id.0))));
     let backend_result = if let Some(file_id) = existing_file_id {
         tokio::time::timeout(
             BACKEND_UPLOAD_TIMEOUT,
@@ -1160,9 +1154,15 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
             if let Some(parent) = cache_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
-            if let Err(error) = write_cache_file(&cache_path, bytes.as_ref()).await {
+            let cached = write_cache_file(&cache_path, bytes.as_ref()).await;
+            if let Err(error) = &cached {
                 // The backend holds the content, so the PUT stands and the next GET downloads it.
                 tracing::warn!(%error, "stored the upload but could not cache it");
+            }
+            if cached.is_ok()
+                && let Some(replaced) = stale_entry.take_if(|stale| stale.path == cache_path)
+            {
+                replaced.keep();
             }
             {
                 let mut items = state.items.write().await;
@@ -1171,9 +1171,39 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
             empty_response(StatusCode::CREATED)
         }
         Err(e) => {
+            // The backend refused the write, so the cached copy still holds what it stores.
+            if let Some(unchanged) = stale_entry {
+                unchanged.keep();
+            }
             let status = backend_error_status(&e);
             tracing::warn!(error = %e, ?status, "backend upload failed");
             empty_response(status)
+        }
+    }
+}
+
+/// The cache entry of a file whose content a `PUT` may have replaced at the backend, removed when dropped unless [`Self::keep`] says it still matches.
+#[derive(Debug)]
+struct StaleCacheEntry {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl StaleCacheEntry {
+    const fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+
+    /// The entry still holds what the backend stores: leave it in place.
+    fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for StaleCacheEntry {
+    fn drop(&mut self) {
+        if !self.keep {
+            remove_cache_file(&self.path);
         }
     }
 }
