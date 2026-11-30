@@ -1560,3 +1560,56 @@ fn cache_write_dropped_while_creating_its_file_leaves_nothing() {
     });
     assert_eq!(file_names(cache.path()), Vec::<String>::new());
 }
+
+/// A request body source that counts the bytes read from it.
+#[derive(Debug)]
+struct CountingReader {
+    remaining: usize,
+    read: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl tokio::io::AsyncRead for CountingReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let n = buf.remaining().min(self.remaining);
+        buf.put_slice(&vec![b'x'; n]);
+        self.remaining -= n;
+        self.read.fetch_add(n, Ordering::Relaxed);
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Send a body of `len` bytes without a declared length to a server that
+/// accepts `limit`, returning the status and how many bytes the server read.
+async fn put_counting(len: usize, limit: usize) -> (StatusCode, usize) {
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reader = CountingReader {
+        remaining: len,
+        read: Arc::clone(&read),
+    };
+    let body = Body::from_stream(tokio_util::io::ReaderStream::with_capacity(reader, 1));
+    let (state, _cache) = put_state(Arc::new(RecordingBackend::new("drive")), false, limit).await;
+    let status = handle_put(&state, "/drive/big.bin", put_request(body))
+        .await
+        .status();
+    (status, read.load(Ordering::Relaxed))
+}
+
+/// A body refused as too large is still read to its end when it is at most
+/// twice the limit, so the client has finished sending and receives the `413`
+/// rather than a reset connection. A larger one is read no further than that.
+#[tokio::test]
+async fn put_refused_as_too_large_is_read_through_up_to_twice_the_limit() {
+    const LIMIT: usize = 8;
+    assert_eq!(
+        put_counting(2 * LIMIT, LIMIT).await,
+        (StatusCode::PAYLOAD_TOO_LARGE, 2 * LIMIT)
+    );
+    assert_eq!(
+        put_counting(10 * LIMIT, LIMIT).await,
+        (StatusCode::PAYLOAD_TOO_LARGE, 2 * LIMIT + 1)
+    );
+}
