@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::RwLock;
 
 use axum::Router;
@@ -96,82 +96,6 @@ pub struct AppState {
     pub expand_sem: Arc<tokio::sync::Semaphore>,
     /// Largest `PUT` body accepted, in bytes; a larger one is answered `413`.
     pub max_body_bytes: usize,
-    /// Bytes of `PUT` bodies held in memory across all requests; see [`UploadBudget::for_body_limit`].
-    pub upload_budget: UploadBudget,
-}
-
-/// Number of maximum-size `PUT` bodies the server holds in memory at once. Smaller bodies share the same total, so one maximum-size body is always accepted while the server is otherwise idle.
-const PUT_BODIES_IN_MEMORY: usize = 2;
-
-/// Seconds a client refused for lack of memory is asked to wait before retrying, in the `Retry-After` header of the `503` answer.
-const PUT_RETRY_AFTER_SECS: u64 = 5;
-
-/// The memory available to `PUT` bodies held at once, shared by every request.
-///
-/// [`Backend::upload`](cascade_engine::backend::Backend::upload) and `update` take the whole content as one slice, so each `PUT` holds its body in memory until the backend and the cache have it. Each request reserves its body's bytes before reading them, and a request that would take the total past the capacity is refused rather than read.
-#[derive(Debug, Clone)]
-pub struct UploadBudget {
-    in_use: Arc<AtomicUsize>,
-    capacity: usize,
-}
-
-impl UploadBudget {
-    /// A budget for two bodies of `max_body_bytes` each (`PUT_BODIES_IN_MEMORY`), so a body at the limit is always accepted while no other is held.
-    #[must_use]
-    pub fn for_body_limit(max_body_bytes: usize) -> Self {
-        Self {
-            in_use: Arc::new(AtomicUsize::new(0)),
-            capacity: max_body_bytes.saturating_mul(PUT_BODIES_IN_MEMORY),
-        }
-    }
-
-    /// Reserve `bytes`, or return `None` when the total would pass the capacity.
-    fn reserve(&self, bytes: usize) -> Option<UploadReservation> {
-        let mut reservation = UploadReservation {
-            in_use: Arc::clone(&self.in_use),
-            capacity: self.capacity,
-            bytes: 0,
-        };
-        reservation.grow(bytes).then_some(reservation)
-    }
-}
-
-/// Bytes held from an [`UploadBudget`], returned to it when dropped.
-#[derive(Debug)]
-struct UploadReservation {
-    in_use: Arc<AtomicUsize>,
-    capacity: usize,
-    bytes: usize,
-}
-
-impl UploadReservation {
-    /// Reserve `more` bytes, returning false and reserving nothing when the total would pass the capacity.
-    fn grow(&mut self, more: usize) -> bool {
-        let grown = self
-            .in_use
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |in_use| {
-                in_use
-                    .checked_add(more)
-                    .filter(|total| *total <= self.capacity)
-            })
-            .is_ok();
-        if grown {
-            self.bytes += more;
-        }
-        grown
-    }
-
-    /// Return `fewer` of the reserved bytes to the budget.
-    fn shrink(&mut self, fewer: usize) {
-        self.in_use.fetch_sub(fewer, Ordering::AcqRel);
-        self.bytes -= fewer;
-    }
-}
-
-impl Drop for UploadReservation {
-    fn drop(&mut self) {
-        self.in_use.fetch_sub(self.bytes, Ordering::AcqRel);
-    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -222,7 +146,6 @@ impl WebDavServer {
             expanded: Arc::new(RwLock::new(std::collections::HashSet::new())),
             expand_sem: Arc::new(tokio::sync::Semaphore::new(4)),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-            upload_budget: UploadBudget::for_body_limit(DEFAULT_MAX_BODY_BYTES),
         };
 
         let app = Router::new().fallback(webdav_handler).with_state(state);
@@ -1009,114 +932,39 @@ fn parse_range(header: &str, total: u64) -> std::result::Result<(u64, u64), ()> 
     Ok((start, end))
 }
 
-/// Why a `PUT` body was not read: the status to answer with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PutBodyRefusal {
-    /// The body is larger than the limit (`413`).
-    TooLarge,
-    /// Holding the body would pass the [`UploadBudget`] (`503`, retry later).
-    NoMemory,
-    /// The body could not be read to its end (`400`).
-    Unreadable,
-}
-
-impl PutBodyRefusal {
-    fn response(self) -> Response {
-        match self {
-            Self::TooLarge => empty_response(StatusCode::PAYLOAD_TOO_LARGE),
-            Self::Unreadable => empty_response(StatusCode::BAD_REQUEST),
-            Self::NoMemory => {
-                let mut response = empty_response(StatusCode::SERVICE_UNAVAILABLE);
-                response
-                    .headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from(PUT_RETRY_AFTER_SECS));
-                response
-            }
-        }
-    }
-}
-
-/// Read the whole of a `PUT` body, which may be at most `limit` bytes, into one buffer whose bytes stay reserved from `budget` until the returned reservation is dropped.
+/// Read the whole of a `PUT` body, which may be at most `limit` bytes.
 ///
-/// Every byte held is reserved before it is held. A body that declares its exact length reserves it before anything is read and is read straight into a buffer of that size. A body without one reserves each frame as it arrives and, when it came in more than one frame, also the single buffer the frames are then copied into.
+/// Each frame is copied into one buffer as it arrives and then released, so a body sent in many small frames holds its own bytes rather than every frame's allocation. A declared length sizes the buffer up front.
 ///
 /// # Errors
 ///
-/// Returns why the body was refused. A declared length over `limit` is refused without reading the body, and a partial body is never returned.
-async fn read_put_body(
-    mut body: Body,
-    limit: usize,
-    budget: &UploadBudget,
-) -> std::result::Result<(Bytes, UploadReservation), PutBodyRefusal> {
+/// Returns the status to answer with: `413` when the body is larger than `limit` (without reading it when its declared length already says so), or `400` when it cannot be read to its end. A partial body is never returned.
+async fn read_put_body(mut body: Body, limit: usize) -> std::result::Result<Bytes, StatusCode> {
     use http_body_util::BodyExt as _;
 
-    if !usize::try_from(body.size_hint().lower()).is_ok_and(|declared| declared <= limit) {
+    let Some(declared) = usize::try_from(body.size_hint().lower())
+        .ok()
+        .filter(|declared| *declared <= limit)
+    else {
         tracing::warn!(limit, "PUT body declares more bytes than the limit");
-        return Err(PutBodyRefusal::TooLarge);
-    }
-    let no_memory = || {
-        tracing::warn!(
-            capacity = budget.capacity,
-            "refusing a PUT body: the memory for bodies in flight is in use"
-        );
-        PutBodyRefusal::NoMemory
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
     };
-    // The lower bound was checked against `limit`, so an exact length fits in `usize`.
-    let declared = body
-        .size_hint()
-        .exact()
-        .and_then(|declared| usize::try_from(declared).ok());
-    let mut reservation = budget
-        .reserve(declared.unwrap_or(0))
-        .ok_or_else(no_memory)?;
-    let mut content = Vec::with_capacity(declared.unwrap_or(0));
-    let mut frames: Vec<Bytes> = Vec::new();
-    let mut length = 0_usize;
+    let mut content = Vec::with_capacity(declared);
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| {
             tracing::warn!(%error, limit, "could not read the PUT body");
-            PutBodyRefusal::Unreadable
+            StatusCode::BAD_REQUEST
         })?;
         let Ok(data) = frame.into_data() else {
             continue; // Trailers carry no content.
         };
-        length = length.saturating_add(data.len());
-        if length > limit {
+        if content.len().saturating_add(data.len()) > limit {
             tracing::warn!(limit, "PUT body is larger than the limit");
-            return Err(PutBodyRefusal::TooLarge);
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
-        if declared.is_some_and(|declared| length > declared) {
-            tracing::warn!("PUT body is longer than its declared length");
-            return Err(PutBodyRefusal::Unreadable);
-        }
-        if declared.is_some() {
-            content.extend_from_slice(&data);
-        } else if reservation.grow(data.len()) {
-            frames.push(data);
-        } else {
-            return Err(no_memory());
-        }
-    }
-    if let Some(declared) = declared {
-        if length < declared {
-            tracing::warn!("PUT body is shorter than its declared length");
-            return Err(PutBodyRefusal::Unreadable);
-        }
-        return Ok((Bytes::from(content), reservation));
-    }
-    if let [only] = frames.as_slice() {
-        return Ok((only.clone(), reservation));
-    }
-    if !reservation.grow(length) {
-        return Err(no_memory());
-    }
-    content.reserve_exact(length);
-    for data in frames {
         content.extend_from_slice(&data);
     }
-    // The frames, now copied into `content`, have been dropped.
-    reservation.shrink(length);
-    Ok((Bytes::from(content), reservation))
+    Ok(Bytes::from(content))
 }
 
 /// Handle `PUT` — store file contents to the cache.
@@ -1150,12 +998,10 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
     let relative_path = Path::new(&relative_path_str);
     let backend_id = backend.id().to_string();
 
-    // The reservation is held until the backend and the cache have the content, at the end of this function.
-    let (bytes, _reservation) =
-        match read_put_body(req.into_body(), state.max_body_bytes, &state.upload_budget).await {
-            Ok(read) => read,
-            Err(refusal) => return refusal.response(),
-        };
+    let bytes = match read_put_body(req.into_body(), state.max_body_bytes).await {
+        Ok(bytes) => bytes,
+        Err(status) => return empty_response(status),
+    };
 
     // Resolve the parent directory's native ID.
     let relative = relative_parts.as_slice();
