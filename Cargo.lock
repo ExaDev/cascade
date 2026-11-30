@@ -816,6 +816,7 @@ dependencies = [
  "cascade-engine",
  "chrono",
  "dirs",
+ "http-body-util",
  "rcgen",
  "reqwest",
  "rustls-pemfile",

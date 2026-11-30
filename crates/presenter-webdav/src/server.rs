@@ -11,11 +11,11 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use cascade_engine::backend::BackendError;
+use cascade_engine::backend::{BackendError, DEFAULT_MAX_BODY_BYTES};
 use cascade_engine::sync::mount_path::apply_mount_prefix;
 use cascade_engine::types::{FileId, ItemId, VfsItem};
 use tokio::net::TcpListener;
@@ -93,6 +93,8 @@ pub struct AppState {
     pub expanded: Arc<RwLock<std::collections::HashSet<String>>>,
     /// Semaphore limiting concurrent backend API calls during expansion.
     pub expand_sem: Arc<tokio::sync::Semaphore>,
+    /// Largest `PUT` body accepted, in bytes; a larger one is answered `413`.
+    pub max_body_bytes: usize,
 }
 
 impl std::fmt::Debug for AppState {
@@ -141,6 +143,7 @@ impl WebDavServer {
             db,
             expanded: Arc::new(RwLock::new(std::collections::HashSet::new())),
             expand_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         };
 
         let app = Router::new().fallback(webdav_handler).with_state(state);
@@ -848,6 +851,28 @@ fn parse_range(header: &str, total: u64) -> std::result::Result<(u64, u64), ()> 
     Ok((start, end))
 }
 
+/// Read the whole of a `PUT` body, which may be at most `limit` bytes.
+///
+/// # Errors
+///
+/// Returns the status to answer with: `413` when the body is larger than `limit` (without reading it when its declared length already says so), or `400` when it cannot be read to its end. A partial body is never returned.
+async fn read_put_body(body: Body, limit: usize) -> std::result::Result<Bytes, StatusCode> {
+    if u64::try_from(limit).is_ok_and(|limit| body.size_hint().lower() > limit) {
+        tracing::warn!(limit, "PUT body declares more bytes than the limit");
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    axum::body::to_bytes(body, limit).await.map_err(|error| {
+        tracing::warn!(error = %error, limit, "could not read the PUT body");
+        let over_limit = std::error::Error::source(&error)
+            .is_some_and(<dyn std::error::Error>::is::<http_body_util::LengthLimitError>);
+        if over_limit {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::BAD_REQUEST
+        }
+    })
+}
+
 /// Handle `PUT` — store file contents to the cache.
 async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
     let normalised = normalise_path(path);
@@ -873,9 +898,10 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
     let relative_path = Path::new(&relative_path_str);
     let backend_id = backend.id().to_string();
 
-    let bytes = axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024)
-        .await
-        .unwrap_or_default();
+    let bytes = match read_put_body(req.into_body(), state.max_body_bytes).await {
+        Ok(bytes) => bytes,
+        Err(status) => return empty_response(status),
+    };
 
     // Resolve the parent directory's native ID.
     let relative = relative_parts.as_slice();
