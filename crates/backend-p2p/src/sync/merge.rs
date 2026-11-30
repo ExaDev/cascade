@@ -8,8 +8,8 @@
 use std::cmp::Ordering;
 
 use super::{
-    FILE_TYPE_DIR, FILE_TYPE_FILE, FileInfo, IndexEntry, Result, SyncEngine, Version,
-    conflict_content_id, conflict_copy_path, debug, info,
+    BlockHash, FILE_TYPE_DIR, FILE_TYPE_FILE, FileInfo, IndexEntry, Result, SyncEngine, Version,
+    conflict_content_id, conflict_copy_path, debug, info, warn,
 };
 
 /// The rows [`SyncEngine::merge_files`] wrote to the local index, each
@@ -37,12 +37,13 @@ impl SyncEngine {
     ///
     /// When neither dominates (concurrent edits), every node picks the same
     /// winner with [`incoming_wins_conflict`]: the newer modification time,
-    /// then a tie-break on the version vectors, as Syncthing does. A local
-    /// winner is kept unchanged. A local loser is preserved as a conflict
-    /// copy (unless its content equals the winner's) and replaced by the
-    /// incoming row under the merged vector, which then dominates both
-    /// sides' versions. Only a node that held the loser writes the merged
-    /// vector, so no node can supersede a loser it never preserved.
+    /// then a tie-break on the version vectors, as Syncthing does. Whichever
+    /// side loses, this node preserves the loser as a conflict copy (unless
+    /// its content equals the winner's) and writes the winner under the
+    /// merged vector, which then dominates both sides' versions. A node
+    /// supersedes only a loser it has preserved, and the loser survives here
+    /// even when its sender never receives the winner (a peer that may write
+    /// this folder but not read it).
     ///
     /// A peer row with `FileInfo.deleted` set marks the local entry
     /// as a tombstone rather than overwriting its blocks.
@@ -111,10 +112,24 @@ impl SyncEngine {
                 }
                 if !incoming_version.dominates(&local_version) {
                     // Neither dominates: concurrent edits. The winner is
-                    // the same on every node, so a node holding the winner
-                    // keeps it and waits for the loser's holder to send
-                    // the merged row.
+                    // the same on every node.
                     if !incoming_wins_conflict(local_entry, file) {
+                        // The incoming row loses. Its sender may never
+                        // receive the winner (a peer that may write here but
+                        // not read), so keep its content here as a conflict
+                        // copy, then give the local row the union of both
+                        // histories so it supersedes the loser everywhere.
+                        if !same_content(local_entry, file) {
+                            let loser = entry_from_file_info(file, file.version.counters.clone());
+                            outcome
+                                .resolved
+                                .extend(self.persist_conflict_copy(&file.name, &loser)?);
+                        }
+                        let mut merged = local_version;
+                        merged.merge(&incoming_version);
+                        let mut winner = local_entry.clone();
+                        winner.version = merged.counters;
+                        outcome.resolved.push(self.upsert_returning(winner)?);
                         continue;
                     }
                     // The local row loses. Keep its content as a conflict
@@ -129,45 +144,9 @@ impl SyncEngine {
                     resolved_conflict = true;
                 }
             }
-            if file.deleted {
-                let entry = IndexEntry {
-                    path: file.name.clone(),
-                    is_dir: false,
-                    size: 0,
-                    modified: file.modified,
-                    block_hashes: vec![],
-                    deleted: true,
-                    row_version: 0,
-                    version: persisted_version.counters,
-                };
-                if !resolved_conflict
-                    && let Some(session) = session
-                    && entry.version == file.version.counters
-                {
-                    session.expect_echo(&entry);
-                }
-                let entry = self.upsert_returning(entry)?;
-                if resolved_conflict {
-                    outcome.resolved.push(entry);
-                } else {
-                    outcome.accepted.push(entry);
-                }
-                continue;
-            }
-            let mut hash_blob = Vec::with_capacity(file.block_hashes.len() * 32);
-            for h in &file.block_hashes {
-                hash_blob.extend_from_slice(h);
-            }
-            let entry = IndexEntry {
-                path: file.name.clone(),
-                is_dir: false,
-                size: file.size,
-                modified: file.modified,
-                block_hashes: hash_blob,
-                deleted: false,
-                row_version: 0,
-                version: persisted_version.counters,
-            };
+            // A row with `deleted` set becomes a tombstone rather than
+            // overwriting the local blocks.
+            let entry = entry_from_file_info(file, persisted_version.counters);
             if !resolved_conflict
                 && let Some(session) = session
                 && entry.version == file.version.counters
@@ -195,48 +174,64 @@ impl SyncEngine {
         Ok(entry)
     }
 
-    /// Persist the local row at `original_path` as a conflict copy at
-    /// a sibling path before the row is overwritten by an incoming
-    /// concurrent write, and return the copy's row (with the sequence it was
-    /// written at) so it can be broadcast.
+    /// Persist `loser`, the version of `original_path` that lost a
+    /// conflict (the local row or an incoming one), as a conflict copy at a
+    /// sibling path, and return the copy's row (with the sequence it was
+    /// written at) so it reaches every peer. Starts fetching any of its
+    /// blocks this node lacks (see [`Self::hold_copy_blocks`]).
     ///
     /// The copy is a new file in its own right, synced like any other (as
     /// Syncthing treats its conflict copies): same content and modified time
-    /// as the local row, and a version vector of its own started by this
+    /// as the loser, and a version vector of its own started by this
     /// device. Its path comes from [`conflict_copy_path`] with the loser's
     /// content id and modified time, so every node that preserves the same
     /// loser writes the same path (their rows then merge as concurrent rows
     /// with equal content) and different losers never overwrite each other.
-    /// When a row already exists at that path, live or deleted, the loser is
-    /// already preserved or its copy was deliberately removed, so nothing is
-    /// written.
+    /// When a row already at that path holds the loser's content, or is a
+    /// tombstone (the copy was deliberately removed), nothing is written.
+    /// When it holds other content (a file a user gave that name, or a
+    /// content id collision), the next numbered path is tried, so the loser
+    /// is never dropped.
     ///
     /// A row whose content is empty (zero size, no block hashes) is
     /// skipped: there is nothing meaningful to preserve.
     pub(super) fn persist_conflict_copy(
         &self,
         original_path: &str,
-        local: &IndexEntry,
+        loser: &IndexEntry,
     ) -> Result<Option<IndexEntry>> {
-        if local.size == 0 && local.block_hashes.is_empty() {
+        if loser.size == 0 && loser.block_hashes.is_empty() {
             return Ok(None);
         }
-        let conflict_path = conflict_copy_path(
-            original_path,
-            &conflict_content_id(&local.block_hashes),
-            local.modified,
-        );
-        if self.index.get(&conflict_path)?.is_some() {
-            return Ok(None);
-        }
+        let content_id = conflict_content_id(&loser.block_hashes);
+        let mut attempt = 1u32;
+        let conflict_path = loop {
+            let id = if attempt == 1 {
+                content_id.clone()
+            } else {
+                format!("{content_id}-{attempt}")
+            };
+            let path = conflict_copy_path(original_path, &id, loser.modified);
+            match self.index.get(&path)? {
+                None => break path,
+                Some(existing)
+                    if existing.deleted
+                        || (existing.size == loser.size
+                            && existing.block_hashes == loser.block_hashes) =>
+                {
+                    return Ok(None);
+                }
+                Some(_) => attempt = attempt.saturating_add(1),
+            }
+        };
         let mut version = Version::default();
         version.bump(self.device_short_id());
         let conflict_entry = self.upsert_returning(IndexEntry {
             path: conflict_path.clone(),
             is_dir: false,
-            size: local.size,
-            modified: local.modified,
-            block_hashes: local.block_hashes.clone(),
+            size: loser.size,
+            modified: loser.modified,
+            block_hashes: loser.block_hashes.clone(),
             deleted: false,
             row_version: 0,
             version: version.counters,
@@ -245,9 +240,72 @@ impl SyncEngine {
             target: "cascade::backend::p2p",
             path = %original_path,
             conflict_copy = %conflict_path,
-            "preserved local version as conflict copy",
+            "preserved losing version as conflict copy",
         );
+        self.hold_copy_blocks(&conflict_entry);
         Ok(Some(conflict_entry))
+    }
+
+    /// Fetch the blocks of conflict copy `copy` that this node lacks from
+    /// the connected peers and store them, so the version it preserves stays
+    /// readable here after the peer that holds it goes. Index rows otherwise
+    /// arrive ahead of their blocks, which are fetched on first read; a loser
+    /// whose sender never receives the winner would then live nowhere once
+    /// that sender is gone.
+    ///
+    /// Runs in a task of its own: a block's response arrives through a
+    /// session's read loop, which may be the one merging this row.
+    fn hold_copy_blocks(&self, copy: &IndexEntry) {
+        let missing: Vec<(usize, BlockHash)> = copy
+            .block_hashes
+            .chunks_exact(32)
+            .enumerate()
+            .filter_map(|(index, chunk)| Some((index, BlockHash(chunk.try_into().ok()?))))
+            .filter(|(_, hash)| !self.blocks.has_block(hash))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let engine = self.clone();
+        let path = copy.path.clone();
+        let block_size = cascade_p2p::block::block_size_for_file(copy.size);
+        tokio::spawn(async move {
+            for (index, hash) in missing {
+                let held = match engine.fetch_block(&path, index, block_size, hash.0).await {
+                    Some(data) => engine.blocks.store_block(&hash, &data).await,
+                    None => Err(anyhow::anyhow!("no connected peer has it")),
+                };
+                if let Err(e) = held {
+                    warn!(
+                        target: "cascade::backend::p2p",
+                        path = %path,
+                        block = index,
+                        error = %e,
+                        "could not fetch a block of a conflict copy",
+                    );
+                }
+            }
+        });
+    }
+}
+
+/// The local index row for a peer's `file` under version vector `version`:
+/// a tombstone with no blocks when the peer deleted it.
+fn entry_from_file_info(file: &FileInfo, version: Vec<(u64, u64)>) -> IndexEntry {
+    let (size, block_hashes) = if file.deleted {
+        (0, Vec::new())
+    } else {
+        (file.size, file.block_hashes.concat())
+    };
+    IndexEntry {
+        path: file.name.clone(),
+        is_dir: false,
+        size,
+        modified: file.modified,
+        block_hashes,
+        deleted: file.deleted,
+        row_version: 0,
+        version,
     }
 }
 
