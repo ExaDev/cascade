@@ -1248,23 +1248,40 @@ async fn put_cut_short_on_the_wire_writes_nothing() {
     server.stop().unwrap();
 }
 
-/// A cache entry is the whole content or nothing, since `GET` serves whatever
-/// file is there: a failed write also removes the entry it was replacing.
+/// A failed cache write leaves the entry it was replacing as it was: that entry
+/// may be another writer's whole content, and a stale entry is removed by the
+/// `PUT` itself before it writes to the backend.
 #[tokio::test]
-async fn failed_cache_write_leaves_no_entry() {
+async fn failed_cache_write_keeps_the_entry_it_was_replacing() {
     let cache = tempfile::tempdir().unwrap();
     let entry = cache.path().join("drive_big");
     write_cache_file(&entry, &b"previous"[..]).await.unwrap();
-    assert_eq!(std::fs::read(&entry).unwrap(), b"previous");
 
     let reader = tokio::io::AsyncReadExt::chain(&b"partial"[..], FailingReader);
     write_cache_file(&entry, reader).await.unwrap_err();
 
-    let left: Vec<_> = std::fs::read_dir(cache.path())
-        .unwrap()
-        .map(|found| found.unwrap().file_name())
-        .collect();
-    assert!(left.is_empty(), "cache still holds {left:?}");
+    assert_eq!(file_names(cache.path()), ["drive_big"]);
+    assert_eq!(std::fs::read(&entry).unwrap(), b"previous");
+}
+
+/// A `GET` whose download fails leaves alone the entry another writer cached
+/// while it ran.
+#[tokio::test]
+async fn failed_download_keeps_an_entry_another_writer_cached() {
+    let cache = tempfile::tempdir().unwrap();
+    let entry = cache.path().join("drive_big");
+    let mut backend = RecordingBackend::new("drive");
+    backend.download_races = Some((entry.clone(), b"other writer".to_vec()));
+    let (mut state, _unused_cache) =
+        put_state(Arc::new(backend), true, DEFAULT_MAX_BODY_BYTES).await;
+    state.cache_dir = cache.path().to_path_buf();
+
+    let status = handle_get(&state, "/drive/big.bin", &HeaderMap::new())
+        .await
+        .status();
+
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(std::fs::read(&entry).unwrap(), b"other writer");
 }
 
 /// A `PUT` carrying `Content-Range` asks for part of the file to be replaced,
