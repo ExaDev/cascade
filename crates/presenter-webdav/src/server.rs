@@ -135,6 +135,7 @@ impl WebDavServer {
     ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(bind_addr).await?;
         let port = listener.local_addr()?.port();
+        sweep_partial_cache_files(&cache_dir).await?;
 
         let state = AppState {
             items,
@@ -731,9 +732,34 @@ async fn populate_cache(
     }
 }
 
+/// File-name prefix of a cache entry still being written; [`sweep_partial_cache_files`] removes any left behind.
+const PARTIAL_CACHE_PREFIX: &str = ".partial-";
+
+/// Remove `path`, logging any failure other than the file already being gone.
+fn remove_cache_file(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::error!(%error, path = %path.display(), "could not remove a cache file");
+    }
+}
+
+/// A temporary cache file that is removed when dropped, so a write that fails or is abandoned (its request dropped when the client disconnects) leaves nothing behind.
+#[derive(Debug)]
+struct PartialCacheFile {
+    path: PathBuf,
+}
+
+impl Drop for PartialCacheFile {
+    fn drop(&mut self) {
+        // Once the file has been renamed into place this path no longer exists.
+        remove_cache_file(&self.path);
+    }
+}
+
 /// Replace the cache entry at `cache_path` with the whole of `content`.
 ///
-/// `GET` serves whatever file is at that path, so the content is written to a temporary sibling and renamed into place.
+/// `GET` serves whatever file is at that path, so the content is written to a temporary sibling and renamed into place. The temporary file is removed if the write fails or its future is dropped.
 ///
 /// # Errors
 ///
@@ -746,31 +772,49 @@ async fn write_cache_file(
 
     // Distinct per write, so concurrent writers of one entry never share a temporary file.
     static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
-    let temporary = cache_path.with_file_name(format!(
-        ".partial-{}-{}",
-        std::process::id(),
-        NEXT_WRITE.fetch_add(1, Ordering::Relaxed)
-    ));
+    let temporary = PartialCacheFile {
+        path: cache_path.with_file_name(format!(
+            "{PARTIAL_CACHE_PREFIX}{}-{}",
+            std::process::id(),
+            NEXT_WRITE.fetch_add(1, Ordering::Relaxed)
+        )),
+    };
 
     let written = async {
-        let mut file = tokio::fs::File::create(&temporary).await?;
+        let mut file = tokio::fs::File::create(&temporary.path).await?;
         tokio::io::copy(&mut content, &mut file).await?;
         file.flush().await?;
         drop(file);
-        tokio::fs::rename(&temporary, cache_path).await
+        tokio::fs::rename(&temporary.path, cache_path).await
     }
     .await;
 
     if written.is_err() {
-        for stale in [temporary.as_path(), cache_path] {
-            if let Err(error) = tokio::fs::remove_file(stale).await
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::error!(%error, path = %stale.display(), "could not remove a cache file");
-            }
-        }
+        remove_cache_file(cache_path);
     }
     written
+}
+
+/// Remove the temporary files of cache writes that never finished, left by a process that was killed while writing.
+///
+/// Runs before the server accepts requests, so no write of its own is under way; the cache directory belongs to one server. A missing directory holds nothing to remove.
+async fn sweep_partial_cache_files(cache_dir: &Path) -> std::io::Result<()> {
+    let mut entries = match tokio::fs::read_dir(cache_dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(PARTIAL_CACHE_PREFIX)
+        {
+            tracing::info!(path = %entry.path().display(), "removing an unfinished cache write");
+            remove_cache_file(&entry.path());
+        }
+    }
+    Ok(())
 }
 
 /// Stream the cache file as the response body, honouring an optional
@@ -1020,6 +1064,17 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
             })
             .map(|item| cascade_engine::types::FileId(item.id.0.clone()))
     };
+
+    // The backend may store the new content even if this request is dropped before the backend call returns, so the old cache entry goes first: otherwise a later `GET` could serve the content the backend has replaced.
+    if let Some(file_id) = &existing_file_id {
+        let old_entry = state.cache_dir.join(safe_filename(&file_id.0));
+        if let Err(error) = tokio::fs::remove_file(&old_entry).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::error!(%error, path = %old_entry.display(), "could not remove the cache entry a PUT replaces");
+            return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
 
     let parent_id_str = parent_id.0.clone();
     let relative_path_owned = relative_path.to_path_buf();
