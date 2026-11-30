@@ -122,7 +122,10 @@ capability-agnostic delegation path as every other token. See
 - **`content` — block exchange.** Content-addressed, immutable blocks. The
   substrate for file bytes; adaptive block sizes; index rows exchanged as a
   delta against what each peer already holds (see `ClusterConfig` below), and
-  passed on to a node's other peers as they are accepted. (Implemented.)
+  passed on to a node's other peers as they are written; per-file version
+  vectors, with concurrent versions resolved to the same winner on every node
+  and the loser kept as a conflict copy that syncs like any other file.
+  (Implemented.)
 - **`management` — control.** `ManageRequest` / `ManageResponse`: a verb command
   set (status, pin, cache, config, policy, backend, lifecycle, grant
   administration) dispatched into the same handlers the local CLI drives, gated

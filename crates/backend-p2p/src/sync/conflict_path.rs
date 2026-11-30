@@ -4,6 +4,7 @@
 //! parent and the helpers are re-exported into the parent's namespace, keeping
 //! `super::<helper>` resolution intact for sibling modules and tests.
 
+use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{FILE_TYPE_FILE, FileInfo, IndexEntry, Result, Version};
@@ -16,64 +17,25 @@ use super::{FILE_TYPE_FILE, FileInfo, IndexEntry, Result, Version};
 /// `.gitignore` becomes `.gitignore.conflict-<id>-<ts>` with no trailing
 /// extension.
 ///
-/// `device_identifier` is the friendly device name when one is configured,
-/// otherwise the first eight characters of the device id. Callers are
-/// responsible for sanitising it via `sanitise_for_path` before passing it in.
-pub(super) fn conflict_copy_path(
-    original: &str,
-    device_identifier: &str,
-    timestamp: i64,
-) -> String {
+/// `content_id` identifies the losing version's content (see
+/// [`conflict_content_id`]) and `timestamp` is its modified time, in Unix
+/// seconds. Both depend only on the loser, so every node that preserves the
+/// same loser builds the same path, and two different losers never share one.
+pub(super) fn conflict_copy_path(original: &str, content_id: &str, timestamp: i64) -> String {
     let (parent, filename) = match original.rsplit_once('/') {
         Some((p, f)) => (Some(p), f),
         None => (None, original),
     };
     let (stem, ext) = split_filename(filename);
     let suffixed = if ext.is_empty() {
-        format!("{stem}.conflict-{device_identifier}-{timestamp}")
+        format!("{stem}.conflict-{content_id}-{timestamp}")
     } else {
-        format!("{stem}.conflict-{device_identifier}-{timestamp}.{ext}")
+        format!("{stem}.conflict-{content_id}-{timestamp}.{ext}")
     };
     match parent {
         Some(p) => format!("{p}/{suffixed}"),
         None => suffixed,
     }
-}
-
-/// Sanitise a string for use as a filename component in a conflict-copy
-/// path. Replaces any character that is unsafe or noisy in a filename
-/// with a single `-` and lowercases the result. Forward slash,
-/// backslash, dot, and whitespace are always replaced; a handful of
-/// shell-significant characters and any remaining control character
-/// are also normalised.
-///
-/// Replacement is one-for-one — runs of replaced characters become runs
-/// of dashes — so `..` becomes `--` and `home/server` becomes
-/// `home-server`. Collapsing would alias distinct inputs (`a..b` vs
-/// `a-b`) which is undesirable when the identifier is meant to be
-/// distinguishing.
-///
-/// An empty input produces an empty output — the caller is expected to
-/// fall back to the short device id when this happens.
-pub(super) fn sanitise_for_path(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        let replaced = match ch {
-            // Filesystem path separators and the extension separator.
-            '/' | '\\' | '.'
-            // Whitespace — keeps filenames terminal-friendly.
-            | ' ' | '\t' | '\n' | '\r'
-            // Shell metacharacters and control bytes get normalised too;
-            // these would otherwise need quoting at every use site.
-            | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '-',
-            // Any other control character is replaced as well so the
-            // result is safe to embed in shell output and filenames.
-            other if other.is_control() => '-',
-            other => other,
-        };
-        out.push(replaced);
-    }
-    out.to_lowercase()
 }
 
 /// Split a filename into `(stem, extension)` on the LAST `.`. A leading
@@ -134,6 +96,25 @@ pub(super) fn entry_to_file_info(entry: &IndexEntry) -> Result<FileInfo> {
     })
 }
 
+/// Identify a version's content for its conflict-copy name: the first
+/// [`CONTENT_ID_BYTES`] bytes of the SHA-256 of its concatenated block
+/// hashes, in lowercase hex.
+pub(super) fn conflict_content_id(block_hashes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(block_hashes);
+    let (head, _) = digest.as_slice().split_at(CONTENT_ID_BYTES);
+    let mut id = String::with_capacity(CONTENT_ID_BYTES * 2);
+    for byte in head {
+        // Writing to a `String` cannot fail.
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
+}
+
+/// Bytes of content hash in a conflict-copy name: 48 bits, so two different
+/// losers of one path in the same second sharing a name is negligible.
+const CONTENT_ID_BYTES: usize = 6;
+
 /// Derive this device's 64-bit short id from its persistent device id.
 ///
 /// `DeviceIdentity::device_id` is a 52-character base32 SHA-256 of the
@@ -151,19 +132,7 @@ pub(super) fn derive_device_short_id(device_id: &str) -> u64 {
     u64::from_be_bytes(buf)
 }
 
-/// Return the first 8 characters of `device_id` for use as a short,
-/// human-readable identifier in conflict-copy paths. `DeviceIdentity::device_id`
-/// is a base32-encoded SHA-256 (52 chars), so 8 chars is plenty to
-/// distinguish devices in practice without overflowing path budgets.
-pub(super) fn local_short_device_id(device_id: &str) -> String {
-    let take = device_id.len().min(8);
-    let (head, _) = device_id.split_at(take);
-    head.to_string()
-}
-
-/// Current wall-clock time as seconds since the Unix epoch. Used to
-/// stamp conflict-copy filenames so concurrent edits at the same path
-/// produce distinct sibling paths.
+/// Current wall-clock time as seconds since the Unix epoch.
 pub(super) fn unix_timestamp_seconds() -> i64 {
     let now = SystemTime::now();
     let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());

@@ -263,9 +263,6 @@ pub fn backend_add(
 
             let listen_addr = read_input("Listen address (host:port, blank to disable)")?;
             let display_name = read_input("Display name (blank for backend name)")?;
-            let device_name = read_input(
-                "Device name (friendly name for THIS device, blank to use the 8-char device ID)",
-            )?;
             let data_dir =
                 read_input("Data directory (blank for default ~/.config/cascade/p2p-<name>)")?;
             let exposure = prompt_exposure()?;
@@ -318,9 +315,6 @@ pub fn backend_add(
                     "display_name".to_string(),
                     toml::Value::String(display_name),
                 );
-            }
-            if !device_name.is_empty() {
-                full_config.insert("device_name".to_string(), toml::Value::String(device_name));
             }
             if !data_dir.is_empty() {
                 full_config.insert("data_dir".to_string(), toml::Value::String(data_dir));
@@ -835,10 +829,6 @@ mod tests {
             toml::Value::String("shared".to_string()),
         );
         config.insert(
-            "device_name".to_string(),
-            toml::Value::String("work-laptop".to_string()),
-        );
-        config.insert(
             "listen_addr".to_string(),
             toml::Value::String("0.0.0.0:22000".to_string()),
         );
@@ -859,10 +849,6 @@ mod tests {
             "wizard output must use array-of-tables for peers, got:\n{rendered}",
         );
         assert!(
-            rendered.contains("device_name = \"work-laptop\""),
-            "wizard output must emit the local device_name, got:\n{rendered}",
-        );
-        assert!(
             rendered.contains("name = \"home-laptop\""),
             "wizard output must emit the per-peer friendly name, got:\n{rendered}",
         );
@@ -873,21 +859,17 @@ mod tests {
         }
     }
 
-    /// `render_p2p_config` must serialise the local `device_name` as a scalar
-    /// and each peer's friendly `name` inside its `[[peers]]` table when set.
+    /// `render_p2p_config` must serialise each peer's friendly `name` inside
+    /// its `[[peers]]` table when set.
     /// Smaller than the round-trip test above — exercises just the rendering
     /// shape without touching `create_backend`.
     #[test]
-    fn render_p2p_config_with_device_and_peer_names() {
+    fn render_p2p_config_with_peer_names() {
         let mut scalar = toml::Table::new();
         scalar.insert("type".to_string(), toml::Value::String("p2p".to_string()));
         scalar.insert(
             "name".to_string(),
             toml::Value::String("shared".to_string()),
-        );
-        scalar.insert(
-            "device_name".to_string(),
-            toml::Value::String("work-laptop".to_string()),
         );
         let peers = vec![(
             "AAAA".to_string(),
@@ -895,7 +877,6 @@ mod tests {
             Some("home-laptop".to_string()),
         )];
         let rendered = render_p2p_config(&scalar, &peers).unwrap();
-        assert!(rendered.contains("device_name = \"work-laptop\""));
         assert!(rendered.contains("[[peers]]"));
         assert!(rendered.contains("name = \"home-laptop\""));
     }

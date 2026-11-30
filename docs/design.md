@@ -1615,7 +1615,7 @@ When the same file is modified in two places simultaneously:
 
 Conflict copies are never deleted automatically — the user resolves them manually or via the CLI.
 
-For P2P-only folders (no cloud authority), last-write-wins on a per-block basis, with conflict copies for simultaneous full-file edits.
+For P2P-only folders (no cloud authority), each file carries a version vector. When two versions are concurrent, every peer picks the same winner: the newer modification time, with ties broken at the lowest device id whose counters differ, as in Syncthing. The other version is kept as `<name>.conflict-<content id>-<unix time>.<ext>`, where the content id is a short hash of the losing version's blocks and the time is its modification time, so every peer that preserves the same loser names it identically and different losers never share a name; that copy syncs to every peer as an ordinary file. The holder of the losing version writes the winner under the union of both vectors, which then supersedes both versions everywhere.
 
 ## Background service
 
