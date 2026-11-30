@@ -184,7 +184,7 @@ impl SyncEngine {
     }
 
     /// Broadcast an `IndexUpdate` for a single locally-changed entry to
-    /// every connected peer; see [`Self::broadcast_entries`].
+    /// every connected peer, as `broadcast_entries` does.
     pub async fn broadcast_update(&self, entry: &IndexEntry) {
         self.broadcast_entries(std::slice::from_ref(entry), None)
             .await;

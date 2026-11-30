@@ -117,7 +117,7 @@ pub(super) fn encode_opt_i64(buf: &mut Vec<u8>, val: Option<i64>) {
 
 /// Encode an `Option<i32>` as a one-word presence sentinel followed, when
 /// present, by the value. Mirrors [`encode_opt_i64`] for the `i32`-typed exit
-/// code and signal carried by [`BepMessage::ExecExit`].
+/// code and signal carried by [`BepMessage::ExecExit`](super::BepMessage::ExecExit).
 pub(super) fn encode_opt_i32(buf: &mut Vec<u8>, val: Option<i32>) {
     match val {
         None => encode_u32(buf, OPTION_NONE),
