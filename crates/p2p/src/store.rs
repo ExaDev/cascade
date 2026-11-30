@@ -24,16 +24,57 @@ pub struct BlockStore {
     root: PathBuf,
 }
 
+/// Directory under the blocks root where blocks are written before being
+/// moved into place; see [`BlockStore::store_block`].
+const PARTIAL_DIR_NAME: &str = "partial";
+
+/// Age past which a partial block is taken to be from an interrupted write.
+///
+/// Writing one block takes a fraction of a second, so an hour leaves a wide
+/// margin over a write still in progress.
+pub const STALE_PARTIAL_AGE: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// Write `data` to `temp`, sync it, and move it to `path`.
+async fn write_then_move(temp: &Path, path: &Path, data: &[u8]) -> Result<()> {
+    let mut file = tokio::fs::File::create(temp).await?;
+    file.write_all(data).await?;
+    file.sync_all().await?;
+    drop(file);
+    tokio::fs::rename(temp, path).await?;
+    Ok(())
+}
+
 impl BlockStore {
     /// Create a new block store rooted at the given directory.
     ///
     /// The directory is created if it does not exist. This is a
     /// synchronous one-off — the per-block read/write paths remain
     /// async and unaffected.
+    ///
+    /// Partly written blocks left by a write that was interrupted (the
+    /// process stopped mid-write) are removed here once they are older than
+    /// [`STALE_PARTIAL_AGE`], so a block being written by another open store
+    /// on the same directory is left alone.
     pub fn new(root: &Path) -> Result<Self> {
         let blocks_dir = root.join(BLOCKS_DIR_NAME);
-        std::fs::create_dir_all(&blocks_dir)
+        let partial_dir = blocks_dir.join(PARTIAL_DIR_NAME);
+        std::fs::create_dir_all(&partial_dir)
             .with_context(|| format!("creating blocks directory {}", blocks_dir.display()))?;
+        for entry in std::fs::read_dir(&partial_dir)
+            .with_context(|| format!("listing {}", partial_dir.display()))?
+        {
+            let entry = entry?;
+            let stale = entry
+                .metadata()?
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age >= STALE_PARTIAL_AGE);
+            if stale {
+                std::fs::remove_file(entry.path()).with_context(|| {
+                    format!("removing partial block {}", entry.path().display())
+                })?;
+            }
+        }
         Ok(Self { root: blocks_dir })
     }
 
@@ -62,19 +103,19 @@ impl BlockStore {
         }
         // Unique per process and per write, so concurrent writers of one
         // block never share a temporary file.
-        let temp = path.with_extension(format!(
-            "blk.{}.{}.tmp",
+        let temp = self.root.join(PARTIAL_DIR_NAME).join(format!(
+            "{hash}.{}.{}",
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed),
         ));
-        let mut file = tokio::fs::File::create(&temp).await?;
-        file.write_all(data).await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::fs::rename(&temp, &path)
-            .await
-            .with_context(|| format!("moving block {hash} into place"))?;
-        Ok(())
+        let written = write_then_move(&temp, &path, data).await;
+        if written.is_err() {
+            // Best effort: the write's own error is the one to report, and a
+            // temporary file that cannot be removed now is removed by the
+            // next store opened on this directory.
+            let _ = tokio::fs::remove_file(&temp).await;
+        }
+        written.with_context(|| format!("storing block {hash}"))
     }
 
     /// Retrieve a block by hash. Returns `None` if not found.
@@ -174,6 +215,57 @@ mod dirs_sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write that fails after its temporary file exists (here, moving it
+    /// into a shard directory that cannot be written) leaves no temporary
+    /// file behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_write_leaves_no_partial_block() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(dir.path()).unwrap();
+        let partial = dir.path().join(BLOCKS_DIR_NAME).join(PARTIAL_DIR_NAME);
+        let data = b"cannot land";
+        let hash = BlockHash::from_data(data);
+        let shard = store.block_path(&hash).parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&shard).unwrap();
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let stored = store.store_block(&hash, data).await;
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(stored.is_err(), "the move into a read-only shard fails");
+        assert_eq!(
+            std::fs::read_dir(&partial).unwrap().count(),
+            0,
+            "no temporary file is left"
+        );
+        assert!(!store.has_block(&hash));
+    }
+
+    /// Partial blocks left by an interrupted write are removed when a store
+    /// is next opened; a recent one, possibly still being written by another
+    /// store, is kept.
+    #[tokio::test]
+    async fn an_interrupted_write_is_cleaned_up_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(BlockStore::new(dir.path()).unwrap());
+        let partial = dir.path().join(BLOCKS_DIR_NAME).join(PARTIAL_DIR_NAME);
+        let stale = partial.join("stale");
+        let fresh = partial.join("fresh");
+        std::fs::write(&stale, b"half").unwrap();
+        std::fs::write(&fresh, b"half").unwrap();
+        let old = std::time::SystemTime::now() - STALE_PARTIAL_AGE * 2;
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        drop(BlockStore::new(dir.path()).unwrap());
+        assert!(!stale.exists(), "the interrupted write is removed");
+        assert!(fresh.exists(), "a write that may be in progress is kept");
+    }
 
     /// A reader polling for a block while it is being stored sees either no
     /// block or the whole of it, never a part.
