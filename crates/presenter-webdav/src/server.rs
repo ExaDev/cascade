@@ -959,7 +959,7 @@ fn parse_range(header: &str, total: u64) -> std::result::Result<(u64, u64), ()> 
 
 /// Read the whole of a `PUT` body, which may be at most `limit` bytes.
 ///
-/// Each frame is copied into one buffer as it arrives and then released, so a body sent in many small frames holds its own bytes rather than every frame's allocation. A declared length sizes the buffer up front.
+/// Each frame is copied into one buffer as it arrives and then released, so a body sent in many small frames holds its own bytes rather than every frame's allocation. A declared length within the limit sizes the buffer up front, up to [`PUT_BODY_INITIAL_CAPACITY`].
 ///
 /// # Errors
 ///
@@ -973,7 +973,12 @@ async fn read_put_body(mut body: Body, limit: usize) -> std::result::Result<Byte
         tracing::warn!(limit, "PUT body declares more bytes than the limit");
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let mut content = Vec::with_capacity(declared.min(limit));
+    // A declared length is only a claim, so it sizes the buffer only up to a small amount; the rest grows as bytes arrive.
+    let mut content = if declared > limit {
+        Vec::new()
+    } else {
+        Vec::with_capacity(declared.min(PUT_BODY_INITIAL_CAPACITY))
+    };
     let mut length = 0_usize;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| {
@@ -1004,6 +1009,9 @@ async fn read_put_body(mut body: Body, limit: usize) -> std::result::Result<Byte
     }
     Ok(Bytes::from(content))
 }
+
+/// Most bytes a `PUT` body's declared length reserves before any of the body has arrived (64 KiB).
+const PUT_BODY_INITIAL_CAPACITY: usize = 64 * 1024;
 
 /// How much of a `PUT` body refused as larger than `limit` is read before answering: twice the limit, so a body somewhat over it is read to its end, while a much larger one is cut off rather than read in full.
 const fn refused_body_read_limit(limit: usize) -> usize {
