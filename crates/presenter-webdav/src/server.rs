@@ -785,26 +785,27 @@ impl Drop for PartialCacheFile {
 ///
 /// # Errors
 ///
-/// Returns the first I/O error from reading `content` or writing the entry. The temporary file is removed and the entry at `cache_path` is left as it was: it may be another writer's whole content, and a `PUT` whose backend may have stored new content removes the stale entry itself (`StaleCacheEntry`).
-async fn write_cache_file(
-    cache_path: &Path,
-    mut content: impl tokio::io::AsyncRead + Unpin,
-) -> std::io::Result<()> {
+/// Returns the first I/O error from writing the entry. The temporary file is removed and the entry at `cache_path` is left as it was: it may be another writer's whole content, and a `PUT` whose backend may have stored new content removes the stale entry itself (`StaleCacheEntry`).
+async fn write_cache_file(cache_path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::hash::BuildHasher as _;
     use tokio::io::AsyncWriteExt as _;
 
-    // Distinct per write, so concurrent writers of one entry never share a temporary file.
+    // The process id lets the start-up sweep tell whether the writer has ended. The random part keeps the name distinct from any other writer's, including a process with the same id in another pid namespace, and `create_new` refuses a name that exists rather than truncating another writer's file.
     static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
-    let temporary = PartialCacheFile {
-        path: cache_path.with_file_name(format!(
-            "{PARTIAL_CACHE_PREFIX}{}-{}",
-            std::process::id(),
-            NEXT_WRITE.fetch_add(1, Ordering::Relaxed)
-        )),
-    };
-
+    let random = std::collections::hash_map::RandomState::new()
+        .hash_one(NEXT_WRITE.fetch_add(1, Ordering::Relaxed));
+    let path = cache_path.with_file_name(format!(
+        "{PARTIAL_CACHE_PREFIX}{}-{random:016x}",
+        std::process::id()
+    ));
     // Created before the first await, so a write dropped at any await point has a file for `temporary` to remove: a creation handed to the blocking pool would finish after the drop and leave the file behind.
-    let mut file = tokio::fs::File::from_std(std::fs::File::create(&temporary.path)?);
-    tokio::io::copy(&mut content, &mut file).await?;
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let temporary = PartialCacheFile { path };
+    let mut file = tokio::fs::File::from_std(created);
+    file.write_all(content).await?;
     file.flush().await?;
     drop(file);
     tokio::fs::rename(&temporary.path, cache_path).await
@@ -830,7 +831,7 @@ async fn sweep_partial_cache_files(cache_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The process id in a temporary cache file name written by [`write_cache_file`] (`.partial-<pid>-<n>`), or `None` for any other name.
+/// The process id in a temporary cache file name written by [`write_cache_file`] (`.partial-<pid>-<random>`), or `None` for any other name.
 fn partial_cache_file_owner(name: &str) -> Option<u32> {
     let (pid, _write) = name.strip_prefix(PARTIAL_CACHE_PREFIX)?.split_once('-')?;
     pid.parse().ok()
