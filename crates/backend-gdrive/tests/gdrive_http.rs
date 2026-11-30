@@ -25,13 +25,14 @@
 //!   implementation, treating the trait surface as the contract under test.
 
 use async_trait::async_trait;
-use cascade_backend_gdrive::auth::AuthTokens;
+use cascade_backend_gdrive::auth::{AuthTokens, OAuthConfig, poll_for_token};
 use cascade_backend_gdrive::client::{DriveClient, ListQuery};
 use cascade_backend_gdrive::model::{
     AboutResponse, ChangesResponse, DriveFile, FileListResponse, SharedDriveListResponse,
 };
 use cascade_backend_gdrive::token_store::TokenStore;
 use serde_json::json;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::Mutex;
 use wiremock::matchers::{body_string_contains, header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -960,4 +961,48 @@ async fn token_store_refreshed_tokens_preserve_refresh_token_when_missing() {
     let loaded = store.load("acct").await.unwrap().unwrap();
     assert_eq!(loaded.access_token, "fresh-access");
     assert!(loaded.refresh_token.is_empty());
+}
+
+// ── Unreadable token responses ───────────────────────────────────────────────
+
+/// A token endpoint that answers one device code poll and closes before sending
+/// the whole body it declared.
+async fn truncating_token_endpoint() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        // Take the whole form first: closing with unread data would reset the
+        // connection before the client saw the response.
+        let mut request = Vec::new();
+        while !request.ends_with(b"device_code") {
+            assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+        }
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 100\r\n\r\n{")
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+    });
+    format!("http://{address}/token")
+}
+
+#[tokio::test]
+async fn device_code_poll_reports_a_response_it_cannot_read() {
+    let config = OAuthConfig {
+        client_id: "id".to_string(),
+        client_secret: "secret".to_string(),
+        token_url: truncating_token_endpoint().await,
+    };
+
+    let error = poll_for_token(&reqwest::Client::new(), &config, "code", 0)
+        .await
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("could not read the device code token response (400 Bad Request)"),
+        "{error:#}"
+    );
 }
