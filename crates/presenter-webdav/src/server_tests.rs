@@ -551,7 +551,7 @@ fn empty_state(
         db: None,
         expanded: Arc::new(RwLock::new(std::collections::HashSet::new())),
         expand_sem: Arc::new(tokio::sync::Semaphore::new(4)),
-        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        max_body_bytes: DEFAULT_MAX_PUT_BODY_BYTES,
     }
 }
 
@@ -1096,7 +1096,7 @@ fn failing_body(prefix: &'static [u8]) -> Body {
 /// given. With `existing`, the path is already known so the write goes through
 /// `Backend::update` rather than `Backend::upload`.
 async fn put_once(body: Body, existing: bool) -> (StatusCode, Vec<Vec<u8>>) {
-    put_with_limit(body, existing, DEFAULT_MAX_BODY_BYTES).await
+    put_with_limit(body, existing, DEFAULT_MAX_PUT_BODY_BYTES).await
 }
 
 /// [`put_once`] against a server that accepts at most `limit` bytes.
@@ -1147,28 +1147,55 @@ fn put_request(body: Body) -> Request {
         .unwrap()
 }
 
-/// A PUT either hands the backend the whole body or fails without writing: it
-/// never reports success for a truncated or empty file.
+/// The server accepts a `PUT` body of up to 10 MiB, and refuses a larger one
+/// with `413` without writing anything, whether or not it declares its length.
 #[tokio::test]
-async fn put_over_ten_mebibytes_stores_the_whole_body_or_fails() {
-    let sent = vec![b'x'; 10 * 1024 * 1024 + 1];
-    let mut violations = Vec::new();
-    for existing in [false, true] {
-        let (status, writes) = put_once(Body::from(sent.clone()), existing).await;
-        let held = if status.is_success() {
-            writes == [sent.clone()]
-        } else {
-            writes.is_empty()
-        };
-        if !held {
-            let lengths: Vec<usize> = writes.iter().map(Vec::len).collect();
-            violations.push(format!(
-                "existing={existing}: {status} after sending {} bytes, backend got lengths {lengths:?}",
-                sent.len()
-            ));
-        }
+async fn server_put_limit_is_ten_mebibytes() {
+    const TEN_MEBIBYTES: usize = 10 * 1024 * 1024;
+    let backend = Arc::new(RecordingBackend::new("drive"));
+    let writes = backend.writes.clone();
+    let backend_dyn: Arc<dyn Backend> = backend;
+    let cache = tempfile::tempdir().unwrap();
+    let server = WebDavServer::start(
+        "127.0.0.1:0",
+        Arc::new(RwLock::new(HashMap::new())),
+        cache.path().to_path_buf(),
+        backend_list(vec![backend_dyn.clone()]),
+        mount_table(vec![(PathBuf::from("drive"), backend_dyn)]),
+        None,
+    )
+    .await
+    .unwrap();
+    let url = format!("http://127.0.0.1:{}/drive/big.bin", server.port());
+    let client = reqwest::Client::new();
+
+    let whole = vec![b'x'; TEN_MEBIBYTES];
+    let status = client
+        .put(&url)
+        .body(whole.clone())
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, reqwest::StatusCode::CREATED);
+    assert_eq!(*writes.lock().unwrap(), [whole]);
+    writes.lock().unwrap().clear();
+
+    let over = vec![b'x'; TEN_MEBIBYTES + 1];
+    let streamed = unsized_body(over.clone());
+    for body in [reqwest::Body::from(over), streamed] {
+        let status = client.put(&url).body(body).send().await.unwrap().status();
+        assert_eq!(status, reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(writes.lock().unwrap().is_empty());
     }
-    assert!(violations.is_empty(), "{violations:#?}");
+    server.stop().unwrap();
+}
+
+/// `content` as a request body without a declared length.
+fn unsized_body(content: Vec<u8>) -> reqwest::Body {
+    reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(std::io::Cursor::new(
+        content,
+    )))
 }
 
 #[tokio::test]
@@ -1273,7 +1300,7 @@ async fn failed_download_keeps_an_entry_another_writer_cached() {
     let mut backend = RecordingBackend::new("drive");
     backend.download_races = Some((entry.clone(), b"other writer".to_vec()));
     let (mut state, _unused_cache) =
-        put_state(Arc::new(backend), true, DEFAULT_MAX_BODY_BYTES).await;
+        put_state(Arc::new(backend), true, DEFAULT_MAX_PUT_BODY_BYTES).await;
     state.cache_dir = cache.path().to_path_buf();
 
     let status = handle_get(&state, "/drive/big.bin", &HeaderMap::new())
@@ -1292,7 +1319,7 @@ async fn put_with_content_range_is_refused_without_writing() {
     for existing in [false, true] {
         let backend = Arc::new(RecordingBackend::new("drive"));
         let writes = backend.writes.clone();
-        let (state, _cache) = put_state(backend, existing, DEFAULT_MAX_BODY_BYTES).await;
+        let (state, _cache) = put_state(backend, existing, DEFAULT_MAX_PUT_BODY_BYTES).await;
         let mut request = put_request(Body::from("5678"));
         request.headers_mut().insert(
             header::CONTENT_RANGE,
@@ -1353,7 +1380,7 @@ async fn put_dropped_during_the_backend_write_leaves_no_old_entry() {
     let mut backend = RecordingBackend::new("drive");
     let gate = Gate::default();
     backend.gate = Some(gate.clone());
-    let (state, cache) = put_state(Arc::new(backend), true, DEFAULT_MAX_BODY_BYTES).await;
+    let (state, cache) = put_state(Arc::new(backend), true, DEFAULT_MAX_PUT_BODY_BYTES).await;
     let entry = cache.path().join("drive_big");
     std::fs::write(&entry, b"previous").unwrap();
 
@@ -1396,7 +1423,8 @@ async fn put_whose_backend_write_times_out_is_a_gateway_timeout() {
     for existing in [false, true] {
         let mut backend = RecordingBackend::new("drive");
         backend.gate = Some(Gate::default());
-        let (state, _cache) = put_state(Arc::new(backend), existing, DEFAULT_MAX_BODY_BYTES).await;
+        let (state, _cache) =
+            put_state(Arc::new(backend), existing, DEFAULT_MAX_PUT_BODY_BYTES).await;
         let status = handle_put(
             &state,
             "/drive/big.bin",

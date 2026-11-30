@@ -16,7 +16,7 @@ use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use cascade_engine::backend::{BackendError, DEFAULT_MAX_BODY_BYTES};
+use cascade_engine::backend::BackendError;
 use cascade_engine::sync::mount_path::apply_mount_prefix;
 use cascade_engine::types::{FileId, ItemId, VfsItem};
 use tokio::net::TcpListener;
@@ -69,6 +69,11 @@ fn empty_response(status: StatusCode) -> Response {
         .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
     resp
 }
+
+/// Largest `PUT` body the server accepts by default, in bytes (10 MiB).
+///
+/// [`Backend::upload`](cascade_engine::backend::Backend::upload) and `update` take the whole content as one slice, so the server holds each body in memory until the backend and the cache have it; this limit bounds that. Larger files need uploads streamed to the backend.
+pub const DEFAULT_MAX_PUT_BODY_BYTES: usize = 10 * 1024 * 1024;
 
 /// Shared state passed to all axum handlers.
 #[derive(Clone)]
@@ -145,7 +150,7 @@ impl WebDavServer {
             db,
             expanded: Arc::new(RwLock::new(std::collections::HashSet::new())),
             expand_sem: Arc::new(tokio::sync::Semaphore::new(4)),
-            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_body_bytes: DEFAULT_MAX_PUT_BODY_BYTES,
         };
 
         let app = Router::new().fallback(webdav_handler).with_state(state);
