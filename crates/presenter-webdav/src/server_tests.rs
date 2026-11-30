@@ -552,6 +552,7 @@ fn empty_state(
         expanded: Arc::new(RwLock::new(std::collections::HashSet::new())),
         expand_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        upload_budget: UploadBudget::for_body_limit(DEFAULT_MAX_BODY_BYTES),
     }
 }
 
@@ -1128,6 +1129,7 @@ async fn put_state(
     );
     state.cache_dir = cache.path().to_path_buf();
     state.max_body_bytes = limit;
+    state.upload_budget = UploadBudget::for_body_limit(limit);
     if existing {
         let mut item = make_item("big.bin", false);
         item.id = ItemId::new("drive", "big");
@@ -1455,4 +1457,78 @@ async fn put_whose_backend_write_outlasts_its_deadline_is_a_gateway_timeout() {
         .status();
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "existing={existing}");
     }
+}
+
+/// `PUT` bodies held at once never take more memory than the budget: a request
+/// that would pass it is answered `503` with `Retry-After` and reaches no
+/// backend, whether or not it declares its length, and the memory is returned
+/// once the requests holding it finish.
+#[tokio::test]
+async fn put_past_the_memory_budget_is_refused_until_memory_is_returned() {
+    const LIMIT: usize = 8;
+    let mut backend = RecordingBackend::new("drive");
+    let gate = Gate::default();
+    backend.gate = Some(gate.clone());
+    let backend = Arc::new(backend);
+    let writes = backend.writes.clone();
+    let (state, _cache) = put_state(backend, false, LIMIT).await;
+
+    // Hold maximum-size bodies in the backend until the budget is full.
+    let mut held = Vec::new();
+    for _ in 0..PUT_BODIES_IN_MEMORY {
+        let state = state.clone();
+        held.push(tokio::spawn(async move {
+            handle_put(
+                &state,
+                "/drive/big.bin",
+                put_request(Body::from("12345678")),
+            )
+            .await
+            .status()
+        }));
+        gate.entered.notified().await;
+    }
+
+    let declared = Body::from("1");
+    let undeclared = Body::from_stream(tokio_util::io::ReaderStream::new(&b"1"[..]));
+    for body in [declared, undeclared] {
+        let response = handle_put(&state, "/drive/big.bin", put_request(body)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(header::RETRY_AFTER).unwrap(),
+            &PUT_RETRY_AFTER_SECS.to_string()
+        );
+    }
+    assert_eq!(writes.lock().unwrap().len(), PUT_BODIES_IN_MEMORY);
+
+    gate.release.notify_waiters();
+    for request in held {
+        assert_eq!(request.await.unwrap(), StatusCode::CREATED);
+    }
+    let mut backend = RecordingBackend::new("drive");
+    backend.writes = writes.clone();
+    let mut idle = state.clone();
+    idle.mounts = mount_table(vec![(PathBuf::from("drive"), Arc::new(backend))]);
+    let status = handle_put(&idle, "/drive/big.bin", put_request(Body::from("12345678")))
+        .await
+        .status();
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+/// A body without a declared length that arrives in several frames is read
+/// whole, and once the frames are copied into one buffer only that buffer stays
+/// reserved.
+#[tokio::test]
+async fn put_body_in_several_frames_keeps_only_its_buffer_reserved() {
+    let budget = UploadBudget::for_body_limit(16);
+    let frames = Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+        &b"12345678"[..],
+        3,
+    ));
+    let (content, reservation) = read_put_body(frames, 16, &budget).await.unwrap();
+    assert_eq!(content.as_ref(), b"12345678");
+    assert_eq!(reservation.bytes, 8);
+    assert_eq!(budget.in_use.load(Ordering::Acquire), 8);
+    drop(reservation);
+    assert_eq!(budget.in_use.load(Ordering::Acquire), 0);
 }
