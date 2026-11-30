@@ -615,16 +615,30 @@ async fn handle_get(state: &AppState, path: &str, headers: &HeaderMap) -> Respon
 
     let cache_path = state.cache_dir.join(safe_filename(&item_id));
 
-    // Cache miss → download. We hold the response until the full file
-    // lands in the cache, then stream it (or a Range of it) back.
-    if tokio::fs::metadata(&cache_path).await.is_err()
-        && let Err(resp) = populate_cache(state, &item_id, &backend_id, &cache_path).await
-    {
-        return resp;
-    }
-
-    serve_from_cache(&cache_path, headers).await
+    // Opening the entry is the existence check, so an entry removed after a separate check cannot turn into a 404. On a miss the file is downloaded into the cache and opened again; a `PUT` may remove the new entry before that open, so the download is repeated up to `GET_CACHE_FETCHES` times.
+    let mut fetches = 0;
+    let file = loop {
+        match tokio::fs::File::open(&cache_path).await {
+            Ok(file) => break file,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && fetches < GET_CACHE_FETCHES =>
+            {
+                fetches += 1;
+                if let Err(resp) = populate_cache(state, &item_id, &backend_id, &cache_path).await {
+                    return resp;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, path = %cache_path.display(), "could not open the cache entry");
+                return empty_response(StatusCode::NOT_FOUND);
+            }
+        }
+    };
+    serve_from_cache(file, headers).await
 }
+
+/// Times a `GET` downloads a file into the cache before giving up on opening the entry, which a concurrent `PUT` can remove between the download and the open.
+const GET_CACHE_FETCHES: u32 = 2;
 
 /// Read-only response (no body) for `HEAD`. Returns the Content-Length
 /// from the items map so clients can stat without forcing a download.
@@ -839,13 +853,10 @@ const fn process_may_be_running(_pid: u32) -> bool {
 /// ranges, 416 Range Not Satisfiable for invalid ones, or 200 OK for
 /// full reads. Body is streamed via `ReaderStream` so we never hold the
 /// file in memory.
-async fn serve_from_cache(cache_path: &std::path::Path, headers: &HeaderMap) -> Response {
+async fn serve_from_cache(file: tokio::fs::File, headers: &HeaderMap) -> Response {
     use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
     use tokio_util::io::ReaderStream;
 
-    let Ok(file) = tokio::fs::File::open(cache_path).await else {
-        return empty_response(StatusCode::NOT_FOUND);
-    };
     let Ok(meta) = file.metadata().await else {
         return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
     };
