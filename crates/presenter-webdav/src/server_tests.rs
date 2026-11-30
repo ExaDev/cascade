@@ -407,6 +407,9 @@ struct RecordingBackend {
     /// When set, `download` writes `content` to `path` (another writer
     /// completing that cache entry while the download runs) and then fails.
     download_races: Option<(PathBuf, Vec<u8>)>,
+    /// When set, the backend is unreachable for downloads and refuses every
+    /// `upload` and `update` with a conflict, writing nothing.
+    refuses: bool,
 }
 
 /// Lets a test hold a backend write open: see [`RecordingBackend::gate`].
@@ -433,6 +436,7 @@ impl RecordingBackend {
             children: HashMap::new(),
             gate: None,
             download_races: None,
+            refuses: false,
         }
     }
 
@@ -461,6 +465,9 @@ impl Backend for RecordingBackend {
         anyhow::bail!("no metadata")
     }
     async fn download(&self, _file: &FileEntry) -> anyhow::Result<Vec<u8>> {
+        if self.refuses {
+            anyhow::bail!("backend unreachable");
+        }
         if let Some((path, content)) = &self.download_races {
             std::fs::write(path, content)?;
             anyhow::bail!("download failed");
@@ -480,6 +487,9 @@ impl Backend for RecordingBackend {
         data: &[u8],
         parent_id: &FileId,
     ) -> anyhow::Result<FileEntry> {
+        if self.refuses {
+            return Err(BackendError::Conflict("refused".to_string()).into());
+        }
         self.writes.lock().unwrap().push(data.to_vec());
         if let Some(gate) = &self.gate {
             gate.pass().await;
@@ -502,6 +512,9 @@ impl Backend for RecordingBackend {
         ))
     }
     async fn update(&self, file_id: &FileId, data: &[u8]) -> anyhow::Result<FileEntry> {
+        if self.refuses {
+            return Err(BackendError::Conflict("refused".to_string()).into());
+        }
         self.writes.lock().unwrap().push(data.to_vec());
         if let Some(gate) = &self.gate {
             gate.pass().await;
@@ -1479,4 +1492,43 @@ async fn put_body_in_many_small_frames_is_read_into_one_buffer() {
     ));
     let content = read_put_body(frames, sent.len()).await.unwrap();
     assert_eq!(content.as_ref(), sent.as_slice());
+}
+
+/// A save the backend refuses leaves the cached copy as it was, readable even
+/// while the backend is unreachable.
+#[tokio::test]
+async fn put_the_backend_refuses_keeps_the_cached_copy() {
+    let mut backend = RecordingBackend::new("drive");
+    backend.refuses = true;
+    let (state, cache) = put_state(Arc::new(backend), true, DEFAULT_MAX_PUT_BODY_BYTES).await;
+    std::fs::write(cache.path().join("drive_big"), b"previous").unwrap();
+
+    let status = handle_put(&state, "/drive/big.bin", put_request(Body::from("new")))
+        .await
+        .status();
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let response = handle_get(&state, "/drive/big.bin", &HeaderMap::new()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let served = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(served.as_ref(), b"previous");
+}
+
+/// A backend write that times out may still have stored the new content, so
+/// the cached copy of the old content is removed.
+#[tokio::test(start_paused = true)]
+async fn put_whose_backend_write_times_out_removes_the_cached_copy() {
+    let mut backend = RecordingBackend::new("drive");
+    backend.gate = Some(Gate::default());
+    let (state, cache) = put_state(Arc::new(backend), true, DEFAULT_MAX_PUT_BODY_BYTES).await;
+    std::fs::write(cache.path().join("drive_big"), b"previous").unwrap();
+
+    let status = handle_put(&state, "/drive/big.bin", put_request(Body::from("new")))
+        .await
+        .status();
+
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(file_names(cache.path()), Vec::<String>::new());
 }
