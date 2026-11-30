@@ -396,6 +396,9 @@ struct RecordingBackend {
     /// assert parent resolution (e.g. a nested file lands under its directory,
     /// not the backend root).
     upload_parents: Arc<StdMutex<Vec<String>>>,
+    /// Content of every `upload` and `update` call, in call order, so a test can
+    /// assert exactly which bytes reached the backend.
+    writes: Arc<StdMutex<Vec<Vec<u8>>>>,
     children: HashMap<String, Vec<FileEntry>>,
 }
 
@@ -405,6 +408,7 @@ impl RecordingBackend {
             id: id.to_string(),
             uploads: Arc::new(StdMutex::new(Vec::new())),
             upload_parents: Arc::new(StdMutex::new(Vec::new())),
+            writes: Arc::new(StdMutex::new(Vec::new())),
             children: HashMap::new(),
         }
     }
@@ -446,9 +450,10 @@ impl Backend for RecordingBackend {
     async fn upload(
         &self,
         path: &Path,
-        _data: &[u8],
+        data: &[u8],
         parent_id: &FileId,
     ) -> anyhow::Result<FileEntry> {
+        self.writes.lock().unwrap().push(data.to_vec());
         self.uploads
             .lock()
             .unwrap()
@@ -466,8 +471,13 @@ impl Backend for RecordingBackend {
             name,
         ))
     }
-    async fn update(&self, _file_id: &FileId, _data: &[u8]) -> anyhow::Result<FileEntry> {
-        anyhow::bail!("no update")
+    async fn update(&self, file_id: &FileId, data: &[u8]) -> anyhow::Result<FileEntry> {
+        self.writes.lock().unwrap().push(data.to_vec());
+        Ok(FileEntry::file(
+            ItemId(file_id.0.clone()),
+            ItemId::new(&self.id, "root"),
+            "updated".to_string(),
+        ))
     }
     async fn create_dir(&self, _path: &Path) -> anyhow::Result<FileEntry> {
         anyhow::bail!("no create_dir")
@@ -508,6 +518,7 @@ fn empty_state(
         db: None,
         expanded: Arc::new(RwLock::new(std::collections::HashSet::new())),
         expand_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+        max_body_bytes: DEFAULT_MAX_BODY_BYTES,
     }
 }
 
@@ -1025,5 +1036,162 @@ async fn expand_root_at_root_mount_yields_unprefixed_child_paths() {
     let bytes = resp.bytes().await.unwrap();
     assert_eq!(bytes.as_ref(), b"recording-backend-contents");
 
+    server.stop().unwrap();
+}
+
+/// A request body source whose connection fails: every read is an error.
+#[derive(Debug, Clone, Copy)]
+struct FailingReader;
+
+impl tokio::io::AsyncRead for FailingReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::other("connection lost")))
+    }
+}
+
+/// A body that yields `prefix` and then fails.
+fn failing_body(prefix: &'static [u8]) -> Body {
+    let reader = tokio::io::AsyncReadExt::chain(prefix, FailingReader);
+    Body::from_stream(tokio_util::io::ReaderStream::new(reader))
+}
+
+/// Drive one `PUT /drive/big.bin` and return the status and what the backend was
+/// given. With `existing`, the path is already known so the write goes through
+/// `Backend::update` rather than `Backend::upload`.
+async fn put_once(body: Body, existing: bool) -> (StatusCode, Vec<Vec<u8>>) {
+    put_with_limit(body, existing, DEFAULT_MAX_BODY_BYTES).await
+}
+
+/// [`put_once`] against a server that accepts at most `limit` bytes.
+async fn put_with_limit(body: Body, existing: bool, limit: usize) -> (StatusCode, Vec<Vec<u8>>) {
+    let backend = Arc::new(RecordingBackend::new("drive"));
+    let writes = backend.writes.clone();
+    let backend_dyn: Arc<dyn Backend> = backend;
+    let cache = tempfile::tempdir().unwrap();
+    let mut state = empty_state(
+        mount_table(vec![(PathBuf::from("drive"), backend_dyn.clone())]),
+        backend_list(vec![backend_dyn]),
+    );
+    state.cache_dir = cache.path().to_path_buf();
+    state.max_body_bytes = limit;
+    if existing {
+        let mut item = make_item("big.bin", false);
+        item.id = ItemId::new("drive", "big");
+        item.parent_id = ItemId::new("drive", "root");
+        item.path = "drive/big.bin".to_string();
+        state.items.write().await.insert(item.id.0.clone(), item);
+    }
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri("/drive/big.bin")
+        .body(body)
+        .unwrap();
+    let status = handle_put(&state, "/drive/big.bin", request).await.status();
+    let writes = writes.lock().unwrap().clone();
+    (status, writes)
+}
+
+/// A PUT either hands the backend the whole body or fails without writing: it
+/// never reports success for a truncated or empty file.
+#[tokio::test]
+async fn put_over_ten_mebibytes_stores_the_whole_body_or_fails() {
+    let sent = vec![b'x'; 10 * 1024 * 1024 + 1];
+    let mut violations = Vec::new();
+    for existing in [false, true] {
+        let (status, writes) = put_once(Body::from(sent.clone()), existing).await;
+        let held = if status.is_success() {
+            writes == [sent.clone()]
+        } else {
+            writes.is_empty()
+        };
+        if !held {
+            let lengths: Vec<usize> = writes.iter().map(Vec::len).collect();
+            violations.push(format!(
+                "existing={existing}: {status} after sending {} bytes, backend got lengths {lengths:?}",
+                sent.len()
+            ));
+        }
+    }
+    assert!(violations.is_empty(), "{violations:#?}");
+}
+
+#[tokio::test]
+async fn put_whose_body_fails_part_way_writes_nothing() {
+    let mut violations = Vec::new();
+    for existing in [false, true] {
+        let (status, writes) = put_once(failing_body(b"partial"), existing).await;
+        if !status.is_client_error() || !writes.is_empty() {
+            let lengths: Vec<usize> = writes.iter().map(Vec::len).collect();
+            violations.push(format!(
+                "existing={existing}: {status}, backend got lengths {lengths:?}"
+            ));
+        }
+    }
+    assert!(violations.is_empty(), "{violations:#?}");
+}
+
+/// The limit is inclusive, and a body over it is refused whether or not it
+/// declares its length.
+#[tokio::test]
+async fn put_over_the_limit_is_refused_without_writing() {
+    const LIMIT: usize = 8;
+    for existing in [false, true] {
+        let (status, writes) = put_with_limit(Body::from("12345678"), existing, LIMIT).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(writes, [b"12345678".to_vec()]);
+
+        let declared = Body::from("123456789");
+        let undeclared = Body::from_stream(tokio_util::io::ReaderStream::new(&b"123456789"[..]));
+        for body in [declared, undeclared] {
+            let (status, writes) = put_with_limit(body, existing, LIMIT).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            assert!(writes.is_empty(), "backend was given {writes:?}");
+        }
+    }
+}
+
+/// The same failure over a real connection: the client declares more bytes than
+/// it sends, then closes its side.
+#[tokio::test]
+async fn put_cut_short_on_the_wire_writes_nothing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let backend = Arc::new(RecordingBackend::new("drive"));
+    let writes = backend.writes.clone();
+    let backend_dyn: Arc<dyn Backend> = backend;
+    let cache = tempfile::tempdir().unwrap();
+    let server = WebDavServer::start(
+        "127.0.0.1:0",
+        Arc::new(RwLock::new(HashMap::new())),
+        cache.path().to_path_buf(),
+        backend_list(vec![backend_dyn.clone()]),
+        mount_table(vec![(PathBuf::from("drive"), backend_dyn)]),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            b"PUT /drive/cut.bin HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\npartial",
+        )
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+
+    let lengths: Vec<usize> = writes.lock().unwrap().iter().map(Vec::len).collect();
+    assert!(
+        response.starts_with("HTTP/1.1 400") && lengths.is_empty(),
+        "response: {response:?}, backend got lengths {lengths:?}"
+    );
     server.stop().unwrap();
 }

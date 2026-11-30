@@ -20,8 +20,6 @@ use super::{CliContext, is_process_alive};
 const WEB_DEFAULT_BIND: &str = "127.0.0.1:7842";
 /// Default HTTP API request timeout in seconds (one hour).
 const WEB_DEFAULT_TIMEOUT_SECS: u64 = 3600;
-/// Default HTTP API maximum request body size in bytes (1 GiB).
-const WEB_DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024 * 1024;
 
 /// The HTTP API flags supplied on the `cascade start` command line.
 #[derive(Debug, Clone, Default)]
@@ -71,7 +69,9 @@ fn resolve_web_options(cfg: &WebConfig, flags: &WebFlags) -> WebOptions {
         bundle_url: flags.bundle_url.clone().or_else(|| cfg.bundle_url.clone()),
         cors_origins,
         request_timeout_secs: cfg.request_timeout_secs.unwrap_or(WEB_DEFAULT_TIMEOUT_SECS),
-        max_body_bytes: cfg.max_body_bytes.unwrap_or(WEB_DEFAULT_MAX_BODY_BYTES),
+        max_body_bytes: cfg
+            .max_body_bytes
+            .unwrap_or(cascade_engine::backend::DEFAULT_MAX_BODY_BYTES),
     }
 }
 
