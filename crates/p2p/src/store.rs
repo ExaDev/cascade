@@ -5,6 +5,7 @@
 //! is the first two hex characters of the SHA-256 digest.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use tokio::io::AsyncWriteExt;
@@ -44,7 +45,14 @@ impl BlockStore {
 
     /// Store a block. Data is written to disk keyed by its SHA-256 hash.
     /// If a block with the same hash already exists, this is a no-op.
+    ///
+    /// The data is written to a temporary file beside the block and renamed
+    /// into place once complete and synced, so a block's path exists only
+    /// with the whole block behind it: [`Self::has_block`] and
+    /// [`Self::get_block`] never see a partly written block, whether a
+    /// concurrent write is under way or one was cut short.
     pub async fn store_block(&self, hash: &BlockHash, data: &[u8]) -> Result<()> {
+        static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let path = self.block_path(hash);
         if path.exists() {
             return Ok(());
@@ -52,9 +60,20 @@ impl BlockStore {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let mut file = tokio::fs::File::create(&path).await?;
+        // Unique per process and per write, so concurrent writers of one
+        // block never share a temporary file.
+        let temp = path.with_extension(format!(
+            "blk.{}.{}.tmp",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        ));
+        let mut file = tokio::fs::File::create(&temp).await?;
         file.write_all(data).await?;
-        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&temp, &path)
+            .await
+            .with_context(|| format!("moving block {hash} into place"))?;
         Ok(())
     }
 
@@ -155,6 +174,34 @@ mod dirs_sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reader polling for a block while it is being stored sees either no
+    /// block or the whole of it, never a part.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_being_stored_is_never_read_in_part() {
+        const ROUNDS: usize = 20;
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(BlockStore::new(dir.path()).unwrap());
+        for round in 0..ROUNDS {
+            let data: Vec<u8> = (0..8 * 1024 * 1024)
+                .map(|i: usize| u8::try_from((i + round) % 251).unwrap())
+                .collect();
+            let hash = BlockHash::from_data(&data);
+            let writer = {
+                let store = store.clone();
+                let data = data.clone();
+                tokio::spawn(async move { store.store_block(&hash, &data).await.unwrap() })
+            };
+            loop {
+                if let Some(read) = store.get_block(&hash).await.unwrap() {
+                    assert_eq!(read.len(), data.len(), "round {round} read a partial block");
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            writer.await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn store_and_retrieve_block() {
