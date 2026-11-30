@@ -1195,3 +1195,22 @@ async fn put_cut_short_on_the_wire_writes_nothing() {
     );
     server.stop().unwrap();
 }
+
+/// A cache entry is the whole content or nothing, since `GET` serves whatever
+/// file is there: a failed write also removes the entry it was replacing.
+#[tokio::test]
+async fn failed_cache_write_leaves_no_entry() {
+    let cache = tempfile::tempdir().unwrap();
+    let entry = cache.path().join("drive_big");
+    write_cache_file(&entry, &b"previous"[..]).await.unwrap();
+    assert_eq!(std::fs::read(&entry).unwrap(), b"previous");
+
+    let reader = tokio::io::AsyncReadExt::chain(&b"partial"[..], FailingReader);
+    write_cache_file(&entry, reader).await.unwrap_err();
+
+    let left: Vec<_> = std::fs::read_dir(cache.path())
+        .unwrap()
+        .map(|found| found.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "cache still holds {left:?}");
+}
