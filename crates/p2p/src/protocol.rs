@@ -1409,6 +1409,21 @@ pub fn encode_message(msg: &BepMessage) -> Result<Vec<u8>> {
     Ok(frame)
 }
 
+/// Bytes `file` adds to the body of an `Index` or `IndexUpdate` frame.
+///
+/// With the body of the same frame carrying no files, this lets a sender cut
+/// a list of rows into frames that each stay within
+/// [`crate::framed::MAX_FRAME_BODY`].
+///
+/// # Errors
+///
+/// Fails when `file` cannot be encoded at all, as [`encode_message`] would.
+pub fn encoded_file_info_len(file: &FileInfo) -> Result<usize> {
+    let mut buf = Vec::new();
+    encode_file_infos(&mut buf, std::slice::from_ref(file))?;
+    Ok(buf.len())
+}
+
 fn encode_file_infos(buf: &mut Vec<u8>, files: &[FileInfo]) -> Result<()> {
     for fi in files {
         encode_string(buf, &fi.name)?;

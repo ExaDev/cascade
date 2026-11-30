@@ -5,12 +5,12 @@
 
 use super::{
     Arc, AtomicU64, BepMessage, BlockHash, ByteMeter, CallerAuthentication, CapabilityDomain,
-    ConnectionManager, Context, DeviceId, DiscoveredPeer, FileInfo, Folder, FramedHalfReader,
-    FramedHalfWriter, FramedPeer, FramedSession, HashMap, IndexState, ManageCommand,
+    ConnectionManager, Context, DeviceId, DiscoveredPeer, Folder, FramedHalfReader,
+    FramedHalfWriter, FramedPeer, FramedSession, HashMap, IndexSession, IndexState, ManageCommand,
     ManageErrorKind, ManageResult, ManageScope, Mutex, PROTOCOL_VERSION, Peer, PeerHandle,
     RelayTransport, Result, SessionReaderBoxed, SessionWriterBoxed, SocketAddr, SyncEngine,
-    SyncPunchAgreement, Transport, debug, entry_to_file_info, gather_local_candidates, info, mpsc,
-    oneshot, peer_relay, unix_timestamp_seconds,
+    SyncPunchAgreement, Transport, debug, gather_local_candidates, info, mpsc, oneshot, peer_relay,
+    unix_timestamp_seconds,
 };
 
 impl SyncEngine {
@@ -503,6 +503,10 @@ impl SyncEngine {
     ) -> Result<()> {
         // Outbound channel — the writer task drains this.
         let (tx, mut rx) = mpsc::unbounded_channel::<BepMessage>();
+        // Index frames come from this session's index sender through a
+        // bounded queue of their own, so a large index applies backpressure
+        // instead of piling up in memory.
+        let (index_session, mut index_rx) = IndexSession::new();
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let manage_pending: Arc<Mutex<HashMap<u64, oneshot::Sender<ManageResult>>>> =
@@ -534,15 +538,32 @@ impl SyncEngine {
                     pending: pending.clone(),
                     manage_pending: manage_pending.clone(),
                     next_request_id: next_request_id.clone(),
-                    index_sent: false,
                 },
             );
         }
 
         // Writer task — pump outbound messages.
         let device_for_writer = device_id.clone();
+        // Control frames (block responses among them) go first; index frames
+        // fill the gaps. The writer stops when the control channel closes,
+        // which drops the index queue and so stops the index sender.
         let writer_task = tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
+            let mut index_open = true;
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    msg = rx.recv() => match msg {
+                        Some(msg) => msg,
+                        None => break,
+                    },
+                    msg = index_rx.recv(), if index_open => {
+                        let Some(msg) = msg else {
+                            index_open = false;
+                            continue;
+                        };
+                        msg
+                    }
+                };
                 if let Err(e) = writer.send(&msg).await {
                     debug!("writer to {device_for_writer} failed: {e:#}");
                     return;
@@ -621,13 +642,13 @@ impl SyncEngine {
                         &tx,
                         &pending,
                         &manage_pending,
+                        &index_session,
                     )
                     .await
                 {
                     // Clean up the peer entry before returning so the map
                     // does not retain a stale handle for a dead session.
-                    let mut peers = self.peers.lock().await;
-                    peers.remove(&device_id);
+                    self.release_session_handle(&device_id, &tx).await;
                     drop(tx);
                     let _ = writer_task.await;
                     return Err(e);
@@ -636,15 +657,13 @@ impl SyncEngine {
             }
             Ok(None) => {
                 // Peer closed before sending any frame.
-                let mut peers = self.peers.lock().await;
-                peers.remove(&device_id);
+                self.release_session_handle(&device_id, &tx).await;
                 drop(tx);
                 let _ = writer_task.await;
                 return Ok(());
             }
             Err(e) => {
-                let mut peers = self.peers.lock().await;
-                peers.remove(&device_id);
+                self.release_session_handle(&device_id, &tx).await;
                 drop(tx);
                 let _ = writer_task.await;
                 return Err(e);
@@ -748,6 +767,7 @@ impl SyncEngine {
                     &tx,
                     &pending,
                     &manage_pending,
+                    &index_session,
                 )
                 .await
             {
@@ -755,15 +775,12 @@ impl SyncEngine {
             }
         };
 
-        // Cleanup.
-        {
-            let mut peers = self.peers.lock().await;
-            peers.remove(&device_id);
-        }
-        // Drop any data-verb token the peer presented for this session so a
-        // later session cannot inherit stale authority — the next session
-        // re-presents its token on its own ClusterConfig.
-        {
+        // Cleanup. A newer session to the same device may have replaced this
+        // one's handle and presented its own token; both are then left alone.
+        if self.release_session_handle(&device_id, &tx).await {
+            // Drop any data-verb token the peer presented for this session so
+            // a later session cannot inherit stale authority — the next
+            // session re-presents its token on its own ClusterConfig.
             let mut tokens = self.presented_data_tokens.lock().await;
             tokens.remove(&device_id);
         }
@@ -810,95 +827,23 @@ impl SyncEngine {
         ])
     }
 
-    /// Answer a peer's `ClusterConfig` with this session's opening `Index`.
-    ///
-    /// Follows the BEP v1 delta index exchange: the peer's entry for its own
-    /// index records that index's id here (restarting the held sequence when
-    /// the id changed, as after a reset), and its entry for this node's index
-    /// says how much of it the peer holds. Rows above that sequence are sent
-    /// when the peer's id for this index matches this index's id; otherwise,
-    /// or when the peer announced nothing (a peer that predates index
-    /// states), the whole index is sent.
-    ///
-    /// The `Index` is queued under the peer-map lock together with marking
-    /// the session as indexed, so no live `IndexUpdate` (see
-    /// [`Self::broadcast_entries`]) can be queued ahead of it.
-    pub(crate) async fn send_opening_index(
+    /// Remove `device_id`'s session handle if it is still the one this
+    /// session registered (its outbound channel is `tx`), and say whether it
+    /// was. A newer session to the same device replaces the handle when it
+    /// starts, and an older session ending must not remove it.
+    pub(crate) async fn release_session_handle(
         &self,
-        peer_device_id: &str,
-        caller_auth: CallerAuthentication,
-        index_states: &[IndexState],
-        outbound: &mpsc::UnboundedSender<BepMessage>,
-    ) -> Result<()> {
-        let ours = self.device_id().to_string();
-        let mut since = 0;
-        for state in index_states.iter().filter(|s| s.folder == self.folder_id) {
-            if state.device_id == peer_device_id && state.index_id != 0 {
-                self.index
-                    .set_peer_index_id(peer_device_id, state.index_id)?;
-            } else if state.device_id == ours && state.index_id == self.index.index_id()? {
-                since = state.max_sequence;
-            }
-        }
-        // Read gate: only serve our index to a peer that may read this folder.
-        // A `data:read`-denied peer (write-only / no-share) is sent an empty
-        // Index — the honest no-share surface — never the snapshot. We never
-        // skip the frame silently: an empty Index keeps the handshake shape and
-        // tells a write-only peer it has nothing to pull. Default-open when the
-        // authority port is unset, so a trusted peer with no data grant still
-        // receives the full snapshot.
-        let readable = self.data_access_for(peer_device_id, caller_auth).await.read;
-        if !readable {
-            debug!(
-                target: "cascade::backend::p2p",
-                peer = %peer_device_id,
-                folder = %self.folder_id,
-                "data:read denied — serving empty index to peer",
-            );
-        }
+        device_id: &str,
+        tx: &mpsc::UnboundedSender<BepMessage>,
+    ) -> bool {
         let mut peers = self.peers.lock().await;
-        let files = if readable {
-            self.snapshot_since(since)?
-        } else {
-            Vec::new()
-        };
-        if let Some(handle) = peers.get_mut(peer_device_id) {
-            handle.index_sent = true;
+        let current = peers
+            .get(device_id)
+            .is_some_and(|handle| handle.outbound.same_channel(tx));
+        if current {
+            peers.remove(device_id);
         }
-        outbound
-            .send(BepMessage::Index {
-                folder: self.folder_id.clone(),
-                files,
-            })
-            .ok();
-        Ok(())
-    }
-
-    /// Build a [`Vec<FileInfo>`] describing every row whose
-    /// `row_version` exceeds `since`, including tombstones. Pass `0`
-    /// for a full snapshot. Directory rows are skipped — BEP carries
-    /// them implicitly via the parent path of each file.
-    ///
-    /// The sender's `row_version` is encoded as
-    /// [`FileInfo::sequence`](cascade_p2p::protocol::FileInfo::sequence)
-    /// in the emitted entries; the receiving peer uses the maximum
-    /// sequence it observes to bound its next request.
-    pub(crate) fn snapshot_since(&self, since: u64) -> Result<Vec<FileInfo>> {
-        // The SQLite index stores `row_version` as i64. A `since` value
-        // above `i64::MAX` indicates either a wrap-around bug or
-        // corrupted state — silently saturating would send an empty
-        // Index, hiding the underlying problem. Fail loudly instead.
-        let since_i64 = i64::try_from(since)
-            .with_context(|| format!("peer max sequence {since} exceeds i64::MAX"))?;
-        let entries = self.index.entries_since(since_i64)?;
-        let mut files = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if entry.is_dir {
-                continue;
-            }
-            files.push(entry_to_file_info(&entry)?);
-        }
-        Ok(files)
+        current
     }
 
     /// Dispatch one incoming message.
@@ -918,6 +863,7 @@ impl SyncEngine {
         outbound: &mpsc::UnboundedSender<BepMessage>,
         pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>>,
         manage_pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<ManageResult>>>>,
+        index_session: &Arc<IndexSession>,
     ) -> Result<()> {
         match msg {
             BepMessage::Ping => Ok(()),
@@ -942,8 +888,7 @@ impl SyncEngine {
                         }
                     }
                 }
-                self.send_opening_index(peer_device_id, caller_auth, &index_states, outbound)
-                    .await
+                self.start_index_sender(peer_device_id, caller_auth, &index_states, index_session)
             }
             BepMessage::Index { folder, files } | BepMessage::IndexUpdate { folder, files } => {
                 if folder != self.folder_id {
@@ -965,9 +910,10 @@ impl SyncEngine {
                     .await
                     .write
                 {
-                    let accepted = self.merge_files(peer_device_id, &files)?;
-                    self.broadcast_entries(&accepted, Some(peer_device_id))
-                        .await;
+                    // Rows stored here unchanged reach every other peer through
+                    // its own index sender; this peer's sender passes them over.
+                    index_session.expect_echoes(&files);
+                    self.merge_files(peer_device_id, &files)?;
                 } else {
                     self.quarantine_received(peer_device_id, &files).await;
                 }

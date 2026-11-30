@@ -1,14 +1,14 @@
-//! `SyncEngine` methods that merge peer index rows into the local index,
-//! preserve conflict copies and broadcast local index changes, split out of
+//! `SyncEngine` methods that merge peer index rows into the local index and
+//! preserve conflict copies, split out of
 //! `sync.rs` to keep that file under the source-length cap. Declared from
 //! there via `mod merge;`, so this is a child module of the parent and the
 //! methods stay part of the same `impl SyncEngine` surface with full private
 //! access.
 
 use super::{
-    BepMessage, CallerAuthentication, FILE_TYPE_DIR, FILE_TYPE_FILE, FileInfo, IndexEntry, Result,
-    SyncEngine, Version, conflict_copy_path, debug, entry_to_file_info, info,
-    local_short_device_id, sanitise_for_path, unix_timestamp_seconds, warn,
+    FILE_TYPE_DIR, FILE_TYPE_FILE, FileInfo, IndexEntry, Result, SyncEngine, Version,
+    conflict_copy_path, debug, info, local_short_device_id, sanitise_for_path,
+    unix_timestamp_seconds,
 };
 
 impl SyncEngine {
@@ -29,9 +29,11 @@ impl SyncEngine {
     /// `ClusterConfig` asks that peer only for rows beyond it. The recorded
     /// value never moves backwards.
     ///
-    /// Returns the rows written to the local index, each with the local
-    /// sequence it was written at, so the caller can pass them on to other
-    /// peers.
+    /// Returns the rows taken from the peer and written to the local index,
+    /// each with the local sequence it was written at. They reach every other
+    /// peer through that peer's index sender, which reads them back from the
+    /// index; the sender's own session passes them over (see
+    /// [`super::IndexSession::expect_echoes`]).
     pub(super) fn merge_files(
         &self,
         peer_device_id: &str,
@@ -181,73 +183,5 @@ impl SyncEngine {
             "preserved local version as conflict copy",
         );
         Ok(())
-    }
-
-    /// Broadcast an `IndexUpdate` for a single locally-changed entry to
-    /// every connected peer, as `broadcast_entries` does.
-    pub async fn broadcast_update(&self, entry: &IndexEntry) {
-        self.broadcast_entries(std::slice::from_ref(entry), None)
-            .await;
-    }
-
-    /// Broadcast an `IndexUpdate` carrying `entries` to every connected peer
-    /// except `except`, which is the peer the entries came from when they are
-    /// being passed on. Each entry must carry the local sequence it was
-    /// written at. Tombstones (`entry.deleted`) are sent so peers can mirror
-    /// the delete. Directory rows are skipped: BEP carries directories
-    /// implicitly via the parent path of each file. A session whose opening
-    /// `Index` has not been queued yet is skipped too; that `Index`, built
-    /// after these rows were written, already carries them.
-    pub(crate) async fn broadcast_entries(&self, entries: &[IndexEntry], except: Option<&str>) {
-        let mut files = Vec::with_capacity(entries.len());
-        for entry in entries.iter().filter(|e| !e.is_dir) {
-            match entry_to_file_info(entry) {
-                Ok(file_info) => files.push(file_info),
-                Err(e) => warn!(
-                    target: "cascade::backend::p2p",
-                    path = %entry.path,
-                    error = %e,
-                    "could not encode index row for broadcast",
-                ),
-            }
-        }
-        if files.is_empty() {
-            return;
-        }
-        let msg = BepMessage::IndexUpdate {
-            folder: self.folder_id.clone(),
-            files,
-        };
-        // Per-peer read gate: an `IndexUpdate` advertises a local change, so it
-        // must only reach peers that may read this folder. A `data:read`-denied
-        // peer (write-only / no-share) is skipped: it never learns of our edits.
-        // Snapshot the peer ids and their session authentication first, then
-        // evaluate access per peer outside the peers lock, because
-        // `data_access_for` may itself take other locks (the authority port, the
-        // presented-token map). Default-open (port unset) sends to every peer as
-        // before.
-        let peer_sessions: Vec<(String, CallerAuthentication)> = {
-            let peers = self.peers.lock().await;
-            peers
-                .iter()
-                .filter(|(id, _)| Some(id.as_str()) != except)
-                .map(|(id, handle)| (id.clone(), handle.caller_auth))
-                .collect()
-        };
-        for (peer_id, caller_auth) in peer_sessions {
-            if !self.data_access_for(&peer_id, caller_auth).await.read {
-                debug!(
-                    target: "cascade::backend::p2p",
-                    peer = %peer_id,
-                    folder = %self.folder_id,
-                    "data:read denied — skipping IndexUpdate broadcast to peer",
-                );
-                continue;
-            }
-            let peers = self.peers.lock().await;
-            if let Some(handle) = peers.get(&peer_id).filter(|h| h.index_sent) {
-                let _ = handle.outbound.send(msg.clone());
-            }
-        }
     }
 }

@@ -4,7 +4,9 @@
 //! module with full access to the parent's private items.
 
 use super::*;
+use cascade_p2p::framed::MAX_FRAME_BODY;
 use cascade_p2p::identity::DeviceIdentity;
+use cascade_p2p::protocol::encode_message;
 use tempfile::tempdir;
 
 fn make_engine(folder_id: &str) -> (tempfile::TempDir, SyncEngine) {
@@ -42,7 +44,8 @@ async fn upload_propagates_via_index_update() {
     // Let the handshake settle.
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    // Upload on A by inserting directly into A's index, then broadcast.
+    // Upload on A by inserting directly into A's index; A's index sender for
+    // the session to B sends it.
     let entry = IndexEntry {
         path: "hello.txt".to_string(),
         is_dir: false,
@@ -54,7 +57,6 @@ async fn upload_propagates_via_index_update() {
         version: Vec::new(),
     };
     engine_a.index.upsert(&entry).unwrap();
-    engine_a.broadcast_update(&entry).await;
 
     // Wait for B to receive the IndexUpdate.
     for _ in 0..40 {
@@ -814,12 +816,11 @@ async fn merge_files_skips_unknown_file_type() {
     assert!(engine.index.get("weird").unwrap().is_none());
 }
 
+/// BEP carries directories implicitly, so the sender passes directory rows
+/// over and sends the rows after them.
 #[tokio::test]
-async fn broadcast_update_skips_directories() {
+async fn index_sender_skips_directory_rows() {
     let (_dir, engine) = make_engine("f");
-    // No peers connected; broadcast should be a quiet no-op for
-    // dir entries (we just confirm no panic). Tombstones are now
-    // broadcast normally and are exercised by the integration test.
     let dir = IndexEntry {
         path: "subdir".into(),
         is_dir: true,
@@ -830,7 +831,9 @@ async fn broadcast_update_skips_directories() {
         row_version: 0,
         version: Vec::new(),
     };
-    engine.broadcast_update(&dir).await;
+    engine.index.upsert(&dir).unwrap();
+    seed_rows(&engine, 1);
+    assert_eq!(opening_index_sequences(&engine, &[]).await, vec![2]);
 }
 
 /// `connect_to` should record the dialled peer in our `PeerBook`.
@@ -1228,63 +1231,87 @@ async fn merge_files_does_not_regress_peer_max_sequence() {
     );
 }
 
-#[tokio::test]
-async fn snapshot_since_filters_by_row_version() {
-    // Three rows seeded into the index; entries_since(2) yields
-    // only the third. Snapshot_since must mirror that.
-    let (_dir, engine) = make_engine("f");
-    for path in ["one.txt", "two.txt", "three.txt"] {
-        engine
-            .index
-            .upsert(&IndexEntry {
-                path: path.into(),
-                is_dir: false,
-                size: 1,
-                modified: 0,
-                block_hashes: vec![0u8; 32],
-                deleted: false,
-                row_version: 0,
-                version: vec![(1, 1)],
-            })
-            .unwrap();
-    }
-    let delta = engine.snapshot_since(2).unwrap();
-    assert_eq!(delta.len(), 1);
-    assert_eq!(delta[0].name, "three.txt");
-    assert_eq!(delta[0].sequence, 3);
-}
-
 /// Seed `count` rows into `engine`'s index, numbered 1 to `count`.
 fn seed_rows(engine: &SyncEngine, count: usize) {
     for i in 0..count {
-        engine
-            .index
-            .upsert(&IndexEntry {
-                path: format!("row-{i}.txt"),
-                is_dir: false,
-                size: 1,
-                modified: 0,
-                block_hashes: vec![0u8; 32],
-                deleted: false,
-                row_version: 0,
-                version: vec![(1, 1)],
-            })
-            .unwrap();
+        write_row(engine, &format!("row-{i}.txt"));
+    }
+}
+
+/// Write one small file row at `path`.
+fn write_row(engine: &SyncEngine, path: &str) {
+    engine
+        .index
+        .upsert(&IndexEntry {
+            path: path.to_string(),
+            is_dir: false,
+            size: 1,
+            modified: 0,
+            block_hashes: vec![0u8; 32],
+            deleted: false,
+            row_version: 0,
+            version: vec![(1, 1)],
+        })
+        .unwrap();
+}
+
+/// Upper bound for an index frame the sender owes to arrive: a few `SQLite`
+/// reads on an idle machine, with margin for a loaded runner.
+const FRAME_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a test waits to conclude no further index frame is coming: many
+/// times the few reads a sender makes after a wake-up.
+const QUIET: Duration = Duration::from_millis(300);
+
+/// Start the index sender of a session to `peer` answering `states`, with
+/// index frame bodies of at most `budget` bytes, and return the session and
+/// the receiver its frames arrive on.
+fn start_sender(
+    engine: &SyncEngine,
+    peer: &str,
+    states: &[IndexState],
+    budget: usize,
+) -> (Arc<IndexSession>, mpsc::Receiver<BepMessage>) {
+    let (session, rx) = IndexSession::with_frame_budget(budget);
+    engine
+        .start_index_sender(peer, CallerAuthentication::TlsVerified, states, &session)
+        .unwrap();
+    (session, rx)
+}
+
+/// The next index frame, failing the test after [`FRAME_WAIT`].
+async fn next_frame(rx: &mut mpsc::Receiver<BepMessage>) -> BepMessage {
+    tokio::time::timeout(FRAME_WAIT, rx.recv())
+        .await
+        .expect("an index frame within the wait")
+        .expect("the index sender to be running")
+}
+
+/// Whether no index frame arrives within [`QUIET`].
+async fn no_frame(rx: &mut mpsc::Receiver<BepMessage>) -> bool {
+    tokio::time::timeout(QUIET, rx.recv()).await.is_err()
+}
+
+/// The sequences of the rows an index frame carries.
+fn frame_sequences(frame: &BepMessage) -> Vec<u64> {
+    match frame {
+        BepMessage::Index { files, .. } | BepMessage::IndexUpdate { files, .. } => {
+            files.iter().map(|f| f.sequence).collect()
+        }
+        other => panic!("expected an index frame, got {other:?}"),
     }
 }
 
 /// Answer `states` as if a peer had sent them in its `ClusterConfig`, and
 /// return the sequences of the rows in the opening `Index`.
 async fn opening_index_sequences(engine: &SyncEngine, states: &[IndexState]) -> Vec<u64> {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    engine
-        .send_opening_index("peer-x", CallerAuthentication::TlsVerified, states, &tx)
-        .await
-        .unwrap();
-    match rx.try_recv().unwrap() {
-        BepMessage::Index { files, .. } => files.iter().map(|f| f.sequence).collect(),
-        other => panic!("expected Index, got {other:?}"),
-    }
+    let (_session, mut rx) = start_sender(engine, "peer-x", states, MAX_FRAME_BODY);
+    let frame = next_frame(&mut rx).await;
+    assert!(
+        matches!(frame, BepMessage::Index { .. }),
+        "the first frame is the Index"
+    );
+    frame_sequences(&frame)
 }
 
 fn state(engine: &SyncEngine, device_id: &str, index_id: u64, max_sequence: u64) -> IndexState {
@@ -1366,6 +1393,392 @@ async fn opening_index_restarts_held_sequence_when_peer_index_changes() {
             .iter()
             .any(|s| s.device_id == "peer-x" && s.index_id == 6 && s.max_sequence == 0)
     );
+}
+
+/// A [`DataAuthority`] whose read access can be switched while a sender
+/// runs, and whose first answer can be held back to reorder racing callers.
+struct SwitchableAuthority {
+    read: AtomicBool,
+    write: bool,
+    hold_first: AtomicBool,
+}
+
+impl SwitchableAuthority {
+    fn new(read: bool, write: bool) -> Arc<Self> {
+        Arc::new(Self {
+            read: AtomicBool::new(read),
+            write,
+            hold_first: AtomicBool::new(false),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl DataAuthority for SwitchableAuthority {
+    async fn data_access(
+        &self,
+        _peer: &DeviceId,
+        _folder: &str,
+        _presented_token: Option<&str>,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<DataAccess> {
+        if self.hold_first.swap(false, Ordering::SeqCst) {
+            tokio::time::sleep(QUIET).await;
+        }
+        Ok(DataAccess {
+            read: self.read.load(Ordering::SeqCst),
+            write: self.write,
+        })
+    }
+
+    async fn quarantine_received(
+        &self,
+        _peer: &DeviceId,
+        _folder: &str,
+        _path: &str,
+        _file_json: &str,
+        _observed_at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Collect index frames until `count` rows have arrived.
+async fn collect_rows(rx: &mut mpsc::Receiver<BepMessage>, count: usize) -> Vec<BepMessage> {
+    let mut frames = Vec::new();
+    let mut rows = 0;
+    while rows < count {
+        let frame = next_frame(rx).await;
+        rows += frame_sequences(&frame).len();
+        frames.push(frame);
+    }
+    frames
+}
+
+/// Writers racing each other (and an access check that holds the first
+/// caller back) cannot make a later sequence reach a peer before an earlier
+/// one: the peer's recorded sequence would then pass a row it lacks.
+#[tokio::test]
+async fn index_rows_reach_a_peer_in_sequence_order_under_concurrent_writers() {
+    const WRITERS: usize = 8;
+    const ROWS_EACH: usize = 25;
+    let (_dir, engine) = make_engine("f");
+    let authority = SwitchableAuthority::new(true, true);
+    authority.hold_first.store(true, Ordering::SeqCst);
+    engine.set_data_authority(authority).await;
+    let (_session, mut rx) = start_sender(&engine, "peer-x", &[], MAX_FRAME_BODY);
+    let mut writers = Vec::new();
+    for w in 0..WRITERS {
+        let engine = engine.clone();
+        writers.push(tokio::spawn(async move {
+            for i in 0..ROWS_EACH {
+                engine
+                    .index
+                    .upsert(&IndexEntry {
+                        path: format!("w{w}-{i}.txt"),
+                        is_dir: false,
+                        size: 1,
+                        modified: 0,
+                        block_hashes: vec![0u8; 32],
+                        deleted: false,
+                        row_version: 0,
+                        version: vec![(1, 1)],
+                    })
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+    for writer in writers {
+        writer.await.unwrap();
+    }
+    let frames = collect_rows(&mut rx, WRITERS * ROWS_EACH).await;
+    let sequences: Vec<u64> = frames.iter().flat_map(frame_sequences).collect();
+    let expected: Vec<u64> = (1..=u64::try_from(WRITERS * ROWS_EACH).unwrap()).collect();
+    assert_eq!(sequences, expected);
+}
+
+/// A row written while the peer may not read is sent, ahead of later rows,
+/// once access returns: the peer is never handed a sequence past a row it
+/// lacks.
+#[tokio::test]
+async fn rows_written_while_read_is_denied_follow_once_access_returns() {
+    let (_dir, engine) = make_engine("f");
+    let authority = SwitchableAuthority::new(false, true);
+    engine.set_data_authority(authority.clone()).await;
+    let (_session, mut rx) = start_sender(&engine, "peer-x", &[], MAX_FRAME_BODY);
+    let opening = next_frame(&mut rx).await;
+    assert!(
+        matches!(&opening, BepMessage::Index { files, .. } if files.is_empty()),
+        "a read-denied peer is sent an empty Index, got {opening:?}",
+    );
+    write_row(&engine, "while-denied.txt");
+    assert!(no_frame(&mut rx).await, "no rows reach a read-denied peer");
+    authority.read.store(true, Ordering::SeqCst);
+    write_row(&engine, "after-access.txt");
+    let frames = collect_rows(&mut rx, 2).await;
+    let sequences: Vec<u64> = frames.iter().flat_map(frame_sequences).collect();
+    assert_eq!(sequences, vec![1, 2]);
+}
+
+/// Access can return with no write to wake the sender: the peer's next
+/// `ClusterConfig` (re-presenting a token) wakes it at once.
+#[tokio::test]
+async fn access_returning_without_a_write_sends_rows_on_the_next_cluster_config() {
+    let (_dir, engine) = make_engine("f");
+    let authority = SwitchableAuthority::new(false, true);
+    engine.set_data_authority(authority.clone()).await;
+    let (session, mut rx) = start_sender(&engine, "peer-x", &[], MAX_FRAME_BODY);
+    next_frame(&mut rx).await;
+    seed_rows(&engine, 1);
+    assert!(no_frame(&mut rx).await);
+    authority.read.store(true, Ordering::SeqCst);
+    engine
+        .start_index_sender("peer-x", CallerAuthentication::TlsVerified, &[], &session)
+        .unwrap();
+    assert_eq!(frame_sequences(&next_frame(&mut rx).await), vec![1]);
+}
+
+/// With neither a write nor a `ClusterConfig` (a grant added on this node),
+/// the denied sender asks again on its own and sends the rows.
+#[tokio::test(start_paused = true)]
+async fn access_returning_without_a_write_or_cluster_config_is_noticed() {
+    let (_dir, engine) = make_engine("f");
+    let authority = SwitchableAuthority::new(false, true);
+    engine.set_data_authority(authority.clone()).await;
+    let (_session, mut rx) = start_sender(&engine, "peer-x", &[], MAX_FRAME_BODY);
+    next_frame(&mut rx).await;
+    seed_rows(&engine, 1);
+    assert!(no_frame(&mut rx).await);
+    authority.read.store(true, Ordering::SeqCst);
+    let frame = tokio::time::timeout(index_sender::ACCESS_RECHECK_INTERVAL * 2, rx.recv())
+        .await
+        .expect("the sender to recheck access")
+        .unwrap();
+    assert_eq!(frame_sequences(&frame), vec![1]);
+}
+
+/// A peer cannot hold more of this index than this index has written: one
+/// claiming to (this database restored from an older backup under the same
+/// id) is sent the whole index.
+#[tokio::test]
+async fn opening_index_is_full_when_the_peer_claims_more_than_this_index_holds() {
+    let (_dir, engine) = make_engine("f");
+    seed_rows(&engine, 3);
+    let ours = engine.device_id().to_string();
+    let index_id = engine.index.index_id().unwrap();
+    let ahead = state(&engine, &ours, index_id, 100);
+    assert_eq!(
+        opening_index_sequences(&engine, &[ahead]).await,
+        vec![1, 2, 3]
+    );
+}
+
+/// Every `ClusterConfig` on a session used to queue another whole index; only
+/// the first starts the sender, the rest wake it.
+#[tokio::test]
+async fn repeated_cluster_config_sends_the_index_once() {
+    let (_dir, engine) = make_engine("f");
+    seed_rows(&engine, 2);
+    let (session, mut rx) = start_sender(&engine, "peer-x", &[], MAX_FRAME_BODY);
+    for _ in 0..4 {
+        engine
+            .start_index_sender("peer-x", CallerAuthentication::TlsVerified, &[], &session)
+            .unwrap();
+    }
+    assert_eq!(frame_sequences(&next_frame(&mut rx).await), vec![1, 2]);
+    assert!(no_frame(&mut rx).await, "only one Index is sent");
+}
+
+/// An index larger than one frame is sent as an `Index` followed by
+/// `IndexUpdate`s, every one within the frame budget and the rows in order.
+#[tokio::test]
+async fn index_frames_stay_within_the_frame_budget() {
+    const ROWS: usize = 50;
+    const BUDGET: usize = 1024;
+    let (_dir, engine) = make_engine("f");
+    seed_rows(&engine, ROWS);
+    let (_session, mut rx) = start_sender(&engine, "peer-x", &[], BUDGET);
+    let frames = collect_rows(&mut rx, ROWS).await;
+    assert!(frames.len() > 1, "the index spans several frames");
+    for (i, frame) in frames.iter().enumerate() {
+        assert_eq!(matches!(frame, BepMessage::Index { .. }), i == 0);
+        let body = encode_message(frame).unwrap().len() - 4;
+        assert!(body <= BUDGET, "frame {i} body {body} exceeds {BUDGET}");
+    }
+    let sequences: Vec<u64> = frames.iter().flat_map(frame_sequences).collect();
+    let expected: Vec<u64> = (1..=u64::try_from(ROWS).unwrap()).collect();
+    assert_eq!(sequences, expected);
+}
+
+/// At the real limit, rows whose hash lists together exceed one frame are
+/// split across frames a receiver accepts.
+#[tokio::test]
+async fn opening_index_of_large_rows_fits_the_frame_limit() {
+    const ROWS: usize = 4;
+    let (_dir, engine) = make_engine("f");
+    // Each block hash encodes as 36 bytes, so three of these rows fill a
+    // frame.
+    let hashes_per_row = MAX_FRAME_BODY / 36 / 3;
+    for i in 0..ROWS {
+        engine
+            .index
+            .upsert(&IndexEntry {
+                path: format!("big-{i}.bin"),
+                is_dir: false,
+                size: 1,
+                modified: 0,
+                block_hashes: vec![0u8; 32 * hashes_per_row],
+                deleted: false,
+                row_version: 0,
+                version: vec![(1, 1)],
+            })
+            .unwrap();
+    }
+    let (_session, mut rx) = start_sender(&engine, "peer-x", &[], MAX_FRAME_BODY);
+    let frames = collect_rows(&mut rx, ROWS).await;
+    for frame in &frames {
+        let body = encode_message(frame).unwrap().len() - 4;
+        assert!(body <= MAX_FRAME_BODY, "frame body {body} over the limit");
+    }
+}
+
+/// A row no frame can carry is passed over with a warning, and the rows
+/// after it still go.
+#[tokio::test]
+async fn a_row_too_large_for_any_frame_does_not_stop_the_rows_after_it() {
+    const BUDGET: usize = 512;
+    let (_dir, engine) = make_engine("f");
+    engine
+        .index
+        .upsert(&IndexEntry {
+            path: "huge.bin".into(),
+            is_dir: false,
+            size: 1,
+            modified: 0,
+            block_hashes: vec![0u8; 32 * 64],
+            deleted: false,
+            row_version: 0,
+            version: vec![(1, 1)],
+        })
+        .unwrap();
+    seed_rows(&engine, 1);
+    let (_session, mut rx) = start_sender(&engine, "peer-x", &[], BUDGET);
+    assert_eq!(frame_sequences(&next_frame(&mut rx).await), vec![2]);
+}
+
+/// Deliver `msg` from `peer` on the session `session`.
+async fn deliver(engine: &SyncEngine, peer: &str, msg: BepMessage, session: &Arc<IndexSession>) {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let manage_pending: Arc<Mutex<HashMap<u64, oneshot::Sender<ManageResult>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    engine
+        .handle_message(
+            peer,
+            CallerAuthentication::TlsVerified,
+            msg,
+            &[CapabilityDomain::Content, CapabilityDomain::Management],
+            &tx,
+            &pending,
+            &manage_pending,
+            session,
+        )
+        .await
+        .unwrap();
+}
+
+fn update_from(name: &str, version: Vec<(u64, u64)>) -> BepMessage {
+    let mut file = sample_file(name);
+    file.version = Version { counters: version };
+    BepMessage::IndexUpdate {
+        folder: "f".into(),
+        files: vec![file],
+    }
+}
+
+/// A row a peer sent and this node stored unchanged goes to every other
+/// peer but not back to the sender; once it changes here, the sender gets it.
+#[tokio::test]
+async fn accepted_rows_reach_every_peer_but_the_one_that_sent_them() {
+    let (_dir, engine) = make_engine("f");
+    let (from_x, mut to_x) = start_sender(&engine, "peer-x", &[], MAX_FRAME_BODY);
+    let (_from_y, mut to_y) = start_sender(&engine, "peer-y", &[], MAX_FRAME_BODY);
+    next_frame(&mut to_x).await;
+    next_frame(&mut to_y).await;
+    deliver(
+        &engine,
+        "peer-x",
+        update_from("a.txt", vec![(7, 1)]),
+        &from_x,
+    )
+    .await;
+    assert_eq!(frame_sequences(&next_frame(&mut to_y).await), vec![1]);
+    assert!(
+        no_frame(&mut to_x).await,
+        "the sender is not sent its own row"
+    );
+    let mut local = engine.index.get("a.txt").unwrap().unwrap();
+    local.version = vec![(7, 1), (engine.device_short_id(), 1)];
+    engine.index.upsert(&local).unwrap();
+    assert_eq!(frame_sequences(&next_frame(&mut to_x).await), vec![2]);
+}
+
+/// Rows from a peer that may not write are quarantined, never merged, so no
+/// index sender passes them on.
+#[tokio::test]
+async fn rows_from_a_write_denied_peer_are_not_forwarded() {
+    let (_dir, engine) = make_engine("f");
+    engine
+        .set_data_authority(FixedDataAuthority::new(true, false))
+        .await;
+    let (from_x, _to_x) = start_sender(&engine, "peer-x", &[], MAX_FRAME_BODY);
+    let (_from_y, mut to_y) = start_sender(&engine, "peer-y", &[], MAX_FRAME_BODY);
+    next_frame(&mut to_y).await;
+    deliver(
+        &engine,
+        "peer-x",
+        update_from("a.txt", vec![(7, 1)]),
+        &from_x,
+    )
+    .await;
+    assert!(engine.index.get("a.txt").unwrap().is_none());
+    assert!(
+        no_frame(&mut to_y).await,
+        "a quarantined row is not forwarded"
+    );
+}
+
+/// A session ending removes its device's handle only while that handle is
+/// its own: a newer session to the same device keeps its handle.
+#[tokio::test]
+async fn an_ended_session_leaves_a_newer_session_handle_in_place() {
+    let (_dir, engine) = make_engine("f");
+    let handle = |tx: &mpsc::UnboundedSender<BepMessage>| PeerHandle {
+        caller_auth: CallerAuthentication::TlsVerified,
+        peer_domains: vec![CapabilityDomain::Content],
+        outbound: tx.clone(),
+        pending: Arc::new(Mutex::new(HashMap::new())),
+        manage_pending: Arc::new(Mutex::new(HashMap::new())),
+        next_request_id: Arc::new(AtomicU64::new(0)),
+    };
+    let (older, _older_rx) = mpsc::unbounded_channel();
+    let (newer, _newer_rx) = mpsc::unbounded_channel();
+    engine
+        .peers
+        .lock()
+        .await
+        .insert("peer-x".into(), handle(&older));
+    engine
+        .peers
+        .lock()
+        .await
+        .insert("peer-x".into(), handle(&newer));
+    assert!(!engine.release_session_handle("peer-x", &older).await);
+    assert!(engine.has_peer("peer-x").await, "the newer handle stays");
+    assert!(engine.release_session_handle("peer-x", &newer).await);
+    assert!(!engine.has_peer("peer-x").await);
 }
 
 #[tokio::test]
@@ -1835,7 +2248,6 @@ async fn two_hop_relay_carries_bep_session_both_ways() {
         version: Vec::new(),
     };
     engine_a.index.upsert(&entry).unwrap();
-    engine_a.broadcast_update(&entry).await;
     let mut forward_ok = false;
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1929,6 +2341,7 @@ async fn candidates_frame_updates_peer_book() {
             &tx,
             &pending,
             &manage_pending,
+            &IndexSession::new().0,
         )
         .await
         .unwrap();
@@ -1964,6 +2377,7 @@ async fn sync_punch_frame_records_agreement_on_peer_book() {
             &tx,
             &pending,
             &manage_pending,
+            &IndexSession::new().0,
         )
         .await
         .unwrap();
@@ -2420,6 +2834,7 @@ async fn write_denied_peer_is_quarantined_not_merged() {
             &tx,
             &pending,
             &manage_pending,
+            &IndexSession::new().0,
         )
         .await
         .expect("a write-denied frame is consumed without error");
@@ -2466,6 +2881,7 @@ async fn write_allowed_peer_is_merged() {
             &tx,
             &pending,
             &manage_pending,
+            &IndexSession::new().0,
         )
         .await
         .unwrap();
@@ -2507,6 +2923,7 @@ async fn unverified_session_cannot_write_even_with_write_grant() {
             &tx,
             &pending,
             &manage_pending,
+            &IndexSession::new().0,
         )
         .await
         .unwrap();
@@ -2557,6 +2974,7 @@ async fn read_denied_peer_gets_empty_block_response() {
             &tx,
             &pending,
             &manage_pending,
+            &IndexSession::new().0,
         )
         .await
         .unwrap();
@@ -2606,6 +3024,7 @@ async fn read_allowed_peer_gets_block() {
             &tx,
             &pending,
             &manage_pending,
+            &IndexSession::new().0,
         )
         .await
         .unwrap();
@@ -2649,6 +3068,7 @@ async fn cluster_config_captures_and_clears_presented_token() {
             &tx,
             &pending,
             &manage_pending,
+            &IndexSession::new().0,
         )
         .await
         .unwrap();
@@ -2675,6 +3095,7 @@ async fn cluster_config_captures_and_clears_presented_token() {
             &tx,
             &pending,
             &manage_pending,
+            &IndexSession::new().0,
         )
         .await
         .unwrap();
@@ -2732,7 +3153,6 @@ async fn read_only_peer_cannot_push_an_accepted_change() {
         version: Vec::new(),
     };
     engine_b.index.upsert(&entry).unwrap();
-    engine_b.broadcast_update(&entry).await;
 
     // Give A time to receive and (correctly) reject the IndexUpdate.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2786,7 +3206,6 @@ async fn default_trusted_peer_still_syncs_both_ways() {
         version: Vec::new(),
     };
     engine_a.index.upsert(&entry).unwrap();
-    engine_a.broadcast_update(&entry).await;
 
     for _ in 0..40 {
         if engine_b.index.get("hello.txt").unwrap().is_some() {
@@ -2949,6 +3368,7 @@ async fn handle_message_routes_exec_exit_to_consumer() {
             &outbound_tx,
             &pending,
             &manage_pending,
+            &IndexSession::new().0,
         )
         .await
         .expect("ExecExit must be handled without error");
@@ -2996,6 +3416,7 @@ async fn handle_message_drops_exec_exit_without_exec_domain() {
             &outbound_tx,
             &pending,
             &manage_pending,
+            &IndexSession::new().0,
         )
         .await
         .expect("a dropped domain-violation frame is not an error");
