@@ -17,16 +17,14 @@
 //!    local row dominates the incoming version, the incoming row is
 //!    ignored. If the incoming version dominates the local row, the
 //!    incoming row wins. If neither dominates (concurrent edit on
-//!    disconnected peers), the local row's content is preserved as a
-//!    conflict copy at a sibling `<stem>.conflict-<id>-<ts>.<ext>`
-//!    path, then the incoming row overwrites the original with the
-//!    merged version vector so subsequent comparisons see both
-//!    histories. The conflict-copy `<id>` is the friendly name
-//!    configured for the LOCAL device when one is set, sanitised for
-//!    filesystem use; otherwise it falls back to the first eight
-//!    characters of the device id. A row with `FileInfo.deleted` set
-//!    marks the local entry as a tombstone instead of overwriting its
-//!    blocks.
+//!    disconnected peers), every node picks the same winner (the newer
+//!    modification time, then a tie-break on the version vectors), keeps
+//!    the loser as a conflict copy at a sibling
+//!    `<stem>.conflict-<content id>-<ts>.<ext>` path named after the
+//!    loser's content and modification time, and writes the winner
+//!    under the merged version vector so subsequent comparisons see both
+//!    histories. A row with `FileInfo.deleted` set marks the local entry
+//!    as a tombstone instead of overwriting its blocks.
 //! 3. Local writes (`upload`, `update`, `delete`, renames) bump the local
 //!    device's counter in the row's version vector and write the row. Every
 //!    index write, local or merged, wakes each session's index sender,
@@ -574,10 +572,10 @@ pub struct SyncEngine {
     /// it is derived from the persistent `DeviceIdentity::device_id`.
     device_short_id: u64,
     /// Friendly-name map `device_id → name`, seeded from the static
-    /// peer config at startup. Only used today to give human-readable
-    /// labels in logs and conflict-copy paths generated locally; peers
-    /// do not exchange friendly names over the wire (that would require
-    /// a protocol extension, which is deliberately out of scope).
+    /// peer config at startup and read through [`Self::peer_name`]; conflict
+    /// copies do not carry it. Peers do not exchange friendly names over the
+    /// wire (that would require a protocol extension, which is deliberately
+    /// out of scope).
     peer_names: Arc<RwLock<HashMap<String, String>>>,
     /// Device IDs we are willing to talk to.
     trusted: Arc<Mutex<Vec<String>>>,
@@ -2223,12 +2221,6 @@ impl SyncEngine {
     }
 }
 
-/// Build the path at which to persist a conflict copy of a row whose
-/// content is about to be overwritten by an incoming concurrent write.
-///
-/// The format is `<stem>.conflict-<device_identifier>-<timestamp>.<ext>`
-/// where the stem and extension are split on the LAST `.` in the
-/// filename. A leading dot is treated as a hidden-file marker rather
 /// Standard subdirectory under the backend data dir used by the sync
 /// engine for any auxiliary state. Reserved for future use.
 #[must_use]

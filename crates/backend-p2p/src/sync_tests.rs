@@ -371,8 +371,9 @@ async fn persist_conflict_copy_names_the_copy_after_the_loser() {
     assert!(expected.ends_with("-1000000000.txt"), "{expected}");
 }
 
-/// A copy whose path already holds a row (the same loser preserved before,
-/// or a copy someone deleted) is not written again.
+/// A copy whose path already holds the loser's content (the same loser
+/// preserved before) or a tombstone (a copy someone deleted) is not written
+/// again.
 #[tokio::test]
 async fn persist_conflict_copy_leaves_an_existing_or_deleted_copy_alone() {
     let (_dir, engine) = make_engine("f");
@@ -544,12 +545,13 @@ async fn merge_files_merges_version_vectors_when_incoming_wins_tie() {
     );
 }
 
-/// A local row that wins the conflict is kept exactly as it was: no copy,
-/// no merged vector, nothing to broadcast. Merging here would let the
-/// merged vector supersede the incoming row on nodes that never preserved
-/// it.
+/// A local row that wins the conflict keeps its content, and the incoming
+/// loser is kept here as a conflict copy: the peer that sent it may never
+/// receive the winner (it may write but not read), so its edit must not rely
+/// on that peer to preserve it. The winner takes both histories, so it
+/// supersedes the loser on every node, and both rows go out.
 #[tokio::test]
-async fn merge_files_keeps_local_winner_unchanged() {
+async fn merge_files_local_winner_keeps_the_incoming_loser_as_a_copy() {
     for (local_modified, incoming_modified, local_version, incoming_version) in [
         // Newer local modification time.
         (200, 100, vec![(2, 1)], vec![(1, 1)]),
@@ -558,19 +560,71 @@ async fn merge_files_keeps_local_winner_unchanged() {
     ] {
         let (_dir, engine) = make_engine("f");
         seed_doc(&engine, local_modified, local_version.clone(), 0);
-        let resolved = engine
-            .merge_files(
-                "peer-test",
-                &[concurrent_row(incoming_modified, incoming_version, 1)], None,
-            )
-            .unwrap()
-            .resolved;
+        let incoming = concurrent_row(incoming_modified, incoming_version.clone(), 1);
+        let outcome = engine.merge_files("peer-test", &[incoming], None).unwrap();
         let row = engine.index.get("doc.txt").unwrap().unwrap();
-        assert_eq!(row.block_hashes, vec![0u8; 32]);
-        assert_eq!(row.version, local_version);
-        assert!(resolved.is_empty());
-        assert_eq!(engine.index.list_children("").unwrap().len(), 1);
+        assert_eq!(row.block_hashes, vec![0u8; 32], "the local content wins");
+        let mut merged = Version {
+            counters: local_version.clone(),
+        };
+        merged.merge(&Version {
+            counters: incoming_version,
+        });
+        assert_eq!(
+            row.version, merged.counters,
+            "the winner takes both histories"
+        );
+        let copies: Vec<IndexEntry> = engine
+            .index
+            .list_children("")
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.path.starts_with("doc.conflict-"))
+            .collect();
+        assert_eq!(copies.len(), 1, "the incoming loser is kept");
+        assert_eq!(copies[0].block_hashes, vec![1u8; 32]);
+        assert!(outcome.accepted.is_empty());
+        let resolved: Vec<&str> = outcome.resolved.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(resolved, vec![copies[0].path.as_str(), "doc.txt"]);
     }
+}
+
+/// A row already at a loser's copy path with other content (a file a user
+/// named that way, or another loser whose content id collides) does not stop
+/// the loser being kept: it goes to the next free path instead.
+#[tokio::test]
+async fn conflict_copy_is_kept_when_its_path_holds_other_content() {
+    let (_dir, engine) = make_engine("f");
+    let loser = IndexEntry {
+        path: "doc.txt".into(),
+        is_dir: false,
+        size: 10,
+        modified: 100,
+        block_hashes: vec![7u8; 32],
+        deleted: false,
+        row_version: 0,
+        version: vec![(2, 1)],
+    };
+    let first = engine
+        .persist_conflict_copy("doc.txt", &loser)
+        .unwrap()
+        .unwrap();
+    let mut occupant = first.clone();
+    occupant.block_hashes = vec![9u8; 32];
+    engine.index.upsert(&occupant).unwrap();
+    let kept = engine
+        .persist_conflict_copy("doc.txt", &loser)
+        .unwrap()
+        .expect("the loser is kept elsewhere");
+    assert_ne!(kept.path, first.path);
+    assert_eq!(kept.block_hashes, loser.block_hashes);
+    assert!(
+        engine
+            .persist_conflict_copy("doc.txt", &loser)
+            .unwrap()
+            .is_none(),
+        "once kept, the same loser is not copied again",
+    );
 }
 
 /// Concurrent rows with identical content merge their histories without a

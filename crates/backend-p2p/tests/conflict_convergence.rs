@@ -16,9 +16,12 @@
 
 mod p2p_harness;
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use p2p_harness::{Node, assert_eventually, link, trust_all};
+use async_trait::async_trait;
+use cascade_engine::manage::{DataAccess, DataAuthority, DeviceId};
+use p2p_harness::{Node, assert_eventually, cut, link, trust_all};
 
 const DOC: &str = "doc.txt";
 
@@ -241,4 +244,77 @@ async fn live_concurrent_edits_converge() {
         converged(&[&a, &b]).await
     })
     .await;
+}
+
+/// Grants every peer write access to the folder and no read access.
+#[derive(Debug)]
+struct WriteOnly;
+
+#[async_trait]
+impl DataAuthority for WriteOnly {
+    async fn data_access(
+        &self,
+        _peer: &DeviceId,
+        _folder: &str,
+        _presented_token: Option<&str>,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<DataAccess> {
+        Ok(DataAccess {
+            read: false,
+            write: true,
+        })
+    }
+
+    async fn quarantine_received(
+        &self,
+        _peer: &DeviceId,
+        _folder: &str,
+        _path: &str,
+        _file_json: &str,
+        _observed_at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// A peer that may write the folder but not read it never receives the
+/// winner, so it never preserves its own losing edit there. The node that
+/// holds the winner must keep the loser as a conflict copy itself, with its
+/// blocks, so the edit survives once the writer is gone.
+#[tokio::test]
+async fn losing_edit_from_a_write_only_peer_is_kept_by_the_winner() {
+    let mut node = Node::new("node");
+    let writer = Node::new("writer");
+    trust_all(&[&node, &writer]).await;
+    let first = link(&writer, &mut node).await;
+    node.put(DOC, "shared").await;
+    assert_eventually("writer to receive doc.txt", || async {
+        writer.read(DOC).await.as_deref() == Some("shared")
+    })
+    .await;
+    cut(&writer, &node, first).await;
+
+    writer.put(DOC, "edit from writer").await;
+    next_second(now_secs()).await;
+    node.put(DOC, "edit from node").await;
+    node.backend
+        .sync()
+        .set_data_authority(Arc::new(WriteOnly))
+        .await;
+
+    let second = link(&writer, &mut node).await;
+    let copy = || async {
+        node.names()
+            .await
+            .into_iter()
+            .find(|name| name.starts_with("doc.conflict-") && node.holds_blocks(name))
+    };
+    assert_eventually("node to hold the writer's edit as a copy", || async {
+        copy().await.is_some()
+    })
+    .await;
+    let copy = copy().await.unwrap();
+    cut(&writer, &node, second).await;
+    assert_eq!(node.read(&copy).await.as_deref(), Some("edit from writer"));
+    assert_eq!(node.read(DOC).await.as_deref(), Some("edit from node"));
 }

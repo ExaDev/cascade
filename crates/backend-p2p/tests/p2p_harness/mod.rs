@@ -18,6 +18,8 @@ use cascade_backend_p2p::sync::Peer;
 use cascade_backend_p2p::{P2pBackend, P2pBackendConfig};
 use cascade_engine::backend::Backend;
 use cascade_engine::types::FileId;
+use cascade_p2p::block::BlockHash;
+use cascade_p2p::store::BlockStore;
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -133,6 +135,24 @@ impl Node {
             .collect();
         names.sort();
         names
+    }
+
+    /// Whether this node holds every block of `path` itself, so its content
+    /// stays readable with no peer connected. Reads the index and block
+    /// store files directly, fetching nothing.
+    pub fn holds_blocks(&self, path: &str) -> bool {
+        let Some(entry) = FolderIndex::open(&self.dir.path().join("index.db"))
+            .unwrap()
+            .get(path)
+            .unwrap()
+        else {
+            return false;
+        };
+        let store = BlockStore::new(&self.dir.path().join("blocks")).unwrap();
+        entry
+            .block_hashes
+            .chunks_exact(32)
+            .all(|chunk| store.has_block(&BlockHash(chunk.try_into().unwrap())))
     }
 
     /// The version vector stored for `path`, read from the index file.
