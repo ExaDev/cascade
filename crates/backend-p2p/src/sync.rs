@@ -18,8 +18,8 @@
 //!    ignored. If the incoming version dominates the local row, the
 //!    incoming row wins. If neither dominates (concurrent edit on
 //!    disconnected peers), every node picks the same winner (the newer
-//!    modification time, then a tie-break on the version vectors), keeps
-//!    the loser as a conflict copy at a sibling
+//!    modification time, then a tie-break on the content), keeps, once it
+//!    holds the loser's blocks, the loser as a conflict copy at a sibling
 //!    `<stem>.conflict-<content id>-<ts>.<ext>` path named after the
 //!    loser's content and modification time, and writes the winner
 //!    under the merged version vector so subsequent comparisons see both
@@ -701,6 +701,11 @@ pub struct SyncEngine {
     /// that session, so a token-carried grant is folded into the access decision
     /// exactly as an on-node grant is. Removed when the session ends.
     presented_data_tokens: Arc<Mutex<HashMap<String, String>>>,
+    /// Whether the conflict worker (see `conflict_worker`) has been started.
+    conflict_worker_started: Arc<AtomicBool>,
+    /// Wakes the conflict worker: a conflict was deferred, or a peer session
+    /// started and may hold the blocks one needs.
+    conflict_wake: Arc<tokio::sync::Notify>,
     /// F3 readiness bit. Flips from `false` to `true` when the data
     /// authority is wired (the seam the daemon drives after the engine is
     /// constructed and before the BEP listener begins serving peers).
@@ -792,6 +797,8 @@ impl SyncEngine {
             manage_dispatch: Arc::new(RwLock::new(None)),
             data_authority: Arc::new(RwLock::new(None)),
             presented_data_tokens: Arc::new(Mutex::new(HashMap::new())),
+            conflict_worker_started: Arc::new(AtomicBool::new(false)),
+            conflict_wake: Arc::new(tokio::sync::Notify::new()),
             // F3: the bit starts `true` (the pre-feature default — the BEP
             // listener serves peers as soon as a stream is accepted). A
             // deployment that wires the data authority post-construction
@@ -2247,6 +2254,10 @@ mod relay_session;
 // under the source-length cap. They remain part of the same `impl SyncEngine`
 // surface.
 mod merge;
+
+// Deferred conflicts are retried by a worker in a child module for the same
+// reason.
+mod conflict_worker;
 
 // The per-session index sender lives in a child module for the same reason.
 mod index_sender;

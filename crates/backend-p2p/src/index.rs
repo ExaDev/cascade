@@ -41,7 +41,7 @@ pub struct IndexEntry {
 
 /// The `PRAGMA user_version` the newest migration in [`FolderIndex::open`]
 /// leaves a database at.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// What one index holds of a peer's index; see [`FolderIndex::peer_index`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -214,11 +214,30 @@ impl FolderIndex {
             // could not be taken (it lacked write access) hold the sequence
             // reported back to it below the lowest of them, so it sends them
             // again once it may write.
-            tx.execute_batch(&format!(
+            tx.execute_batch(
                 "ALTER TABLE peer_sequences ADD COLUMN held_from INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 4;",
+            )
+            .context("migrate to held peer sequences")?;
+        }
+
+        if current_version < 5 {
+            // Migration 5: conflicts waiting for the losing version's blocks.
+            // A concurrent peer row whose loser is not held here is kept
+            // here, with the peer's version, until the blocks are fetched and
+            // the conflict can be resolved without losing the loser.
+            tx.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS pending_conflicts (
+                    path TEXT PRIMARY KEY NOT NULL,
+                    size INTEGER NOT NULL,
+                    modified INTEGER NOT NULL,
+                    block_hashes BLOB NOT NULL,
+                    deleted INTEGER NOT NULL,
+                    version_blob BLOB NOT NULL
+                 );
                  PRAGMA user_version = {SCHEMA_VERSION};",
             ))
-            .context("migrate to held peer sequences")?;
+            .context("migrate to pending conflicts")?;
         }
 
         tx.commit().context("commit schema transaction")?;
@@ -242,8 +261,98 @@ impl FolderIndex {
     /// connection lock, so concurrent writers never share a sequence: the
     /// delta index exchange relies on every row having its own.
     pub fn upsert(&self, entry: &IndexEntry) -> Result<i64> {
-        let version_blob = encode_version_blob(&entry.version);
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        let row_version = Self::upsert_with(&conn, entry)?;
+        self.written.send_replace(row_version);
+        Ok(row_version)
+    }
+
+    /// Decide rows to write from what the index holds now, and write them,
+    /// with no other write in between: `decide` reads any path through the
+    /// lookup it is given and returns the rows to write, in order, and they
+    /// are written in one transaction under the connection lock before any
+    /// other reader or writer runs. Returns the rows written, each carrying
+    /// its new sequence.
+    ///
+    /// A decision made on a row read earlier and written later can overwrite
+    /// a change made in between; this closes that gap.
+    pub fn write_atomically<F>(&self, decide: F) -> Result<Vec<IndexEntry>>
+    where
+        F: FnOnce(&dyn Fn(&str) -> Result<Option<IndexEntry>>) -> Result<Vec<IndexEntry>>,
+    {
+        let mut conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        let tx = conn.transaction()?;
+        let rows = decide(&|path| Self::get_with(&tx, path))?;
+        let mut written = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            row.row_version = Self::upsert_with(&tx, &row)?;
+            written.push(row);
+        }
+        tx.commit()?;
+        if let Some(last) = written.last() {
+            self.written.send_replace(last.row_version);
+        }
+        Ok(written)
+    }
+
+    /// Keep `entry`, a concurrent peer row whose conflict cannot be resolved
+    /// yet, until [`Self::clear_pending_conflict`]. A later row for the same
+    /// path replaces it.
+    pub fn defer_conflict(&self, entry: &IndexEntry) -> Result<()> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO pending_conflicts
+               (path, size, modified, block_hashes, deleted, version_blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                entry.path,
+                i64::try_from(entry.size).unwrap_or(i64::MAX),
+                entry.modified,
+                entry.block_hashes,
+                i64::from(entry.deleted),
+                encode_version_blob(&entry.version),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The peer rows waiting in [`Self::defer_conflict`], with no sequence.
+    pub fn pending_conflicts(&self) -> Result<Vec<IndexEntry>> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        let mut stmt = conn.prepare(
+            "SELECT path, 0, size, modified, block_hashes, deleted, 0, version_blob
+             FROM pending_conflicts ORDER BY path",
+        )?;
+        let rows = stmt
+            .query_map([], Self::map_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Drop the pending row at `entry.path` if it is still `entry`'s
+    /// version; a newer row deferred since stays.
+    pub fn clear_pending_conflict(&self, entry: &IndexEntry) -> Result<()> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        conn.execute(
+            "DELETE FROM pending_conflicts WHERE path = ?1 AND version_blob = ?2",
+            params![entry.path, encode_version_blob(&entry.version)],
+        )?;
+        Ok(())
+    }
+
+    fn get_with(conn: &Connection, path: &str) -> Result<Option<IndexEntry>> {
+        Ok(conn
+            .query_row(
+                "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob
+                 FROM files WHERE path = ?1",
+                params![path],
+                Self::map_row,
+            )
+            .optional()?)
+    }
+
+    fn upsert_with(conn: &Connection, entry: &IndexEntry) -> Result<i64> {
+        let version_blob = encode_version_blob(&entry.version);
         let row_version = conn.query_row(
             "INSERT INTO files (path, is_dir, size, modified, block_hashes, deleted, version, version_blob)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COALESCE(MAX(version), 0) + 1 FROM files), ?7)
@@ -267,7 +376,6 @@ impl FolderIndex {
             ],
             |r| r.get(0),
         )?;
-        self.written.send_replace(row_version);
         Ok(row_version)
     }
 
@@ -299,15 +407,7 @@ impl FolderIndex {
     /// Get a single entry by path.
     pub fn get(&self, path: &str) -> Result<Option<IndexEntry>> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let row = conn
-            .query_row(
-                "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob
-                 FROM files WHERE path = ?1",
-                params![path],
-                Self::map_row,
-            )
-            .optional()?;
-        Ok(row)
+        Self::get_with(&conn, path)
     }
 
     /// List direct children of a parent path (no recursion).

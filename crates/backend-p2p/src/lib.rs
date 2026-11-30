@@ -1202,33 +1202,38 @@ impl Backend for P2pBackend {
             hash_blob.extend_from_slice(&hash.0);
         }
 
-        // Bump the local device's version-vector counter so peers can
-        // tell this write apart from any concurrent edit. The existing
-        // counter (if any) is taken from the prior row.
-        let mut version = Version {
-            counters: self
-                .index
-                .get(&path_str)?
-                .map(|e| e.version)
-                .unwrap_or_default(),
-        };
-        version.bump(self.sync.device_short_id());
-
-        let mut entry = IndexEntry {
-            path: path_str.clone(),
-            is_dir: false,
-            size,
-            modified: chrono::Utc::now().timestamp(),
-            block_hashes: hash_blob,
-            deleted: false,
-            row_version: 0,
-            version: version.counters,
-        };
-        // A row no index frame can carry would never reach a peer, so the
-        // write is refused rather than kept here alone.
-        self.sync.check_row_fits_frame(&entry)?;
+        let short_id = self.sync.device_short_id();
+        let modified = chrono::Utc::now().timestamp();
+        // The prior row is read and the new one written in one step, so a
+        // peer row merged in between is extended rather than overwritten.
         // Each peer session's index sender picks the row up from the index.
-        entry.row_version = self.index.upsert(&entry)?;
+        let written = self.index.write_atomically(|lookup| {
+            // Bump the local device's version-vector counter so peers can
+            // tell this write apart from any concurrent edit. The existing
+            // counter (if any) is taken from the prior row.
+            let mut version = Version {
+                counters: lookup(&path_str)?.map(|e| e.version).unwrap_or_default(),
+            };
+            version.bump(short_id);
+            let entry = IndexEntry {
+                path: path_str.clone(),
+                is_dir: false,
+                size,
+                modified,
+                block_hashes: hash_blob,
+                deleted: false,
+                row_version: 0,
+                version: version.counters,
+            };
+            // A row no index frame can carry would never reach a peer, so
+            // the write is refused rather than kept here alone.
+            self.sync.check_row_fits_frame(&entry)?;
+            Ok(vec![entry])
+        })?;
+        let entry = written
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("upload of {path_str} wrote no row"))?;
         Ok(self.entry_to_file(&entry))
     }
 
@@ -1280,31 +1285,33 @@ impl Backend for P2pBackend {
 
     async fn delete(&self, file: &FileEntry) -> Result<()> {
         let native = file.id.native_id();
-        // Bump the local device's counter so peers see this tombstone
-        // as causally newer than whatever they last received for this
-        // path. Reading the existing row gives us the prior vector to
-        // extend rather than overwrite.
-        let existing = self
-            .index
-            .get(native)?
-            .ok_or_else(|| anyhow::anyhow!("not in index: {native}"))?;
-        let mut version = Version {
-            counters: existing.version,
-        };
-        version.bump(self.sync.device_short_id());
-        let tombstone = IndexEntry {
-            path: existing.path,
-            is_dir: existing.is_dir,
-            size: 0,
-            modified: chrono::Utc::now().timestamp(),
-            block_hashes: vec![],
-            deleted: true,
-            row_version: 0,
-            version: version.counters,
-        };
+        let short_id = self.sync.device_short_id();
+        let now = chrono::Utc::now().timestamp();
         // Peers receive the tombstone through their index senders and mirror
-        // the delete.
-        self.index.upsert(&tombstone)?;
+        // the delete. The existing row is read and the tombstone written in
+        // one step, so a peer row merged in between is not overwritten.
+        self.index.write_atomically(|lookup| {
+            // Bump the local device's counter so peers see this tombstone
+            // as causally newer than whatever they last received for this
+            // path. Reading the existing row gives us the prior vector to
+            // extend rather than overwrite.
+            let existing =
+                lookup(native)?.ok_or_else(|| anyhow::anyhow!("not in index: {native}"))?;
+            let mut version = Version {
+                counters: existing.version,
+            };
+            version.bump(short_id);
+            Ok(vec![IndexEntry {
+                path: existing.path,
+                is_dir: existing.is_dir,
+                size: 0,
+                modified: now,
+                block_hashes: vec![],
+                deleted: true,
+                row_version: 0,
+                version: version.counters,
+            }])
+        })?;
         Ok(())
     }
 
@@ -1317,58 +1324,61 @@ impl Backend for P2pBackend {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("non-utf8 dst path"))?
             .trim_start_matches('/');
-        let existing = self
-            .index
-            .get(src_str)?
-            .ok_or_else(|| anyhow::anyhow!("not in index: {src_str}"))?;
         let now = chrono::Utc::now().timestamp();
         let short_id = self.sync.device_short_id();
-
-        // The destination row inherits the source's vector with the
-        // local counter bumped, merged with any prior destination
-        // vector so we don't accidentally regress against a peer.
-        let mut dst_version = Version {
-            counters: existing.version.clone(),
-        };
-        if let Some(existing_dst) = self.index.get(dst_str)? {
-            dst_version.merge(&Version {
-                counters: existing_dst.version,
-            });
-        }
-        dst_version.bump(short_id);
-        let mut new_entry = IndexEntry {
-            path: dst_str.to_string(),
-            is_dir: existing.is_dir,
-            size: existing.size,
-            modified: now,
-            block_hashes: existing.block_hashes,
-            deleted: false,
-            row_version: 0,
-            version: dst_version.counters,
-        };
-        self.sync.check_row_fits_frame(&new_entry)?;
-        new_entry.row_version = self.index.upsert(&new_entry)?;
-
-        // The source row becomes a tombstone with its own counter
-        // bumped so peers see the delete as causally newer than the
-        // row they last received.
-        let mut src_version = Version {
-            counters: existing.version,
-        };
-        src_version.bump(short_id);
-        let tombstone = IndexEntry {
-            path: src_str.to_string(),
-            is_dir: false,
-            size: 0,
-            modified: now,
-            block_hashes: vec![],
-            deleted: true,
-            row_version: 0,
-            version: src_version.counters,
-        };
-        // Peers learn of a rename as the new row plus the old path's
-        // tombstone, in the order they were written.
-        self.index.upsert(&tombstone)?;
+        // Both rows are read and written in one step, so a peer row merged
+        // into either path in between is not overwritten. Peers learn of a
+        // rename as the new row plus the old path's tombstone, in the order
+        // they were written.
+        let written = self.index.write_atomically(|lookup| {
+            let existing =
+                lookup(src_str)?.ok_or_else(|| anyhow::anyhow!("not in index: {src_str}"))?;
+            // The destination row inherits the source's vector with the
+            // local counter bumped, merged with any prior destination
+            // vector so we don't accidentally regress against a peer.
+            let mut dst_version = Version {
+                counters: existing.version.clone(),
+            };
+            if let Some(existing_dst) = lookup(dst_str)? {
+                dst_version.merge(&Version {
+                    counters: existing_dst.version,
+                });
+            }
+            dst_version.bump(short_id);
+            let new_entry = IndexEntry {
+                path: dst_str.to_string(),
+                is_dir: existing.is_dir,
+                size: existing.size,
+                modified: now,
+                block_hashes: existing.block_hashes,
+                deleted: false,
+                row_version: 0,
+                version: dst_version.counters,
+            };
+            self.sync.check_row_fits_frame(&new_entry)?;
+            // The source row becomes a tombstone with its own counter
+            // bumped so peers see the delete as causally newer than the
+            // row they last received.
+            let mut src_version = Version {
+                counters: existing.version,
+            };
+            src_version.bump(short_id);
+            let tombstone = IndexEntry {
+                path: src_str.to_string(),
+                is_dir: false,
+                size: 0,
+                modified: now,
+                block_hashes: vec![],
+                deleted: true,
+                row_version: 0,
+                version: src_version.counters,
+            };
+            Ok(vec![new_entry, tombstone])
+        })?;
+        let new_entry = written
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("rename to {dst_str} wrote no row"))?;
         Ok(self.entry_to_file(&new_entry))
     }
 
