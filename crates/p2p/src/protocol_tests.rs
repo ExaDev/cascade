@@ -1515,3 +1515,95 @@ fn encode_oplog_data_rejects_overflow() {
     .unwrap_or_default();
     assert!(err.contains("exceeds maximum"), "got: {err}");
 }
+
+/// An index frame whose version vector carries more counters than
+/// [`MAX_VERSION_COUNTERS`] is rejected; one at the limit is accepted.
+#[test]
+fn version_vector_over_the_counter_limit_is_rejected() {
+    let frame_with = |count: u32| {
+        let counters = (0..u64::from(count)).map(|id| (id, 1)).collect();
+        encode_message(&BepMessage::IndexUpdate {
+            folder: "f".into(),
+            files: vec![version_file(Version { counters })],
+        })
+        .unwrap()
+    };
+    assert!(decode_message(&frame_with(MAX_VERSION_COUNTERS)).is_ok());
+    assert!(decode_message(&frame_with(MAX_VERSION_COUNTERS + 1)).is_err());
+}
+
+/// A vector that arrives out of device-id order, or with a device repeated,
+/// is decoded sorted with the highest counter kept for each device.
+#[test]
+fn version_vector_is_decoded_in_device_order() {
+    let file = version_file(Version {
+        counters: vec![(9, 1), (3, 4), (9, 7), (5, 2)],
+    });
+    let frame = encode_message(&BepMessage::IndexUpdate {
+        folder: "f".into(),
+        files: vec![file],
+    })
+    .unwrap();
+    let BepMessage::IndexUpdate { files, .. } = decode_message(&frame).unwrap() else {
+        panic!("expected IndexUpdate");
+    };
+    assert_eq!(files[0].version.counters, vec![(3, 4), (5, 2), (9, 7)]);
+}
+
+/// The single-pass `dominates` and `merge` agree with the definition,
+/// checked over every pair from a set of sorted vectors.
+#[test]
+fn version_comparison_matches_its_definition() {
+    let counter =
+        |v: &[(u64, u64)], id: u64| v.iter().find(|(d, _)| *d == id).map_or(0, |(_, c)| *c);
+    let vectors: Vec<Vec<(u64, u64)>> = vec![
+        vec![],
+        vec![(1, 1)],
+        vec![(1, 2)],
+        vec![(2, 1)],
+        vec![(1, 1), (2, 1)],
+        vec![(1, 0), (3, 1)],
+        vec![(1, 2), (2, 1), (4, 3)],
+        vec![(2, 5), (4, 3)],
+        vec![(0, 1), (9, 9)],
+    ];
+    for a in &vectors {
+        for b in &vectors {
+            let mut ids: Vec<u64> = a.iter().chain(b).map(|(id, _)| *id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let ge = ids.iter().all(|id| counter(a, *id) >= counter(b, *id));
+            let gt = ids.iter().any(|id| counter(a, *id) > counter(b, *id));
+            let left = Version {
+                counters: a.clone(),
+            };
+            let right = Version {
+                counters: b.clone(),
+            };
+            assert_eq!(left.dominates(&right), ge && gt, "{a:?} dominates {b:?}");
+            let mut merged = left.clone();
+            merged.merge(&right);
+            let expected: Vec<(u64, u64)> = ids
+                .iter()
+                .map(|id| (*id, counter(a, *id).max(counter(b, *id))))
+                .collect();
+            assert_eq!(merged.counters, expected, "{a:?} merged with {b:?}");
+        }
+    }
+}
+
+fn version_file(version: Version) -> FileInfo {
+    FileInfo {
+        name: "a".into(),
+        file_type: 0,
+        size: 0,
+        modified: 0,
+        sequence: 1,
+        block_size: 0,
+        deleted: false,
+        invalid: false,
+        no_permissions: false,
+        version,
+        block_hashes: Vec::new(),
+    }
+}

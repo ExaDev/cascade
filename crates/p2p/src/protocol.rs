@@ -207,45 +207,81 @@ impl Version {
     /// least one entry in `self` is strictly greater than the matching
     /// entry in `other` (treating absent entries as zero). Equal
     /// vectors are not considered to dominate — use `==` for equality.
+    ///
+    /// One pass over both vectors, which are sorted by device id.
     #[must_use]
     pub fn dominates(&self, other: &Self) -> bool {
         let mut at_least_one_greater = false;
-        for (other_id, other_ctr) in &other.counters {
-            let self_ctr = self
-                .counters
-                .iter()
-                .find(|(id, _)| id == other_id)
-                .map_or(0, |(_, c)| *c);
-            if self_ctr < *other_ctr {
-                return false;
-            }
-            if self_ctr > *other_ctr {
-                at_least_one_greater = true;
+        let mut mine = self.counters.iter().peekable();
+        let mut theirs = other.counters.iter().peekable();
+        loop {
+            let step = match (mine.peek(), theirs.peek()) {
+                (None, None) => return at_least_one_greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some((mine_id, _)), Some((their_id, _))) => mine_id.cmp(their_id),
+            };
+            match step {
+                std::cmp::Ordering::Less => {
+                    if mine.next().is_some_and(|(_, c)| *c > 0) {
+                        at_least_one_greater = true;
+                    }
+                }
+                std::cmp::Ordering::Greater => {
+                    if theirs.next().is_some_and(|(_, c)| *c > 0) {
+                        return false;
+                    }
+                }
+                std::cmp::Ordering::Equal => {
+                    let mine_ctr = mine.next().map_or(0, |(_, c)| *c);
+                    let their_ctr = theirs.next().map_or(0, |(_, c)| *c);
+                    if mine_ctr < their_ctr {
+                        return false;
+                    }
+                    if mine_ctr > their_ctr {
+                        at_least_one_greater = true;
+                    }
+                }
             }
         }
-        // Any non-zero counter present in self but absent in other
-        // implies self has additional history beyond other.
-        for (self_id, self_ctr) in &self.counters {
-            if *self_ctr > 0 && !other.counters.iter().any(|(id, _)| id == self_id) {
-                at_least_one_greater = true;
-            }
-        }
-        at_least_one_greater
     }
 
     /// Merge `other` into `self`, taking the maximum of each device's
     /// counter. Entries present only in `other` are inserted.
+    ///
+    /// One pass over both vectors, which are sorted by device id; the
+    /// result stays sorted.
     pub fn merge(&mut self, other: &Self) {
-        for (other_id, other_ctr) in &other.counters {
-            if let Some(entry) = self.counters.iter_mut().find(|(id, _)| id == other_id) {
-                entry.1 = entry.1.max(*other_ctr);
-            } else {
-                self.counters.push((*other_id, *other_ctr));
-            }
+        let mut merged = Vec::with_capacity(self.counters.len() + other.counters.len());
+        let mut mine = self.counters.iter().copied().peekable();
+        let mut theirs = other.counters.iter().copied().peekable();
+        loop {
+            let next = match (mine.peek(), theirs.peek()) {
+                (None, None) => break,
+                (Some(_), None) => mine.next(),
+                (None, Some(_)) => theirs.next(),
+                (Some((mine_id, _)), Some((their_id, _))) => match mine_id.cmp(their_id) {
+                    std::cmp::Ordering::Less => mine.next(),
+                    std::cmp::Ordering::Greater => theirs.next(),
+                    std::cmp::Ordering::Equal => {
+                        let (id, mine_ctr) = mine.next().unwrap_or_default();
+                        let their_ctr = theirs.next().map_or(0, |(_, c)| c);
+                        Some((id, mine_ctr.max(their_ctr)))
+                    }
+                },
+            };
+            merged.extend(next);
         }
-        self.counters.sort_by_key(|(id, _)| *id);
+        self.counters = merged;
     }
 }
+
+/// Most device counters a version vector carries on the wire.
+///
+/// Each device that ever edited a file adds one, so this is far above any
+/// real folder's device count; a frame carrying more is rejected rather than
+/// merged.
+pub const MAX_VERSION_COUNTERS: u32 = 1024;
 
 /// Description of a file's blocks as announced in Index messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2362,12 +2398,32 @@ fn decode_file_infos(data: &[u8]) -> Result<(Vec<FileInfo>, &[u8])> {
 
 fn decode_version(data: &[u8]) -> Result<(Version, &[u8])> {
     let (count, mut rest) = decode_u32(data)?;
+    if count > MAX_VERSION_COUNTERS {
+        anyhow::bail!("version vector has {count} counters, more than {MAX_VERSION_COUNTERS}");
+    }
     let mut counters = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let (id, after_id) = decode_u64(rest)?;
         let (ctr, after_ctr) = decode_u64(after_id)?;
         counters.push((id, ctr));
         rest = after_ctr;
+    }
+    // Comparisons and merges walk vectors in device-id order, so a vector
+    // that arrives out of order or with a device repeated is put in that
+    // form here, keeping the highest counter for a repeated device.
+    if !counters
+        .windows(2)
+        .all(|w| matches!(w, [a, b] if a.0 < b.0))
+    {
+        counters.sort_by_key(|(id, _)| *id);
+        counters.dedup_by(|later, kept| {
+            if later.0 == kept.0 {
+                kept.1 = kept.1.max(later.1);
+                true
+            } else {
+                false
+            }
+        });
     }
     Ok((Version { counters }, rest))
 }
