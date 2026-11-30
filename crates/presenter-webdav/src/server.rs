@@ -653,8 +653,20 @@ async fn handle_head(state: &AppState, path: &str) -> Response {
 /// in that window the call has almost certainly stalled.
 const BACKEND_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 
-/// Upper-bound on the isolated PUT backend call (upload or update).
-const BACKEND_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
+/// Time a `PUT` backend call (upload or update) is always given, whatever the body size: it covers the requests around the transfer itself.
+const BACKEND_UPLOAD_MIN_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
+
+/// Slowest transfer rate, in bytes per second, at which a `PUT` backend call still counts as making progress (256 KiB/s, a 2 Mbit/s uplink).
+const BACKEND_UPLOAD_MIN_THROUGHPUT: u64 = 256 * 1024;
+
+/// Deadline for a `PUT` backend call carrying `len` bytes: [`BACKEND_UPLOAD_MIN_TIMEOUT`] plus the time `len` takes at [`BACKEND_UPLOAD_MIN_THROUGHPUT`].
+fn backend_upload_deadline(len: usize) -> std::time::Duration {
+    u64::try_from(len).map_or(std::time::Duration::MAX, |len| {
+        BACKEND_UPLOAD_MIN_TIMEOUT.saturating_add(std::time::Duration::from_secs(
+            len.div_ceil(BACKEND_UPLOAD_MIN_THROUGHPUT),
+        ))
+    })
+}
 
 /// Download `item_id` from its backend into `cache_path`. Returns
 /// `Err(response)` if the download failed so the caller can pass that
@@ -1085,31 +1097,23 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
     // isolate. (The earlier `run_isolated_blocking` workaround, which ran the
     // upload in a transient current-thread runtime, was the very thing that
     // could strand the driver; it has been removed.)
-    let result: anyhow::Result<cascade_engine::types::FileEntry> = {
-        let backend_result = if let Some(file_id) = existing_file_id {
-            tokio::time::timeout(
-                BACKEND_UPLOAD_TIMEOUT,
-                backend.update(&file_id, &upload_bytes),
-            )
-            .await
-        } else {
-            tokio::time::timeout(
-                BACKEND_UPLOAD_TIMEOUT,
-                backend.upload(&relative_path_owned, &upload_bytes, &parent_id),
-            )
-            .await
-        };
-        match backend_result {
-            Ok(r) => r,
-            Err(_elapsed) => {
-                tracing::error!(
-                    path = %upload_path_for_log,
-                    timeout_secs = BACKEND_UPLOAD_TIMEOUT.as_secs(),
-                    "backend upload timed out"
-                );
-                Err(anyhow::anyhow!("backend upload timed out after 120 s"))
-            }
-        }
+    let deadline = backend_upload_deadline(upload_bytes.len());
+    let backend_result = if let Some(file_id) = existing_file_id {
+        tokio::time::timeout(deadline, backend.update(&file_id, &upload_bytes)).await
+    } else {
+        tokio::time::timeout(
+            deadline,
+            backend.upload(&relative_path_owned, &upload_bytes, &parent_id),
+        )
+        .await
+    };
+    let Ok(result) = backend_result else {
+        tracing::error!(
+            path = %upload_path_for_log,
+            deadline_secs = deadline.as_secs(),
+            "backend upload timed out"
+        );
+        return empty_response(StatusCode::GATEWAY_TIMEOUT);
     };
     tracing::debug!(path = %normalised, "after backend upload");
 
