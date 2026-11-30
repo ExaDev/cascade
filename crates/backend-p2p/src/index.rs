@@ -38,6 +38,19 @@ pub struct IndexEntry {
     pub version: Vec<(u64, u64)>,
 }
 
+/// The `PRAGMA user_version` the newest migration in [`FolderIndex::open`]
+/// leaves a database at.
+const SCHEMA_VERSION: i64 = 3;
+
+/// What one index holds of a peer's index; see [`FolderIndex::peer_index`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerIndex {
+    /// The peer index's id, or zero when not known.
+    pub index_id: u64,
+    /// The highest sequence of the peer index held here.
+    pub max_sequence: u64,
+}
+
 /// SQLite-backed folder index.
 pub struct FolderIndex {
     conn: Mutex<Connection>,
@@ -59,9 +72,12 @@ impl FolderIndex {
     /// created before the version-vector schema — are migrated in
     /// place: the `version_blob` column is added with an empty default.
     /// A `peer_sequences` table is also created (or added on migration)
-    /// so the sync engine can record the highest `FileInfo::sequence`
-    /// it has seen from each peer and request only the delta on
-    /// reconnect.
+    /// so the sync engine can record, per peer, the id of that peer's
+    /// index and the highest `FileInfo::sequence` of it held here, which
+    /// it reports back on reconnect so the peer sends only the delta.
+    /// Each index carries a random non-zero id of its own in `meta`,
+    /// drawn when the database is created, so a peer can tell this index
+    /// apart from a reset or replaced one.
     ///
     /// Schema initialisation runs inside a single `BEGIN EXCLUSIVE`
     /// transaction so that two processes opening the same `SQLite` file
@@ -151,6 +167,23 @@ impl FolderIndex {
             .context("create peer_sequences table")?;
             tx.execute_batch("PRAGMA user_version = 2")
                 .context("bump user_version to 2")?;
+        }
+
+        if current_version < 3 {
+            // Migration 3: delta-index identity. Every index gets a random
+            // non-zero id (63 random bits with the low bit forced on, so it
+            // is positive in SQLite's signed integer and never zero, which
+            // the protocol reserves for "unknown"). Each recorded peer
+            // sequence gains the id of the peer index it counts; rows from
+            // before this migration take 0, so the first exchange with such
+            // a peer is a full index and later ones are deltas.
+            tx.execute_batch(&format!(
+                "ALTER TABLE peer_sequences ADD COLUMN index_id INTEGER NOT NULL DEFAULT 0;
+                 INSERT OR IGNORE INTO meta (key, value)
+                   VALUES ('index_id', CAST((random() & 9223372036854775807) | 1 AS TEXT));
+                 PRAGMA user_version = {SCHEMA_VERSION};",
+            ))
+            .context("migrate to delta-index identity")?;
         }
 
         tx.commit().context("commit schema transaction")?;
@@ -285,39 +318,71 @@ impl FolderIndex {
         Ok(v.unwrap_or(0))
     }
 
-    /// Return the highest [`FileInfo::sequence`](cascade_p2p::protocol::FileInfo::sequence)
-    /// we have ever received from `peer_device_id`, or `0` if we have
-    /// never recorded anything for that peer.
-    ///
-    /// The sync engine consults this on reconnect to send only entries
-    /// whose `row_version` exceeds the value, avoiding a full Index
-    /// re-enumeration on every session.
-    pub fn get_peer_max_sequence(&self, peer_device_id: &str) -> Result<u64> {
+    /// This index's own id: random, non-zero, drawn when the database was
+    /// created. A peer that recorded a different id for this device holds
+    /// rows of some other index, and is sent this index in full.
+    pub fn index_id(&self) -> Result<u64> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let value: Option<i64> = conn
-            .query_row(
-                "SELECT max_sequence FROM peer_sequences WHERE peer_device_id = ?1",
-                params![peer_device_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(value.map_or(0, |v| u64::try_from(v).unwrap_or(0)))
+        let value: String = conn
+            .query_row("SELECT value FROM meta WHERE key = 'index_id'", [], |r| {
+                r.get(0)
+            })
+            .context("read index_id")?;
+        value
+            .parse()
+            .with_context(|| format!("malformed index_id {value:?}"))
     }
 
-    /// Record the highest [`FileInfo::sequence`](cascade_p2p::protocol::FileInfo::sequence)
-    /// we have received from `peer_device_id`.
-    ///
-    /// Always overwrites the stored value with `max_sequence`; the
-    /// caller is responsible for combining successive observations with
-    /// the previous value (e.g. by taking `max(prev, observed)`) before
-    /// calling.
-    pub fn set_peer_max_sequence(&self, peer_device_id: &str, max_sequence: u64) -> Result<()> {
-        let stored = i64::try_from(max_sequence).unwrap_or(i64::MAX);
+    /// What this index holds of `peer_device_id`'s index: the id of that
+    /// index and the highest [`FileInfo::sequence`](cascade_p2p::protocol::FileInfo::sequence)
+    /// received from it. Both are zero for a peer never heard from, and the
+    /// id is zero for a peer recorded before index ids existed.
+    pub fn peer_index(&self, peer_device_id: &str) -> Result<PeerIndex> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        let row: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT index_id, max_sequence FROM peer_sequences WHERE peer_device_id = ?1",
+                params![peer_device_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(
+            row.map_or_else(PeerIndex::default, |(index_id, max_sequence)| PeerIndex {
+                index_id: index_id.cast_unsigned(),
+                max_sequence: max_sequence.cast_unsigned(),
+            }),
+        )
+    }
+
+    /// Record that `peer_device_id`'s index is now `index_id`. When that
+    /// differs from the id on record, the recorded sequence restarts at
+    /// zero: sequences of a different index say nothing about this one.
+    pub fn set_peer_index_id(&self, peer_device_id: &str, index_id: u64) -> Result<()> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        conn.execute(
+            "INSERT INTO peer_sequences (peer_device_id, index_id, max_sequence)
+             VALUES (?1, ?2, 0)
+             ON CONFLICT(peer_device_id) DO UPDATE SET
+               max_sequence = CASE WHEN index_id = excluded.index_id
+                                   THEN max_sequence ELSE 0 END,
+               index_id = excluded.index_id",
+            params![peer_device_id, index_id.cast_signed()],
+        )?;
+        Ok(())
+    }
+
+    /// Raise the highest sequence held of `peer_device_id`'s index to
+    /// `sequence` if it is higher than the one on record, so rows applied
+    /// out of order never move it backwards.
+    pub fn advance_peer_max_sequence(&self, peer_device_id: &str, sequence: u64) -> Result<()> {
+        let stored = i64::try_from(sequence)
+            .with_context(|| format!("peer sequence {sequence} exceeds i64::MAX"))?;
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         conn.execute(
             "INSERT INTO peer_sequences (peer_device_id, max_sequence)
              VALUES (?1, ?2)
-             ON CONFLICT(peer_device_id) DO UPDATE SET max_sequence = excluded.max_sequence",
+             ON CONFLICT(peer_device_id) DO UPDATE SET
+               max_sequence = MAX(max_sequence, excluded.max_sequence)",
             params![peer_device_id, stored],
         )?;
         Ok(())
@@ -490,13 +555,15 @@ mod tests {
         drop(FolderIndex::open(&path).unwrap());
 
         // Inspect the database directly: `user_version` must reflect
-        // the latest applied migration (currently 2 — peer_sequences)
-        // and `version_blob` must exist.
+        // the latest applied migration and `version_blob` must exist.
         let probe = Connection::open(&path).unwrap();
         let user_version: i64 = probe
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_version, 2, "migration should bump user_version");
+        assert_eq!(
+            user_version, SCHEMA_VERSION,
+            "migration should bump user_version"
+        );
         let has_column: i64 = probe
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('files') WHERE name = 'version_blob'",
@@ -565,29 +632,62 @@ mod tests {
     }
 
     #[test]
-    fn peer_max_sequence_defaults_to_zero_for_unknown_peer() {
+    fn peer_index_defaults_to_zero_for_unknown_peer() {
         let dir = tempdir().unwrap();
         let idx = FolderIndex::open(&dir.path().join("seq.db")).unwrap();
-        assert_eq!(idx.get_peer_max_sequence("unknown-device").unwrap(), 0);
+        assert_eq!(
+            idx.peer_index("unknown-device").unwrap(),
+            PeerIndex::default()
+        );
     }
 
     #[test]
-    fn peer_max_sequence_round_trip() {
+    fn advance_peer_max_sequence_only_moves_forward() {
         let dir = tempdir().unwrap();
         let idx = FolderIndex::open(&dir.path().join("seq.db")).unwrap();
-        idx.set_peer_max_sequence("peer-a", 17).unwrap();
-        idx.set_peer_max_sequence("peer-b", 42).unwrap();
-        assert_eq!(idx.get_peer_max_sequence("peer-a").unwrap(), 17);
-        assert_eq!(idx.get_peer_max_sequence("peer-b").unwrap(), 42);
+        idx.advance_peer_max_sequence("peer-a", 17).unwrap();
+        idx.advance_peer_max_sequence("peer-b", 42).unwrap();
+        idx.advance_peer_max_sequence("peer-a", 9).unwrap();
+        assert_eq!(idx.peer_index("peer-a").unwrap().max_sequence, 17);
+        assert_eq!(idx.peer_index("peer-b").unwrap().max_sequence, 42);
     }
 
     #[test]
-    fn peer_max_sequence_overwrites_previous_value() {
+    fn set_peer_index_id_keeps_sequence_for_same_index_and_resets_for_another() {
         let dir = tempdir().unwrap();
         let idx = FolderIndex::open(&dir.path().join("seq.db")).unwrap();
-        idx.set_peer_max_sequence("peer-a", 5).unwrap();
-        idx.set_peer_max_sequence("peer-a", 9).unwrap();
-        assert_eq!(idx.get_peer_max_sequence("peer-a").unwrap(), 9);
+        idx.set_peer_index_id("peer-a", 7).unwrap();
+        idx.advance_peer_max_sequence("peer-a", 30).unwrap();
+        idx.set_peer_index_id("peer-a", 7).unwrap();
+        assert_eq!(
+            idx.peer_index("peer-a").unwrap(),
+            PeerIndex {
+                index_id: 7,
+                max_sequence: 30
+            }
+        );
+        idx.set_peer_index_id("peer-a", 8).unwrap();
+        assert_eq!(
+            idx.peer_index("peer-a").unwrap(),
+            PeerIndex {
+                index_id: 8,
+                max_sequence: 0
+            }
+        );
+    }
+
+    #[test]
+    fn index_id_is_non_zero_stable_and_distinct_per_database() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("id.db");
+        let first = FolderIndex::open(&path).unwrap().index_id().unwrap();
+        assert_ne!(first, 0);
+        assert_eq!(FolderIndex::open(&path).unwrap().index_id().unwrap(), first);
+        let other = FolderIndex::open(&dir.path().join("other.db"))
+            .unwrap()
+            .index_id()
+            .unwrap();
+        assert_ne!(other, first);
     }
 
     /// Concurrent writers must each get their own row sequence: the delta
@@ -642,14 +742,54 @@ mod tests {
 
         let idx = FolderIndex::open(&path).unwrap();
         // The table must now exist and be usable.
-        idx.set_peer_max_sequence("peer-a", 11).unwrap();
-        assert_eq!(idx.get_peer_max_sequence("peer-a").unwrap(), 11);
+        idx.advance_peer_max_sequence("peer-a", 11).unwrap();
+        assert_eq!(idx.peer_index("peer-a").unwrap().max_sequence, 11);
 
-        // user_version should have advanced to 2.
+        // Every later migration ran too.
         let probe = Connection::open(&path).unwrap();
         let user_version: i64 = probe
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_version, 2);
+        assert_eq!(user_version, SCHEMA_VERSION);
+    }
+
+    /// A database at migration 2 keeps the sequences it recorded, with an
+    /// unknown (zero) peer index id, and gains an index id of its own.
+    #[test]
+    fn migration_three_keeps_peer_sequences_with_unknown_index_id() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy_v2.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (
+                    path TEXT PRIMARY KEY NOT NULL,
+                    is_dir INTEGER NOT NULL,
+                    size INTEGER NOT NULL DEFAULT 0,
+                    modified INTEGER NOT NULL DEFAULT 0,
+                    block_hashes BLOB NOT NULL DEFAULT (x''),
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    version_blob BLOB NOT NULL DEFAULT (x'')
+                );
+                CREATE TABLE meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+                CREATE TABLE peer_sequences (
+                    peer_device_id TEXT PRIMARY KEY NOT NULL,
+                    max_sequence INTEGER NOT NULL
+                );
+                INSERT INTO peer_sequences VALUES ('peer-a', 50);
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let idx = FolderIndex::open(&path).unwrap();
+        assert_eq!(
+            idx.peer_index("peer-a").unwrap(),
+            PeerIndex {
+                index_id: 0,
+                max_sequence: 50
+            }
+        );
+        assert_ne!(idx.index_id().unwrap(), 0);
     }
 }

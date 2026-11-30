@@ -120,8 +120,9 @@ capability-agnostic delegation path as every other token. See
 ## Frame categories
 
 - **`content` — block exchange.** Content-addressed, immutable blocks. The
-  substrate for file bytes; adaptive block sizes; last-write-wins per block for
-  P2P-only folders. (Implemented.)
+  substrate for file bytes; adaptive block sizes; index rows exchanged as a
+  delta against what each peer already holds (see `ClusterConfig` below), and
+  passed on to a node's other peers as they are accepted. (Implemented.)
 - **`management` — control.** `ManageRequest` / `ManageResponse`: a verb command
   set (status, pin, cache, config, policy, backend, lifecycle, grant
   administration) dispatched into the same handlers the local CLI drives, gated
@@ -198,6 +199,38 @@ negotiated set. (Exec *control* travels as `management` frames and is governed b
 the management domain plus the exec capability grant, not by the exec domain
 mapping; the exec domain governs only the `ExecStream`/`ExecStreamAck`/
 `ExecExit` stdio frames.)
+
+### ClusterConfig (type 0) and the delta index exchange
+
+Body: `u32 folder_count`, then `folder_count` x (string `id`, string `label`),
+then an optional string `data_token` (a signed capability token in its JSON
+form), then `u32 index_state_count` and `index_state_count` x (string `folder`,
+string `device_id`, `u64 index_id`, `u64 max_sequence`). `index_state_count` is
+bounded.
+
+The index-state section follows BEP v1's delta index exchange. Every index has
+an `index_id`: a random non-zero `u64` drawn when the index is created and
+redrawn if it is ever reset, so `(index_id, max_sequence)` names one point in
+that index's history. Each node numbers its own index rows with a per-index
+sequence that only increases, carried as `FileInfo.sequence`, and records for
+each peer the id of that peer's index and the highest sequence of it held
+locally. In its `ClusterConfig` a node lists, per folder, one entry for its own
+index (its id and highest sequence) and one for the recipient's index (the id
+and highest sequence it holds of it; zero for both when it holds nothing).
+
+A node sends its opening `Index` only after reading the peer's
+`ClusterConfig`. If the peer's entry for this node's index carries this index's
+current `index_id`, the `Index` holds the rows with a sequence above that entry's
+`max_sequence`; otherwise, or when the peer listed no such entry, it holds the
+whole index. A peer whose entry for its own index carries an `index_id` other
+than the one recorded for it has been reset, and the recorded sequence for it
+restarts at zero. Rows are sent in increasing sequence order, and no
+`IndexUpdate` precedes the opening `Index` on a session.
+
+The section was appended after the frame was first frozen. A decoder that
+predates it reads the folders and the data token and ignores the rest; a frame
+that ends after the data token decodes with no index states, and its sender is
+sent the whole index.
 
 ### Handshake (type 17)
 

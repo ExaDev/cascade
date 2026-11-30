@@ -1187,14 +1187,17 @@ async fn merge_files_advances_peer_max_sequence() {
             ],
         )
         .unwrap();
-    assert_eq!(engine.index.get_peer_max_sequence("peer-x").unwrap(), 15);
+    assert_eq!(engine.index.peer_index("peer-x").unwrap().max_sequence, 15);
 }
 
 #[tokio::test]
 async fn merge_files_does_not_regress_peer_max_sequence() {
     let (_dir, engine) = make_engine("f");
     // Seed: peer reports a high watermark first.
-    engine.index.set_peer_max_sequence("peer-x", 100).unwrap();
+    engine
+        .index
+        .advance_peer_max_sequence("peer-x", 100)
+        .unwrap();
     // A later batch with a lower max sequence must NOT overwrite
     // the prior value — frame reordering should never regress
     // the cursor.
@@ -1219,7 +1222,7 @@ async fn merge_files_does_not_regress_peer_max_sequence() {
         )
         .unwrap();
     assert_eq!(
-        engine.index.get_peer_max_sequence("peer-x").unwrap(),
+        engine.index.peer_index("peer-x").unwrap().max_sequence,
         100,
         "out-of-order frames must not regress the cursor",
     );
@@ -1249,6 +1252,120 @@ async fn snapshot_since_filters_by_row_version() {
     assert_eq!(delta.len(), 1);
     assert_eq!(delta[0].name, "three.txt");
     assert_eq!(delta[0].sequence, 3);
+}
+
+/// Seed `count` rows into `engine`'s index, numbered 1 to `count`.
+fn seed_rows(engine: &SyncEngine, count: usize) {
+    for i in 0..count {
+        engine
+            .index
+            .upsert(&IndexEntry {
+                path: format!("row-{i}.txt"),
+                is_dir: false,
+                size: 1,
+                modified: 0,
+                block_hashes: vec![0u8; 32],
+                deleted: false,
+                row_version: 0,
+                version: vec![(1, 1)],
+            })
+            .unwrap();
+    }
+}
+
+/// Answer `states` as if a peer had sent them in its `ClusterConfig`, and
+/// return the sequences of the rows in the opening `Index`.
+async fn opening_index_sequences(engine: &SyncEngine, states: &[IndexState]) -> Vec<u64> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    engine
+        .send_opening_index("peer-x", CallerAuthentication::TlsVerified, states, &tx)
+        .await
+        .unwrap();
+    match rx.try_recv().unwrap() {
+        BepMessage::Index { files, .. } => files.iter().map(|f| f.sequence).collect(),
+        other => panic!("expected Index, got {other:?}"),
+    }
+}
+
+fn state(engine: &SyncEngine, device_id: &str, index_id: u64, max_sequence: u64) -> IndexState {
+    IndexState {
+        folder: engine.folder_id.clone(),
+        device_id: device_id.to_string(),
+        index_id,
+        max_sequence,
+    }
+}
+
+/// The peer holds this index up to sequence 2 under this index's id, so only
+/// the rows after it are sent.
+#[tokio::test]
+async fn opening_index_sends_rows_after_the_sequence_the_peer_holds() {
+    let (_dir, engine) = make_engine("f");
+    seed_rows(&engine, 4);
+    let ours = engine.device_id().to_string();
+    let index_id = engine.index.index_id().unwrap();
+    let held = state(&engine, &ours, index_id, 2);
+    assert_eq!(opening_index_sequences(&engine, &[held]).await, vec![3, 4]);
+}
+
+/// The sequence the peer holds is measured against this index's numbering
+/// alone: the sequence held here of the peer's index plays no part.
+#[tokio::test]
+async fn opening_index_ignores_the_sequence_held_of_the_peer() {
+    let (_dir, engine) = make_engine("f");
+    seed_rows(&engine, 3);
+    engine.index.set_peer_index_id("peer-x", 99).unwrap();
+    engine
+        .index
+        .advance_peer_max_sequence("peer-x", 50)
+        .unwrap();
+    let ours = engine.device_id().to_string();
+    let index_id = engine.index.index_id().unwrap();
+    let held = state(&engine, &ours, index_id, 1);
+    assert_eq!(opening_index_sequences(&engine, &[held]).await, vec![2, 3]);
+}
+
+/// A peer that holds rows of another index under this device's id (this
+/// index was reset since), or that announces nothing (it predates index
+/// states), is sent the whole index.
+#[tokio::test]
+async fn opening_index_is_full_for_unknown_index_or_no_announcement() {
+    let (_dir, engine) = make_engine("f");
+    seed_rows(&engine, 3);
+    let ours = engine.device_id().to_string();
+    let other_id = engine.index.index_id().unwrap() ^ 0b10;
+    let stale = state(&engine, &ours, other_id, 2);
+    assert_eq!(
+        opening_index_sequences(&engine, &[stale]).await,
+        vec![1, 2, 3]
+    );
+    assert_eq!(opening_index_sequences(&engine, &[]).await, vec![1, 2, 3]);
+}
+
+/// A peer announcing a new id for its own index has been reset: what was
+/// held of its old index no longer counts, so the next `ClusterConfig`
+/// reports zero and the peer sends its index in full.
+#[tokio::test]
+async fn opening_index_restarts_held_sequence_when_peer_index_changes() {
+    let (_dir, engine) = make_engine("f");
+    engine.index.set_peer_index_id("peer-x", 5).unwrap();
+    engine
+        .index
+        .advance_peer_max_sequence("peer-x", 40)
+        .unwrap();
+    let same = state(&engine, "peer-x", 5, 40);
+    opening_index_sequences(&engine, &[same]).await;
+    assert_eq!(engine.index.peer_index("peer-x").unwrap().max_sequence, 40);
+    let reset = state(&engine, "peer-x", 6, 3);
+    opening_index_sequences(&engine, &[reset]).await;
+    let held = engine.index.peer_index("peer-x").unwrap();
+    assert_eq!((held.index_id, held.max_sequence), (6, 0));
+    let announced = engine.index_states_for("peer-x").unwrap();
+    assert!(
+        announced
+            .iter()
+            .any(|s| s.device_id == "peer-x" && s.index_id == 6 && s.max_sequence == 0)
+    );
 }
 
 #[tokio::test]
@@ -2526,6 +2643,7 @@ async fn cluster_config_captures_and_clears_presented_token() {
                     label: "f".to_owned(),
                 }],
                 data_token: Some("token-json".to_owned()),
+                index_states: Vec::new(),
             },
             &[CapabilityDomain::Content, CapabilityDomain::Management],
             &tx,
@@ -2551,6 +2669,7 @@ async fn cluster_config_captures_and_clears_presented_token() {
             BepMessage::ClusterConfig {
                 folders: vec![],
                 data_token: None,
+                index_states: Vec::new(),
             },
             &[CapabilityDomain::Content, CapabilityDomain::Management],
             &tx,
