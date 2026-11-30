@@ -719,8 +719,8 @@ async fn populate_cache(
         }
         Err(e) => {
             let status = backend_error_status(&e);
+            // No entry existed when the download started; one there now is another writer's.
             tracing::warn!(error = %e, ?status, "backend download failed");
-            let _ = tokio::fs::remove_file(cache_path).await;
             Err(empty_response(
                 if status == StatusCode::INTERNAL_SERVER_ERROR {
                     StatusCode::NOT_FOUND
@@ -763,7 +763,7 @@ impl Drop for PartialCacheFile {
 ///
 /// # Errors
 ///
-/// Returns the first I/O error from reading `content` or writing the entry. The temporary file and any earlier entry are removed, leaving the next `GET` to download the file.
+/// Returns the first I/O error from reading `content` or writing the entry. The temporary file is removed and the entry at `cache_path` is left as it was: it may be another writer's whole content, and a `PUT` removes the stale entry it replaces itself before writing to the backend.
 async fn write_cache_file(
     cache_path: &Path,
     mut content: impl tokio::io::AsyncRead + Unpin,
@@ -780,19 +780,11 @@ async fn write_cache_file(
         )),
     };
 
-    let written = async {
-        let mut file = tokio::fs::File::create(&temporary.path).await?;
-        tokio::io::copy(&mut content, &mut file).await?;
-        file.flush().await?;
-        drop(file);
-        tokio::fs::rename(&temporary.path, cache_path).await
-    }
-    .await;
-
-    if written.is_err() {
-        remove_cache_file(cache_path);
-    }
-    written
+    let mut file = tokio::fs::File::create(&temporary.path).await?;
+    tokio::io::copy(&mut content, &mut file).await?;
+    file.flush().await?;
+    drop(file);
+    tokio::fs::rename(&temporary.path, cache_path).await
 }
 
 /// Remove the temporary files of cache writes that never finished, left by a process that was killed while writing.
