@@ -35,11 +35,6 @@ pub enum BackendError {
     Conflict(String),
 }
 
-/// Largest request body, in bytes (1 GiB), that an HTTP presenter accepts by default for one file write.
-///
-/// [`Backend::upload`] and [`Backend::update`] take the whole content as one slice, so a presenter holds the entire body in memory before writing it and must reject anything larger rather than shorten it.
-pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024 * 1024;
-
 // Note: Box<dyn Backend> is the owned concrete return type from create_backend.
 // Trait-object dyn Backend is used via Arc<dyn Backend> in VfsTree.
 

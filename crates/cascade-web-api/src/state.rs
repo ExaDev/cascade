@@ -21,9 +21,9 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:7842";
 /// Default server-side request timeout in seconds (one hour) — bounds the only
 /// streaming route, `/v1/folders/{folder}/archive`.
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 3600;
-/// Default maximum request body size in bytes, overriding `axum`'s 2 MiB
+/// Default maximum request body size in bytes (1 GiB), overriding `axum`'s 2 MiB
 /// default so large `PUT`s are accepted.
-pub use cascade_engine::backend::DEFAULT_MAX_BODY_BYTES;
+pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024 * 1024;
 
 /// The node's signing identity — the key a capability token's delegation chain
 /// roots in, and the device id the HTTP transport compares against the
