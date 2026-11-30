@@ -121,7 +121,13 @@ pub async fn fetch(mut req: Request, env: Env, _ctx: worker::Context) -> Result<
     // Only POST carries a body; reading it for GET would be wasteful, and the
     // handler ignores the body on GET anyway.
     let body = match method {
-        Method::Post => req.bytes().await.unwrap_or_default(),
+        Method::Post => match req.bytes().await {
+            Ok(body) => body,
+            // A body that cannot be read is the request's failure; authenticating a substitute would report it as a bad signature.
+            Err(error) => {
+                return Response::error(format!("could not read request body: {error}"), 400);
+            }
+        },
         Method::Get | Method::Other => Vec::new(),
     };
 
