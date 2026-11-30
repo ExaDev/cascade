@@ -785,7 +785,8 @@ async fn write_cache_file(
         )),
     };
 
-    let mut file = tokio::fs::File::create(&temporary.path).await?;
+    // Created before the first await, so a write dropped at any await point has a file for `temporary` to remove: a creation handed to the blocking pool would finish after the drop and leave the file behind.
+    let mut file = tokio::fs::File::from_std(std::fs::File::create(&temporary.path)?);
     tokio::io::copy(&mut content, &mut file).await?;
     file.flush().await?;
     drop(file);
