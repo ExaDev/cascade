@@ -59,7 +59,6 @@ async fn open_node_backend(register_name: &str) -> (TempDir, std::net::SocketAdd
         // punch, peer relay, or global-directory publication. No STUN,
         // no announce, no DHT.
         exposure: cascade_backend_p2p::DiscoveryReach::LanOnly,
-        device_name: None,
         stun_servers: Vec::new(),
         announce_servers: Vec::new(),
         dht: cascade_backend_p2p::DhtConfig::default(),

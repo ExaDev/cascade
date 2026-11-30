@@ -96,7 +96,6 @@ async fn daemon_wired_node_accepts_authorised_management_over_the_wire() {
         // no gossip, hole punch, peer relay, or global-directory publication.
         // No STUN servers and no announce/DHT config either.
         exposure: cascade_backend_p2p::DiscoveryReach::LanOnly,
-        device_name: None,
         stun_servers: Vec::new(),
         announce_servers: Vec::new(),
         dht: cascade_backend_p2p::DhtConfig::default(),

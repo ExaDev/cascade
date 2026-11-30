@@ -3,6 +3,7 @@
 //! `#[cfg(test)] #[path = "sync_tests.rs"] mod tests;`, so it stays a child
 //! module with full access to the parent's private items.
 
+use super::merge::incoming_wins_conflict;
 use super::*;
 use cascade_p2p::framed::MAX_FRAME_BODY;
 use cascade_p2p::identity::DeviceIdentity;
@@ -351,226 +352,58 @@ fn conflict_copy_path_splits_on_last_dot() {
     );
 }
 
-#[test]
-fn conflict_copy_path_uses_friendly_name() {
-    // A sanitised friendly name is passed positionally where the
-    // short device id used to live — the format is unchanged, only
-    // the source of the identifier differs.
-    assert_eq!(
-        conflict_copy_path("doc.txt", "work-laptop", 1_700_000_000),
-        "doc.conflict-work-laptop-1700000000.txt",
-    );
-}
-
-#[test]
-fn sanitise_for_path_handles_special_chars() {
-    // The three cases called out by the design: whitespace, path
-    // separators, and dots all replace one-for-one and lowercase.
-    assert_eq!(sanitise_for_path("Work Laptop"), "work-laptop");
-    assert_eq!(sanitise_for_path("home/server"), "home-server");
-    assert_eq!(sanitise_for_path(".."), "--");
-}
-
-#[test]
-fn sanitise_for_path_lowercases_and_normalises_metacharacters() {
-    // Mixed-case alphanumerics and apostrophes survive intact
-    // except for the lowercasing pass; shell metacharacters,
-    // colons, and backslashes normalise to single dashes
-    // one-for-one. Replacement is not collapsed, so `C:\` becomes
-    // `c--` (colon + backslash).
-    assert_eq!(sanitise_for_path("Joe's MacBook"), "joe's-macbook");
-    assert_eq!(sanitise_for_path("C:\\users\\joe"), "c--users-joe");
-}
-
-#[test]
-fn sanitise_for_path_empty_input_returns_empty() {
-    // An empty input must produce an empty output so the caller
-    // can detect the case and fall back to the short device id —
-    // returning a placeholder here would defeat the fallback.
-    assert_eq!(sanitise_for_path(""), "");
-}
-
+/// A displaced local row is kept at a sibling path named after its own
+/// content and modified time, with its extension, size and blocks intact.
 #[tokio::test]
-async fn persist_conflict_copy_uses_friendly_name_when_set() {
+async fn persist_conflict_copy_names_the_copy_after_the_loser() {
     let (_dir, engine) = make_engine("f");
-    let engine = engine.with_local_device_name(Some("Work Laptop".to_string()));
-    // Seed a local row so `merge_files` has something to displace.
-    engine
-        .index
-        .upsert(&IndexEntry {
-            path: "doc.txt".into(),
-            is_dir: false,
-            size: 10,
-            modified: 1_000_000_000,
-            block_hashes: vec![0u8; 32],
-            deleted: false,
-            row_version: 0,
-            version: vec![(1, 1)],
-        })
-        .unwrap();
-    // Concurrent incoming write — neither vector dominates.
+    seed_doc(&engine, 1_000_000_000, vec![(2, 1)], 7);
     engine
         .merge_files(
             "peer-test",
-            &[FileInfo {
-                name: "doc.txt".into(),
-                file_type: FILE_TYPE_FILE,
-                size: 99,
-                modified: 2_000_000_000,
-                sequence: 0,
-                block_size: 128 * 1024,
-                deleted: false,
-                invalid: false,
-                no_permissions: false,
-                version: Version {
-                    counters: vec![(2, 1)],
-                },
-                block_hashes: vec![[1u8; 32]],
-            }],
-            None,
+            &[concurrent_row(2_000_000_000, vec![(1, 1)], 1)], None,
         )
         .unwrap();
-    // The displaced local row should be persisted at a sibling
-    // path stamped with the sanitised friendly name, not the
-    // opaque short device id.
-    let conflict_row = engine
-        .index
-        .list_children("")
-        .unwrap()
-        .into_iter()
-        .find(|e| e.path.starts_with("doc.conflict-work-laptop-"))
-        .expect("conflict copy should use the friendly name");
-    assert_eq!(
-        std::path::Path::new(&conflict_row.path)
-            .extension()
-            .and_then(std::ffi::OsStr::to_str),
-        Some("txt"),
-        "conflict copy preserves the original extension",
-    );
-    assert_eq!(
-        conflict_row.size, 10,
-        "conflict copy keeps local content size"
-    );
+    let expected = conflict_copy_path("doc.txt", &conflict_content_id(&[7u8; 32]), 1_000_000_000);
+    let copy = engine.index.get(&expected).unwrap().expect("conflict copy");
+    assert_eq!(copy.size, 10);
+    assert_eq!(copy.block_hashes, vec![7u8; 32]);
+    assert!(expected.ends_with("-1000000000.txt"), "{expected}");
 }
 
+/// A copy whose path already holds a row (the same loser preserved before,
+/// or a copy someone deleted) is not written again.
 #[tokio::test]
-async fn persist_conflict_copy_falls_back_to_short_id_without_name() {
+async fn persist_conflict_copy_leaves_an_existing_or_deleted_copy_alone() {
     let (_dir, engine) = make_engine("f");
-    // No friendly name configured — `local_device_name` is `None`
-    // by default — so the short device id must identify the
-    // displaced side.
-    assert!(engine.local_device_name().is_none());
-    let short_id = local_short_device_id(engine.device_id());
-    let conflict_prefix = format!("doc.conflict-{short_id}-");
-
-    engine
-        .index
-        .upsert(&IndexEntry {
-            path: "doc.txt".into(),
-            is_dir: false,
-            size: 10,
-            modified: 1_000_000_000,
-            block_hashes: vec![0u8; 32],
-            deleted: false,
-            row_version: 0,
-            version: vec![(1, 1)],
-        })
-        .unwrap();
-    engine
-        .merge_files(
-            "peer-test",
-            &[FileInfo {
-                name: "doc.txt".into(),
-                file_type: FILE_TYPE_FILE,
-                size: 99,
-                modified: 2_000_000_000,
-                sequence: 0,
-                block_size: 128 * 1024,
-                deleted: false,
-                invalid: false,
-                no_permissions: false,
-                version: Version {
-                    counters: vec![(2, 1)],
-                },
-                block_hashes: vec![[1u8; 32]],
-            }],
-            None,
-        )
-        .unwrap();
-    let conflict_row = engine
-        .index
-        .list_children("")
+    let loser = IndexEntry {
+        path: "doc.txt".into(),
+        is_dir: false,
+        size: 10,
+        modified: 100,
+        block_hashes: vec![7u8; 32],
+        deleted: false,
+        row_version: 0,
+        version: vec![(2, 1)],
+    };
+    let first = engine
+        .persist_conflict_copy("doc.txt", &loser)
         .unwrap()
-        .into_iter()
-        .find(|e| e.path.starts_with(&conflict_prefix))
-        .expect("conflict copy should use the short device id when no friendly name is set");
-    assert_eq!(
-        std::path::Path::new(&conflict_row.path)
-            .extension()
-            .and_then(std::ffi::OsStr::to_str),
-        Some("txt"),
-    );
-}
-
-#[tokio::test]
-async fn persist_conflict_copy_falls_back_when_friendly_name_sanitises_to_empty() {
-    // A friendly name that consists entirely of replaced
-    // characters sanitises to a string of dashes — non-empty —
-    // and is still preferred over the short device id. The
-    // genuine empty-string case (which would otherwise produce a
-    // bare `.conflict--<ts>.` path) is the one we must guard.
-    let (_dir, engine) = make_engine("f");
-    let engine = engine.with_local_device_name(Some(String::new()));
-    let short_id = local_short_device_id(engine.device_id());
-    let conflict_prefix = format!("doc.conflict-{short_id}-");
-
-    engine
-        .index
-        .upsert(&IndexEntry {
-            path: "doc.txt".into(),
-            is_dir: false,
-            size: 10,
-            modified: 1_000_000_000,
-            block_hashes: vec![0u8; 32],
-            deleted: false,
-            row_version: 0,
-            version: vec![(1, 1)],
-        })
         .unwrap();
-    engine
-        .merge_files(
-            "peer-test",
-            &[FileInfo {
-                name: "doc.txt".into(),
-                file_type: FILE_TYPE_FILE,
-                size: 99,
-                modified: 2_000_000_000,
-                sequence: 0,
-                block_size: 128 * 1024,
-                deleted: false,
-                invalid: false,
-                no_permissions: false,
-                version: Version {
-                    counters: vec![(2, 1)],
-                },
-                block_hashes: vec![[1u8; 32]],
-            }],
-            None,
-        )
-        .unwrap();
-    let conflict_row = engine
-        .index
-        .list_children("")
-        .unwrap()
-        .into_iter()
-        .find(|e| e.path.starts_with(&conflict_prefix))
-        .expect("empty friendly name must fall back to the short device id");
-    assert_eq!(
-        std::path::Path::new(&conflict_row.path)
-            .extension()
-            .and_then(std::ffi::OsStr::to_str),
-        Some("txt"),
+    assert!(
+        engine
+            .persist_conflict_copy("doc.txt", &loser)
+            .unwrap()
+            .is_none()
     );
+    engine.index.mark_deleted(&first.path).unwrap();
+    assert!(
+        engine
+            .persist_conflict_copy("doc.txt", &loser)
+            .unwrap()
+            .is_none()
+    );
+    assert!(engine.index.get(&first.path).unwrap().unwrap().deleted);
 }
 
 #[tokio::test]
@@ -648,55 +481,206 @@ async fn merge_files_concurrent_edit_accepts_incoming() {
     );
 }
 
-#[tokio::test]
-async fn merge_files_merges_version_vectors_on_conflict() {
-    let (_dir, engine) = make_engine("f");
-    // Seed local: version = [(1, 1)]
+/// A concurrent row as a peer would send it: content `marker`, modified at
+/// `modified`, with version vector `version`.
+fn concurrent_row(modified: i64, version: Vec<(u64, u64)>, marker: u8) -> FileInfo {
+    FileInfo {
+        name: "doc.txt".into(),
+        file_type: FILE_TYPE_FILE,
+        size: 99,
+        modified,
+        sequence: 0,
+        block_size: 128 * 1024,
+        deleted: false,
+        invalid: false,
+        no_permissions: false,
+        version: Version { counters: version },
+        block_hashes: vec![[marker; 32]],
+    }
+}
+
+/// Seed `doc.txt` locally with content `marker`, modified at `modified`.
+fn seed_doc(engine: &SyncEngine, modified: i64, version: Vec<(u64, u64)>, marker: u8) {
     engine
         .index
         .upsert(&IndexEntry {
             path: "doc.txt".into(),
             is_dir: false,
             size: 10,
+            modified,
+            block_hashes: vec![marker; 32],
+            deleted: false,
+            row_version: 0,
+            version,
+        })
+        .unwrap();
+}
+
+/// On equal modified times the tie is broken at the lowest device id whose
+/// counters differ: there the incoming row (device 1) is ahead, so it wins,
+/// the local row becomes a conflict copy, and the row takes both histories.
+#[tokio::test]
+async fn merge_files_merges_version_vectors_when_incoming_wins_tie() {
+    let (_dir, engine) = make_engine("f");
+    seed_doc(&engine, 100, vec![(2, 1)], 0);
+    let resolved = engine
+        .merge_files("peer-test", &[concurrent_row(100, vec![(1, 1)], 1)], None)
+        .unwrap()
+        .resolved;
+    let row = engine.index.get("doc.txt").unwrap().unwrap();
+    assert_eq!(row.block_hashes, vec![1u8; 32], "incoming content must win");
+    assert_eq!(
+        row.version,
+        vec![(1, 1), (2, 1)],
+        "both counters must survive"
+    );
+    assert!(
+        resolved.iter().any(|e| e.path == "doc.txt"),
+        "the merged row must be returned for broadcast"
+    );
+    assert!(
+        resolved.iter().any(|e| e.path.starts_with("doc.conflict-")),
+        "the conflict copy must be returned for broadcast"
+    );
+}
+
+/// A local row that wins the conflict is kept exactly as it was: no copy,
+/// no merged vector, nothing to broadcast. Merging here would let the
+/// merged vector supersede the incoming row on nodes that never preserved
+/// it.
+#[tokio::test]
+async fn merge_files_keeps_local_winner_unchanged() {
+    for (local_modified, incoming_modified, local_version, incoming_version) in [
+        // Newer local modification time.
+        (200, 100, vec![(2, 1)], vec![(1, 1)]),
+        // Equal times, local ahead at the lowest differing device id.
+        (100, 100, vec![(1, 1)], vec![(2, 1)]),
+    ] {
+        let (_dir, engine) = make_engine("f");
+        seed_doc(&engine, local_modified, local_version.clone(), 0);
+        let resolved = engine
+            .merge_files(
+                "peer-test",
+                &[concurrent_row(incoming_modified, incoming_version, 1)], None,
+            )
+            .unwrap()
+            .resolved;
+        let row = engine.index.get("doc.txt").unwrap().unwrap();
+        assert_eq!(row.block_hashes, vec![0u8; 32]);
+        assert_eq!(row.version, local_version);
+        assert!(resolved.is_empty());
+        assert_eq!(engine.index.list_children("").unwrap().len(), 1);
+    }
+}
+
+/// Concurrent rows with identical content merge their histories without a
+/// conflict copy.
+#[tokio::test]
+async fn merge_files_same_content_conflict_makes_no_copy() {
+    let (_dir, engine) = make_engine("f");
+    engine
+        .index
+        .upsert(&IndexEntry {
+            path: "doc.txt".into(),
+            is_dir: false,
+            size: 99,
             modified: 100,
+            block_hashes: vec![1u8; 32],
+            deleted: false,
+            row_version: 0,
+            version: vec![(2, 1)],
+        })
+        .unwrap();
+    engine
+        .merge_files("peer-test", &[concurrent_row(200, vec![(1, 1)], 1)], None)
+        .unwrap();
+    let rows = engine.index.list_children("").unwrap();
+    assert_eq!(rows.len(), 1, "no conflict copy for identical content");
+    assert_eq!(rows[0].version, vec![(1, 1), (2, 1)]);
+}
+
+/// One node that loses two different conflicts on the same path within one
+/// second keeps both losers: their copies must not share a path.
+#[tokio::test]
+async fn conflict_copies_of_different_losers_in_one_second_both_survive() {
+    let (_dir, engine) = make_engine("f");
+    seed_doc(&engine, 100, vec![(2, 1)], 7);
+    engine
+        .merge_files("peer-test", &[concurrent_row(200, vec![(1, 1)], 1)], None)
+        .unwrap();
+    // A second, unrelated loser at the same path with the same modified time.
+    seed_doc(&engine, 100, vec![(3, 1)], 8);
+    engine
+        .merge_files("peer-test", &[concurrent_row(200, vec![(4, 1)], 2)], None)
+        .unwrap();
+    let mut copies: Vec<Vec<u8>> = engine
+        .index
+        .list_children("")
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.path.starts_with("doc.conflict-"))
+        .map(|e| e.block_hashes)
+        .collect();
+    copies.sort();
+    assert_eq!(copies, vec![vec![7u8; 32], vec![8u8; 32]]);
+}
+
+/// Every node that preserves the same loser names its copy identically, so
+/// the copies meet at one path instead of multiplying.
+#[tokio::test]
+async fn conflict_copy_path_depends_only_on_the_loser() {
+    let (_dir_a, a) = make_engine("f");
+    let (_dir_b, b) = make_engine("f");
+    assert_ne!(a.device_id(), b.device_id());
+    let loser = IndexEntry {
+        path: "doc.txt".into(),
+        is_dir: false,
+        size: 10,
+        modified: 100,
+        block_hashes: vec![7u8; 32],
+        deleted: false,
+        row_version: 0,
+        version: vec![(2, 1)],
+    };
+    let on_a = a.persist_conflict_copy("doc.txt", &loser).unwrap().unwrap();
+    let on_b = b.persist_conflict_copy("doc.txt", &loser).unwrap().unwrap();
+    assert_eq!(on_a.path, on_b.path);
+}
+
+/// The rule picks exactly one winner for any concurrent pair, whichever
+/// side evaluates it.
+#[test]
+fn incoming_wins_conflict_is_antisymmetric() {
+    let cases: [(i64, Vec<(u64, u64)>, i64, Vec<(u64, u64)>); 4] = [
+        (100, vec![(1, 1)], 100, vec![(2, 1)]),
+        (100, vec![(1, 2), (3, 1)], 100, vec![(1, 2), (2, 1)]),
+        (100, vec![(5, 1)], 200, vec![(1, 9)]),
+        (300, vec![(1, 1), (2, 3)], 300, vec![(1, 2), (2, 4)]),
+    ];
+    for (a_modified, a_version, b_modified, b_version) in cases {
+        let as_entry = |modified, version: &Vec<(u64, u64)>| IndexEntry {
+            path: "doc.txt".into(),
+            is_dir: false,
+            size: 1,
+            modified,
             block_hashes: vec![0u8; 32],
             deleted: false,
             row_version: 0,
-            version: vec![(1, 1)],
-        })
-        .unwrap();
-    // Receive incoming with concurrent VV: [(2, 1)] — neither dominates.
-    engine
-        .merge_files(
-            "peer-test",
-            &[FileInfo {
-                name: "doc.txt".into(),
-                file_type: FILE_TYPE_FILE,
-                size: 99,
-                modified: 100,
-                sequence: 0,
-                block_size: 128 * 1024,
-                deleted: false,
-                invalid: false,
-                no_permissions: false,
-                version: Version {
-                    counters: vec![(2, 1)],
-                },
-                block_hashes: vec![[1u8; 32]],
-            }],
-            None,
-        )
-        .unwrap();
-    // After merge, the row must contain BOTH counters.
-    let row = engine.index.get("doc.txt").unwrap().unwrap();
-    assert!(
-        row.version.iter().any(|(id, _)| *id == 1),
-        "local device counter dropped"
-    );
-    assert!(
-        row.version.iter().any(|(id, _)| *id == 2),
-        "remote device counter missing"
-    );
+            version: version.clone(),
+        };
+        let a_wins_at_b = incoming_wins_conflict(
+            &as_entry(b_modified, &b_version),
+            &concurrent_row(a_modified, a_version.clone(), 0),
+        );
+        let b_wins_at_a = incoming_wins_conflict(
+            &as_entry(a_modified, &a_version),
+            &concurrent_row(b_modified, b_version.clone(), 0),
+        );
+        assert_ne!(
+            a_wins_at_b, b_wins_at_a,
+            "exactly one side must win: {a_version:?} vs {b_version:?}"
+        );
+    }
 }
 
 #[tokio::test]

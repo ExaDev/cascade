@@ -278,12 +278,10 @@ async fn deletes_propagate_to_peers() {
 /// Two nodes that have never communicated each upload a different
 /// payload to the same path while disconnected. When they finally
 /// connect, version-vector dominance must not panic and both sides
-/// must end up holding a non-empty payload — naïve LWW on `modified`
+/// must end up holding a non-empty payload: naive LWW on `modified`
 /// could otherwise drop one side's row entirely if the timestamps
-/// collided. Persistent conflict-copy resolution is tracked
-/// separately, so this test does not require that both sides converge
-/// on the *same* payload — only that neither side regresses to an
-/// empty / missing row.
+/// collided. Convergence on one payload is covered by
+/// `tests/conflict_convergence.rs`.
 #[tokio::test]
 async fn version_vectors_resolve_concurrent_upload() {
     let a = Node::new("a", "shared");
@@ -405,12 +403,9 @@ async fn concurrent_edit_preserves_loser_as_conflict_copy() {
     assert!(found_on_a, "A never persisted a conflict copy for doc.txt");
     assert!(found_on_b, "B never persisted a conflict copy for doc.txt");
 
-    // The conflict copy on each side holds the OTHER payload — the
-    // payload that was discarded as the "loser" of the merge. So the
-    // sizes must match one of the two payloads. With deterministic
-    // dominance the loser is the locally-held content (which is what
-    // gets snapshotted), and the surviving original path holds the
-    // incoming payload.
+    // The loser's holder snapshots it as a conflict copy and broadcasts
+    // the copy, so both sides end up holding a copy whose size matches
+    // one of the two payloads.
     let payload_sizes = [payload_a.len() as u64, payload_b.len() as u64];
     assert!(
         payload_sizes.contains(&conflict_size_a),

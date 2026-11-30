@@ -573,10 +573,6 @@ pub struct SyncEngine {
     /// entry key in version vectors. Stable across restarts because
     /// it is derived from the persistent `DeviceIdentity::device_id`.
     device_short_id: u64,
-    /// Friendly name for the LOCAL device. When `Some`, used in place
-    /// of the opaque short device id when stamping conflict-copy paths.
-    /// Seeded from `P2pBackendConfig::device_name`.
-    local_device_name: Option<String>,
     /// Friendly-name map `device_id → name`, seeded from the static
     /// peer config at startup. Only used today to give human-readable
     /// labels in logs and conflict-copy paths generated locally; peers
@@ -776,7 +772,6 @@ impl SyncEngine {
             blocks,
             identity,
             device_short_id,
-            local_device_name: None,
             peer_names: Arc::new(RwLock::new(HashMap::new())),
             trusted: Arc::new(Mutex::new(Vec::new())),
             peers: Arc::new(Mutex::new(HashMap::new())),
@@ -1274,19 +1269,6 @@ impl SyncEngine {
         &self.relay_endpoints
     }
 
-    /// Set the friendly name for the LOCAL device. Used by
-    /// `persist_conflict_copy` when stamping conflict-copy paths;
-    /// without it, the first eight characters of the device id are used
-    /// as the fallback identifier.
-    ///
-    /// Builder-style so this can be threaded through `P2pBackend::open`
-    /// without changing the public `SyncEngine::new` signature.
-    #[must_use]
-    pub fn with_local_device_name(mut self, name: Option<String>) -> Self {
-        self.local_device_name = name;
-        self
-    }
-
     /// Seed the `device_id → friendly name` map from a list of
     /// `(device_id, name)` pairs. Existing entries are overwritten.
     /// Entries with empty names are ignored — an empty friendly name
@@ -1310,12 +1292,6 @@ impl SyncEngine {
     pub async fn peer_name(&self, device_id: &str) -> Option<String> {
         let map = self.peer_names.read().await;
         map.get(device_id).cloned()
-    }
-
-    /// Friendly name for the LOCAL device, if configured.
-    #[must_use]
-    pub fn local_device_name(&self) -> Option<&str> {
-        self.local_device_name.as_deref()
     }
 
     /// This device's short id, used as the entry key in version
@@ -2266,8 +2242,8 @@ pub fn sync_state_dir(base: &std::path::Path) -> PathBuf {
 // resolution works unchanged for the sibling modules and tests that use them.
 mod conflict_path;
 use conflict_path::{
-    conflict_copy_path, derive_device_short_id, entry_to_file_info, local_short_device_id,
-    sanitise_for_path, unix_timestamp_seconds,
+    conflict_content_id, conflict_copy_path, derive_device_short_id, entry_to_file_info,
+    unix_timestamp_seconds,
 };
 
 // Relay, hole-punch-relay, and session/message-loop methods of `SyncEngine`
