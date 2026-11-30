@@ -20,6 +20,8 @@
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
+#[cfg(not(feature = "portable"))]
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 // Only the native interactive-OAuth flow reads/writes the localhost callback
 // socket; under the `portable` feature those functions are gated out.
@@ -275,7 +277,9 @@ async fn exchange_code(
 
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await.with_context(|| {
+            format!("Token exchange failed ({status}) and its response body could not be read")
+        })?;
         anyhow::bail!("Token exchange failed ({status}): {body}");
     }
 
@@ -324,7 +328,9 @@ pub async fn start_device_code(
 
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await.with_context(|| {
+            format!("Device code request failed ({status}) and its response body could not be read")
+        })?;
         anyhow::bail!("Device code request failed ({status}): {body}");
     }
 
@@ -365,7 +371,10 @@ pub async fn poll_for_token(
             .await?;
 
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp
+            .text()
+            .await
+            .with_context(|| format!("could not read the device code token response ({status})"))?;
 
         if status.is_success() {
             let token_resp: TokenResponse = serde_json::from_str(&body)?;

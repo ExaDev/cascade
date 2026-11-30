@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use anyhow::Context as _;
 use cascade_backend_gdrive::auth;
 
 #[tokio::main]
@@ -86,7 +87,9 @@ async fn run_query(
             .await?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp.text().await.with_context(|| {
+                format!("list failed {status} and its response body could not be read")
+            })?;
             anyhow::bail!("list failed {status}: {body}");
         }
 
@@ -123,8 +126,12 @@ async fn run_query(
                 }
             } else {
                 let s = r.status();
-                let b = r.text().await.unwrap_or_default();
-                eprintln!("[{account}] failed to trash {id} ({name}): {s} {b}");
+                match r.text().await {
+                    Ok(b) => eprintln!("[{account}] failed to trash {id} ({name}): {s} {b}"),
+                    Err(e) => eprintln!(
+                        "[{account}] failed to trash {id} ({name}): {s}, response body unreadable: {e}"
+                    ),
+                }
             }
         }
 

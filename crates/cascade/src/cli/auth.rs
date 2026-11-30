@@ -153,7 +153,9 @@ pub async fn pwa_auth(ctx: &super::CliContext, command: AuthCommands) -> Result<
                 Ok(())
             } else {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let body = resp.text().await.with_context(|| {
+                    format!("daemon returned {status} and its response body could not be read")
+                })?;
                 anyhow::bail!("daemon returned {status}: {body}");
             }
         }

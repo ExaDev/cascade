@@ -442,14 +442,11 @@ mod client {
                     while buf.len() < body_start + content_length {
                         let read = stream.read(&mut chunk).await.ok()?;
                         if read == 0 {
-                            break;
+                            return None;
                         }
                         buf.extend_from_slice(&chunk[..read]);
                     }
-                    let body = buf
-                        .get(body_start..body_start + content_length)
-                        .unwrap_or_default()
-                        .to_vec();
+                    let body = buf.get(body_start..body_start + content_length)?.to_vec();
                     return Some(MockRequest {
                         method,
                         device_id,
