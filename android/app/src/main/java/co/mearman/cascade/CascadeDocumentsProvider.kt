@@ -15,6 +15,7 @@ import uniffi.cascade_ffi.CascadeException
 import uniffi.cascade_ffi.CascadeNode
 import uniffi.cascade_ffi.DirEntry
 import java.io.FileNotFoundException
+import java.io.IOException
 
 /**
  * Exposes the Cascade VFS to Android's Storage Access Framework.
@@ -113,23 +114,26 @@ class CascadeDocumentsProvider : DocumentsProvider() {
             val readSide = pipe[0]
             val writeSide = pipe[1]
             Thread({
-                ParcelFileDescriptor.AutoCloseInputStream(readSide).use { input ->
-                    val bytes = input.readBytes()
-                    try {
-                        runBlocking { node.upload(documentId, bytes) }
-                    } catch (e: CascadeException) {
-                        // The caller has already closed its write end by the time
-                        // we get here, so it believes the write succeeded. Log
-                        // loudly, and push the failure across the reliable-pipe
-                        // comm channel so any caller observing checkError()
-                        // sees it. closeWithError() throws IOException, which we
-                        // swallow here only because the failure has already been
-                        // recorded via Log.e and the pipe status.
-                        Log.e(TAG, "write-back upload failed for $documentId: ${e.message}", e)
-                        runCatching {
-                            readSide.closeWithError("upload($documentId) failed: ${e.message}")
+                try {
+                    drainWriteBack(readSide) { bytes ->
+                        try {
+                            runBlocking { node.upload(documentId, bytes) }
+                        } catch (e: CascadeException) {
+                            // The caller has already closed its write end by the time
+                            // we get here, so it believes the write succeeded. Log
+                            // loudly, and push the failure across the reliable-pipe
+                            // comm channel so any caller observing checkError()
+                            // sees it. closeWithError() throws IOException, which we
+                            // swallow here only because the failure has already been
+                            // recorded via Log.e and the pipe status.
+                            Log.e(TAG, "write-back upload failed for $documentId: ${e.message}", e)
+                            runCatching {
+                                readSide.closeWithError("upload($documentId) failed: ${e.message}")
+                            }
                         }
                     }
+                } catch (e: IOException) {
+                    Log.e(TAG, "write-back abandoned for $documentId, nothing uploaded: ${e.message}", e)
                 }
             }, "cascade-openDocument-write").start()
             return writeSide
@@ -256,4 +260,18 @@ internal object DocIdLogic {
     }
 
     fun nameOf(documentId: String): String = documentId.trimEnd('/').substringAfterLast('/')
+}
+
+/**
+ * Drain the read end of a write-back pipe, hand its content to [upload], and close it.
+ *
+ * @param readSide the read end of a pipe from [ParcelFileDescriptor.createReliablePipe].
+ * @param upload receives the content; the pipe is still open while it runs, so it can report a failure to the writer.
+ * @throws IOException when the pipe cannot be read.
+ */
+internal fun drainWriteBack(readSide: ParcelFileDescriptor, upload: (ByteArray) -> Unit) {
+    ParcelFileDescriptor.AutoCloseInputStream(readSide).use { input ->
+        val bytes = input.readBytes()
+        upload(bytes)
+    }
 }

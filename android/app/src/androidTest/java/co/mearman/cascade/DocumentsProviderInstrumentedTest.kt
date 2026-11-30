@@ -1,13 +1,18 @@
 package co.mearman.cascade
 
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.FileOutputStream
+import java.io.IOException
 
 /**
  * On-device e2e test: drives the REAL DocumentsProvider through the Android
@@ -35,6 +40,32 @@ class DocumentsProviderInstrumentedTest {
             null, null, null,
         )?.use { c -> while (c.moveToNext()) names += c.getString(0) }
         return names
+    }
+
+    @Test
+    fun writeBack_closedCleanly_uploadsEveryByte() {
+        val (readSide, writeSide) = ParcelFileDescriptor.createReliablePipe()
+        FileOutputStream(writeSide.fileDescriptor).write("complete".toByteArray())
+        writeSide.close()
+
+        val uploads = mutableListOf<String>()
+        drainWriteBack(readSide) { uploads += it.decodeToString() }
+
+        assertEquals(listOf("complete"), uploads)
+    }
+
+    @Test
+    fun writeBack_whoseWriterReportsAnError_uploadsNothing() {
+        val (readSide, writeSide) = ParcelFileDescriptor.createReliablePipe()
+        FileOutputStream(writeSide.fileDescriptor).write("partial".toByteArray())
+        writeSide.closeWithError("writer failed")
+
+        val uploads = mutableListOf<String>()
+        assertThrows(IOException::class.java) {
+            drainWriteBack(readSide) { uploads += it.decodeToString() }
+        }
+
+        assertEquals(emptyList<String>(), uploads)
     }
 
     @Test
