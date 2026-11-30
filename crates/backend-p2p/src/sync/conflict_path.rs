@@ -115,11 +115,9 @@ pub(super) fn entry_to_file_info(entry: &IndexEntry) -> Result<FileInfo> {
         file_type: FILE_TYPE_FILE,
         size: entry.size,
         modified: entry.modified,
-        // Sequence space is per-INDEX (one FolderIndex per backend instance)
-        // and the per-row `row_version` is monotonic across upserts and
-        // tombstones, so it is exactly the per-device sequence number BEP
-        // expects. See `FileInfo::sequence` for the per-index/per-device
-        // equivalence note.
+        // The row's sequence in this index: each index numbers its own rows,
+        // monotonically across upserts and tombstones, which is what
+        // `FileInfo::sequence` carries (see its doc for the delta exchange).
         sequence: u64::try_from(entry.row_version).unwrap_or(0),
         block_size,
         deleted: entry.deleted,
