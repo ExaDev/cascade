@@ -963,18 +963,18 @@ fn parse_range(header: &str, total: u64) -> std::result::Result<(u64, u64), ()> 
 ///
 /// # Errors
 ///
-/// Returns the status to answer with: `413` when the body is larger than `limit` (without reading it when its declared length already says so), or `400` when it cannot be read to its end. A partial body is never returned.
+/// Returns the status to answer with: `413` when the body is larger than `limit`, or `400` when it cannot be read to its end. A partial body is never returned. A body refused as too large is read on and discarded up to [`refused_body_read_limit`] bytes in all, so a client that has finished sending receives the `413`: answering before the body is read leaves unread bytes when the connection closes, which some clients (on Windows) see as a reset instead of the response. A declared length past that is refused without reading the body.
 async fn read_put_body(mut body: Body, limit: usize) -> std::result::Result<Bytes, StatusCode> {
     use http_body_util::BodyExt as _;
 
-    let Some(declared) = usize::try_from(body.size_hint().lower())
-        .ok()
-        .filter(|declared| *declared <= limit)
-    else {
+    let read_limit = refused_body_read_limit(limit);
+    let declared = usize::try_from(body.size_hint().lower()).unwrap_or(usize::MAX);
+    if declared > read_limit {
         tracing::warn!(limit, "PUT body declares more bytes than the limit");
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    };
-    let mut content = Vec::with_capacity(declared);
+    }
+    let mut content = Vec::with_capacity(declared.min(limit));
+    let mut length = 0_usize;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| {
             tracing::warn!(%error, limit, "could not read the PUT body");
@@ -983,13 +983,31 @@ async fn read_put_body(mut body: Body, limit: usize) -> std::result::Result<Byte
         let Ok(data) = frame.into_data() else {
             continue; // Trailers carry no content.
         };
-        if content.len().saturating_add(data.len()) > limit {
-            tracing::warn!(limit, "PUT body is larger than the limit");
+        length = length.saturating_add(data.len());
+        if length > read_limit {
+            tracing::warn!(
+                limit,
+                "PUT body is larger than the limit; closing without reading the rest"
+            );
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
-        content.extend_from_slice(&data);
+        if length <= limit {
+            content.extend_from_slice(&data);
+        } else if !content.is_empty() {
+            // Over the limit: the rest is read only to be discarded.
+            content = Vec::new();
+        }
+    }
+    if length > limit {
+        tracing::warn!(limit, "PUT body is larger than the limit");
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     Ok(Bytes::from(content))
+}
+
+/// How much of a `PUT` body refused as larger than `limit` is read before answering: twice the limit, so a body somewhat over it is read to its end, while a much larger one is cut off rather than read in full.
+const fn refused_body_read_limit(limit: usize) -> usize {
+    limit.saturating_mul(2)
 }
 
 /// Handle `PUT` — store file contents to the cache.
