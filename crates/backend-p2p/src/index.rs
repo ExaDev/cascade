@@ -15,6 +15,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use tokio::sync::watch;
 
 /// One row in the folder index.
 #[derive(Debug, Clone)]
@@ -55,6 +56,10 @@ pub struct PeerIndex {
 pub struct FolderIndex {
     conn: Mutex<Connection>,
     db_path: PathBuf,
+    /// The highest row sequence written, published after every write while
+    /// the connection lock is still held, so subscribers see it rise in step
+    /// with the rows; see [`Self::subscribe`].
+    written: watch::Sender<i64>,
 }
 
 impl std::fmt::Debug for FolderIndex {
@@ -187,9 +192,13 @@ impl FolderIndex {
         }
 
         tx.commit().context("commit schema transaction")?;
+        let max_sequence: Option<i64> = conn
+            .query_row("SELECT MAX(version) FROM files", [], |r| r.get(0))
+            .context("read highest row sequence")?;
         Ok(Self {
             conn: Mutex::new(conn),
             db_path: path.to_path_buf(),
+            written: watch::Sender::new(max_sequence.unwrap_or(0)),
         })
     }
 
@@ -228,6 +237,7 @@ impl FolderIndex {
             ],
             |r| r.get(0),
         )?;
+        self.written.send_replace(row_version);
         Ok(row_version)
     }
 
@@ -252,6 +262,7 @@ impl FolderIndex {
             params![path, now],
             |r| r.get(0),
         )?;
+        self.written.send_replace(row_version);
         Ok(row_version)
     }
 
@@ -305,6 +316,33 @@ impl FolderIndex {
             .query_map(params![since], Self::map_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Up to `limit` entries (including tombstones) with row sequence greater
+    /// than `since`, in increasing sequence order.
+    ///
+    /// Every write draws its sequence and commits its row in one statement
+    /// under the connection lock, so a read never sees a row without also
+    /// seeing every row of a lower sequence: reading forward from a cursor
+    /// misses nothing.
+    pub fn entries_after(&self, since: i64, limit: usize) -> Result<Vec<IndexEntry>> {
+        let limit = i64::try_from(limit).context("row limit exceeds i64::MAX")?;
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        let mut stmt = conn.prepare(
+            "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob
+             FROM files WHERE version > ?1 ORDER BY version ASC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![since, limit], Self::map_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Watch the highest row sequence written. The receiver is marked
+    /// changed after every write, carrying that write's sequence, so a task
+    /// that reads rows after a cursor can wait for more without polling.
+    pub fn subscribe(&self) -> watch::Receiver<i64> {
+        self.written.subscribe()
     }
 
     /// Current max row sequence number (cursor value to report after a

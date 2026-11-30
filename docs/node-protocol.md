@@ -218,14 +218,24 @@ locally. In its `ClusterConfig` a node lists, per folder, one entry for its own
 index (its id and highest sequence) and one for the recipient's index (the id
 and highest sequence it holds of it; zero for both when it holds nothing).
 
-A node sends its opening `Index` only after reading the peer's
-`ClusterConfig`. If the peer's entry for this node's index carries this index's
-current `index_id`, the `Index` holds the rows with a sequence above that entry's
-`max_sequence`; otherwise, or when the peer listed no such entry, it holds the
-whole index. A peer whose entry for its own index carries an `index_id` other
-than the one recorded for it has been reset, and the recorded sequence for it
-restarts at zero. Rows are sent in increasing sequence order, and no
-`IndexUpdate` precedes the opening `Index` on a session.
+A node sends its opening `Index` only after reading the peer's first
+`ClusterConfig` on a session; a later one on the same session sends nothing
+again. If the peer's entry for this node's index carries this index's current
+`index_id` and a `max_sequence` this index has reached, the node sends the rows
+with a sequence above it; otherwise (this index was reset, or restored from a
+backup older than what the peer holds), or when the peer listed no such entry,
+it sends the whole index. A peer whose entry for its own index carries an
+`index_id` other than the one recorded for it has been reset, and the recorded
+sequence for it restarts at zero.
+
+One sender per session reads the rows from the index in increasing sequence
+order and sends them in that order, the first frame an `Index` and the rest
+`IndexUpdate`s, each body within the frame size limit, so a large index spans
+several frames. It then sends each row as it is written, whichever local edit
+or peer wrote it, except a row the recipient itself sent that was stored
+unchanged. A peer that may not read the folder is sent an empty `Index` and
+nothing more while that lasts; the rows written meanwhile follow, in order,
+once it may.
 
 The section was appended after the frame was first frozen. A decoder that
 predates it reads the folders and the data token and ignores the rest; a frame

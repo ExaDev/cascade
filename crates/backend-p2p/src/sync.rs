@@ -5,9 +5,13 @@
 //! [`BlockStore`]. The model is Syncthing-style:
 //!
 //! 1. On a successful connection (in or out), each side sends a
-//!    [`BepMessage::ClusterConfig`] followed by [`BepMessage::Index`]
-//!    enumerating every file row in the index — including tombstones —
-//!    with its block hash list and per-file version vector.
+//!    [`BepMessage::ClusterConfig`] announcing its index's id and highest
+//!    sequence and how much of the peer's index it holds. The peer's
+//!    `ClusterConfig` starts the session's index sender, which sends every
+//!    file row (tombstones included, with its block hash list and per-file
+//!    version vector) after the sequence the peer holds: the first frame an
+//!    [`BepMessage::Index`], the rest `IndexUpdate`s, each within the frame
+//!    size limit.
 //! 2. Incoming `Index` and `IndexUpdate` frames are merged into the
 //!    local index using per-file version vector dominance. If the
 //!    local row dominates the incoming version, the incoming row is
@@ -23,10 +27,13 @@
 //!    characters of the device id. A row with `FileInfo.deleted` set
 //!    marks the local entry as a tombstone instead of overwriting its
 //!    blocks.
-//! 3. Local writes (`upload`, `update`, `delete`) bump the local
-//!    device's counter in the row's version vector, then broadcast an
-//!    `IndexUpdate` frame with the new row — tombstones included — to
-//!    every connected peer.
+//! 3. Local writes (`upload`, `update`, `delete`, renames) bump the local
+//!    device's counter in the row's version vector and write the row. Every
+//!    index write, local or merged, wakes each session's index sender,
+//!    which reads the rows after its cursor from the index in sequence order
+//!    and sends them to its peer, so a peer always receives this index in
+//!    increasing sequence order. A peer is not sent back rows it sent that
+//!    were stored unchanged.
 //! 4. When a `Backend::download` call discovers blocks missing from
 //!    the local [`BlockStore`], each connected peer is asked in turn
 //!    via [`BepMessage::Request`] and the first matching block is kept.
@@ -453,13 +460,6 @@ struct PeerHandle {
     /// `ManageRequest` frames. Shared across both frame families so a manage
     /// request can never collide with a concurrent block request id.
     next_request_id: Arc<AtomicU64>,
-    /// Whether this session's opening `Index` has been queued. Live
-    /// `IndexUpdate` broadcasts skip the session until it has, so the peer
-    /// receives this index in increasing sequence order: an update queued
-    /// ahead of the `Index` could raise the peer's recorded sequence past
-    /// rows the `Index` has yet to deliver, and a drop in between would lose
-    /// them for good.
-    index_sent: bool,
 }
 
 impl PeerHandle {
@@ -2066,7 +2066,6 @@ impl SyncEngine {
                             pending: h.pending.clone(),
                             manage_pending: h.manage_pending.clone(),
                             next_request_id: h.next_request_id.clone(),
-                            index_sent: h.index_sent,
                         },
                     )
                 })
@@ -2129,7 +2128,6 @@ impl SyncEngine {
                 pending: h.pending.clone(),
                 manage_pending: h.manage_pending.clone(),
                 next_request_id: h.next_request_id.clone(),
-                index_sent: h.index_sent,
             })
         };
         let Some(handle) = handle else {
@@ -2277,10 +2275,14 @@ use conflict_path::{
 // remain part of the same `impl SyncEngine` surface.
 mod relay_session;
 
-// Index merging, conflict copies and index broadcast live in a child module
-// to keep this file under the source-length cap. They remain part of the same
-// `impl SyncEngine` surface.
+// Index merging and conflict copies live in a child module to keep this file
+// under the source-length cap. They remain part of the same `impl SyncEngine`
+// surface.
 mod merge;
+
+// The per-session index sender lives in a child module for the same reason.
+mod index_sender;
+use index_sender::IndexSession;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
