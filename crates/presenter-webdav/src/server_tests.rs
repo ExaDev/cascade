@@ -1532,3 +1532,31 @@ async fn put_whose_backend_write_times_out_removes_the_cached_copy() {
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(file_names(cache.path()), Vec::<String>::new());
 }
+
+/// A cache write dropped while its temporary file is still being created
+/// leaves no temporary file behind.
+#[test]
+fn cache_write_dropped_while_creating_its_file_leaves_nothing() {
+    // One blocking thread, held busy, so any file operation the write hands to
+    // the blocking pool is still queued when the write is dropped.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let entry = cache.path().join("drive_big");
+    runtime.block_on(async {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || held.recv());
+        // A zero timeout polls the write once and then drops it.
+        tokio::time::timeout(Duration::ZERO, write_cache_file(&entry, StalledReader))
+            .await
+            .unwrap_err();
+        release.send(()).unwrap();
+        busy.await.unwrap().unwrap();
+        // Runs after anything the write queued, on the one blocking thread.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+    });
+    assert_eq!(file_names(cache.path()), Vec::<String>::new());
+}
