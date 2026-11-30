@@ -1290,16 +1290,22 @@ async fn put_cut_short_on_the_wire_writes_nothing() {
 
 /// A failed cache write leaves the entry it was replacing as it was: that entry
 /// may be another writer's whole content, and a stale entry is removed by the
-/// `PUT` itself before it writes to the backend.
+/// `PUT` whose backend may have stored new content.
+#[cfg(unix)]
 #[tokio::test]
 async fn failed_cache_write_keeps_the_entry_it_was_replacing() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let cache = tempfile::tempdir().unwrap();
     let entry = cache.path().join("drive_big");
-    write_cache_file(&entry, &b"previous"[..]).await.unwrap();
+    write_cache_file(&entry, b"previous").await.unwrap();
+    // A directory no file can be created in makes the write fail.
+    std::fs::set_permissions(cache.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
 
-    let reader = tokio::io::AsyncReadExt::chain(&b"partial"[..], FailingReader);
-    write_cache_file(&entry, reader).await.unwrap_err();
+    let written = write_cache_file(&entry, b"new").await;
 
+    std::fs::set_permissions(cache.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    written.unwrap_err();
     assert_eq!(file_names(cache.path()), ["drive_big"]);
     assert_eq!(std::fs::read(&entry).unwrap(), b"previous");
 }
@@ -1348,20 +1354,6 @@ async fn put_with_content_range_is_refused_without_writing() {
     }
 }
 
-/// A request body source that never yields: the client stops sending.
-#[derive(Debug, Clone, Copy)]
-struct StalledReader;
-
-impl tokio::io::AsyncRead for StalledReader {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-        _buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Pending
-    }
-}
-
 /// Names of the files in `dir`, sorted.
 fn file_names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
@@ -1370,19 +1362,6 @@ fn file_names(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
-}
-
-/// A cache write abandoned part way (its request dropped when the client
-/// disconnects) leaves no temporary file behind.
-#[tokio::test]
-async fn abandoned_cache_write_leaves_no_temporary_file() {
-    let cache = tempfile::tempdir().unwrap();
-    let entry = cache.path().join("drive_big");
-    let reader = tokio::io::AsyncReadExt::chain(&b"partial"[..], StalledReader);
-    tokio::time::timeout(Duration::from_millis(100), write_cache_file(&entry, reader))
-        .await
-        .unwrap_err();
-    assert_eq!(file_names(cache.path()), Vec::<String>::new());
 }
 
 /// Once a `PUT` has handed new content to the backend, the old cache entry is
@@ -1533,8 +1512,9 @@ async fn put_whose_backend_write_times_out_removes_the_cached_copy() {
     assert_eq!(file_names(cache.path()), Vec::<String>::new());
 }
 
-/// A cache write dropped while its temporary file is still being created
-/// leaves no temporary file behind.
+/// A cache write dropped part way (its request dropped when the client
+/// disconnects), even while its temporary file is still being created, leaves
+/// no temporary file behind.
 #[test]
 fn cache_write_dropped_while_creating_its_file_leaves_nothing() {
     // One blocking thread, held busy, so any file operation the write hands to
@@ -1550,7 +1530,7 @@ fn cache_write_dropped_while_creating_its_file_leaves_nothing() {
         let (release, held) = std::sync::mpsc::channel::<()>();
         let busy = tokio::task::spawn_blocking(move || held.recv());
         // A zero timeout polls the write once and then drops it.
-        tokio::time::timeout(Duration::ZERO, write_cache_file(&entry, StalledReader))
+        tokio::time::timeout(Duration::ZERO, write_cache_file(&entry, b"content"))
             .await
             .unwrap_err();
         release.send(()).unwrap();
@@ -1611,6 +1591,33 @@ async fn put_refused_as_too_large_is_read_through_up_to_twice_the_limit() {
     assert_eq!(
         put_counting(10 * LIMIT, LIMIT).await,
         (StatusCode::PAYLOAD_TOO_LARGE, 2 * LIMIT + 1)
+    );
+}
+
+/// A cache write never truncates or replaces a temporary file that already
+/// exists, such as one another process with the same process id (in another
+/// pid namespace) is writing into a shared cache directory.
+#[tokio::test]
+async fn cache_write_never_reuses_an_existing_temporary_file() {
+    const CANDIDATES: u64 = 10_000;
+    let cache = tempfile::tempdir().unwrap();
+    for n in 0..CANDIDATES {
+        let name = format!(".partial-{}-{n}", std::process::id());
+        std::fs::write(cache.path().join(name), b"other").unwrap();
+    }
+    write_cache_file(&cache.path().join("drive_big"), b"whole")
+        .await
+        .unwrap();
+    let untouched = (0..CANDIDATES)
+        .filter(|n| {
+            let name = format!(".partial-{}-{n}", std::process::id());
+            std::fs::read(cache.path().join(name)).is_ok_and(|content| content == b"other")
+        })
+        .count();
+    assert_eq!(untouched, usize::try_from(CANDIDATES).unwrap());
+    assert_eq!(
+        std::fs::read(cache.path().join("drive_big")).unwrap(),
+        b"whole"
     );
 }
 
