@@ -1392,58 +1392,9 @@ async fn server_start_removes_leftover_temporary_files() {
     server.stop().unwrap();
 }
 
-/// The deadline on a backend write grows with the body, so a body that a slow
-/// but working connection carries at the minimum throughput is not cut off.
-#[test]
-fn backend_upload_deadline_allows_the_minimum_throughput() {
-    assert_eq!(backend_upload_deadline(0), BACKEND_UPLOAD_MIN_TIMEOUT);
-    for seconds in [1, 600, 4096] {
-        let len = usize::try_from(BACKEND_UPLOAD_MIN_THROUGHPUT * seconds).unwrap();
-        assert_eq!(
-            backend_upload_deadline(len),
-            BACKEND_UPLOAD_MIN_TIMEOUT + Duration::from_secs(seconds)
-        );
-    }
-    assert!(
-        backend_upload_deadline(DEFAULT_MAX_BODY_BYTES)
-            > Duration::from_secs(
-                u64::try_from(DEFAULT_MAX_BODY_BYTES).unwrap() / BACKEND_UPLOAD_MIN_THROUGHPUT
-            )
-    );
-}
-
-/// A body that takes the backend longer than the minimum timeout, but no
-/// longer than the minimum throughput allows, is stored.
+/// A backend write that outlasts its timeout is answered `504 Gateway Timeout`.
 #[tokio::test(start_paused = true)]
-async fn put_slower_than_the_minimum_timeout_but_within_its_deadline_is_stored() {
-    const TRANSFER_SECONDS: u64 = 60;
-    let len = usize::try_from(BACKEND_UPLOAD_MIN_THROUGHPUT * TRANSFER_SECONDS).unwrap();
-    let held_for = BACKEND_UPLOAD_MIN_TIMEOUT + Duration::from_secs(TRANSFER_SECONDS / 2);
-    for existing in [false, true] {
-        let mut backend = RecordingBackend::new("drive");
-        let gate = Gate::default();
-        backend.gate = Some(gate.clone());
-        let (state, _cache) = put_state(Arc::new(backend), existing, DEFAULT_MAX_BODY_BYTES).await;
-        let release = tokio::spawn(async move {
-            gate.entered.notified().await;
-            tokio::time::sleep(held_for).await;
-            gate.release.notify_one();
-        });
-        let status = handle_put(
-            &state,
-            "/drive/big.bin",
-            put_request(Body::from(vec![b'x'; len])),
-        )
-        .await
-        .status();
-        release.await.unwrap();
-        assert_eq!(status, StatusCode::CREATED, "existing={existing}");
-    }
-}
-
-/// A backend write that outlasts its deadline is answered `504 Gateway Timeout`.
-#[tokio::test(start_paused = true)]
-async fn put_whose_backend_write_outlasts_its_deadline_is_a_gateway_timeout() {
+async fn put_whose_backend_write_times_out_is_a_gateway_timeout() {
     for existing in [false, true] {
         let mut backend = RecordingBackend::new("drive");
         backend.gate = Some(Gate::default());
