@@ -1613,3 +1613,23 @@ async fn put_refused_as_too_large_is_read_through_up_to_twice_the_limit() {
         (StatusCode::PAYLOAD_TOO_LARGE, 2 * LIMIT + 1)
     );
 }
+
+/// A cache directory that cannot be swept (here, a path that is a file) does
+/// not stop the server starting.
+#[tokio::test]
+async fn server_starts_when_the_cache_directory_cannot_be_swept() {
+    let parent = tempfile::tempdir().unwrap();
+    let not_a_directory = parent.path().join("cache");
+    std::fs::write(&not_a_directory, b"").unwrap();
+    let server = WebDavServer::start(
+        "127.0.0.1:0",
+        Arc::new(RwLock::new(HashMap::new())),
+        not_a_directory,
+        backend_list(vec![]),
+        mount_table(vec![]),
+        None,
+    )
+    .await
+    .unwrap();
+    server.stop().unwrap();
+}

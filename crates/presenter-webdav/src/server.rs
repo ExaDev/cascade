@@ -140,7 +140,10 @@ impl WebDavServer {
     ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(bind_addr).await?;
         let port = listener.local_addr()?.port();
-        sweep_partial_cache_files(&cache_dir).await?;
+        // Leftover temporary files only take space, so failing to sweep them is no reason not to serve.
+        if let Err(error) = sweep_partial_cache_files(&cache_dir).await {
+            tracing::warn!(%error, cache_dir = %cache_dir.display(), "could not remove leftover temporary cache files");
+        }
 
         let state = AppState {
             items,
