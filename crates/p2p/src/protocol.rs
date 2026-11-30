@@ -4,7 +4,6 @@
 //! the XDR-encoded message body. The message type is the first uint32 in the
 //! body, allowing the decoder to dispatch to the correct deserialiser.
 
-use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::Result;
@@ -130,75 +129,6 @@ const MAX_GOSSIP_ADDRESSES_PER_PEER: u32 = 32;
 pub const MAX_RELAY_OFFER_ADDRESSES: u32 = 8;
 
 // ── XDR primitives ──
-
-fn encode_u32(buf: &mut Vec<u8>, val: u32) {
-    buf.extend_from_slice(&val.to_be_bytes());
-}
-
-fn encode_u64(buf: &mut Vec<u8>, val: u64) {
-    buf.extend_from_slice(&val.to_be_bytes());
-}
-
-fn encode_i64(buf: &mut Vec<u8>, val: i64) {
-    buf.extend_from_slice(&val.to_be_bytes());
-}
-
-fn encode_opaque(buf: &mut Vec<u8>, data: &[u8]) -> Result<()> {
-    let len = u32::try_from(data.len())
-        .map_err(|_| anyhow::anyhow!("opaque data length {} exceeds u32", data.len()))?;
-    encode_u32(buf, len);
-    buf.extend_from_slice(data);
-    let pad = (4 - (data.len() % 4)) % 4;
-    buf.extend(std::iter::repeat_n(0u8, pad));
-    Ok(())
-}
-
-fn encode_string(buf: &mut Vec<u8>, s: &str) -> Result<()> {
-    encode_opaque(buf, s.as_bytes())
-}
-
-fn decode_u32(data: &[u8]) -> io::Result<(u32, &[u8])> {
-    let (bytes, rest) = data
-        .split_first_chunk::<4>()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "need 4 bytes for uint32"))?;
-    Ok((u32::from_be_bytes(*bytes), rest))
-}
-
-fn decode_u64(data: &[u8]) -> io::Result<(u64, &[u8])> {
-    let (bytes, rest) = data
-        .split_first_chunk::<8>()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "need 8 bytes for uint64"))?;
-    Ok((u64::from_be_bytes(*bytes), rest))
-}
-
-fn decode_i64(data: &[u8]) -> io::Result<(i64, &[u8])> {
-    let (bytes, rest) = data
-        .split_first_chunk::<8>()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "need 8 bytes for int64"))?;
-    Ok((i64::from_be_bytes(*bytes), rest))
-}
-
-fn decode_opaque(data: &[u8]) -> io::Result<(&[u8], &[u8])> {
-    let (len, rest) = decode_u32(data)?;
-    let len = usize::try_from(len).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if rest.len() < len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "opaque data truncated",
-        ));
-    }
-    let (opaque_data, remainder) = rest.split_at(len);
-    let pad = (4 - (len % 4)) % 4;
-    let remainder = remainder.get(pad..).unwrap_or(&[]);
-    Ok((opaque_data, remainder))
-}
-
-fn decode_string(data: &[u8]) -> io::Result<(String, &[u8])> {
-    let (bytes, rest) = decode_opaque(data)?;
-    let s = String::from_utf8(bytes.to_vec())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok((s, rest))
-}
 
 // ── Protocol types ──
 
@@ -668,12 +598,6 @@ const MANAGE_CMD_PROC_SPAWN: u32 = 17;
 const MANAGE_CMD_PROC_SIGNAL: u32 = 18;
 /// Wire discriminant for [`ManageCommand::ProcKill`]. FROZEN.
 const MANAGE_CMD_PROC_KILL: u32 = 19;
-
-/// Wire sentinel for an absent optional value (for example a `None` expiry or
-/// an unbounded policy dimension). Paired with [`OPTION_SOME`].
-const OPTION_NONE: u32 = 0;
-/// Wire sentinel for a present optional value.
-const OPTION_SOME: u32 = 1;
 
 /// The outcome of a [`ManageCommand`], carried on the wire inside a
 /// [`BepMessage::ManageResponse`].
@@ -1699,20 +1623,6 @@ fn encode_manage_command(buf: &mut Vec<u8>, command: &ManageCommand) -> Result<(
 /// leaving ample headroom for any realistic command line or environment.
 const MAX_EXEC_LIST_LEN: u32 = 4096;
 
-/// Encode a list of strings as a count followed by each length-prefixed string.
-fn encode_string_list(buf: &mut Vec<u8>, items: &[String]) -> Result<()> {
-    let count = u32::try_from(items.len())
-        .map_err(|_| anyhow::anyhow!("string list length exceeds u32"))?;
-    if count > MAX_EXEC_LIST_LEN {
-        anyhow::bail!("string list length {count} exceeds maximum {MAX_EXEC_LIST_LEN}");
-    }
-    encode_u32(buf, count);
-    for item in items {
-        encode_string(buf, item)?;
-    }
-    Ok(())
-}
-
 /// Encode an environment as a count followed by each `(name, value)` pair.
 fn encode_env(buf: &mut Vec<u8>, env: &[(String, String)]) -> Result<()> {
     let count = u32::try_from(env.len()).map_err(|_| anyhow::anyhow!("env length exceeds u32"))?;
@@ -1735,48 +1645,6 @@ const fn manage_config_format_tag(format: ManageConfigFormat) -> u32 {
         ManageConfigFormat::Yaml => MANAGE_CONFIG_FORMAT_YAML,
         ManageConfigFormat::Json => MANAGE_CONFIG_FORMAT_JSON,
     }
-}
-
-fn encode_i32(buf: &mut Vec<u8>, val: i32) {
-    buf.extend_from_slice(&val.to_be_bytes());
-}
-
-/// Encode an `Option<i64>` as a one-word presence sentinel followed, when
-/// present, by the value. Keeps an absent dimension distinct from a zero value.
-fn encode_opt_i64(buf: &mut Vec<u8>, val: Option<i64>) {
-    match val {
-        None => encode_u32(buf, OPTION_NONE),
-        Some(v) => {
-            encode_u32(buf, OPTION_SOME);
-            encode_i64(buf, v);
-        }
-    }
-}
-
-/// Encode an `Option<i32>` as a one-word presence sentinel followed, when
-/// present, by the value. Mirrors [`encode_opt_i64`] for the `i32`-typed exit
-/// code and signal carried by [`BepMessage::ExecExit`].
-fn encode_opt_i32(buf: &mut Vec<u8>, val: Option<i32>) {
-    match val {
-        None => encode_u32(buf, OPTION_NONE),
-        Some(v) => {
-            encode_u32(buf, OPTION_SOME);
-            encode_i32(buf, v);
-        }
-    }
-}
-
-/// Encode an `Option<&str>` as a one-word presence sentinel followed, when
-/// present, by the string.
-fn encode_opt_string(buf: &mut Vec<u8>, val: Option<&str>) -> Result<()> {
-    match val {
-        None => encode_u32(buf, OPTION_NONE),
-        Some(s) => {
-            encode_u32(buf, OPTION_SOME);
-            encode_string(buf, s)?;
-        }
-    }
-    Ok(())
 }
 
 fn encode_manage_grant(buf: &mut Vec<u8>, grant: &ManageGrant) -> Result<()> {
@@ -2097,37 +1965,6 @@ fn manage_config_format_from_tag(tag: u32) -> Result<ManageConfigFormat> {
     }
 }
 
-fn decode_i32(data: &[u8]) -> Result<(i32, &[u8])> {
-    let (bytes, rest) = data
-        .split_first_chunk::<4>()
-        .ok_or_else(|| anyhow::anyhow!("need 4 bytes for int32"))?;
-    Ok((i32::from_be_bytes(*bytes), rest))
-}
-
-/// Decode a `u16` carried on the wire as a `u32` word, rejecting an
-/// out-of-range value rather than silently truncating it.
-fn decode_u16(data: &[u8]) -> Result<(u16, &[u8])> {
-    let (val, rest) = decode_u32(data)?;
-    let narrowed =
-        u16::try_from(val).map_err(|_| anyhow::anyhow!("value {val} exceeds u16 range"))?;
-    Ok((narrowed, rest))
-}
-
-/// Decode a length-prefixed list of strings written by [`encode_string_list`].
-fn decode_string_list(data: &[u8]) -> Result<(Vec<String>, &[u8])> {
-    let (count, mut rest) = decode_u32(data)?;
-    if count > MAX_EXEC_LIST_LEN {
-        anyhow::bail!("string list length {count} exceeds maximum {MAX_EXEC_LIST_LEN}");
-    }
-    let mut items = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        let (item, next) = decode_string(rest)?;
-        items.push(item);
-        rest = next;
-    }
-    Ok((items, rest))
-}
-
 /// Decode a length-prefixed environment written by [`encode_env`].
 fn decode_env(data: &[u8]) -> Result<(Vec<(String, String)>, &[u8])> {
     let (count, mut rest) = decode_u32(data)?;
@@ -2237,45 +2074,6 @@ fn decode_oplog_data(data: &[u8]) -> Result<BepMessage> {
         from_seq,
         ops,
     })
-}
-
-/// Decode an `Option<i64>` written by [`encode_opt_i64`].
-fn decode_opt_i64(data: &[u8]) -> Result<(Option<i64>, &[u8])> {
-    let (tag, rest) = decode_u32(data)?;
-    match tag {
-        OPTION_NONE => Ok((None, rest)),
-        OPTION_SOME => {
-            let (val, rest) = decode_i64(rest)?;
-            Ok((Some(val), rest))
-        }
-        other => anyhow::bail!("invalid option sentinel {other}"),
-    }
-}
-
-/// Decode an `Option<i32>` written by [`encode_opt_i32`].
-fn decode_opt_i32(data: &[u8]) -> Result<(Option<i32>, &[u8])> {
-    let (tag, rest) = decode_u32(data)?;
-    match tag {
-        OPTION_NONE => Ok((None, rest)),
-        OPTION_SOME => {
-            let (val, rest) = decode_i32(rest)?;
-            Ok((Some(val), rest))
-        }
-        other => anyhow::bail!("invalid option sentinel {other}"),
-    }
-}
-
-/// Decode an `Option<String>` written by [`encode_opt_string`].
-fn decode_opt_string(data: &[u8]) -> Result<(Option<String>, &[u8])> {
-    let (tag, rest) = decode_u32(data)?;
-    match tag {
-        OPTION_NONE => Ok((None, rest)),
-        OPTION_SOME => {
-            let (val, rest) = decode_string(rest)?;
-            Ok((Some(val), rest))
-        }
-        other => anyhow::bail!("invalid option sentinel {other}"),
-    }
 }
 
 fn decode_manage_grant(data: &[u8]) -> Result<(ManageGrant, &[u8])> {
@@ -2489,6 +2287,16 @@ fn decode_version(data: &[u8]) -> Result<(Version, &[u8])> {
     }
     Ok((Version { counters }, rest))
 }
+
+// XDR primitive codecs live in a child module to keep this file under the
+// source-length cap; imported here so every frame codec uses them unqualified.
+mod xdr;
+use xdr::{
+    decode_i32, decode_i64, decode_opaque, decode_opt_i32, decode_opt_i64, decode_opt_string,
+    decode_string, decode_string_list, decode_u16, decode_u32, decode_u64, encode_i32, encode_i64,
+    encode_opaque, encode_opt_i32, encode_opt_i64, encode_opt_string, encode_string,
+    encode_string_list, encode_u32, encode_u64,
+};
 
 #[cfg(test)]
 #[path = "protocol_tests.rs"]
