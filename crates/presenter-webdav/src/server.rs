@@ -116,7 +116,7 @@ pub struct UploadBudget {
 }
 
 impl UploadBudget {
-    /// A budget for [`PUT_BODIES_IN_MEMORY`] bodies of `max_body_bytes` each.
+    /// A budget for two bodies of `max_body_bytes` each (`PUT_BODIES_IN_MEMORY`), so a body at the limit is always accepted while no other is held.
     #[must_use]
     pub fn for_body_limit(max_body_bytes: usize) -> Self {
         Self {
