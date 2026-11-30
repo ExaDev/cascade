@@ -768,7 +768,7 @@ impl Drop for PartialCacheFile {
 ///
 /// # Errors
 ///
-/// Returns the first I/O error from reading `content` or writing the entry. The temporary file is removed and the entry at `cache_path` is left as it was: it may be another writer's whole content, and a `PUT` removes the stale entry it replaces itself before writing to the backend.
+/// Returns the first I/O error from reading `content` or writing the entry. The temporary file is removed and the entry at `cache_path` is left as it was: it may be another writer's whole content, and a `PUT` whose backend may have stored new content removes the stale entry itself (`StaleCacheEntry`).
 async fn write_cache_file(
     cache_path: &Path,
     mut content: impl tokio::io::AsyncRead + Unpin,
