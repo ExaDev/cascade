@@ -70,6 +70,39 @@ impl PeerIndex {
     }
 }
 
+/// A conflict copy waiting for its loser's blocks; see
+/// [`FolderIndex::pending_copies`].
+#[derive(Debug, Clone)]
+pub struct PendingCopy {
+    /// The losing version, at the path it lost at.
+    pub loser: IndexEntry,
+    /// Failed attempts to fetch its blocks so far.
+    pub attempts: u64,
+    /// When it may next be tried, in Unix seconds.
+    pub next_attempt: i64,
+}
+
+/// The view of the index a [`FolderIndex::write_atomically`] decision reads
+/// through, and where it defers conflict copies.
+#[derive(Debug)]
+pub struct AtomicWrite<'a> {
+    conn: &'a Connection,
+    deferred: Vec<IndexEntry>,
+}
+
+impl AtomicWrite<'_> {
+    /// The row at `path`, as the index holds it now.
+    pub fn get(&self, path: &str) -> Result<Option<IndexEntry>> {
+        FolderIndex::get_with(self.conn, path)
+    }
+
+    /// Keep `loser`, at the path it lost at, waiting until its blocks are
+    /// held so its conflict copy can be written with content behind it.
+    pub fn defer_copy(&mut self, loser: IndexEntry) {
+        self.deferred.push(loser);
+    }
+}
+
 /// SQLite-backed folder index.
 pub struct FolderIndex {
     conn: Mutex<Connection>,
@@ -222,18 +255,21 @@ impl FolderIndex {
         }
 
         if current_version < 5 {
-            // Migration 5: conflicts waiting for the losing version's blocks.
-            // A concurrent peer row whose loser is not held here is kept
-            // here, with the peer's version, until the blocks are fetched and
-            // the conflict can be resolved without losing the loser.
+            // Migration 5: conflict copies waiting for the losing version's
+            // blocks. The winner of a conflict is written at once; a loser
+            // whose blocks are not held here waits in this table, keyed by
+            // the path it lost at and its content, until they are fetched
+            // and its copy can be written with content behind it.
             tx.execute_batch(&format!(
-                "CREATE TABLE IF NOT EXISTS pending_conflicts (
-                    path TEXT PRIMARY KEY NOT NULL,
+                "CREATE TABLE IF NOT EXISTS pending_copies (
+                    path TEXT NOT NULL,
                     size INTEGER NOT NULL,
                     modified INTEGER NOT NULL,
                     block_hashes BLOB NOT NULL,
-                    deleted INTEGER NOT NULL,
-                    version_blob BLOB NOT NULL
+                    version_blob BLOB NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (path, modified, block_hashes)
                  );
                  PRAGMA user_version = {SCHEMA_VERSION};",
             ))
@@ -269,24 +305,46 @@ impl FolderIndex {
 
     /// Decide rows to write from what the index holds now, and write them,
     /// with no other write in between: `decide` reads any path through the
-    /// lookup it is given and returns the rows to write, in order, and they
-    /// are written in one transaction under the connection lock before any
-    /// other reader or writer runs. Returns the rows written, each carrying
-    /// its new sequence.
+    /// [`AtomicWrite`] it is given and returns the rows to write, in order,
+    /// and they are written, with any copies it deferred, in one transaction
+    /// under the connection lock before any other reader or writer runs.
+    /// Returns the rows written, each carrying its new sequence.
     ///
     /// A decision made on a row read earlier and written later can overwrite
     /// a change made in between; this closes that gap.
     pub fn write_atomically<F>(&self, decide: F) -> Result<Vec<IndexEntry>>
     where
-        F: FnOnce(&dyn Fn(&str) -> Result<Option<IndexEntry>>) -> Result<Vec<IndexEntry>>,
+        F: FnOnce(&mut AtomicWrite<'_>) -> Result<Vec<IndexEntry>>,
     {
         let mut conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         let tx = conn.transaction()?;
-        let rows = decide(&|path| Self::get_with(&tx, path))?;
+        let mut write = AtomicWrite {
+            conn: &tx,
+            deferred: Vec::new(),
+        };
+        let rows = decide(&mut write)?;
+        let deferred = write.deferred;
         let mut written = Vec::with_capacity(rows.len());
         for mut row in rows {
             row.row_version = Self::upsert_with(&tx, &row)?;
             written.push(row);
+        }
+        for copy in &deferred {
+            // The same loser (path, time and content) already waiting stays
+            // as it is: its copy is the same whatever vector it arrived with,
+            // since a copy takes a vector of its own.
+            tx.execute(
+                "INSERT INTO pending_copies (path, size, modified, block_hashes, version_blob)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (path, modified, block_hashes) DO NOTHING",
+                params![
+                    copy.path,
+                    i64::try_from(copy.size).unwrap_or(i64::MAX),
+                    copy.modified,
+                    copy.block_hashes,
+                    encode_version_blob(&copy.version),
+                ],
+            )?;
         }
         tx.commit()?;
         if let Some(last) = written.last() {
@@ -295,48 +353,54 @@ impl FolderIndex {
         Ok(written)
     }
 
-    /// Keep `entry`, a concurrent peer row whose conflict cannot be resolved
-    /// yet, until [`Self::clear_pending_conflict`]. A later row for the same
-    /// path replaces it.
-    pub fn defer_conflict(&self, entry: &IndexEntry) -> Result<()> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        conn.execute(
-            "INSERT OR REPLACE INTO pending_conflicts
-               (path, size, modified, block_hashes, deleted, version_blob)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                entry.path,
-                i64::try_from(entry.size).unwrap_or(i64::MAX),
-                entry.modified,
-                entry.block_hashes,
-                i64::from(entry.deleted),
-                encode_version_blob(&entry.version),
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// The peer rows waiting in [`Self::defer_conflict`], with no sequence.
-    pub fn pending_conflicts(&self) -> Result<Vec<IndexEntry>> {
+    /// Every conflict copy waiting for its loser's blocks, oldest path
+    /// first.
+    pub fn pending_copies(&self) -> Result<Vec<PendingCopy>> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         let mut stmt = conn.prepare(
-            "SELECT path, 0, size, modified, block_hashes, deleted, 0, version_blob
-             FROM pending_conflicts ORDER BY path",
+            "SELECT path, 0, size, modified, block_hashes, 0, 0, version_blob,
+                    attempts, next_attempt
+             FROM pending_copies ORDER BY path, modified",
         )?;
         let rows = stmt
-            .query_map([], Self::map_row)?
+            .query_map([], |r| {
+                Ok(PendingCopy {
+                    loser: Self::map_row(r)?,
+                    attempts: r.get::<_, i64>(8)?.cast_unsigned(),
+                    next_attempt: r.get(9)?,
+                })
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    /// Drop the pending row at `entry.path` if it is still `entry`'s
-    /// version; a newer row deferred since stays.
-    pub fn clear_pending_conflict(&self, entry: &IndexEntry) -> Result<()> {
+    /// Drop the pending copy of `loser`: written, or no longer needed.
+    pub fn clear_pending_copy(&self, loser: &IndexEntry) -> Result<()> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         conn.execute(
-            "DELETE FROM pending_conflicts WHERE path = ?1 AND version_blob = ?2",
-            params![entry.path, encode_version_blob(&entry.version)],
+            "DELETE FROM pending_copies WHERE path = ?1 AND modified = ?2 AND block_hashes = ?3",
+            params![loser.path, loser.modified, loser.block_hashes],
         )?;
+        Ok(())
+    }
+
+    /// Record a failed attempt to fetch `loser`'s blocks: it is not tried
+    /// again before `next_attempt` (Unix seconds).
+    pub fn back_off_pending_copy(&self, loser: &IndexEntry, next_attempt: i64) -> Result<()> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        conn.execute(
+            "UPDATE pending_copies SET attempts = attempts + 1, next_attempt = ?4
+             WHERE path = ?1 AND modified = ?2 AND block_hashes = ?3",
+            params![loser.path, loser.modified, loser.block_hashes, next_attempt],
+        )?;
+        Ok(())
+    }
+
+    /// Make every pending copy due now, as when a new peer connects that may
+    /// hold the blocks.
+    pub fn make_pending_copies_due(&self) -> Result<()> {
+        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        conn.execute("UPDATE pending_copies SET next_attempt = 0", [])?;
         Ok(())
     }
 

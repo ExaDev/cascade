@@ -35,12 +35,12 @@ pub(super) enum Merged {
     Unchanged,
     /// The peer's row was stored as it was.
     Accepted,
-    /// A conflict was resolved: the loser kept as a copy, the winner written
-    /// under the merged vector.
-    Resolved,
-    /// A conflict whose loser's blocks are not held here; nothing was
-    /// written, and the peer row waits in the index's pending conflicts.
-    Deferred,
+    /// A conflict was resolved: the winner written under the merged vector,
+    /// and the loser kept as a copy, or left waiting for its blocks.
+    Resolved {
+        /// Whether the loser's copy waits for blocks not held here.
+        copy_deferred: bool,
+    },
 }
 
 impl SyncEngine {
@@ -55,11 +55,11 @@ impl SyncEngine {
     /// never at version vectors that earlier resolutions merged. Whichever
     /// side loses, this node preserves the loser as a conflict copy (unless
     /// its content equals the winner's) and writes the winner under the
-    /// merged vector, which then dominates both sides' versions. A node
-    /// supersedes only a loser it has preserved, with its blocks: when the
-    /// loser's blocks are not held here, the peer row is deferred (see
-    /// [`Self::retry_pending_conflicts`]) and nothing is written until they
-    /// are.
+    /// merged vector, which then dominates both sides' versions. The winner
+    /// is written at once. A copy row is written only with its content held
+    /// here: when the loser's blocks are not, its copy waits in the index
+    /// (see [`Self::retry_pending_copies`]) until they are fetched, so no
+    /// copy is ever advertised that no peer can read.
     ///
     /// Each row is read, decided and written in one step (see
     /// [`crate::index::FolderIndex::write_atomically`]), so a local write
@@ -71,8 +71,8 @@ impl SyncEngine {
     /// After processing the batch, the highest `FileInfo::sequence`
     /// observed is recorded as held of `peer_device_id`'s index (see
     /// [`crate::index::FolderIndex::advance_peer_max_sequence`]), so the next
-    /// `ClusterConfig` asks that peer only for rows beyond it; deferred rows
-    /// are kept in the index, so moving past them loses nothing.
+    /// `ClusterConfig` asks that peer only for rows beyond it; copies waiting
+    /// for blocks are kept in the index, so moving past them loses nothing.
     ///
     /// When `session` is the peer's own session, each row stored exactly as
     /// the peer sent it is recorded there before it is written, so that
@@ -87,7 +87,7 @@ impl SyncEngine {
         session: Option<&super::IndexSession>,
     ) -> Result<MergeOutcome> {
         let mut outcome = MergeOutcome::default();
-        let mut deferred = false;
+        let mut copy_deferred = false;
         for file in files {
             if file.file_type == FILE_TYPE_DIR {
                 continue;
@@ -110,13 +110,11 @@ impl SyncEngine {
             match merged {
                 Merged::Unchanged => {}
                 Merged::Accepted => outcome.accepted.extend(rows),
-                Merged::Resolved => outcome.resolved.extend(rows),
-                Merged::Deferred => {
-                    self.index.defer_conflict(&entry_from_file_info(
-                        file,
-                        file.version.counters.clone(),
-                    ))?;
-                    deferred = true;
+                Merged::Resolved {
+                    copy_deferred: deferred,
+                } => {
+                    outcome.resolved.extend(rows);
+                    copy_deferred |= deferred;
                 }
             }
         }
@@ -124,7 +122,7 @@ impl SyncEngine {
             self.index
                 .advance_peer_max_sequence(peer_device_id, max_seq)?;
         }
-        if deferred {
+        if copy_deferred {
             self.wake_conflict_worker();
         }
         Ok(outcome)
@@ -138,9 +136,9 @@ impl SyncEngine {
         session: Option<&super::IndexSession>,
     ) -> Result<(Merged, Vec<IndexEntry>)> {
         let mut merged = Merged::Unchanged;
-        let rows = self.index.write_atomically(|lookup| {
+        let rows = self.index.write_atomically(|write| {
             let incoming = entry_from_file_info(file, file.version.counters.clone());
-            let Some(local) = lookup(&file.name)? else {
+            let Some(local) = write.get(&file.name)? else {
                 merged = Merged::Accepted;
                 return Ok(take_unchanged(incoming, session));
             };
@@ -164,16 +162,20 @@ impl SyncEngine {
                 (local, incoming)
             };
             let mut rows = Vec::with_capacity(2);
+            let mut copy_deferred = false;
             if differ {
-                if !self.holds_blocks(&loser) {
-                    merged = Merged::Deferred;
-                    return Ok(Vec::new());
+                if self.holds_blocks(&loser) {
+                    rows.extend(
+                        self.plan_conflict_copy(&file.name, &loser, &|path| write.get(path))?,
+                    );
+                } else {
+                    write.defer_copy(loser);
+                    copy_deferred = true;
                 }
-                rows.extend(self.plan_conflict_copy(&file.name, &loser, lookup)?);
             }
             winner.version = union.counters;
             rows.push(winner);
-            merged = Merged::Resolved;
+            merged = Merged::Resolved { copy_deferred };
             Ok(rows)
         })?;
         Ok((merged, rows))

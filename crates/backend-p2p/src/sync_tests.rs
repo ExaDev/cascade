@@ -510,9 +510,9 @@ impl SyncEngine {
         original_path: &str,
         loser: &IndexEntry,
     ) -> Result<Option<IndexEntry>> {
-        let written = self.index.write_atomically(|lookup| {
+        let written = self.index.write_atomically(|write| {
             Ok(self
-                .plan_conflict_copy(original_path, loser, lookup)?
+                .plan_conflict_copy(original_path, loser, &|path| write.get(path))?
                 .into_iter()
                 .collect())
         })?;
@@ -795,12 +795,12 @@ async fn concurrent_edits_pick_one_winner_whatever_the_arrival_order() {
     }
 }
 
-/// A conflict whose loser's blocks are not held here is not resolved: no
-/// copy row is written and the winner does not supersede the loser. The
-/// peer row waits, across a restart, until the blocks are held, and is then
-/// resolved with the copy's content held here.
+/// A conflict whose loser's blocks are not held here takes the winner at
+/// once, so the newer edit shows even with the loser's device away; only the
+/// loser's copy waits, and no copy row exists until its content is held. The
+/// wait survives a restart, and the copy is written once the blocks are.
 #[tokio::test]
-async fn a_conflict_waits_for_the_losers_blocks() {
+async fn a_losers_copy_waits_for_its_blocks_but_the_winner_does_not() {
     let dir = tempdir().unwrap();
     let open = || {
         let index = Arc::new(FolderIndex::open(&dir.path().join("idx.db")).unwrap());
@@ -813,42 +813,95 @@ async fn a_conflict_waits_for_the_losers_blocks() {
         )
     };
     let engine = open();
-    seed_doc(&engine, 200, vec![(2, 1)], 2).await;
-    let outcome = engine
-        .merge_files("peer-test", &[concurrent_row(100, vec![(1, 1)], 1)], None)
+    // The local row is the older edit, whose blocks this node never held.
+    engine
+        .index
+        .upsert(&IndexEntry {
+            path: "doc.txt".into(),
+            is_dir: false,
+            size: 10,
+            modified: 100,
+            block_hashes: vec![1u8; 32],
+            deleted: false,
+            row_version: 0,
+            version: vec![(1, 1)],
+        })
         .unwrap();
-    assert!(outcome.accepted.is_empty() && outcome.resolved.is_empty());
+    let outcome = engine
+        .merge_files("peer-test", &[concurrent_row(200, vec![(2, 1)], 2)], None)
+        .unwrap();
     let row = engine.index.get("doc.txt").unwrap().unwrap();
-    assert_eq!(row.version, vec![(2, 1)], "the loser is not superseded yet");
+    assert_eq!(
+        row.block_hashes,
+        vec![2u8; 32],
+        "the newer edit shows at once"
+    );
+    assert_eq!(row.version, vec![(1, 1), (2, 1)]);
+    assert_eq!(outcome.resolved.len(), 1, "only the winner is written");
     assert_eq!(
         engine.index.list_children("").unwrap().len(),
         1,
-        "no copy row"
+        "no copy row yet"
     );
     drop(engine);
 
     let engine = open();
-    assert_eq!(engine.index.pending_conflicts().unwrap().len(), 1);
-    engine.retry_pending_conflicts().await.unwrap();
+    assert_eq!(engine.index.pending_copies().unwrap().len(), 1);
+    engine.retry_pending_copies().await.unwrap();
     assert_eq!(
-        engine.index.pending_conflicts().unwrap().len(),
+        engine.index.list_children("").unwrap().len(),
         1,
-        "still waiting: no peer has the blocks"
+        "still no copy: no peer has the blocks"
     );
+    engine.index.make_pending_copies_due().unwrap();
     hold(&engine, &[1u8; 32]).await;
-    assert!(engine.retry_pending_conflicts().await.unwrap());
-    assert!(engine.index.pending_conflicts().unwrap().is_empty());
+    assert!(engine.retry_pending_copies().await.unwrap());
+    assert!(engine.index.pending_copies().unwrap().is_empty());
     let copy = engine
         .index
         .list_children("")
         .unwrap()
         .into_iter()
         .find(|e| e.path.starts_with("doc.conflict-"))
-        .expect("the loser is kept once its blocks are held");
-    assert!(engine.holds_blocks(&copy));
+        .expect("the loser's copy is written once its blocks are held");
+    assert_eq!(copy.block_hashes, vec![1u8; 32]);
+}
+
+/// A copy whose blocks no peer serves is backed off, so later passes do not
+/// spend their fetch budget on it, and a copy whose blocks are held is
+/// written whatever the budget.
+#[tokio::test]
+async fn unfetchable_copies_back_off_and_held_ones_are_written_for_free() {
+    let (_dir, engine) = make_engine("f");
+    let loser = |marker: u8| IndexEntry {
+        path: format!("doc-{marker}.txt"),
+        is_dir: false,
+        size: 10,
+        modified: 100,
+        block_hashes: vec![marker; 32],
+        deleted: false,
+        row_version: 0,
+        version: vec![(1, 1)],
+    };
+    engine
+        .index
+        .write_atomically(|write| {
+            write.defer_copy(loser(1));
+            write.defer_copy(loser(2));
+            Ok(Vec::new())
+        })
+        .unwrap();
+    hold(&engine, &[2u8; 32]).await;
+    engine.retry_pending_copies().await.unwrap();
+    let pending = engine.index.pending_copies().unwrap();
+    assert_eq!(pending.len(), 1, "the held copy was written");
+    assert_eq!(pending[0].attempts, 1);
+    assert!(pending[0].next_attempt > unix_timestamp_seconds());
+    engine.retry_pending_copies().await.unwrap();
     assert_eq!(
-        engine.index.get("doc.txt").unwrap().unwrap().version,
-        vec![(1, 1), (2, 1)]
+        engine.index.pending_copies().unwrap()[0].attempts,
+        1,
+        "a backed-off copy is not tried again before it is due"
     );
 }
 
@@ -877,10 +930,10 @@ async fn a_write_waits_for_an_atomic_decision_in_progress() {
     });
     let written = engine
         .index
-        .write_atomically(|lookup| {
+        .write_atomically(|write| {
             started_tx.send(()).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(200));
-            assert!(lookup("doc.txt")?.is_none(), "the other write waited");
+            assert!(write.get("doc.txt")?.is_none(), "the other write waited");
             Ok(vec![IndexEntry {
                 path: "doc.txt".into(),
                 is_dir: false,

@@ -1207,12 +1207,12 @@ impl Backend for P2pBackend {
         // The prior row is read and the new one written in one step, so a
         // peer row merged in between is extended rather than overwritten.
         // Each peer session's index sender picks the row up from the index.
-        let written = self.index.write_atomically(|lookup| {
+        let written = self.index.write_atomically(|write| {
             // Bump the local device's version-vector counter so peers can
             // tell this write apart from any concurrent edit. The existing
             // counter (if any) is taken from the prior row.
             let mut version = Version {
-                counters: lookup(&path_str)?.map(|e| e.version).unwrap_or_default(),
+                counters: write.get(&path_str)?.map(|e| e.version).unwrap_or_default(),
             };
             version.bump(short_id);
             let entry = IndexEntry {
@@ -1290,13 +1290,14 @@ impl Backend for P2pBackend {
         // Peers receive the tombstone through their index senders and mirror
         // the delete. The existing row is read and the tombstone written in
         // one step, so a peer row merged in between is not overwritten.
-        self.index.write_atomically(|lookup| {
+        self.index.write_atomically(|write| {
             // Bump the local device's counter so peers see this tombstone
             // as causally newer than whatever they last received for this
             // path. Reading the existing row gives us the prior vector to
             // extend rather than overwrite.
-            let existing =
-                lookup(native)?.ok_or_else(|| anyhow::anyhow!("not in index: {native}"))?;
+            let existing = write
+                .get(native)?
+                .ok_or_else(|| anyhow::anyhow!("not in index: {native}"))?;
             let mut version = Version {
                 counters: existing.version,
             };
@@ -1330,16 +1331,17 @@ impl Backend for P2pBackend {
         // into either path in between is not overwritten. Peers learn of a
         // rename as the new row plus the old path's tombstone, in the order
         // they were written.
-        let written = self.index.write_atomically(|lookup| {
-            let existing =
-                lookup(src_str)?.ok_or_else(|| anyhow::anyhow!("not in index: {src_str}"))?;
+        let written = self.index.write_atomically(|write| {
+            let existing = write
+                .get(src_str)?
+                .ok_or_else(|| anyhow::anyhow!("not in index: {src_str}"))?;
             // The destination row inherits the source's vector with the
             // local counter bumped, merged with any prior destination
             // vector so we don't accidentally regress against a peer.
             let mut dst_version = Version {
                 counters: existing.version.clone(),
             };
-            if let Some(existing_dst) = lookup(dst_str)? {
+            if let Some(existing_dst) = write.get(dst_str)? {
                 dst_version.merge(&Version {
                     counters: existing_dst.version,
                 });

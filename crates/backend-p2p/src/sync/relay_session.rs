@@ -542,8 +542,8 @@ impl SyncEngine {
             );
         }
 
-        // A new peer may hold blocks a deferred conflict waits for.
-        self.wake_conflict_worker();
+        // A new peer may hold blocks a waiting conflict copy needs.
+        self.retry_copies_for_new_peer()?;
 
         // Writer task — pump outbound messages.
         let device_for_writer = device_id.clone();
