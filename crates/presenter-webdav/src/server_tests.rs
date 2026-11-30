@@ -1394,27 +1394,59 @@ async fn put_dropped_during_the_backend_write_leaves_no_old_entry() {
     assert_eq!(file_names(cache.path()), Vec::<String>::new());
 }
 
-/// Temporary files a killed process left in the cache directory are removed
-/// when the server starts; finished entries stay.
-#[tokio::test]
-async fn server_start_removes_leftover_temporary_files() {
-    let cache = tempfile::tempdir().unwrap();
-    std::fs::write(cache.path().join(".partial-1-0"), b"half").unwrap();
-    std::fs::write(cache.path().join("drive_big"), b"whole").unwrap();
-
+/// Start a server on `cache_dir` and stop it again, returning what is left in
+/// the directory once it has started.
+async fn cache_files_after_start(cache_dir: &Path) -> Vec<String> {
     let server = WebDavServer::start(
         "127.0.0.1:0",
         Arc::new(RwLock::new(HashMap::new())),
-        cache.path().to_path_buf(),
+        cache_dir.to_path_buf(),
         backend_list(vec![]),
         mount_table(vec![]),
         None,
     )
     .await
     .unwrap();
-
-    assert_eq!(file_names(cache.path()), ["drive_big"]);
+    let left = file_names(cache_dir);
     server.stop().unwrap();
+    left
+}
+
+/// Temporary files of a process that is still running (another instance
+/// sharing the cache directory) are left alone when a server starts, as are
+/// names it does not recognise and finished entries.
+#[tokio::test]
+async fn server_start_keeps_temporary_files_of_a_running_process() {
+    let cache = tempfile::tempdir().unwrap();
+    let running = format!(".partial-{}-0", std::process::id());
+    std::fs::write(cache.path().join(&running), b"half").unwrap();
+    std::fs::write(cache.path().join(".partial-unknown"), b"half").unwrap();
+    std::fs::write(cache.path().join("drive_big"), b"whole").unwrap();
+
+    let left = cache_files_after_start(cache.path()).await;
+
+    assert_eq!(left, [running.as_str(), ".partial-unknown", "drive_big"]);
+}
+
+/// Temporary files a process left behind when it ended are removed when a
+/// server starts.
+#[cfg(unix)]
+#[tokio::test]
+async fn server_start_removes_temporary_files_of_an_ended_process() {
+    let mut ended = std::process::Command::new("true").spawn().unwrap();
+    let ended_pid = ended.id();
+    ended.wait().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cache.path().join(format!(".partial-{ended_pid}-0")),
+        b"half",
+    )
+    .unwrap();
+    std::fs::write(cache.path().join("drive_big"), b"whole").unwrap();
+
+    let left = cache_files_after_start(cache.path()).await;
+
+    assert_eq!(left, ["drive_big"]);
 }
 
 /// A backend write that outlasts its timeout is answered `504 Gateway Timeout`.
