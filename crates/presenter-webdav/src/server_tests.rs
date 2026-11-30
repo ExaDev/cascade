@@ -1070,6 +1070,23 @@ async fn put_once(body: Body, existing: bool) -> (StatusCode, Vec<Vec<u8>>) {
 async fn put_with_limit(body: Body, existing: bool, limit: usize) -> (StatusCode, Vec<Vec<u8>>) {
     let backend = Arc::new(RecordingBackend::new("drive"));
     let writes = backend.writes.clone();
+    let (state, _cache) = put_state(backend, existing, limit).await;
+    let status = handle_put(&state, "/drive/big.bin", put_request(body))
+        .await
+        .status();
+    let writes = writes.lock().unwrap().clone();
+    (status, writes)
+}
+
+/// Server state with `backend` mounted at `drive`, a fresh cache directory (kept
+/// alive by the returned guard) and a body limit of `limit`. With `existing`,
+/// `/drive/big.bin` is already known as `drive:big`, so a `PUT` to it goes
+/// through `Backend::update`.
+async fn put_state(
+    backend: Arc<RecordingBackend>,
+    existing: bool,
+    limit: usize,
+) -> (AppState, tempfile::TempDir) {
     let backend_dyn: Arc<dyn Backend> = backend;
     let cache = tempfile::tempdir().unwrap();
     let mut state = empty_state(
@@ -1085,14 +1102,16 @@ async fn put_with_limit(body: Body, existing: bool, limit: usize) -> (StatusCode
         item.path = "drive/big.bin".to_string();
         state.items.write().await.insert(item.id.0.clone(), item);
     }
-    let request = Request::builder()
+    (state, cache)
+}
+
+/// A `PUT /drive/big.bin` request carrying `body`.
+fn put_request(body: Body) -> Request {
+    Request::builder()
         .method(Method::PUT)
         .uri("/drive/big.bin")
         .body(body)
-        .unwrap();
-    let status = handle_put(&state, "/drive/big.bin", request).await.status();
-    let writes = writes.lock().unwrap().clone();
-    (status, writes)
+        .unwrap()
 }
 
 /// A PUT either hands the backend the whole body or fails without writing: it
@@ -1213,4 +1232,28 @@ async fn failed_cache_write_leaves_no_entry() {
         .map(|found| found.unwrap().file_name())
         .collect();
     assert!(left.is_empty(), "cache still holds {left:?}");
+}
+
+/// A `PUT` carrying `Content-Range` asks for part of the file to be replaced,
+/// which the backends cannot do; storing the fragment as the whole file would
+/// lose the rest of it.
+#[tokio::test]
+async fn put_with_content_range_is_refused_without_writing() {
+    for existing in [false, true] {
+        let backend = Arc::new(RecordingBackend::new("drive"));
+        let writes = backend.writes.clone();
+        let (state, _cache) = put_state(backend, existing, DEFAULT_MAX_BODY_BYTES).await;
+        let mut request = put_request(Body::from("5678"));
+        request.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 4-7/8"),
+        );
+        let status = handle_put(&state, "/drive/big.bin", request).await.status();
+        let writes = writes.lock().unwrap().clone();
+        assert_eq!(
+            (status, writes),
+            (StatusCode::BAD_REQUEST, vec![]),
+            "existing={existing}"
+        );
+    }
 }
