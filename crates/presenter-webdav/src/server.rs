@@ -930,6 +930,12 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
         return empty_response(StatusCode::FORBIDDEN);
     }
 
+    // A `Content-Range` asks for part of the file to be replaced, and the backends only store whole files: writing the fragment as the file would lose the rest of it. RFC 9110 section 14.5 has a server that does not support partial `PUT` answer `400`.
+    if req.headers().contains_key(header::CONTENT_RANGE) {
+        tracing::warn!(path = %normalised, "rejecting a partial PUT");
+        return empty_response(StatusCode::BAD_REQUEST);
+    }
+
     // Resolve the backend by mount path and extract the backend-relative path.
     // The VFS path (without leading '/') is looked up in the mount table with
     // longest-prefix-first semantics so nested mounts route correctly.
