@@ -2127,7 +2127,11 @@ jobs:
             mount | grep -q "$SMOKE/mount" && break
           done
           mount | grep "$SMOKE/mount" || (echo "FUSE mount did not appear within 30s"; cat "$SMOKE/mount.log"; exit 1)
-          ls -la "$SMOKE/mount/" || true
+          # The backend's files sit under a directory named for its id; a broken listing or read errors or hangs, so each is bounded and fatal.
+          timeout 30 ls -la "$SMOKE/mount/smoke/" > "$SMOKE/listing.txt"
+          cat "$SMOKE/listing.txt"
+          grep -q ' hello.txt$' "$SMOKE/listing.txt"
+          test "$(timeout 30 cat "$SMOKE/mount/smoke/hello.txt")" = "pre-seeded"
           cascade --config "$SMOKE/config" stop
           wait $DAEMON 2>/dev/null || true
       - name: Dump daemon log on failure
