@@ -133,11 +133,26 @@ pub async fn copy_tree(
         );
     }
     for child in &children {
-        let child_src: PathBuf = src_path.join(&child.name);
-        let child_dst: PathBuf = dst_path.join(&child.name);
+        let child_src = child_path(src_path, &child.name);
+        let child_dst = child_path(dst_path, &child.name);
         Box::pin(copy_tree(src, child, &child_src, dst, &child_dst)).await?;
     }
     Ok(())
+}
+
+/// The backend path of `name` inside `parent`.
+///
+/// Backend paths are `/`-separated on every platform (an S3 key or a P2P
+/// index path takes the string as written), so this never uses
+/// [`Path::join`], which would insert `\` on Windows.
+fn child_path(parent: &Path, name: &str) -> PathBuf {
+    let parent = parent.to_string_lossy();
+    let parent = parent.trim_end_matches('/');
+    if parent.is_empty() {
+        PathBuf::from(name)
+    } else {
+        PathBuf::from(format!("{parent}/{name}"))
+    }
 }
 
 /// Delete `entry` from `backend`, removing a directory's contents first.
@@ -495,6 +510,13 @@ mod tests {
             Some(b"aaa".to_vec())
         );
         assert!(src.snapshot().is_empty());
+    }
+
+    #[test]
+    fn child_paths_use_forward_slashes_on_every_platform() {
+        assert_eq!(child_path(Path::new("a/b"), "c"), PathBuf::from("a/b/c"));
+        assert_eq!(child_path(Path::new(""), "c"), PathBuf::from("c"));
+        assert_eq!(child_path(Path::new("a/"), "c").to_string_lossy(), "a/c");
     }
 
     #[test]
