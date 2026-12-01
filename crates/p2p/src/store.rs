@@ -34,6 +34,47 @@ const PARTIAL_DIR_NAME: &str = "partial";
 /// margin over a write still in progress.
 pub const STALE_PARTIAL_AGE: std::time::Duration = std::time::Duration::from_hours(1);
 
+/// Remove partial blocks in `partial_dir` older than [`STALE_PARTIAL_AGE`].
+///
+/// Best effort: an entry that cannot be read or removed (renamed meanwhile,
+/// not a file, no permission) is logged and left, and the sweep goes on; a
+/// leftover file costs only disk space, and the next open tries it again.
+fn sweep_partial_blocks(partial_dir: &Path) {
+    let entries = match std::fs::read_dir(partial_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::warn!(
+                target: "cascade::p2p",
+                dir = %partial_dir.display(),
+                error = %e,
+                "could not list partial blocks to clean up",
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let swept = entry.and_then(|entry| {
+            let stale = entry
+                .metadata()?
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age >= STALE_PARTIAL_AGE);
+            if stale {
+                std::fs::remove_file(entry.path())?;
+            }
+            Ok(())
+        });
+        if let Err(e) = swept {
+            tracing::warn!(
+                target: "cascade::p2p",
+                dir = %partial_dir.display(),
+                error = %e,
+                "could not clean up a partial block",
+            );
+        }
+    }
+}
+
 /// Write `data` to `temp`, sync it, and move it to `path`.
 async fn write_then_move(temp: &Path, path: &Path, data: &[u8]) -> Result<()> {
     let mut file = tokio::fs::File::create(temp).await?;
@@ -60,21 +101,7 @@ impl BlockStore {
         let partial_dir = blocks_dir.join(PARTIAL_DIR_NAME);
         std::fs::create_dir_all(&partial_dir)
             .with_context(|| format!("creating blocks directory {}", blocks_dir.display()))?;
-        for entry in std::fs::read_dir(&partial_dir)
-            .with_context(|| format!("listing {}", partial_dir.display()))?
-        {
-            let entry = entry?;
-            let stale = entry
-                .metadata()?
-                .modified()?
-                .elapsed()
-                .is_ok_and(|age| age >= STALE_PARTIAL_AGE);
-            if stale {
-                std::fs::remove_file(entry.path()).with_context(|| {
-                    format!("removing partial block {}", entry.path().display())
-                })?;
-            }
-        }
+        sweep_partial_blocks(&partial_dir);
         Ok(Self { root: blocks_dir })
     }
 
@@ -241,6 +268,35 @@ mod tests {
             "no temporary file is left"
         );
         assert!(!store.has_block(&hash));
+    }
+
+    /// An entry in the partial directory the sweep cannot remove (here a
+    /// stale directory) is logged and left; the store still opens and the
+    /// other stale files are still removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partial_entry_that_cannot_be_removed_does_not_stop_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(BlockStore::new(dir.path()).unwrap());
+        let partial = dir.path().join(BLOCKS_DIR_NAME).join(PARTIAL_DIR_NAME);
+        let odd = partial.join("not-a-file");
+        let stale = partial.join("stale");
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(&stale, b"half").unwrap();
+        let old = std::time::SystemTime::now() - STALE_PARTIAL_AGE * 2;
+        std::fs::File::open(&odd)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(BlockStore::new(dir.path()).is_ok(), "the store opens");
+        assert!(odd.exists());
+        assert!(!stale.exists(), "the sweep went on past the odd entry");
     }
 
     /// Partial blocks left by an interrupted write are removed when a store
