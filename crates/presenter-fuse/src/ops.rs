@@ -187,11 +187,14 @@ pub struct FuseOps {
     /// method on its own session thread, which belongs to no Tokio runtime,
     /// so the handle is carried here rather than looked up from the thread.
     runtime: tokio::runtime::Handle,
-    /// The `FileEntry` of every file the latest listings returned, keyed by
-    /// stored VFS path. A kernel read names an inode it learned from `lookup`
-    /// or `readdir`, both of which list the parent, so a read finds its entry
-    /// here and goes straight to `Backend::read_range` with no path walk.
-    listed_files: std::sync::Mutex<HashMap<String, FileEntry>>,
+    /// The `FileEntry` of every file each directory's latest listing returned:
+    /// directory query path to file name to entry. A kernel read names an
+    /// inode it learned from `lookup` or `readdir`, both of which list the
+    /// parent, so a read finds its entry here and goes straight to
+    /// `Backend::read_range` with no path walk. Each listing replaces its
+    /// directory's map whole, so a file the backend no longer lists is
+    /// forgotten.
+    listed_files: std::sync::Mutex<HashMap<String, HashMap<String, FileEntry>>>,
     /// Bound on each backend call made from fuser's session thread.
     call_timeout: Duration,
 }
@@ -297,16 +300,22 @@ impl FuseOps {
                     .await?;
             Ok((backend.list_children(&native_id).await?, mount_names))
         })?;
-        let (children, mount_names) = children;
-        {
-            let mut listed = self
-                .listed_files
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for child in children.iter().filter(|child| !child.is_dir) {
-                listed.insert(child_vfs_path(stored_path, &child.name), child.clone());
-            }
-        }
+        let (mut children, mount_names) = children;
+        // A backend may list several entries under one name (Drive allows
+        // it), and a mount can show only one. Keep the entry with the smallest
+        // `ItemId`: a rule that does not depend on listing order, so `readdir`,
+        // `lookup`, `getattr` and `read` all resolve a name to the same entry.
+        children.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.0.cmp(&b.id.0)));
+        children.dedup_by(|later, kept| later.name == kept.name);
+        let files: HashMap<String, FileEntry> = children
+            .iter()
+            .filter(|child| !child.is_dir)
+            .map(|child| (child.name.clone(), child.clone()))
+            .collect();
+        self.listed_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(query, files);
         Ok(cascade_engine::vfs::merge_listing(children, &mount_names))
     }
 
@@ -318,11 +327,13 @@ impl FuseOps {
     /// the read fails rather than returning data the kernel would trust.
     #[allow(dead_code)] // Used in #[cfg(target_os = "linux")] Filesystem impl
     fn read_sync(&self, stored_path: &str, offset: u64, size: u32) -> anyhow::Result<Vec<u8>> {
+        let (parent, name) = split_vfs_path(stored_path);
         let entry = self
             .listed_files
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(stored_path)
+            .get(&vfs_query_path(&parent))
+            .and_then(|files| files.get(&name))
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("no listed file at {stored_path}"))?;
         if entry.size.is_none() {
@@ -349,8 +360,8 @@ impl FuseOps {
     /// The kernel bounds reads by the size these replies give, so a file must
     /// never be reported with a placeholder size: zero would make it read as
     /// empty (and `cp` would copy an empty file and succeed). A file the
-    /// backend lists without a size (a Google Docs, Sheets or Slides document,
-    /// which has no binary content) is answered with an I/O error instead.
+    /// backend lists without a size (on Drive, a shortcut) is answered with an
+    /// I/O error instead.
     #[must_use]
     pub fn entry_attr(inode: u64, entry: &DirEntry) -> Option<FileAttr> {
         if entry.is_dir {
@@ -535,10 +546,10 @@ mod linux {
 
             // List the directory through the VFS. `read_dir` already merges
             // backend children with injected, deduped child-mount directories.
-            // A non-directory (file) yields an error from the backend; treat it
-            // as ENOTDIR, the code the kernel expects for readdir on a file.
+            // The kernel only sends readdir for an inode it knows is a
+            // directory, so a failed listing is an I/O error, not ENOTDIR.
             let Ok(entries) = self.read_dir_sync(&dir_path) else {
-                reply.error(Errno::ENOTDIR);
+                reply.error(Errno::EIO);
                 return;
             };
 
@@ -865,6 +876,14 @@ mod tests {
                     .insert(entry.id.0.clone(), entry);
             }
 
+            /// Remove an entry, as a deletion on the backend would.
+            pub fn remove(&self, id: &ItemId) {
+                self.entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id.0);
+            }
+
             /// Insert a file entry whose `download` returns `bytes`.
             pub fn insert_with_contents(&self, entry: FileEntry, bytes: &[u8]) {
                 self.contents
@@ -1087,8 +1106,8 @@ mod tests {
         drop(runtime);
     }
 
-    /// A file the backend lists without a size (a native Google document) has
-    /// no attributes, so `lookup` and `getattr` answer EIO, and reading it
+    /// A file the backend lists without a size (a Drive shortcut) has no
+    /// attributes, so `lookup` and `getattr` answer EIO, and reading it
     /// fails instead of returning no data.
     #[test]
     fn file_of_unknown_size_is_never_presented_as_empty() {
@@ -1144,6 +1163,86 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("the stalled listing was never bounded");
             assert!(failed, "a stalled listing must fail");
+        });
+        drop(runtime);
+    }
+
+    /// A backend may list two files under one name (Drive allows it). The
+    /// listing, `lookup`, `getattr` and reads must all pick the same one, or a
+    /// read serves one file's bytes at the other's size. Each fresh
+    /// `FakeBackend` iterates its entries in a different order, so repeating
+    /// the check with new instances exercises both orders.
+    #[test]
+    fn same_named_files_resolve_to_one_entry_everywhere() {
+        use cascade_engine::types::FileEntry;
+        use fake_backend::FakeBackend;
+
+        let runtime = tokio::runtime::Runtime::new().expect("build runtime");
+        for _ in 0..16 {
+            let backend = std::sync::Arc::new(FakeBackend::new("fake"));
+            let root_id = ItemId::new("fake", "root");
+            for (native, bytes) in [("dup-b", &b"vwxyz"[..]), ("dup-a", &b"abc"[..])] {
+                let mut entry = FileEntry::file(
+                    ItemId::new("fake", native),
+                    root_id.clone(),
+                    "dup.txt".to_string(),
+                );
+                entry.size = Some(u64::try_from(bytes.len()).expect("small fixture"));
+                backend.insert_with_contents(entry, bytes);
+            }
+            let vfs = Arc::new(RwLock::new(VfsTree::new(backend)));
+            let ops = FuseOps::new_with_vfs(root_id, vfs, runtime.handle().clone());
+
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let entries = ops.read_dir_sync(ROOT_PATH).expect("list the root");
+                        assert_eq!(entries.len(), 1, "one name is listed once");
+                        let attr = entries
+                            .first()
+                            .and_then(|entry| FuseOps::entry_attr(7, entry))
+                            .expect("sized file");
+                        let bytes = ops.read_sync("dup.txt", 0, 4096).expect("read dup.txt");
+                        assert_eq!(u64::try_from(bytes.len()).expect("small"), attr.size);
+                        // The rule: the smallest `ItemId` wins.
+                        assert_eq!(bytes, b"abc".to_vec());
+                    })
+                    .join()
+                    .expect("thread panicked");
+            });
+        }
+        drop(runtime);
+    }
+
+    /// A file that a later listing no longer returns cannot be read from the
+    /// entry an earlier listing recorded.
+    #[test]
+    fn a_relisted_directory_forgets_removed_files() {
+        let runtime = tokio::runtime::Runtime::new().expect("build runtime");
+        let backend = std::sync::Arc::new(fake_backend::FakeBackend::new("fake"));
+        let root_id = ItemId::new("fake", "root");
+        let mut entry = cascade_engine::types::FileEntry::file(
+            ItemId::new("fake", "gone.txt"),
+            root_id.clone(),
+            "gone.txt".to_string(),
+        );
+        entry.size = Some(4);
+        backend.insert_with_contents(entry, b"gone");
+        let shared: Arc<dyn cascade_engine::backend::Backend> = backend.clone();
+        let vfs = Arc::new(RwLock::new(VfsTree::new(shared)));
+        let ops = FuseOps::new_with_vfs(root_id, vfs, runtime.handle().clone());
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    ops.read_dir_sync(ROOT_PATH).expect("first listing");
+                    assert!(ops.read_sync("gone.txt", 0, 4).is_ok());
+                    backend.remove(&ItemId::new("fake", "gone.txt"));
+                    ops.read_dir_sync(ROOT_PATH).expect("second listing");
+                    assert!(ops.read_sync("gone.txt", 0, 4).is_err());
+                })
+                .join()
+                .expect("thread panicked");
         });
         drop(runtime);
     }
