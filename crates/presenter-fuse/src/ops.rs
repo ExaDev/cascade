@@ -301,6 +301,19 @@ impl FuseOps {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             vfs.resolve_listing(std::path::Path::new(&query))?
         };
+        // A backend without a directory listing would list every directory as
+        // empty, which a mount would show as a healthy, empty folder.
+        if !backend.lists_children() {
+            tracing::warn!(
+                backend = backend.id(),
+                path = stored_path,
+                "backend has no directory listing, so it cannot be browsed through the FUSE mount"
+            );
+            anyhow::bail!(
+                "backend {} has no directory listing, so it cannot be browsed through the FUSE mount",
+                backend.id()
+            );
+        }
         // A backend's root is listed by its root id. Any other directory is
         // listed by the identity of the entry its parent's listing chose for
         // this name, never by resolving the path again: a path lookup may pick
@@ -870,6 +883,8 @@ mod tests {
             contents: Mutex<HashMap<String, Vec<u8>>>,
             /// When set, `list_children` never completes.
             stall_listing: bool,
+            /// What `lists_children` reports.
+            lists_children: bool,
         }
 
         impl FakeBackend {
@@ -879,6 +894,15 @@ mod tests {
                     entries: Mutex::new(HashMap::new()),
                     contents: Mutex::new(HashMap::new()),
                     stall_listing: false,
+                    lists_children: true,
+                }
+            }
+
+            /// A backend that declares it has no directory listing.
+            pub fn without_listing(id: &str) -> Self {
+                Self {
+                    lists_children: false,
+                    ..Self::new(id)
                 }
             }
 
@@ -923,6 +947,10 @@ mod tests {
 
             fn display_name(&self) -> &str {
                 &self.id
+            }
+
+            fn lists_children(&self) -> bool {
+                self.lists_children
             }
 
             async fn quota(&self) -> anyhow::Result<Option<Quota>> {
@@ -1185,6 +1213,29 @@ mod tests {
                 .expect("the stalled listing was never bounded");
             assert!(failed, "a stalled listing must fail");
         });
+        drop(runtime);
+    }
+
+    /// A backend with no directory listing (S3) lists every directory as
+    /// empty; the mount must fail the listing instead of showing it empty.
+    #[test]
+    fn a_backend_without_a_listing_fails_instead_of_listing_empty() {
+        let runtime = tokio::runtime::Runtime::new().expect("build runtime");
+        let backend = std::sync::Arc::new(fake_backend::FakeBackend::without_listing("fake"));
+        let vfs = Arc::new(RwLock::new(VfsTree::new(backend)));
+        let ops = FuseOps::new_with_vfs(ItemId::new("fake", "root"), vfs, runtime.handle().clone());
+
+        let err = std::thread::scope(|scope| {
+            scope
+                .spawn(|| ops.read_dir_sync(ROOT_PATH))
+                .join()
+                .expect("listing thread panicked")
+        })
+        .expect_err("a backend without a listing must not list as empty");
+        assert!(
+            err.to_string().contains("no directory listing"),
+            "unexpected error: {err}"
+        );
         drop(runtime);
     }
 
