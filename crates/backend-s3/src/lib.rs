@@ -847,6 +847,12 @@ impl Backend for S3Backend {
         "/"
     }
 
+    /// S3 has no directory listing here: `list_children` is the trait's empty
+    /// default, so a listing of any S3 folder would look empty.
+    fn lists_children(&self) -> bool {
+        false
+    }
+
     async fn quota(&self) -> anyhow::Result<Option<Quota>> {
         Ok(None)
     }
@@ -1315,6 +1321,14 @@ mod tests {
             table.insert(k.to_string(), toml::Value::String(v.to_string()));
         }
         toml::Value::Table(table)
+    }
+
+    /// S3 cannot list a folder, and says so, so a mount never shows a bucket
+    /// that holds objects as empty.
+    #[cfg(not(feature = "portable"))]
+    #[test]
+    fn declares_that_it_cannot_list_children() {
+        assert!(!make_backend(None).lists_children());
     }
 
     /// Construct a minimal `S3Backend` for unit tests that exercise pure logic

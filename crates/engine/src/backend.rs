@@ -162,9 +162,20 @@ pub trait Backend: Send + Sync {
 
     /// List immediate children of a directory by its native ID.
     /// Used for on-demand directory expansion in presenters.
-    /// Returns an empty vec for backends that don't support this.
+    /// Returns an empty vec for backends that don't support this; such a
+    /// backend also returns `false` from [`Backend::lists_children`].
     async fn list_children(&self, _parent_native_id: &str) -> anyhow::Result<Vec<FileEntry>> {
         Ok(vec![])
+    }
+
+    /// Whether [`Backend::list_children`] returns a directory's real contents.
+    ///
+    /// `false` means the backend has no directory listing, so its
+    /// `list_children` returns nothing whatever a directory holds. A presenter
+    /// that shows a listing to a user (the FUSE mount) refuses such a backend
+    /// with an error rather than present its directories as empty.
+    fn lists_children(&self) -> bool {
+        true
     }
 
     /// Whether `native_id` names one of this backend's top-level root
