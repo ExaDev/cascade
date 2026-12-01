@@ -209,6 +209,12 @@ jobs:
           -project swift/CascadeFileProvideriOS/CascadeFileProvideriOS.xcodeproj
           -target CascadeHostApp -sdk iphonesimulator -configuration Debug
           ARCHS=arm64 ONLY_ACTIVE_ARCH=NO build
+      - name: Boot an iOS Simulator
+        # xcodebuild gives up if CoreSimulator is still loading on a fresh
+        # runner, so wait for it and boot a device the image provides.
+        run: |
+          destination=$(python3 scripts/ios-simulator-destination.py)
+          echo "SIMULATOR_DESTINATION=${destination}" >> "$GITHUB_ENV"
       - name: Run the logic tests (Simulator)
         # Hostless unit tests for the path<->identifier mapping; the macOS
         # runner ships an iOS Simulator runtime (the dev machine does not), so
@@ -217,7 +223,7 @@ jobs:
           xcodebuild
           -project swift/CascadeFileProvideriOS/CascadeFileProvideriOS.xcodeproj
           -scheme FileProviderLogicTests -sdk iphonesimulator
-          -destination 'platform=iOS Simulator,name=iPhone 17,arch=arm64'
+          -destination "$SIMULATOR_DESTINATION"
           -configuration Debug test
       - name: Run the integration tests (Simulator)
         # Drives the REAL CascadeNode through the FFI on the simulator — the
@@ -226,7 +232,7 @@ jobs:
           xcodebuild
           -project swift/CascadeFileProvideriOS/CascadeFileProvideriOS.xcodeproj
           -scheme CascadeIntegrationTests -sdk iphonesimulator
-          -destination 'platform=iOS Simulator,name=iPhone 17,arch=arm64'
+          -destination "$SIMULATOR_DESTINATION"
           -configuration Debug test
       - name: Run the File Provider OS-registration e2e (Simulator)
         # Registers a domain via NSFileProviderManager and enumerates through
@@ -238,7 +244,7 @@ jobs:
           xcodebuild
           -project swift/CascadeFileProvideriOS/CascadeFileProvideriOS.xcodeproj
           -scheme FileProviderRegistrationE2ETests -sdk iphonesimulator
-          -destination 'platform=iOS Simulator,name=iPhone 17,arch=arm64'
+          -destination "$SIMULATOR_DESTINATION"
           -configuration Debug test
       - name: Package the Simulator app
         # The ad-hoc signed Simulator .app — drag into a booted simulator to run.
