@@ -3,12 +3,21 @@
 //! On Linux, translates FUSE callbacks into VFS queries via the engine protocol.
 //! On other platforms, provides compile-time stubs.
 
-use cascade_engine::types::{DirEntry, ItemId, VfsItem};
+use cascade_engine::types::{DirEntry, FileEntry, ItemId, VfsItem};
 use cascade_engine::vfs::VfsTree;
 
 use crate::inode::{InodeMap, ROOT_PATH};
 
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+/// Bound on each backend call made from fuser's session thread.
+///
+/// fuser answers every request on that one thread, so this is the longest a
+/// stalled backend request can hold up the rest of the mount before its own
+/// FUSE request fails with an I/O error.
+pub const BACKEND_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Translate an inode's stored VFS path into the form the `VfsTree` expects.
 ///
@@ -178,6 +187,13 @@ pub struct FuseOps {
     /// method on its own session thread, which belongs to no Tokio runtime,
     /// so the handle is carried here rather than looked up from the thread.
     runtime: tokio::runtime::Handle,
+    /// The `FileEntry` of every file the latest listings returned, keyed by
+    /// stored VFS path. A kernel read names an inode it learned from `lookup`
+    /// or `readdir`, both of which list the parent, so a read finds its entry
+    /// here and goes straight to `Backend::read_range` with no path walk.
+    listed_files: std::sync::Mutex<HashMap<String, FileEntry>>,
+    /// Bound on each backend call made from fuser's session thread.
+    call_timeout: Duration,
 }
 
 impl std::fmt::Debug for FuseOps {
@@ -219,7 +235,36 @@ impl FuseOps {
             inode_map: std::sync::Mutex::new(InodeMap::new(root_id)),
             vfs,
             runtime,
+            listed_files: std::sync::Mutex::new(HashMap::new()),
+            call_timeout: BACKEND_CALL_TIMEOUT,
         }
+    }
+
+    /// Replace the bound on each backend call (tests use a short one).
+    #[cfg(test)]
+    const fn with_call_timeout(mut self, limit: Duration) -> Self {
+        self.call_timeout = limit;
+        self
+    }
+
+    /// Run a backend future to completion on the runtime, failing it once it
+    /// has taken `call_timeout`.
+    ///
+    /// fuser serves every request from one session thread, so a backend call
+    /// that never completes would leave every later request on the mount
+    /// unanswered; bounding each call turns a stalled request into an error
+    /// for that call alone.
+    fn run_bounded<T>(
+        &self,
+        what: &str,
+        future: impl std::future::Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        let limit = self.call_timeout;
+        self.runtime.block_on(async {
+            tokio::time::timeout(limit, future)
+                .await
+                .map_err(|_| anyhow::anyhow!("{what} took longer than {limit:?}"))?
+        })
     }
 
     /// Synchronously list a directory's entries by its stored VFS path.
@@ -232,7 +277,7 @@ impl FuseOps {
     #[allow(dead_code)] // Used in #[cfg(target_os = "linux")] Filesystem impl
     fn read_dir_sync(&self, stored_path: &str) -> anyhow::Result<Vec<DirEntry>> {
         let query = vfs_query_path(stored_path);
-        self.runtime.block_on(async {
+        let children = self.run_bounded("listing a directory", async {
             // Resolve routing and the injected child-mount names under the lock,
             // clone the owning backend `Arc`, then drop the guard before the
             // await — `VfsTree::resolve_listing` returns owned data so the
@@ -250,76 +295,68 @@ impl FuseOps {
             let native_id =
                 cascade_engine::vfs::resolve_listing_native_id(backend.as_ref(), &backend_path)
                     .await?;
-            let children = backend.list_children(&native_id).await?;
-            Ok(cascade_engine::vfs::merge_listing(children, &mount_names))
-        })
+            Ok((backend.list_children(&native_id).await?, mount_names))
+        })?;
+        let (children, mount_names) = children;
+        {
+            let mut listed = self
+                .listed_files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for child in children.iter().filter(|child| !child.is_dir) {
+                listed.insert(child_vfs_path(stored_path, &child.name), child.clone());
+            }
+        }
+        Ok(cascade_engine::vfs::merge_listing(children, &mount_names))
     }
 
-    /// Synchronously read file data by its stored VFS path.
+    /// Synchronously read `size` bytes at `offset` from the file at a stored
+    /// VFS path, through the owning backend's `read_range`.
+    ///
+    /// The file must have been listed (the kernel only reads inodes that
+    /// `lookup` or `readdir` produced) and must have a known size; otherwise
+    /// the read fails rather than returning data the kernel would trust.
     #[allow(dead_code)] // Used in #[cfg(target_os = "linux")] Filesystem impl
     fn read_sync(&self, stored_path: &str, offset: u64, size: u32) -> anyhow::Result<Vec<u8>> {
-        let query = vfs_query_path(stored_path);
-        self.runtime.block_on(async {
-            // Clone the backend `Arc` while holding the read lock, then drop the
-            // lock before the await. Holding a `RwLockReadGuard` across an await
-            // point would trigger `await_holding_lock` and risk a deadlock.
-            let (backend, relative) = {
-                let vfs = self
-                    .vfs
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let (backend, relative) = vfs.resolve(std::path::Path::new(&query));
-                (Arc::clone(backend), relative)
-            };
-            let entry = backend.metadata(&relative).await?;
-            let buf = backend.download(&entry).await?;
-
-            let off = usize::try_from(offset).unwrap_or(usize::MAX);
-            if off >= buf.len() {
-                return Ok(Vec::new());
-            }
-            let remaining = buf.get(off..).unwrap_or_default();
-            let end = usize::try_from(size)
-                .unwrap_or(usize::MAX)
-                .min(remaining.len());
-            Ok(remaining.get(..end).unwrap_or_default().to_vec())
+        let entry = self
+            .listed_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(stored_path)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no listed file at {stored_path}"))?;
+        if entry.size.is_none() {
+            anyhow::bail!("{stored_path} has no byte size, so it has no readable content");
+        }
+        let backend = {
+            let vfs = self
+                .vfs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let backend = vfs.backend_by_id(entry.id.backend_id()).ok_or_else(|| {
+                anyhow::anyhow!("no backend registered for id {}", entry.id.backend_id())
+            })?;
+            Arc::clone(backend)
+        };
+        self.run_bounded("reading a file", async move {
+            backend.read_range(&entry, offset, size).await
         })
     }
 
-    /// Synchronously resolve a file's size by its stored VFS path. Returns the
-    /// `size` reported by the owning backend's `metadata`, or `None` if the
-    /// entry has no recorded size or cannot be resolved.
-    #[allow(dead_code)] // Used in #[cfg(target_os = "linux")] Filesystem impl
-    fn metadata_size_sync(&self, stored_path: &str) -> Option<u64> {
-        let query = vfs_query_path(stored_path);
-        self.runtime
-            .block_on(async {
-                let (backend, relative) = {
-                    let vfs = self
-                        .vfs
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let (backend, relative) = vfs.resolve(std::path::Path::new(&query));
-                    (Arc::clone(backend), relative)
-                };
-                backend.metadata(&relative).await.ok()
-            })
-            .and_then(|entry| entry.size)
-    }
-
-    /// Build the attributes `lookup` and `getattr` report for a listed entry.
+    /// Build the attributes `lookup` and `getattr` report for a listed entry,
+    /// or `None` when the entry is a file of unknown size.
     ///
-    /// A file's size comes from the owning backend's metadata, or zero when it
-    /// cannot be resolved. The kernel bounds page-cache reads by the size the
-    /// last `LOOKUP` or `GETATTR` reply gave, and it refreshes an expired entry
-    /// with `LOOKUP` alone, so a placeholder size in either reply makes every
-    /// read of the file return no data.
-    #[allow(dead_code)] // Used in #[cfg(target_os = "linux")] Filesystem impl
-    fn entry_attr_sync(&self, inode: u64, stored_path: &str, is_dir: bool) -> FileAttr {
-        if is_dir {
-            FileAttr::directory(inode)
+    /// The kernel bounds reads by the size these replies give, so a file must
+    /// never be reported with a placeholder size: zero would make it read as
+    /// empty (and `cp` would copy an empty file and succeed). A file the
+    /// backend lists without a size (a Google Docs, Sheets or Slides document,
+    /// which has no binary content) is answered with an I/O error instead.
+    #[must_use]
+    pub fn entry_attr(inode: u64, entry: &DirEntry) -> Option<FileAttr> {
+        if entry.is_dir {
+            Some(FileAttr::directory(inode))
         } else {
-            FileAttr::file(inode, self.metadata_size_sync(stored_path).unwrap_or(0))
+            entry.size.map(|size| FileAttr::file(inode, size))
         }
     }
 }
@@ -398,9 +435,10 @@ mod linux {
             // with injected child-mount directories — and find the named entry.
             // Using the listing (rather than a metadata probe) means an injected
             // synthetic mount directory resolves correctly even though it has no
-            // backing `FileEntry`.
+            // backing `FileEntry`. A listing that fails is an I/O error: the
+            // name may well exist, so ENOENT would be a false answer.
             let Ok(entries) = self.read_dir_sync(&parent_path) else {
-                reply.error(Errno::ENOENT);
+                reply.error(Errno::EIO);
                 return;
             };
             let Some(entry) = entries.iter().find(|e| e.name == name_str) else {
@@ -416,7 +454,10 @@ mod linux {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.allocate_path(&child_path)
             };
-            let attr = self.entry_attr_sync(inode, &child_path, entry.is_dir);
+            let Some(attr) = Self::entry_attr(inode, entry) else {
+                reply.error(Errno::EIO);
+                return;
+            };
             let fuse_attr: FuseFileAttr = attr.into();
             reply.entry(&Duration::from_secs(1), &fuse_attr, Generation(0));
         }
@@ -449,17 +490,22 @@ mod linux {
             // Determine whether the path is a directory by listing its parent
             // through the VFS — this recognises injected synthetic mount
             // directories, which have no backing `FileEntry`.
+            // A failed listing or a file of unknown size is an I/O error.
             let (parent_path, name) = super::split_vfs_path(&path);
-            if let Ok(entries) = self.read_dir_sync(&parent_path)
-                && let Some(entry) = entries.iter().find(|e| e.name == name)
-            {
-                let attr = self.entry_attr_sync(ino_u64, &path, entry.is_dir);
-                let fuse_attr: FuseFileAttr = attr.into();
-                reply.attr(&Duration::from_secs(1), &fuse_attr);
+            let Ok(entries) = self.read_dir_sync(&parent_path) else {
+                reply.error(Errno::EIO);
                 return;
-            }
-
-            reply.error(Errno::ENOENT);
+            };
+            let Some(entry) = entries.iter().find(|e| e.name == name) else {
+                reply.error(Errno::ENOENT);
+                return;
+            };
+            let Some(attr) = Self::entry_attr(ino_u64, entry) else {
+                reply.error(Errno::EIO);
+                return;
+            };
+            let fuse_attr: FuseFileAttr = attr.into();
+            reply.attr(&Duration::from_secs(1), &fuse_attr);
         }
 
         fn readdir(
@@ -790,6 +836,8 @@ mod tests {
             pub id: String,
             entries: Mutex<HashMap<String, FileEntry>>,
             contents: Mutex<HashMap<String, Vec<u8>>>,
+            /// When set, `list_children` never completes.
+            stall_listing: bool,
         }
 
         impl FakeBackend {
@@ -798,6 +846,15 @@ mod tests {
                     id: id.to_string(),
                     entries: Mutex::new(HashMap::new()),
                     contents: Mutex::new(HashMap::new()),
+                    stall_listing: false,
+                }
+            }
+
+            /// A backend whose `list_children` never completes.
+            pub fn stalled(id: &str) -> Self {
+                Self {
+                    stall_listing: true,
+                    ..Self::new(id)
                 }
             }
 
@@ -850,12 +907,31 @@ mod tests {
             }
 
             async fn download(&self, file: &FileEntry) -> anyhow::Result<Vec<u8>> {
-                self.contents
+                // A kernel read must fetch only its range; a whole-file
+                // download on that path is the defect this refuses.
+                anyhow::bail!("FakeBackend: whole-file download of {}", file.id)
+            }
+
+            async fn read_range(
+                &self,
+                file: &FileEntry,
+                offset: u64,
+                length: u32,
+            ) -> anyhow::Result<Vec<u8>> {
+                let contents = self
+                    .contents
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let bytes = contents
                     .get(&file.id.0)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("FakeBackend: no contents for {}", file.id))
+                    .ok_or_else(|| anyhow::anyhow!("FakeBackend: no contents for {}", file.id))?;
+                let start = usize::try_from(offset)
+                    .unwrap_or(usize::MAX)
+                    .min(bytes.len());
+                let end = start
+                    .saturating_add(usize::try_from(length).unwrap_or(usize::MAX))
+                    .min(bytes.len());
+                Ok(bytes.get(start..end).unwrap_or_default().to_vec())
             }
 
             async fn upload(
@@ -887,6 +963,9 @@ mod tests {
                 &self,
                 parent_native_id: &str,
             ) -> anyhow::Result<Vec<FileEntry>> {
+                if self.stall_listing {
+                    std::future::pending::<()>().await;
+                }
                 // The VFS root sub-path is the empty string; for this backend
                 // that denotes its `root` container, mirroring how a real
                 // backend treats an empty relative path as its own root.
@@ -972,46 +1051,131 @@ mod tests {
 
     /// fuser invokes every `Filesystem` callback on its own session thread,
     /// which belongs to no Tokio runtime, and every callback that touches a
-    /// backend does so through `read_dir_sync`, `read_sync`,
-    /// `metadata_size_sync` or `entry_attr_sync`. Calling those helpers from a
-    /// plain thread while a runtime exists elsewhere in the process reproduces
-    /// the daemon's thread model: a helper that depends on an ambient runtime
-    /// panics here.
+    /// backend does so through `read_dir_sync` or `read_sync`. Calling those
+    /// helpers from a plain thread while a runtime exists elsewhere in the
+    /// process reproduces the daemon's thread model: a helper that depends on
+    /// an ambient runtime panics here.
     #[test]
     fn sync_helpers_serve_a_thread_outside_any_runtime() {
         let runtime = tokio::runtime::Runtime::new().expect("build runtime");
         let ops = make_flat_ops(runtime.handle().clone());
 
-        let (names, head, size, attr) = std::thread::scope(|scope| {
+        let (entries, head) = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    let names: Vec<String> = ops
-                        .read_dir_sync(ROOT_PATH)
-                        .expect("list the root")
-                        .into_iter()
-                        .map(|entry| entry.name)
-                        .collect();
+                    let entries = ops.read_dir_sync(ROOT_PATH).expect("list the root");
                     let head = ops.read_sync("hello.txt", 0, 3).expect("read hello.txt");
-                    let size = ops.metadata_size_sync("hello.txt");
-                    let attr = ops.entry_attr_sync(7, "hello.txt", false);
-                    (names, head, size, attr)
+                    (entries, head)
                 })
                 .join()
                 .expect("a FUSE helper panicked on a thread outside the runtime")
         });
 
-        assert_eq!(names, vec!["hello.txt".to_string()]);
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["hello.txt"]);
         assert_eq!(head, b"pre".to_vec());
-        // `lookup` reports this size, and the kernel reads no further than it.
+        // `lookup` reports the listed size, and the kernel reads no further.
+        let attr = entries
+            .first()
+            .and_then(|entry| FuseOps::entry_attr(7, entry))
+            .expect("a sized file has attributes");
         assert_eq!(
             attr.size,
             u64::try_from(HELLO_CONTENTS.len()).expect("small fixture")
         );
         assert!(!attr.is_dir);
-        assert_eq!(
-            size,
-            Some(u64::try_from(HELLO_CONTENTS.len()).expect("small fixture"))
+        drop(runtime);
+    }
+
+    /// A file the backend lists without a size (a native Google document) has
+    /// no attributes, so `lookup` and `getattr` answer EIO, and reading it
+    /// fails instead of returning no data.
+    #[test]
+    fn file_of_unknown_size_is_never_presented_as_empty() {
+        use cascade_engine::types::FileEntry;
+        use fake_backend::FakeBackend;
+
+        let runtime = tokio::runtime::Runtime::new().expect("build runtime");
+        let backend = std::sync::Arc::new(FakeBackend::new("fake"));
+        let root_id = ItemId::new("fake", "root");
+        backend.insert_with_contents(
+            FileEntry::file(
+                ItemId::new("fake", "notes"),
+                root_id.clone(),
+                "notes".to_string(),
+            ),
+            b"exported text",
         );
+        let vfs = Arc::new(RwLock::new(VfsTree::new(backend)));
+        let ops = FuseOps::new_with_vfs(root_id, vfs, runtime.handle().clone());
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let entries = ops.read_dir_sync(ROOT_PATH).expect("list the root");
+                    let entry = entries.first().expect("the document is listed");
+                    assert_eq!(entry.size, None);
+                    assert!(FuseOps::entry_attr(7, entry).is_none());
+                    assert!(ops.read_sync("notes", 0, 4096).is_err());
+                })
+                .join()
+                .expect("thread panicked");
+        });
+        drop(runtime);
+    }
+
+    /// A backend call that never completes fails its FUSE request once the
+    /// call bound passes, instead of holding fuser's session thread forever.
+    #[test]
+    fn a_stalled_backend_call_fails_within_the_bound() {
+        let runtime = tokio::runtime::Runtime::new().expect("build runtime");
+        let backend = std::sync::Arc::new(fake_backend::FakeBackend::stalled("fake"));
+        let vfs = Arc::new(RwLock::new(VfsTree::new(backend)));
+        let ops = FuseOps::new_with_vfs(ItemId::new("fake", "root"), vfs, runtime.handle().clone())
+            .with_call_timeout(Duration::from_millis(50));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = sender.send(ops.read_dir_sync(ROOT_PATH).is_err());
+            });
+            // Generous against the 50 ms bound: only an unbounded call misses it.
+            let failed = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the stalled listing was never bounded");
+            assert!(failed, "a stalled listing must fail");
+        });
+        drop(runtime);
+    }
+
+    /// A kernel read fetches only its byte range through `read_range`, and a
+    /// read at or past the end of the file returns no data.
+    #[test]
+    fn read_sync_fetches_only_the_requested_range() {
+        let runtime = tokio::runtime::Runtime::new().expect("build runtime");
+        let ops = make_flat_ops(runtime.handle().clone());
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    ops.read_dir_sync(ROOT_PATH).expect("list the root");
+                    assert_eq!(
+                        ops.read_sync("hello.txt", 4, 3).expect("read a range"),
+                        b"see".to_vec()
+                    );
+                    assert_eq!(
+                        ops.read_sync("hello.txt", 8, 64).expect("read the tail"),
+                        b"ed\n".to_vec()
+                    );
+                    assert!(
+                        ops.read_sync("hello.txt", 64, 8)
+                            .expect("read past the end")
+                            .is_empty()
+                    );
+                })
+                .join()
+                .expect("read thread panicked");
+        });
         drop(runtime);
     }
 
