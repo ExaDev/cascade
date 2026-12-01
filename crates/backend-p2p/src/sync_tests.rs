@@ -836,7 +836,11 @@ async fn a_losers_copy_waits_for_its_blocks_but_the_winner_does_not() {
         vec![2u8; 32],
         "the newer edit shows at once"
     );
-    assert_eq!(row.version, vec![(1, 1), (2, 1)]);
+    assert_eq!(
+        row.version,
+        vec![(2, 1)],
+        "under its own vector, so the loser's holders still keep a copy"
+    );
     assert_eq!(outcome.resolved.len(), 1, "only the winner is written");
     assert_eq!(
         engine.index.list_children("").unwrap().len(),
@@ -865,6 +869,11 @@ async fn a_losers_copy_waits_for_its_blocks_but_the_winner_does_not() {
         .find(|e| e.path.starts_with("doc.conflict-"))
         .expect("the loser's copy is written once its blocks are held");
     assert_eq!(copy.block_hashes, vec![1u8; 32]);
+    assert_eq!(
+        engine.index.get("doc.txt").unwrap().unwrap().version,
+        vec![(1, 1), (2, 1)],
+        "the merged vector is written with the copy"
+    );
 }
 
 /// A copy whose blocks no peer serves is backed off, so later passes do not
