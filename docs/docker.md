@@ -1,9 +1,13 @@
 # Cascade daemon Docker image
 
-The `ghcr.io/mearman/cascade` image runs the Cascade daemon on any Linux host
+The `ghcr.io/exadev/cascade` image runs the Cascade daemon on any Linux host
 — a NAS, an UnRAID server, a VPS, or a plain Docker host. It is built for both
 `linux/amd64` and `linux/arm64` and published as a multi-arch manifest on every
 release alongside the relay image.
+
+Releases published before the repository moved to ExaDev have their images at `ghcr.io/mearman/cascade` and `ghcr.io/mearman/cascade-relay`. They are not republished under `ghcr.io/exadev/`, so use the old name to pull one of those versions.
+
+The Compose files in [`deploy/`](../deploy/) take the image from `CASCADE_IMAGE` and `CASCADE_RELAY_IMAGE` when set, for example to pin a version or use a mirror.
 
 This guide covers everything an operator needs to run the daemon in a container:
 volume layout, environment variables, the two operating modes, backend-specific
@@ -193,7 +197,7 @@ docker run -d \
   -e CASCADE_S3_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE \
   -e CASCADE_S3_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY \
   -e CASCADE_WEBDAV_BIND=0.0.0.0:8080 \
-  ghcr.io/mearman/cascade:latest
+  ghcr.io/exadev/cascade:latest
 ```
 
 The tree is then browsable over WebDAV at `http://<host>:8080/`.
@@ -217,7 +221,7 @@ docker run -d \
   -e CASCADE_S3_BUCKET=my-cascade-bucket \
   -e CASCADE_S3_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE \
   -e CASCADE_S3_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY \
-  ghcr.io/mearman/cascade:latest
+  ghcr.io/exadev/cascade:latest
 ```
 
 Files appear under `/mnt/cascade` on the host as the daemon fetches them on
@@ -280,7 +284,7 @@ docker run -d \
   -e CASCADE_P2P_ANNOUNCE_URL=https://cascade-announce.example.workers.dev \
   -e CASCADE_P2P_ANNOUNCE_SECRET=<64-char-hex-secret> \
   -p 22000:22000 \
-  ghcr.io/mearman/cascade:latest
+  ghcr.io/exadev/cascade:latest
 ```
 
 Set `CASCADE_P2P_POSTURE=public` to activate DHT, announce-server discovery,
@@ -323,7 +327,7 @@ command line.
 
 ## The cascade-relay image
 
-`ghcr.io/mearman/cascade-relay` runs the relay server — a blind, stateless
+`ghcr.io/exadev/cascade-relay` runs the relay server, a blind, stateless
 byte-pipe that pairs two peers over WebSocket and forwards already-encrypted
 frames between them. The relay never inspects payload; it only HMAC-authenticates
 the session negotiation and then becomes transparent. It is built for
@@ -375,7 +379,7 @@ docker run -d \
   -e CASCADE_RELAY_METRICS=0.0.0.0:9998 \
   -p 9999:9999 \
   -p 9998:9998 \
-  ghcr.io/mearman/cascade-relay:latest
+  ghcr.io/exadev/cascade-relay:latest
 ```
 
 Expose port `9999` in the host firewall and, if the relay host is behind NAT,

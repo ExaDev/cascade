@@ -22,7 +22,7 @@
 [Unit]
 
 Description=Cascade relay (slot %i)
-Documentation=https://github.com/Mearman/cascade/blob/main/docs/relay-deployment.md
+Documentation=https://github.com/ExaDev/cascade/blob/main/docs/relay-deployment.md
 After=network-online.target cascade-relay-handoff.socket
 Wants=network-online.target
 Requires=cascade-relay-handoff.socket

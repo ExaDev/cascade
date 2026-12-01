@@ -21,13 +21,13 @@ Three distribution paths are supported: building from source with `cargo install
 ### From source (cargo install)
 
 ```sh
-cargo install --git https://github.com/Mearman/cascade --bin cascade-relay
+cargo install --git https://github.com/ExaDev/cascade --bin cascade-relay
 ```
 
 This builds and installs the `cascade-relay` binary from the latest `main` branch. Use a pinned tag for reproducibility:
 
 ```sh
-cargo install --git https://github.com/Mearman/cascade --tag cascade-relay-v0.1.37 --bin cascade-relay
+cargo install --git https://github.com/ExaDev/cascade --tag cascade-relay-v0.1.37 --bin cascade-relay
 ```
 
 ### Homebrew
@@ -42,10 +42,12 @@ This installs a pre-built binary from the latest `cascade-relay-v*` release. The
 ### Docker (ghcr.io)
 
 ```sh
-docker pull ghcr.io/mearman/cascade-relay:latest
+docker pull ghcr.io/exadev/cascade-relay:latest
 ```
 
-Versioned tags match the relay release version (e.g. `ghcr.io/mearman/cascade-relay:0.1.37`). The image is multi-platform (`linux/amd64` and `linux/arm64`).
+Versioned tags match the relay release version (e.g. `ghcr.io/exadev/cascade-relay:0.1.37`). The image is multi-platform (`linux/amd64` and `linux/arm64`).
+
+Releases published before the repository moved to ExaDev have their images at `ghcr.io/mearman/cascade` and `ghcr.io/mearman/cascade-relay`. They are not republished under `ghcr.io/exadev/`, so use the old name to pull one of those versions.
 
 ## Running the relay
 
@@ -81,7 +83,7 @@ docker run -d \
   -e CASCADE_RELAY_SHARED_SECRET="$(cat /etc/cascade/relay.secret)" \
   -e CASCADE_RELAY_LISTEN="0.0.0.0:9999" \
   -e CASCADE_RELAY_METRICS="0.0.0.0:9998" \
-  ghcr.io/mearman/cascade-relay:latest
+  ghcr.io/exadev/cascade-relay:latest
 ```
 
 Environment variables:
@@ -95,7 +97,7 @@ Environment variables:
 Additional CLI flags (e.g. `--max-sessions`) can be passed as `CMD` arguments after the image name:
 
 ```sh
-docker run ... ghcr.io/mearman/cascade-relay:latest \
+docker run ... ghcr.io/exadev/cascade-relay:latest \
   --session-timeout-seconds 120 \
   --max-sessions 512
 ```
@@ -105,7 +107,7 @@ docker run ... ghcr.io/mearman/cascade-relay:latest \
 ```yaml
 services:
   relay:
-    image: ghcr.io/mearman/cascade-relay:latest
+    image: ghcr.io/exadev/cascade-relay:latest
     restart: unless-stopped
     ports:
       - "9999:9999"

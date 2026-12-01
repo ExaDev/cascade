@@ -9,7 +9,7 @@
 [Unit]
 
 Description=Cascade relay listening socket (shared by update slots)
-Documentation=https://github.com/Mearman/cascade/blob/main/docs/relay-deployment.md
+Documentation=https://github.com/ExaDev/cascade/blob/main/docs/relay-deployment.md
 
 
 [Socket]

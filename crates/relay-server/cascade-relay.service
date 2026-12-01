@@ -20,7 +20,7 @@
 
 [Unit]
 Description=Cascade relay server
-Documentation=https://github.com/Mearman/cascade/blob/main/docs/deployment.md
+Documentation=https://github.com/ExaDev/cascade/blob/main/docs/deployment.md
 After=network-online.target
 Wants=network-online.target
 
