@@ -851,6 +851,22 @@ impl Backend for S3Backend {
         Ok(None)
     }
 
+    /// List a folder by its native id: the synthetic root `/`, or a key
+    /// prefix ending in `/` as [`Backend::metadata`] and listings return for
+    /// a folder. An object key names a file, which has no children, so it is
+    /// an error rather than an empty folder.
+    async fn list_children(&self, parent_native_id: &str) -> anyhow::Result<Vec<FileEntry>> {
+        let list_prefix = if parent_native_id == self.root_native_id() {
+            self.list_prefix_for_path(Path::new(""))
+        } else if parent_native_id.ends_with('/') {
+            parent_native_id.to_owned()
+        } else {
+            anyhow::bail!("{parent_native_id} is an object, not a folder");
+        };
+        let parent_id = ItemId::new(&self.backend_id, parent_native_id);
+        self.list_prefix_one_level(&list_prefix, &parent_id).await
+    }
+
     async fn changes(&self, cursor: Option<&Cursor>) -> anyhow::Result<(Vec<Change>, Cursor)> {
         let since: Option<DateTime<Utc>> = cursor
             .and_then(|c| DateTime::parse_from_rfc3339(&c.0).ok())
@@ -884,6 +900,20 @@ impl Backend for S3Backend {
         let parent_id = ItemId::new(&self.backend_id, &parent_key);
 
         let resp = self.signed_request("HEAD", &url, &[], &[], &[]).await?;
+        if resp.status == 404 {
+            // S3 has no directory objects: a folder is a key prefix that other
+            // keys sit under. A path with no object of its own is a directory
+            // exactly when some key starts with it and a `/`.
+            let dir_prefix = format!("{key}/");
+            if self.prefix_has_keys(&dir_prefix).await? {
+                return Ok(FileEntry::dir(
+                    ItemId::new(&self.backend_id, &dir_prefix),
+                    parent_id,
+                    name,
+                ));
+            }
+            return Err(cascade_engine::backend::BackendError::NotFound(key).into());
+        }
         let resp = Self::check_response(resp)?;
 
         Ok(parse_head_response(
@@ -1174,7 +1204,36 @@ impl S3Backend {
         let list_prefix = self.list_prefix_for_path(path);
         let parent_key = self.key_for_path(path);
         let parent_id = ItemId::new(&self.backend_id, &parent_key);
+        self.list_prefix_one_level(&list_prefix, &parent_id).await
+    }
 
+    /// Whether any key starts with `prefix`, read from one `ListObjectsV2`
+    /// request for at most one key or common prefix.
+    async fn prefix_has_keys(&self, prefix: &str) -> anyhow::Result<bool> {
+        let params = [
+            ("list-type", "2"),
+            ("delimiter", "/"),
+            ("max-keys", "1"),
+            ("prefix", prefix),
+        ];
+        let resp = self
+            .signed_request("GET", &self.list_base_url(), &params, &[], &[])
+            .await?;
+        let xml = Self::check_response(resp)?.text();
+        let count: u64 = xml_text(&xml, "KeyCount")
+            .ok_or_else(|| anyhow::anyhow!("ListObjectsV2 response missing <KeyCount>"))?
+            .parse()?;
+        Ok(count > 0)
+    }
+
+    /// List the keys and common prefixes directly under `list_prefix` (which
+    /// is empty or ends with `/`), following continuation tokens through
+    /// every page.
+    async fn list_prefix_one_level(
+        &self,
+        list_prefix: &str,
+        parent_id: &ItemId,
+    ) -> anyhow::Result<Vec<FileEntry>> {
         let base_url = self.list_base_url();
         let mut entries = Vec::new();
         let mut continuation_token: Option<String> = None;
@@ -1183,7 +1242,7 @@ impl S3Backend {
             let mut params: Vec<(&str, &str)> = vec![
                 ("list-type", "2"),
                 ("delimiter", "/"),
-                ("prefix", &list_prefix),
+                ("prefix", list_prefix),
             ];
             if let Some(ref token) = continuation_token {
                 params.push(("continuation-token", token.as_str()));
@@ -1196,7 +1255,7 @@ impl S3Backend {
             let xml = resp.text();
 
             let (page_entries, next_token) =
-                parse_list_response(&xml, &self.backend_id, &list_prefix, &parent_id)?;
+                parse_list_response(&xml, &self.backend_id, list_prefix, parent_id)?;
             entries.extend(page_entries);
 
             match next_token {
