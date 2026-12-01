@@ -11,7 +11,16 @@
 //! mutual TLS — exactly the wire path the daemon uses, just without
 //! Docker. The Docker compose tests in `test/e2e/p2p/` cover the same
 //! scenarios against multiple real OS network stacks.
+//!
+//! Every wait polls for the state it needs, bounded by the harness
+//! deadline. `connect_to` returning proves only the dialler's side of the
+//! handshake: the listener finishes its side, records the peer and
+//! registers the session in a task of its own, so a fixed sleep after a
+//! dial is a guess at how long that takes, not a wait for it.
 
+mod p2p_harness;
+
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +29,10 @@ use cascade_backend_p2p::sync::Peer;
 use cascade_backend_p2p::{P2pBackend, P2pBackendConfig};
 use cascade_engine::backend::Backend;
 use cascade_engine::types::FileId;
+use p2p_harness::assert_eventually;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 /// One backend instance with its own tempdir, ready to be used in a
 /// multi-peer scenario.
@@ -56,10 +68,22 @@ async fn mutual_trust(a: &Node, b: &Node) {
     b.backend.sync().trust(a.device_id()).await;
 }
 
-/// Start a listener on `server` and connect `client` to it. The returned
-/// `Sender` must be held by the caller for the lifetime of the test so
-/// the listener task doesn't observe its watch as cancelled when the
-/// helper returns.
+/// Wait until `dialler` and `listener` both hold a live session with each
+/// other. The listener registers its session only after it has finished
+/// its side of the handshake and recorded the dialler in its peer book,
+/// so once this returns both peer books hold the other side too.
+async fn wait_linked(dialler: &Node, listener: &Node) {
+    assert_eventually("both sides to register the session", || async {
+        dialler.backend.sync().has_peer(&listener.device_id()).await
+            && listener.backend.sync().has_peer(&dialler.device_id()).await
+    })
+    .await;
+}
+
+/// Start a listener on `server`, connect `client` to it and wait until
+/// both sides hold the session. The returned `Sender` must be held by
+/// the caller for the lifetime of the test so the listener task doesn't
+/// observe its watch as cancelled when the helper returns.
 async fn connect_via_listener(server: &Node, client: &Node) -> tokio::sync::watch::Sender<bool> {
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let (addr, _) = server
@@ -77,26 +101,57 @@ async fn connect_via_listener(server: &Node, client: &Node) -> tokio::sync::watc
         })
         .await
         .unwrap();
+    wait_linked(client, server).await;
     cancel_tx
 }
 
-/// Spin until the given index has an entry for `name` or the deadline
-/// passes. Returns the entry's size on success.
-async fn wait_for_file(node: &Node, name: &str) -> Option<u64> {
-    let id = format!("{}:{name}", node.backend.id());
-    for _ in 0..60 {
-        if let Ok(entry) = node
-            .backend
-            .metadata(Path::new(name))
-            .await
-            .map(|e| e.size.unwrap_or(0))
-        {
-            return Some(entry);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let _ = id; // suppress unused-warn on slow paths
-    }
-    None
+/// Wait until the given index has a live entry for `name` and return its
+/// size, panicking once the harness deadline passes.
+async fn wait_for_file(node: &Node, name: &str) -> u64 {
+    assert_eventually(&format!("an index entry for {name}"), || async {
+        node.backend.metadata(Path::new(name)).await.is_ok()
+    })
+    .await;
+    node.backend
+        .metadata(Path::new(name))
+        .await
+        .unwrap()
+        .size
+        .unwrap_or(0)
+}
+
+/// How long [`lagging_accept_proxy`] holds the dialler's bytes after its
+/// first write. Longer than any fixed settle sleep a test might be
+/// tempted to use, and far inside the harness deadline.
+const ACCEPT_LAG: Duration = Duration::from_secs(1);
+
+/// Listen on a fresh loopback port and forward one connection to
+/// `target`, passing the dialler's first write (its TLS `ClientHello`)
+/// straight through and holding every later dialler-to-listener byte for
+/// [`ACCEPT_LAG`].
+///
+/// This forces the ordering a loaded machine produces at random: the
+/// dialler's TLS 1.3 handshake completes once it has written its final
+/// flight, so its `connect_to` returns while the listener has not yet
+/// read that flight, recorded the peer or registered the session.
+async fn lagging_accept_proxy(target: SocketAddr) -> SocketAddr {
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (inbound, _) = socket.accept().await.unwrap();
+        let outbound = TcpStream::connect(target).await.unwrap();
+        let (mut from_dialler, mut to_dialler) = inbound.into_split();
+        let (mut from_listener, mut to_listener) = outbound.into_split();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut from_listener, &mut to_dialler).await;
+        });
+        let mut first = vec![0u8; 64 * 1024];
+        let n = from_dialler.read(&mut first).await.unwrap();
+        to_listener.write_all(&first[..n]).await.unwrap();
+        tokio::time::sleep(ACCEPT_LAG).await;
+        let _ = tokio::io::copy(&mut from_dialler, &mut to_listener).await;
+    });
+    addr
 }
 
 /// Three-peer star: A is the hub, B and C connect to it. An upload on
@@ -135,8 +190,8 @@ async fn three_peer_index_propagation() {
         .await
         .unwrap();
 
-    // Let handshakes settle.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_linked(&b, &a).await;
+    wait_linked(&c, &a).await;
 
     // Upload on A.
     let payload = b"three-peer test".repeat(20);
@@ -150,16 +205,8 @@ async fn three_peer_index_propagation() {
         .unwrap();
 
     // Both B and C should observe it via the IndexUpdate broadcast.
-    assert_eq!(
-        wait_for_file(&b, "hub.txt").await,
-        Some(payload.len() as u64),
-        "B never received hub.txt",
-    );
-    assert_eq!(
-        wait_for_file(&c, "hub.txt").await,
-        Some(payload.len() as u64),
-        "C never received hub.txt",
-    );
+    assert_eq!(wait_for_file(&b, "hub.txt").await, payload.len() as u64);
+    assert_eq!(wait_for_file(&c, "hub.txt").await, payload.len() as u64);
 
     // Both B and C should be able to download by pulling blocks from A.
     let entry_b = b.backend.metadata(Path::new("hub.txt")).await.unwrap();
@@ -179,7 +226,6 @@ async fn last_write_wins_conflict() {
     let b = Node::new("b", "shared");
     mutual_trust(&a, &b).await;
     let _cancel = connect_via_listener(&a, &b).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
 
     // A uploads first.
     let early = b"early".to_vec();
@@ -194,7 +240,7 @@ async fn last_write_wins_conflict() {
 
     // Make sure B sees A's version (so we know B's later upload is
     // unambiguously newer in wall-clock order).
-    assert!(wait_for_file(&b, "doc.txt").await.is_some());
+    wait_for_file(&b, "doc.txt").await;
 
     // Bump wall clock at least one second so the LWW comparison is
     // unambiguous — Index stores `modified` as Unix seconds.
@@ -211,13 +257,10 @@ async fn last_write_wins_conflict() {
         .unwrap();
 
     // Both ends should converge on the later content.
-    for _ in 0..60 {
-        let on_a = a.backend.metadata(Path::new("doc.txt")).await.unwrap();
-        if on_a.size == Some(late.len() as u64) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert_eventually("A to take B's later upload", || async {
+        a.backend.metadata(Path::new("doc.txt")).await.unwrap().size == Some(late.len() as u64)
+    })
+    .await;
     let on_a = a.backend.metadata(Path::new("doc.txt")).await.unwrap();
     assert_eq!(on_a.size, Some(late.len() as u64));
     let on_b = b.backend.metadata(Path::new("doc.txt")).await.unwrap();
@@ -233,7 +276,6 @@ async fn deletes_propagate_to_peers() {
     let b = Node::new("b", "shared");
     mutual_trust(&a, &b).await;
     let _cancel = connect_via_listener(&a, &b).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
 
     let payload = b"to be deleted".to_vec();
     let entry = a
@@ -245,7 +287,7 @@ async fn deletes_propagate_to_peers() {
         )
         .await
         .unwrap();
-    assert!(wait_for_file(&b, "ephemeral.txt").await.is_some());
+    wait_for_file(&b, "ephemeral.txt").await;
 
     // Bump the wall clock so the tombstone's `modified` is strictly
     // newer than the upload row's `modified` (both measured in Unix
@@ -259,20 +301,12 @@ async fn deletes_propagate_to_peers() {
 
     // B should observe the tombstone — metadata reports not found and
     // the file no longer appears in root.
-    let mut tombstoned = false;
-    for _ in 0..60 {
+    assert_eventually("B to observe the tombstone for ephemeral.txt", || async {
         let metadata = b.backend.metadata(Path::new("ephemeral.txt")).await;
         let kids = b.backend.list_children("root").await.unwrap();
-        if metadata.is_err() && !kids.iter().any(|e| e.name == "ephemeral.txt") {
-            tombstoned = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        tombstoned,
-        "B never observed the tombstone for ephemeral.txt",
-    );
+        metadata.is_err() && !kids.iter().any(|e| e.name == "ephemeral.txt")
+    })
+    .await;
 }
 
 /// Two nodes that have never communicated each upload a different
@@ -310,11 +344,20 @@ async fn version_vectors_resolve_concurrent_upload() {
 
     // Connect after both writes happened — this is the concurrent edit.
     let _cancel = connect_via_listener(&a, &b).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // After Index frames have flowed both ways, each side must still
-    // hold a non-empty doc.txt — version-vector dominance must not
-    // erase a row that has no causal predecessor on the other side.
+    // The payloads differ in length, so equal sizes on both sides prove
+    // Index frames have flowed and been merged; before that each side
+    // holds only its own upload.
+    assert_eventually("A and B to agree on doc.txt", || async {
+        let on_a = a.backend.metadata(Path::new("doc.txt")).await.unwrap();
+        let on_b = b.backend.metadata(Path::new("doc.txt")).await.unwrap();
+        on_a.size == on_b.size
+    })
+    .await;
+
+    // Each side must still hold a non-empty doc.txt — version-vector
+    // dominance must not erase a row that has no causal predecessor on
+    // the other side.
     let on_a = a.backend.metadata(Path::new("doc.txt")).await.unwrap();
     let on_b = b.backend.metadata(Path::new("doc.txt")).await.unwrap();
     let size_a = on_a.size.unwrap_or(0);
@@ -363,45 +406,18 @@ async fn concurrent_edit_preserves_loser_as_conflict_copy() {
     // Connect after both writes happened — this is the concurrent edit.
     let _cancel = connect_via_listener(&a, &b).await;
 
-    // Give both sides time to exchange Index frames and persist the
-    // conflict copy. We poll for the conflict-copy row to appear
-    // rather than sleeping a fixed wall-clock duration.
-    let mut found_on_a = false;
-    let mut found_on_b = false;
-    let mut conflict_size_a: u64 = 0;
-    let mut conflict_size_b: u64 = 0;
-    for _ in 0..80 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        if !found_on_a {
-            let kids = a.backend.list_children("root").await.unwrap();
-            if let Some(c) = kids.iter().find(|e| {
-                e.name.starts_with("doc.conflict-")
-                    && std::path::Path::new(&e.name)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-            }) {
-                conflict_size_a = c.size.unwrap_or(0);
-                found_on_a = true;
-            }
-        }
-        if !found_on_b {
-            let kids = b.backend.list_children("root").await.unwrap();
-            if let Some(c) = kids.iter().find(|e| {
-                e.name.starts_with("doc.conflict-")
-                    && std::path::Path::new(&e.name)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-            }) {
-                conflict_size_b = c.size.unwrap_or(0);
-                found_on_b = true;
-            }
-        }
-        if found_on_a && found_on_b {
-            break;
-        }
-    }
-    assert!(found_on_a, "A never persisted a conflict copy for doc.txt");
-    assert!(found_on_b, "B never persisted a conflict copy for doc.txt");
+    // Wait for both sides to exchange Index frames and persist the
+    // conflict copy.
+    assert_eventually("A to persist a conflict copy for doc.txt", || async {
+        conflict_copy_size(&a).await.is_some()
+    })
+    .await;
+    assert_eventually("B to persist a conflict copy for doc.txt", || async {
+        conflict_copy_size(&b).await.is_some()
+    })
+    .await;
+    let conflict_size_a = conflict_copy_size(&a).await.unwrap();
+    let conflict_size_b = conflict_copy_size(&b).await.unwrap();
 
     // The loser's holder snapshots it as a conflict copy and broadcasts
     // the copy, so both sides end up holding a copy whose size matches
@@ -423,6 +439,23 @@ async fn concurrent_edit_preserves_loser_as_conflict_copy() {
     assert!(payload_sizes.contains(&on_b.size.unwrap_or(0)));
 }
 
+/// The size of the first `doc.conflict-*.txt` copy at the root of `node`,
+/// or `None` while no conflict copy exists.
+async fn conflict_copy_size(node: &Node) -> Option<u64> {
+    node.backend
+        .list_children("root")
+        .await
+        .unwrap()
+        .iter()
+        .find(|e| {
+            e.name.starts_with("doc.conflict-")
+                && Path::new(&e.name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        })
+        .map(|e| e.size.unwrap_or(0))
+}
+
 /// Concurrent downloads on a single peer connection must not serialise
 /// behind each other. B uploads three files to A, then on a separate
 /// node C fires three `download` calls in parallel. All three complete
@@ -433,7 +466,6 @@ async fn concurrent_downloads_do_not_serialise() {
     let b = Node::new("b", "shared");
     mutual_trust(&a, &b).await;
     let _cancel = connect_via_listener(&a, &b).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     // Three distinct payloads, each larger than the smallest block
     // size so the download path actually exercises the block-fetch
@@ -454,9 +486,9 @@ async fn concurrent_downloads_do_not_serialise() {
     }
 
     // Wait until B has seen all three entries.
-    assert_eq!(wait_for_file(&b, "one.bin").await, Some(p1.len() as u64));
-    assert_eq!(wait_for_file(&b, "two.bin").await, Some(p2.len() as u64));
-    assert_eq!(wait_for_file(&b, "three.bin").await, Some(p3.len() as u64));
+    assert_eq!(wait_for_file(&b, "one.bin").await, p1.len() as u64);
+    assert_eq!(wait_for_file(&b, "two.bin").await, p2.len() as u64);
+    assert_eq!(wait_for_file(&b, "three.bin").await, p3.len() as u64);
 
     // Fire three downloads concurrently. With per-request correlation
     // they overlap on the wire; without it they queue strictly. We
@@ -493,7 +525,12 @@ async fn concurrent_downloads_do_not_serialise() {
 /// wire level.
 ///
 /// The test triggers the broadcast manually via `broadcast_gossip()`
-/// instead of waiting for the 60s timer in the spawned loop.
+/// instead of waiting for the 60s timer in the spawned loop. That one
+/// frame reaches only peers whose session B has already registered, so
+/// the test waits for both sessions on both sides first. C dials through
+/// [`lagging_accept_proxy`], so every run has C's `connect_to` return well
+/// before B has accepted C: the ordering that made a fixed settle sleep
+/// fail on loaded runners.
 #[tokio::test]
 async fn wan_gossip_introduces_peers_transitively() {
     let a = Node::new("a", "shared");
@@ -525,14 +562,15 @@ async fn wan_gossip_introduces_peers_transitively() {
         .sync()
         .connect_to(Peer {
             device_id: b.device_id(),
-            address: addr_b,
+            address: lagging_accept_proxy(addr_b).await,
         })
         .await
         .unwrap();
 
-    // Let the handshakes settle and `record_peer` populate B's peer
-    // book with both A and C.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // B records a dialler in its peer book before it registers the
+    // session, so once B holds both sessions it knows both peers.
+    wait_linked(&a, &b).await;
+    wait_linked(&c, &b).await;
 
     // Sanity: B knows about both A and C.
     {
@@ -551,21 +589,17 @@ async fn wan_gossip_introduces_peers_transitively() {
     // the 60s periodic loop in `P2pBackend::open`.
     b.backend.sync().broadcast_gossip().await;
 
-    // A should learn about C transitively. Poll the peer book for up
-    // to a generous window to absorb scheduling jitter.
-    let mut found = false;
-    for _ in 0..40 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let book_a = a.backend.sync().peer_book().read().await;
-        if book_a.get(&c.device_id()).is_some() {
-            found = true;
-            break;
-        }
-    }
-    assert!(
-        found,
-        "A's peer book should contain C after B broadcasts gossip",
-    );
+    // A should learn about C transitively.
+    assert_eventually("A's peer book to contain C after B's gossip", || async {
+        a.backend
+            .sync()
+            .peer_book()
+            .read()
+            .await
+            .get(&c.device_id())
+            .is_some()
+    })
+    .await;
 }
 
 /// Block-fetch fallback: A has a block, B does not. B's `download`
@@ -576,7 +610,6 @@ async fn download_pulls_missing_blocks_from_peer() {
     let b = Node::new("b", "shared");
     mutual_trust(&a, &b).await;
     let _cancel = connect_via_listener(&a, &b).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let payload = vec![0xCDu8; 200 * 1024]; // > one 128KB block
     a.backend
@@ -589,10 +622,7 @@ async fn download_pulls_missing_blocks_from_peer() {
         .unwrap();
 
     // Wait for B to learn about the file via IndexUpdate.
-    assert_eq!(
-        wait_for_file(&b, "big.bin").await,
-        Some(payload.len() as u64),
-    );
+    assert_eq!(wait_for_file(&b, "big.bin").await, payload.len() as u64);
 
     // B has the index entry but no blocks. Download must pull them
     // from A.
