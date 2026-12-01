@@ -174,6 +174,10 @@ pub struct FuseOps {
     pub inode_map: std::sync::Mutex<InodeMap>,
     /// VFS tree for resolving paths to backends.
     pub vfs: Arc<RwLock<VfsTree>>,
+    /// Runtime that drives backend futures. fuser calls every `Filesystem`
+    /// method on its own session thread, which belongs to no Tokio runtime,
+    /// so the handle is carried here rather than looked up from the thread.
+    runtime: tokio::runtime::Handle,
 }
 
 impl std::fmt::Debug for FuseOps {
@@ -184,21 +188,37 @@ impl std::fmt::Debug for FuseOps {
 
 impl FuseOps {
     /// Create a new `FuseOps` with the given root `ItemId` (no VFS tree).
+    ///
+    /// `runtime` drives every backend call the FUSE handlers make; see
+    /// [`FuseOps::new_with_vfs`] for its requirements.
     #[must_use]
-    pub fn new(root_id: ItemId) -> Self {
-        Self {
-            inode_map: std::sync::Mutex::new(InodeMap::new(root_id)),
-            vfs: Arc::new(RwLock::new(VfsTree::new(Arc::new(
+    pub fn new(root_id: ItemId, runtime: tokio::runtime::Handle) -> Self {
+        Self::new_with_vfs(
+            root_id,
+            Arc::new(RwLock::new(VfsTree::new(Arc::new(
                 cascade_engine::backend::NullBackend::new("null"),
             )))),
-        }
+            runtime,
+        )
     }
 
     /// Create a new `FuseOps` with the given root `ItemId` and VFS tree.
-    pub fn new_with_vfs(root_id: ItemId, vfs: Arc<RwLock<VfsTree>>) -> Self {
+    ///
+    /// `runtime` drives every backend call the FUSE handlers make, by
+    /// `Handle::block_on` from fuser's session thread. It must be a
+    /// multi-thread runtime (or a current-thread runtime that some other
+    /// thread is running with `Runtime::block_on`): `Handle::block_on` does not
+    /// drive a current-thread runtime's IO and timer drivers, so backend IO
+    /// would never complete.
+    pub fn new_with_vfs(
+        root_id: ItemId,
+        vfs: Arc<RwLock<VfsTree>>,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
         Self {
             inode_map: std::sync::Mutex::new(InodeMap::new(root_id)),
             vfs,
+            runtime,
         }
     }
 
@@ -212,8 +232,7 @@ impl FuseOps {
     #[allow(dead_code)] // Used in #[cfg(target_os = "linux")] Filesystem impl
     fn read_dir_sync(&self, stored_path: &str) -> anyhow::Result<Vec<DirEntry>> {
         let query = vfs_query_path(stored_path);
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
+        self.runtime.block_on(async {
             // Resolve routing and the injected child-mount names under the lock,
             // clone the owning backend `Arc`, then drop the guard before the
             // await — `VfsTree::resolve_listing` returns owned data so the
@@ -240,8 +259,7 @@ impl FuseOps {
     #[allow(dead_code)] // Used in #[cfg(target_os = "linux")] Filesystem impl
     fn read_sync(&self, stored_path: &str, offset: u64, size: u32) -> anyhow::Result<Vec<u8>> {
         let query = vfs_query_path(stored_path);
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
+        self.runtime.block_on(async {
             // Clone the backend `Arc` while holding the read lock, then drop the
             // lock before the await. Holding a `RwLockReadGuard` across an await
             // point would trigger `await_holding_lock` and risk a deadlock.
@@ -274,19 +292,19 @@ impl FuseOps {
     #[allow(dead_code)] // Used in #[cfg(target_os = "linux")] Filesystem impl
     fn metadata_size_sync(&self, stored_path: &str) -> Option<u64> {
         let query = vfs_query_path(stored_path);
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
-            let (backend, relative) = {
-                let vfs = self
-                    .vfs
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let (backend, relative) = vfs.resolve(std::path::Path::new(&query));
-                (Arc::clone(backend), relative)
-            };
-            backend.metadata(&relative).await.ok()
-        })
-        .and_then(|entry| entry.size)
+        self.runtime
+            .block_on(async {
+                let (backend, relative) = {
+                    let vfs = self
+                        .vfs
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let (backend, relative) = vfs.resolve(std::path::Path::new(&query));
+                    (Arc::clone(backend), relative)
+                };
+                backend.metadata(&relative).await.ok()
+            })
+            .and_then(|entry| entry.size)
     }
 }
 
@@ -740,7 +758,7 @@ mod tests {
         let vfs = Arc::new(RwLock::new(VfsTree::new(Arc::new(
             cascade_engine::backend::NullBackend::new("test"),
         ))));
-        let ops = FuseOps::new_with_vfs(root.clone(), vfs);
+        let ops = FuseOps::new_with_vfs(root.clone(), vfs, crate::test_runtime_handle());
         let map = ops
             .inode_map
             .lock()
@@ -769,6 +787,7 @@ mod tests {
         pub struct FakeBackend {
             pub id: String,
             entries: Mutex<HashMap<String, FileEntry>>,
+            contents: Mutex<HashMap<String, Vec<u8>>>,
         }
 
         impl FakeBackend {
@@ -776,6 +795,7 @@ mod tests {
                 Self {
                     id: id.to_string(),
                     entries: Mutex::new(HashMap::new()),
+                    contents: Mutex::new(HashMap::new()),
                 }
             }
 
@@ -784,6 +804,15 @@ mod tests {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(entry.id.0.clone(), entry);
+            }
+
+            /// Insert a file entry whose `download` returns `bytes`.
+            pub fn insert_with_contents(&self, entry: FileEntry, bytes: &[u8]) {
+                self.contents
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(entry.id.0.clone(), bytes.to_vec());
+                self.insert(entry);
             }
         }
 
@@ -818,8 +847,13 @@ mod tests {
                     .ok_or_else(|| anyhow::anyhow!("not found: {key}"))
             }
 
-            async fn download(&self, _file: &FileEntry) -> anyhow::Result<Vec<u8>> {
-                anyhow::bail!("FakeBackend: download not implemented")
+            async fn download(&self, file: &FileEntry) -> anyhow::Result<Vec<u8>> {
+                self.contents
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&file.id.0)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("FakeBackend: no contents for {}", file.id))
             }
 
             async fn upload(
@@ -909,7 +943,66 @@ mod tests {
         backend.insert(FileEntry::file(file_id, subdir_id, "file.txt".to_string()));
 
         let vfs = Arc::new(RwLock::new(VfsTree::new(backend)));
-        FuseOps::new_with_vfs(root_id, vfs)
+        FuseOps::new_with_vfs(root_id, vfs, crate::test_runtime_handle())
+    }
+
+    /// Build `FuseOps` over a `FakeBackend` holding one top-level file,
+    /// `hello.txt`, whose contents and recorded size are known.
+    fn make_flat_ops(runtime: tokio::runtime::Handle) -> FuseOps {
+        use cascade_engine::types::FileEntry;
+        use fake_backend::FakeBackend;
+
+        let backend = std::sync::Arc::new(FakeBackend::new("fake"));
+        let root_id = ItemId::new("fake", "root");
+        let mut entry = FileEntry::file(
+            ItemId::new("fake", "hello.txt"),
+            root_id.clone(),
+            "hello.txt".to_string(),
+        );
+        entry.size = Some(u64::try_from(HELLO_CONTENTS.len()).expect("small fixture"));
+        backend.insert_with_contents(entry, HELLO_CONTENTS);
+
+        let vfs = Arc::new(RwLock::new(VfsTree::new(backend)));
+        FuseOps::new_with_vfs(root_id, vfs, runtime)
+    }
+
+    const HELLO_CONTENTS: &[u8] = b"pre-seeded\n";
+
+    /// fuser invokes every `Filesystem` callback on its own session thread,
+    /// which belongs to no Tokio runtime, and every callback that touches a
+    /// backend does so through `read_dir_sync`, `read_sync` or
+    /// `metadata_size_sync`. Calling those helpers from a plain thread while a
+    /// runtime exists elsewhere in the process reproduces the daemon's thread
+    /// model: a helper that depends on an ambient runtime panics here.
+    #[test]
+    fn sync_helpers_serve_a_thread_outside_any_runtime() {
+        let runtime = tokio::runtime::Runtime::new().expect("build runtime");
+        let ops = make_flat_ops(runtime.handle().clone());
+
+        let (names, head, size) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let names: Vec<String> = ops
+                        .read_dir_sync(ROOT_PATH)
+                        .expect("list the root")
+                        .into_iter()
+                        .map(|entry| entry.name)
+                        .collect();
+                    let head = ops.read_sync("hello.txt", 0, 3).expect("read hello.txt");
+                    let size = ops.metadata_size_sync("hello.txt");
+                    (names, head, size)
+                })
+                .join()
+                .expect("a FUSE helper panicked on a thread outside the runtime")
+        });
+
+        assert_eq!(names, vec!["hello.txt".to_string()]);
+        assert_eq!(head, b"pre".to_vec());
+        assert_eq!(
+            size,
+            Some(u64::try_from(HELLO_CONTENTS.len()).expect("small fixture"))
+        );
+        drop(runtime);
     }
 
     /// Helper: list a directory's children via the owning backend directly.
