@@ -22,7 +22,7 @@
 
 services:
   cascade:
-    image: ghcr.io/mearman/cascade:latest
+    image: ${CASCADE_IMAGE:-ghcr.io/exadev/cascade:latest}
     container_name: cascade
     restart: unless-stopped
 

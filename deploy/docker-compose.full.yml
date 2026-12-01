@@ -34,7 +34,7 @@ services:
   # from two peers and forwards them to each other without inspecting content.
   # --------------------------------------------------------------------------
   relay:
-    image: ghcr.io/mearman/cascade-relay:latest
+    image: ${CASCADE_RELAY_IMAGE:-ghcr.io/exadev/cascade-relay:latest}
     container_name: cascade-relay
     restart: unless-stopped
     # The relay drains open sessions on SIGTERM for up to its drain timeout
@@ -76,7 +76,7 @@ services:
   # with the relay and is discoverable across WAN.
   # --------------------------------------------------------------------------
   cascade:
-    image: ghcr.io/mearman/cascade:latest
+    image: ${CASCADE_IMAGE:-ghcr.io/exadev/cascade:latest}
     container_name: cascade
     restart: unless-stopped
     depends_on:

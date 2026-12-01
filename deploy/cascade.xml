@@ -1,13 +1,13 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>cascade</Name>
-  <Repository>ghcr.io/mearman/cascade</Repository>
-  <Registry>https://github.com/Mearman/cascade/pkgs/container/cascade</Registry>
+  <Repository>ghcr.io/exadev/cascade</Repository>
+  <Registry>https://github.com/ExaDev/cascade/pkgs/container/cascade</Registry>
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Support>https://github.com/Mearman/cascade/issues</Support>
-  <Project>https://github.com/Mearman/cascade</Project>
+  <Support>https://github.com/ExaDev/cascade/issues</Support>
+  <Project>https://github.com/ExaDev/cascade</Project>
   <Overview>
     Cascade is a cross-platform cloud storage filesystem client that streams file content on demand and presents multiple backends — Google Drive, S3, local storage, and P2P — as a single virtual tree.
 
@@ -21,8 +21,8 @@
   </Overview>
   <Category>Cloud: Tools:</Category>
   <WebUI>http://[IP]:[PORT:8080]/</WebUI>
-  <TemplateURL>https://raw.githubusercontent.com/Mearman/cascade/main/deploy/cascade.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/Mearman/cascade/main/docs/cascade-icon.png</Icon>
+  <TemplateURL>https://raw.githubusercontent.com/ExaDev/cascade/main/deploy/cascade.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/ExaDev/cascade/main/docs/cascade-icon.png</Icon>
   <ExtraParams></ExtraParams>
   <PostArgs></PostArgs>
   <CPUset></CPUset>
