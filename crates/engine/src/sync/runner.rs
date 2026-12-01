@@ -1038,6 +1038,14 @@ mod tests {
 
     #[async_trait]
     impl Backend for MockBackend {
+        // This double serves no directory tree, so its listings are empty.
+        async fn list_children(
+            &self,
+            _parent_native_id: &str,
+        ) -> anyhow::Result<Vec<crate::types::FileEntry>> {
+            Ok(Vec::new())
+        }
+
         fn id(&self) -> &str {
             &self.id
         }
@@ -1247,6 +1255,14 @@ mod tests {
 
     #[async_trait]
     impl Backend for ScriptedBackend {
+        // This double serves no directory tree, so its listings are empty.
+        async fn list_children(
+            &self,
+            _parent_native_id: &str,
+        ) -> anyhow::Result<Vec<crate::types::FileEntry>> {
+            Ok(Vec::new())
+        }
+
         fn id(&self) -> &str {
             &self.id
         }

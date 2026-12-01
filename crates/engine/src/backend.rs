@@ -162,10 +162,12 @@ pub trait Backend: Send + Sync {
 
     /// List immediate children of a directory by its native ID.
     /// Used for on-demand directory expansion in presenters.
-    /// Returns an empty vec for backends that don't support this.
-    async fn list_children(&self, _parent_native_id: &str) -> anyhow::Result<Vec<FileEntry>> {
-        Ok(vec![])
-    }
+    ///
+    /// Every backend implements this: there is no default, because an empty
+    /// result is indistinguishable from an empty directory, and a backend that
+    /// silently listed nothing would mount as empty and look healthy. A native
+    /// id that names a file, or a listing the backend cannot serve, is an error.
+    async fn list_children(&self, parent_native_id: &str) -> anyhow::Result<Vec<FileEntry>>;
 
     /// Whether `native_id` names one of this backend's top-level root
     /// containers — the synthetic parent under which the backend's
@@ -362,6 +364,15 @@ impl NullBackend {
 
 #[async_trait]
 impl Backend for NullBackend {
+    /// The null backend holds no entries, so every listing is empty; the
+    /// neutral root it stands behind shows only its child mounts.
+    async fn list_children(
+        &self,
+        _parent_native_id: &str,
+    ) -> anyhow::Result<Vec<crate::types::FileEntry>> {
+        Ok(Vec::new())
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -446,6 +457,14 @@ mod tests {
 
     #[async_trait]
     impl Backend for FixedBackend {
+        // This double serves no directory tree, so its listings are empty.
+        async fn list_children(
+            &self,
+            _parent_native_id: &str,
+        ) -> anyhow::Result<Vec<crate::types::FileEntry>> {
+            Ok(Vec::new())
+        }
+
         fn id(&self) -> &'static str {
             "fixed"
         }

@@ -549,6 +549,14 @@ mod discrimination_tests {
 
     #[async_trait::async_trait]
     impl Backend for FlakyBackend {
+        // This double serves no directory tree, so its listings are empty.
+        async fn list_children(
+            &self,
+            _parent_native_id: &str,
+        ) -> anyhow::Result<Vec<cascade_engine::types::FileEntry>> {
+            Ok(Vec::new())
+        }
+
         fn id(&self) -> &'static str {
             "flaky"
         }
