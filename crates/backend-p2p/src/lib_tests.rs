@@ -936,3 +936,17 @@ async fn dht_enabled_backend_opens_and_shuts_down() {
     cancel_rx.changed().await.unwrap();
     assert!(*cancel_rx.borrow());
 }
+
+/// A local write that would give a row a version vector over the limit is
+/// refused; one at the limit is not.
+#[test]
+fn a_write_whose_vector_would_be_too_long_is_refused() {
+    let limit = u64::from(cascade_p2p::protocol::MAX_VERSION_COUNTERS);
+    let at_limit = Version {
+        counters: (0..limit).map(|id| (id, 1)).collect(),
+    };
+    assert!(super::ensure_version_fits(&at_limit, "doc.txt").is_ok());
+    let mut over = at_limit;
+    over.bump(limit);
+    assert!(super::ensure_version_fits(&over, "doc.txt").is_err());
+}

@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 
 use super::{
     BlockHash, FILE_TYPE_DIR, FILE_TYPE_FILE, FileInfo, IndexEntry, Result, SyncEngine, Version,
-    conflict_content_id, conflict_copy_path, debug, info,
+    conflict_content_id, conflict_copy_path, debug, info, warn,
 };
 
 /// The rows [`SyncEngine::merge_files`] wrote to the local index, each
@@ -157,6 +157,17 @@ impl SyncEngine {
             // Concurrent edits: the same winner on every node.
             let mut union = local_version;
             union.merge(&file.version);
+            if union.exceeds_limit() {
+                // No row may carry a vector over the limit, so this conflict
+                // cannot be recorded; the local row stays as it is.
+                warn!(
+                    target: "cascade::backend::p2p",
+                    path = %file.name,
+                    counters = union.counters.len(),
+                    "conflict would give the row too long a version vector; keeping the local row",
+                );
+                return Ok(Vec::new());
+            }
             let differ = !same_content(&local, file);
             let incoming_wins = incoming_wins_conflict(&local, file);
             let (mut winner, loser) = if incoming_wins {
