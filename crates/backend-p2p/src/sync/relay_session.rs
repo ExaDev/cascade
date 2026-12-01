@@ -527,6 +527,16 @@ impl SyncEngine {
         // Handshake is processed is treated as content-or-management only,
         // which is the safe conservative default.
         let baseline_domains = vec![CapabilityDomain::Content, CapabilityDomain::Management];
+
+        // Capability-negotiation handshake: the first frame on every session, before ClusterConfig. The peer reads it before any other post-TLS exchange and uses the declared domains to gate outbound frames. A peer that sends ClusterConfig without a preceding Handshake is treated as a pre-version peer offering Content + Management only (see the first-frame read below).
+        //
+        // It is queued before the handle is registered in `self.peers`: from that moment any other task (a gossip broadcast, an index update) can queue frames on `tx`, and the writer drains `tx` in order, so queuing the Handshake first is what keeps it the first frame.
+        tx.send(BepMessage::Handshake {
+            protocol_version: PROTOCOL_VERSION,
+            domains: local_domains,
+        })
+        .ok();
+
         {
             let mut peers = self.peers.lock().await;
             peers.insert(
@@ -574,18 +584,6 @@ impl SyncEngine {
             }
             let _ = writer.shutdown().await;
         });
-
-        // Capability-negotiation handshake — sent as the first frame, before
-        // ClusterConfig, on every session. The peer reads it before any other
-        // post-TLS exchange and uses the declared domains to gate outbound
-        // frames. A peer that sends ClusterConfig without a preceding Handshake
-        // is treated as a pre-version peer offering Content + Management only
-        // (see the first-frame read below).
-        tx.send(BepMessage::Handshake {
-            protocol_version: PROTOCOL_VERSION,
-            domains: local_domains,
-        })
-        .ok();
 
         // Read the peer's opening frame. Per the protocol spec the first
         // post-TLS frame from any versioned peer is a Handshake; we read it
