@@ -382,6 +382,44 @@ async fn metadata_resolves_component_on_a_later_listing_page() {
     assert_eq!(entry.size, Some(512));
 }
 
+/// The walk stops at the first listing page holding the component; it does
+/// not fetch the parent's remaining pages.
+#[tokio::test]
+async fn metadata_stops_at_the_page_holding_the_component() {
+    let server = MockServer::start().await;
+    let root_query = "'root' in parents and trashed = false";
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("q", root_query))
+        .and(query_param_is_missing("pageToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [folder_json("folder-1", "docs", "root")],
+            "nextPageToken": "page-2"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("q", root_query))
+        .and(query_param("pageToken", "page-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "files": [] })))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/folder-1"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(folder_json("folder-1", "docs", "root")),
+        )
+        .mount(&server)
+        .await;
+
+    let backend = make_backend(&server);
+    let entry = backend.metadata(Path::new("docs")).await.unwrap();
+    assert_eq!(entry.id, ItemId::new("gdrive-test-account", "folder-1"));
+    server.verify().await;
+}
+
 // ── download ──────────────────────────────────────────────────────────────────
 
 #[tokio::test]
