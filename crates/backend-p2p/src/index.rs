@@ -335,23 +335,6 @@ impl FolderIndex {
         Ok(rows)
     }
 
-    /// Every live entry strictly under `parent` (children, grandchildren and
-    /// so on), compared byte for byte like [`Self::list_children`].
-    pub fn list_descendants(&self, parent: &str) -> Result<Vec<IndexEntry>> {
-        let prefix = format!("{parent}/");
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let mut stmt = conn.prepare(
-            "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob
-             FROM files
-             WHERE substr(path, 1, length(?1)) = ?1
-               AND deleted = 0",
-        )?;
-        let rows = stmt
-            .query_map(params![prefix], Self::map_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
-
     /// All entries (including tombstones) with row sequence greater
     /// than `since`. Used to generate Change events from a cursor.
     pub fn entries_since(&self, since: i64) -> Result<Vec<IndexEntry>> {
