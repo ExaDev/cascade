@@ -491,7 +491,7 @@ impl EngineHandlers {
         // leaves-first so backends that do not cascade delete (the
         // in-memory test backend and some primitive providers) still
         // see an empty directory by the time we delete the root.
-        if let Err(err) = Self::delete_source_subtree(src_entry, src_backend).await {
+        if let Err(err) = cascade_engine::vfs::transfer::delete_tree(src_backend, src_entry).await {
             tracing::error!(
                 source_id = %src_entry.id,
                 destination_id = %dst_root.id,
@@ -610,32 +610,6 @@ impl EngineHandlers {
             }
 
             Ok(dst_dir)
-        })
-    }
-
-    /// Recursively delete the source subtree rooted at `entry` from
-    /// `backend`, leaves first. Used after a successful directory
-    /// copy to reclaim space on the source side.
-    ///
-    /// Walks leaves-first because some backends (the in-memory test
-    /// backend, and primitive providers that lack server-side cascade
-    /// delete) only remove the directly-named entry. Backends that do
-    /// cascade delete (Google Drive trashes the whole subtree when you
-    /// trash a parent) see an already-empty directory by the time we
-    /// reach the root and the redundant per-child deletes succeed
-    /// because the children are already gone.
-    fn delete_source_subtree<'a>(
-        entry: &'a FileEntry,
-        backend: &'a dyn Backend,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            if entry.is_dir {
-                let children = backend.list_children(entry.id.native_id()).await?;
-                for child in children {
-                    Self::delete_source_subtree(&child, backend).await?;
-                }
-            }
-            backend.delete(entry).await
         })
     }
 
