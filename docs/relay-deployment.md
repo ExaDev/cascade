@@ -45,9 +45,9 @@ This installs a pre-built binary from the latest `cascade-relay-v*` release. The
 docker pull ghcr.io/exadev/cascade-relay:latest
 ```
 
-Versioned tags match the relay release version (e.g. `ghcr.io/exadev/cascade-relay:0.1.37`). The image is multi-platform (`linux/amd64` and `linux/arm64`).
+Versioned tags match the relay release version (`ghcr.io/exadev/cascade-relay:<version>`). The image is multi-platform (`linux/amd64` and `linux/arm64`).
 
-Releases published before the repository moved to ExaDev have their images at `ghcr.io/mearman/cascade` and `ghcr.io/mearman/cascade-relay`. They are not republished under `ghcr.io/exadev/`, so use the old name to pull one of those versions.
+Images for versions up to and including 0.1.141 are at `ghcr.io/mearman/cascade` and `ghcr.io/mearman/cascade-relay` and are not republished under `ghcr.io/exadev/`, so use the old name to pull one of those versions. A later release that has no image under `ghcr.io/exadev/` has none under the old name either.
 
 ## Running the relay
 
