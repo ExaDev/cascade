@@ -2044,9 +2044,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Install FUSE
+        # The binary links no libfuse: it mounts through fusermount3, which
+        # fuse3 provides. libfuse's own package name changes with its soname.
         run: |
           sudo apt-get update
-          sudo apt-get install -y fuse3 libfuse3-3
+          sudo apt-get install -y fuse3
       - name: Cache Linuxbrew downloads
         # See verify-brew-linux above: caching the prefix breaks the
         # per-release install.
