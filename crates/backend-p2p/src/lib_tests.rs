@@ -1033,3 +1033,82 @@ async fn closing_the_scoped_wrapper_closes_the_backend_inside() {
     assert_eq!(Arc::strong_count(&b.index), own_handles);
     assert!(!b.sync().has_peer(a.sync().device_id()).await);
 }
+
+/// Moving a directory moves every row under it, and the old paths are gone.
+#[tokio::test]
+async fn moving_a_directory_moves_its_contents() {
+    let (_dir, backend) = make_backend();
+    backend.create_dir(Path::new("album")).await.unwrap();
+    let sub = backend.create_dir(Path::new("album/sub")).await.unwrap();
+    backend
+        .upload(Path::new("a.txt"), b"a".as_slice(), &FileId(sub.id.0))
+        .await
+        .unwrap();
+
+    let moved = backend
+        .move_entry(Path::new("album"), Path::new("photos"))
+        .await
+        .unwrap();
+    assert!(moved.is_dir);
+
+    let file = backend
+        .metadata(Path::new("photos/sub/a.txt"))
+        .await
+        .unwrap();
+    assert_eq!(backend.download(&file).await.unwrap(), b"a".to_vec());
+    assert!(
+        backend
+            .metadata(Path::new("album/sub/a.txt"))
+            .await
+            .is_err()
+    );
+    assert!(backend.list_children("album").await.unwrap().is_empty());
+}
+
+/// A directory is never moved onto an existing entry, and nothing moves.
+#[tokio::test]
+async fn moving_a_directory_onto_an_existing_entry_is_refused() {
+    let (_dir, backend) = make_backend();
+    backend.create_dir(Path::new("album")).await.unwrap();
+    backend
+        .upload(
+            Path::new("photos"),
+            b"p".as_slice(),
+            &FileId("p2p-test:root".to_string()),
+        )
+        .await
+        .unwrap();
+
+    let err = backend
+        .move_entry(Path::new("album"), Path::new("photos"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<cascade_engine::backend::BackendError>(),
+        Some(cascade_engine::backend::BackendError::Conflict(_))
+    ));
+    assert!(backend.metadata(Path::new("album")).await.is_ok());
+}
+
+/// `delete` is never recursive: a directory with children is refused and
+/// its children stay.
+#[tokio::test]
+async fn deleting_a_non_empty_directory_is_refused() {
+    let (_dir, backend) = make_backend();
+    let dir_entry = backend.create_dir(Path::new("album")).await.unwrap();
+    backend
+        .upload(
+            Path::new("a.txt"),
+            b"a".as_slice(),
+            &FileId(dir_entry.id.0.clone()),
+        )
+        .await
+        .unwrap();
+
+    let err = backend.delete(&dir_entry).await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<cascade_engine::backend::BackendError>(),
+        Some(cascade_engine::backend::BackendError::Conflict(_))
+    ));
+    assert!(backend.metadata(Path::new("album/a.txt")).await.is_ok());
+}
