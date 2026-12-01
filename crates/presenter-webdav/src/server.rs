@@ -1286,7 +1286,9 @@ async fn handle_delete(state: &AppState, path: &str) -> Response {
         return empty_response(StatusCode::NOT_FOUND);
     };
 
-    match backend.delete(&file_entry).await {
+    // RFC 4918 §9.6.1: DELETE on a collection removes it with everything in
+    // it, so the collection is emptied before the non-recursive delete.
+    match cascade_engine::vfs::transfer::delete_tree(backend.as_ref(), &file_entry).await {
         Ok(()) => {
             // Collect the deleted item and all its descendants from the in-memory
             // VFS so they can be evicted from both the DB and the store together.
@@ -1436,6 +1438,37 @@ async fn handle_move(state: &AppState, src_path: &str, headers: &HeaderMap) -> R
     let src_normalised = normalise_path(src_path);
     let dest_normalised = normalise_path(dest);
 
+    // A destination on another backend cannot be reached by the source
+    // backend's own move: copy the whole tree across, verify it, then delete
+    // the source.
+    let (src_backend, src_rel) =
+        backend_for_path(state, src_normalised.trim_start_matches('/')).await;
+    let (dst_backend, dst_rel) =
+        backend_for_path(state, dest_normalised.trim_start_matches('/')).await;
+    if let (Some(src_backend), Some(dst_backend)) = (&src_backend, &dst_backend)
+        && !Arc::ptr_eq(src_backend, dst_backend)
+    {
+        let result = cascade_engine::vfs::transfer::move_across(
+            src_backend.as_ref(),
+            Path::new(src_rel),
+            dst_backend.as_ref(),
+            Path::new(dst_rel),
+        )
+        .await;
+        return match result {
+            Ok(()) => {
+                forget_backend_listings(state, src_backend.id()).await;
+                forget_backend_listings(state, dst_backend.id()).await;
+                empty_response(StatusCode::CREATED)
+            }
+            Err(e) => {
+                let status = backend_error_status(&e);
+                tracing::warn!(error = %e, ?status, "cross-backend move failed");
+                empty_response(status)
+            }
+        };
+    }
+
     // Resolve source item and destination parent from items map.
     let (src_key, backend_id, new_name) = {
         let items = state.items.read().await;
@@ -1519,7 +1552,11 @@ async fn handle_move(state: &AppState, src_path: &str, headers: &HeaderMap) -> R
     }
 }
 
-/// Handle `COPY` — copy a resource.
+/// Handle `COPY` — copy a resource, recursing into a collection.
+///
+/// The copy goes through the backends (within one backend or across two):
+/// files are downloaded, written and verified, collections are created and
+/// filled, and a collection never replaces a file or the reverse (409).
 async fn handle_copy(state: &AppState, src_path: &str, headers: &HeaderMap) -> Response {
     let dest = headers
         .get("Destination")
@@ -1528,43 +1565,56 @@ async fn handle_copy(state: &AppState, src_path: &str, headers: &HeaderMap) -> R
 
     let src_normalised = normalise_path(src_path);
     let dest_normalised = normalise_path(dest);
-
-    let mut items = state.items.write().await;
-
-    // Find source item.
-    let src_item = items
-        .values()
-        .find(|item| {
-            let ip = resolve_full_path(item, &items);
-            ip == src_normalised || ip == src_path
-        })
-        .cloned();
-
-    let Some(src_item) = src_item else {
+    let (Some(src_backend), src_rel) =
+        backend_for_path(state, src_normalised.trim_start_matches('/')).await
+    else {
         return empty_response(StatusCode::NOT_FOUND);
     };
-
-    // Create a copy with a new ID.
-    let dest_parts: Vec<&str> = dest_normalised.trim_start_matches('/').split('/').collect();
-    let new_name = dest_parts.last().copied().unwrap_or("").to_string();
-    let new_id_str = dest_normalised.trim_start_matches('/').replace('/', ":");
-
-    let copy = VfsItem {
-        id: cascade_engine::types::ItemId::new("webdav", &new_id_str),
-        parent_id: src_item.parent_id,
-        // The path for a WebDAV COPY destination derives from the
-        // destination URL; it defaults to the name at this phase.
-        path: new_name.clone(),
-        name: new_name,
-        is_dir: src_item.is_dir,
-        size: src_item.size,
-        mod_time: src_item.mod_time,
-        cache_state: src_item.cache_state,
-        mime_type: src_item.mime_type,
+    let (Some(dst_backend), dst_rel) =
+        backend_for_path(state, dest_normalised.trim_start_matches('/')).await
+    else {
+        return empty_response(StatusCode::CONFLICT);
     };
-    items.insert(copy.id.0.clone(), copy);
 
-    empty_response(StatusCode::CREATED)
+    let result = async {
+        let src_entry = src_backend.metadata(Path::new(src_rel)).await?;
+        cascade_engine::vfs::transfer::copy_tree(
+            src_backend.as_ref(),
+            &src_entry,
+            Path::new(src_rel),
+            dst_backend.as_ref(),
+            Path::new(dst_rel),
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            forget_backend_listings(state, dst_backend.id()).await;
+            empty_response(StatusCode::CREATED)
+        }
+        Err(e) => {
+            let status = backend_error_status(&e);
+            tracing::warn!(error = %e, ?status, "copy failed");
+            empty_response(status)
+        }
+    }
+}
+
+/// Forget every expanded listing of `backend_id`, so the next `PROPFIND`
+/// lists it again from the backend and shows what a copy or move changed.
+async fn forget_backend_listings(state: &AppState, backend_id: &str) {
+    let prefix = format!("{backend_id}:");
+    state
+        .expanded
+        .write()
+        .await
+        .retain(|key| !key.starts_with(&prefix));
+    state
+        .items
+        .write()
+        .await
+        .retain(|key, _| !key.starts_with(&prefix));
 }
 
 // ---------------------------------------------------------------------------
@@ -2032,7 +2082,7 @@ async fn expand_root(state: &AppState, backend_prefix: &str) {
 
     let prefix = mount_prefix_for_backend(state, backend_prefix).await;
 
-    match backend.list_children("root").await {
+    match backend.list_children(backend.root_native_id()).await {
         Ok(entries) => {
             let mut items = state.items.write().await;
             for entry in entries {

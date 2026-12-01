@@ -339,7 +339,9 @@ trait Backend: Send + Sync {
     async fn create_dir(&self, path: &Path) -> Result<FileEntry>;
     async fn create_dir_with_parent(&self, name: &str, parent_id: &FileId) -> Result<FileEntry>;
 
-    /// Delete a file or directory.
+    /// Delete a file or an empty directory. Never recursive: a directory that
+    /// still holds anything is refused with `BackendError::Conflict`.
+    /// `vfs::transfer::delete_tree` removes a directory with its contents.
     async fn delete(&self, file: &FileEntry) -> Result<()>;
 
     /// Move/rename a file or directory (by path, or by id for backends that key
@@ -473,22 +475,18 @@ impl VfsTree {
         Ok(merge_listing(children, &mount_names))
     }
 
-    /// Move a file, handling cross-backend transfers.
+    /// Move a file or directory, handling cross-backend transfers.
     async fn rename(&self, src: &Path, dst: &Path) -> Result<()> {
         let (src_backend, src_path) = self.resolve(src);
         let (dst_backend, dst_path) = self.resolve(dst);
 
         if Arc::ptr_eq(src_backend, dst_backend) {
-            // Same backend — simple rename
+            // Same backend — the backend's own move
             src_backend.move_entry(&src_path, &dst_path).await
         } else {
-            // Cross-backend — download, upload, delete original
-            let entry = src_backend.metadata(&src_path).await?;
-            let mut data = Vec::new();
-            src_backend.download(&entry, &mut data).await?;
-            dst_backend.upload(&dst_path, &mut &data[..], &entry.parent_id).await?;
-            src_backend.delete(&entry).await?;
-            Ok(())
+            // Cross-backend — copy the file or whole tree, verify every file,
+            // then delete the source (vfs::transfer::move_across)
+            transfer::move_across(src_backend.as_ref(), &src_path, dst_backend.as_ref(), &dst_path).await
         }
     }
 }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::backend::Backend;
-use crate::types::{DirEntry, FileEntry, FileId, ItemId, SyncCursor};
+use crate::types::{DirEntry, FileEntry, ItemId, SyncCursor};
 
 /// Backend id of the neutral VFS root.
 ///
@@ -171,8 +171,10 @@ impl VfsTree {
         Ok(merge_listing(children, &mount_names))
     }
 
-    /// Move a file, handling cross-backend transfers.
-    /// Phase 1 is read-only, so this always fails for cloud backends.
+    /// Move a file or directory, within one backend through
+    /// [`Backend::move_entry`] or across backends through
+    /// [`super::transfer::move_across`], which copies the whole tree, verifies
+    /// it, and only then deletes the source.
     pub async fn rename(&self, src: &Path, dst: &Path) -> anyhow::Result<()> {
         let (src_backend, src_path) = self.resolve(src);
         let (dst_backend, dst_path) = self.resolve(dst);
@@ -180,12 +182,13 @@ impl VfsTree {
         if Arc::ptr_eq(src_backend, dst_backend) {
             src_backend.move_entry(&src_path, &dst_path).await?;
         } else {
-            // Cross-backend — download, upload, delete original
-            let entry = src_backend.metadata(&src_path).await?;
-            let data = src_backend.download(&entry).await?;
-            let parent_id = FileId(entry.parent_id.0.clone());
-            dst_backend.upload(&dst_path, &data, &parent_id).await?;
-            src_backend.delete(&entry).await?;
+            super::transfer::move_across(
+                src_backend.as_ref(),
+                &src_path,
+                dst_backend.as_ref(),
+                &dst_path,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -354,6 +357,7 @@ pub fn merge_listing(backend_children: Vec<FileEntry>, mount_names: &[String]) -
         .map(|entry| DirEntry {
             name: entry.name,
             is_dir: entry.is_dir,
+            size: entry.size,
         })
         .collect();
 
@@ -397,12 +401,33 @@ pub async fn derive_sync_cursor(
 mod tests {
     use super::*;
     use crate::backend::NullBackend;
-    use crate::types::{Change, Cursor, FileEntry, Quota};
+    use crate::types::{Change, Cursor, FileEntry, FileId, Quota};
     use async_trait::async_trait;
     use chrono::{TimeZone, Utc};
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Duration;
+
+    /// A listing carries each file's size as the backend reported it, and an
+    /// unknown size stays unknown rather than becoming zero.
+    #[test]
+    fn merge_listing_carries_each_files_size() {
+        let parent = ItemId::new("b", "root");
+        let mut sized = FileEntry::file(ItemId::new("b", "a"), parent.clone(), "a".to_string());
+        sized.size = Some(42);
+        let no_size = FileEntry::file(ItemId::new("b", "doc"), parent, "doc".to_string());
+
+        let entries = merge_listing(vec![sized, no_size], &["mnt".to_string()]);
+        let size_of = |name: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| entry.size)
+        };
+        assert_eq!(size_of("a"), Some(Some(42)));
+        assert_eq!(size_of("doc"), Some(None));
+        assert_eq!(size_of("mnt"), Some(None));
+    }
 
     /// Minimal in-memory backend that supports `list_children` so the
     /// VFS-level cursor derivation can be exercised without a real
@@ -672,6 +697,13 @@ mod tests {
 
         async fn metadata(&self, path: &Path) -> anyhow::Result<FileEntry> {
             let target = path.to_string_lossy().to_string();
+            if target == "/" || target.is_empty() {
+                return Ok(FileEntry::dir(
+                    ItemId::new(&self.id, "root"),
+                    ItemId::new(&self.id, "root"),
+                    String::new(),
+                ));
+            }
             let files = self
                 .files
                 .lock()
@@ -680,7 +712,7 @@ mod tests {
                 .values()
                 .find(|e| e.name == target || e.id.native_id() == target)
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("no entry at {target}"))
+                .ok_or_else(|| crate::backend::BackendError::NotFound(target).into())
         }
 
         async fn download(&self, file: &FileEntry) -> anyhow::Result<Vec<u8>> {

@@ -1356,8 +1356,11 @@ async fn try_fuse(
     let engine_for_web = engine.clone();
 
     let root_id = cascade_engine::vfs::neutral_root_item_id();
+    // FUSE callbacks run on fuser's thread, outside any runtime, and block on
+    // this handle: the daemon's multi-thread runtime (main.rs, Runtime::new).
+    let handle = tokio::runtime::Handle::current();
     let presenter = Arc::new(
-        cascade_presenter_fuse::FusePresenter::with_vfs(root_id, engine.vfs().clone())
+        cascade_presenter_fuse::FusePresenter::with_vfs(root_id, engine.vfs().clone(), handle)
             .with_mount_point(mount_path)
             .with_db(engine.db().clone()),
     );

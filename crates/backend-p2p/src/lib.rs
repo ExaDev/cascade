@@ -1028,10 +1028,8 @@ impl Backend for P2pBackend {
         let entry = self
             .index
             .get(&path_str)?
-            .ok_or_else(|| anyhow::anyhow!("not found: {path_str}"))?;
-        if entry.deleted {
-            anyhow::bail!("not found (deleted): {path_str}");
-        }
+            .filter(|entry| !entry.deleted)
+            .ok_or_else(|| cascade_engine::backend::BackendError::NotFound(path_str.clone()))?;
         Ok(self.entry_to_file(&entry))
     }
 

@@ -22,7 +22,7 @@ use cascade_engine::backend::Backend;
 use cascade_engine::types::{FileId, ItemId};
 use serde_json::json;
 use tokio::sync::Mutex;
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // ── Test helpers ─────────────────────────────────────────────────────────────
@@ -295,7 +295,10 @@ async fn metadata_resolves_nested_path() {
     // Listing root to find "docs" folder.
     Mock::given(method("GET"))
         .and(path("/files"))
-        .and(query_param("q", "'root' in parents and trashed = false"))
+        .and(query_param(
+            "q",
+            "'root' in parents and name = 'docs' and trashed = false",
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "files": [folder_json("folder-1", "docs", "root")]
         })))
@@ -306,7 +309,7 @@ async fn metadata_resolves_nested_path() {
         .and(path("/files"))
         .and(query_param(
             "q",
-            "'folder-1' in parents and trashed = false",
+            "'folder-1' in parents and name = 'note.txt' and trashed = false",
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "files": [file_json("file-1", "note.txt", "folder-1", 512)]
@@ -329,6 +332,116 @@ async fn metadata_resolves_nested_path() {
     assert!(!entry.is_dir);
     assert_eq!(entry.size, Some(512));
     assert_eq!(entry.id, ItemId::new("gdrive-test-account", "file-1"));
+}
+
+/// Drive pages `files.list`; a path component whose entry is on a later page
+/// must still resolve, exactly as `list_children` would list it.
+#[tokio::test]
+async fn metadata_resolves_component_on_a_later_listing_page() {
+    let server = MockServer::start().await;
+    let root_query = "'root' in parents and name = 'docs' and trashed = false";
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("q", root_query))
+        .and(query_param_is_missing("pageToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [folder_json("folder-other", "other", "root")],
+            "nextPageToken": "page-2"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("q", root_query))
+        .and(query_param("pageToken", "page-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [folder_json("folder-1", "docs", "root")]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param(
+            "q",
+            "'folder-1' in parents and name = 'note.txt' and trashed = false",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [file_json("file-1", "note.txt", "folder-1", 512)]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/file-1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(file_json("file-1", "note.txt", "folder-1", 512)),
+        )
+        .mount(&server)
+        .await;
+
+    let backend = make_backend(&server);
+    let entry = backend.metadata(Path::new("docs/note.txt")).await.unwrap();
+    assert_eq!(entry.id, ItemId::new("gdrive-test-account", "file-1"));
+    assert_eq!(entry.size, Some(512));
+}
+
+/// Drive lets several entries share a name. The walk picks the one with the
+/// smallest id, the rule every presenter's listing uses, and a component with
+/// more path after it must be a folder: here a file and two folders are all
+/// named `docs`, and `docs/note.txt` resolves through the folder `a-docs`.
+#[tokio::test]
+async fn metadata_descends_into_the_chosen_folder_among_same_named_entries() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param(
+            "q",
+            "'root' in parents and name = 'docs' and trashed = false",
+        ))
+        .and(query_param_is_missing("pageToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [
+                folder_json("z-docs", "docs", "root"),
+                file_json("0-docs", "docs", "root", 3)
+            ],
+            "nextPageToken": "page-2"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param(
+            "q",
+            "'root' in parents and name = 'docs' and trashed = false",
+        ))
+        .and(query_param("pageToken", "page-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [folder_json("a-docs", "docs", "root")]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param(
+            "q",
+            "'a-docs' in parents and name = 'note.txt' and trashed = false",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [file_json("note-a", "note.txt", "a-docs", 7)]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/files/note-a"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(file_json("note-a", "note.txt", "a-docs", 7)),
+        )
+        .mount(&server)
+        .await;
+
+    let backend = make_backend(&server);
+    let entry = backend.metadata(Path::new("docs/note.txt")).await.unwrap();
+    assert_eq!(entry.id, ItemId::new("gdrive-test-account", "note-a"));
 }
 
 // ── download ──────────────────────────────────────────────────────────────────

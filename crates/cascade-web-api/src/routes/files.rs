@@ -19,6 +19,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use cascade_engine::backend::BackendError;
 use cascade_engine::manage::{Capability, Scope};
 use cascade_engine::types::{Change, DirEntry, FileEntry as EngineFileEntry, FileId};
 use serde::Deserialize;
@@ -381,7 +382,14 @@ async fn delete_file(
     backend
         .delete(&entry)
         .await
-        .map_err(|e| ApiError::internal(format!("could not delete file: {e}")))?;
+        .map_err(|e| match e.downcast_ref::<BackendError>() {
+            // `delete` is non-recursive: a non-empty directory is refused.
+            Some(BackendError::Conflict(_)) => ApiError::new(
+                crate::error::ErrorCode::Conflict,
+                format!("could not delete: {e}"),
+            ),
+            _ => ApiError::internal(format!("could not delete file: {e}")),
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -587,6 +595,7 @@ async fn read_dir(
             Change::Created(entry) => Some(DirEntry {
                 name: entry.name,
                 is_dir: entry.is_dir,
+                size: entry.size,
             }),
             _ => None,
         })

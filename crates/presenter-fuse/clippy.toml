@@ -1,0 +1,11 @@
+# Clippy reads the nearest clippy.toml and does not merge it with the
+# workspace's .clippy.toml, so the workspace keys are repeated here.
+cognitive-complexity-threshold = 50
+
+# fuser calls every Filesystem method on its own session thread, which belongs
+# to no Tokio runtime, so code in this crate never looks the runtime up from
+# the current thread: the presenter is handed a runtime handle and uses it.
+disallowed-methods = [
+    { path = "tokio::runtime::Handle::current", reason = "FUSE callbacks run outside any Tokio runtime; use the handle FusePresenter was given" },
+    { path = "tokio::runtime::Handle::try_current", reason = "FUSE callbacks run outside any Tokio runtime; use the handle FusePresenter was given" },
+]

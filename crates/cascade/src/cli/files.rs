@@ -9,9 +9,10 @@
 //! The verbs are thin: they resolve the backend for a path through the
 //! [`cascade_engine::vfs::VfsTree`] and forward to the matching [`Backend`] operation
 //! (`read_dir`, `metadata`/`download`, `create_dir`, `upload`, `delete`,
-//! `move_entry`). Cross-backend copies and moves download from the source
-//! backend then upload to the destination, mirroring the cross-backend move
-//! semantics the VFS tree already implements.
+//! `move_entry`). Copies, and moves between backends, go through
+//! [`cascade_engine::vfs::transfer`], which handles whole directory trees and
+//! deletes a move's source only after the copy is verified, as the VFS tree
+//! does.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,8 +20,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use cascade_engine::backend::Backend;
 use cascade_engine::engine::{EngineConfig, NativeEngine};
-use cascade_engine::types::{DirEntry, FileId};
-use cascade_engine::vfs::resolve_listing_native_id;
+use cascade_engine::types::DirEntry;
+use cascade_engine::vfs::{resolve_listing_native_id, transfer};
 
 use super::CliContext;
 use super::mount::{load_main_config, rebuild_backends};
@@ -72,6 +73,7 @@ pub async fn list_dir(engine: &NativeEngine, path: &str) -> Result<Vec<DirEntry>
         .map(|child| DirEntry {
             name: child.name,
             is_dir: child.is_dir,
+            size: child.size,
         })
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -126,7 +128,10 @@ pub async fn mkdir(ctx: &CliContext, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// `cascade rm <path>` — delete a file or directory.
+/// `cascade rm <path>` — delete a file or an empty directory.
+///
+/// Like `rm` and `rmdir`, this never removes a directory's contents: a
+/// directory that is not empty is refused by the backend.
 pub async fn rm(ctx: &CliContext, path: &str) -> Result<()> {
     let engine = build_engine(ctx)?;
     let (backend, backend_path) = resolve_in_vfs(&engine, Path::new(path));
@@ -145,8 +150,9 @@ pub async fn rm(ctx: &CliContext, path: &str) -> Result<()> {
 /// `cascade mv <src> <dst>` — move or rename an entry.
 ///
 /// Same-backend moves delegate to [`Backend::move_entry`]; cross-backend moves
-/// download from the source, upload to the destination, then delete the
-/// original, mirroring [`cascade_engine::vfs::VfsTree::rename`].
+/// go through [`cascade_engine::vfs::transfer::move_across`], which copies a
+/// file or a whole directory tree, verifies it, and only then deletes the
+/// source, as [`cascade_engine::vfs::VfsTree::rename`] does.
 pub async fn mv(ctx: &CliContext, src: &str, dst: &str) -> Result<()> {
     let engine = build_engine(ctx)?;
     let (src_backend, src_path, dst_backend, dst_path, same_backend) = {
@@ -170,26 +176,25 @@ pub async fn mv(ctx: &CliContext, src: &str, dst: &str) -> Result<()> {
             .await
             .with_context(|| format!("moving {src} to {dst}"))?;
     } else {
-        cross_backend_copy(&src_backend, &src_path, &dst_backend, &dst_path)
-            .await
-            .with_context(|| format!("cross-backend move {src} to {dst}"))?;
-        let entry = src_backend
-            .metadata(&src_path)
-            .await
-            .with_context(|| format!("re-reading source metadata for {src}"))?;
-        src_backend
-            .delete(&entry)
-            .await
-            .with_context(|| format!("deleting source after cross-backend move {src}"))?;
+        transfer::move_across(
+            src_backend.as_ref(),
+            &src_path,
+            dst_backend.as_ref(),
+            &dst_path,
+        )
+        .await
+        .with_context(|| format!("cross-backend move {src} to {dst}"))?;
     }
     println!("moved {src} to {dst}");
     Ok(())
 }
 
-/// `cascade cp <src> <dst>` — copy a file.
+/// `cascade cp <src> <dst>` — copy a file or a directory tree.
 ///
 /// Copies always download from the source and upload to the destination, even
 /// within the same backend, because the `Backend` trait has no copy primitive.
+/// A directory is copied with everything in it, and a directory never
+/// replaces a file or the reverse.
 pub async fn cp(ctx: &CliContext, src: &str, dst: &str) -> Result<()> {
     let engine = build_engine(ctx)?;
     let (src_backend, src_path, dst_backend, dst_path) = {
@@ -201,53 +206,21 @@ pub async fn cp(ctx: &CliContext, src: &str, dst: &str) -> Result<()> {
         let (dst_backend, dst_path) = guard.resolve(Path::new(dst));
         (src_backend.clone(), src_path, dst_backend.clone(), dst_path)
     };
-    cross_backend_copy(&src_backend, &src_path, &dst_backend, &dst_path)
+    let entry = src_backend
+        .metadata(&src_path)
         .await
-        .with_context(|| format!("copying {src} to {dst}"))?;
+        .with_context(|| format!("reading source metadata {src}"))?;
+    transfer::copy_tree(
+        src_backend.as_ref(),
+        &entry,
+        &src_path,
+        dst_backend.as_ref(),
+        &dst_path,
+    )
+    .await
+    .with_context(|| format!("copying {src} to {dst}"))?;
     println!("copied {src} to {dst}");
     Ok(())
-}
-
-/// Download an entry from `src_backend` and upload it to `dst_backend`,
-/// resolving the destination parent id.
-async fn cross_backend_copy(
-    src_backend: &Arc<dyn Backend>,
-    src_path: &Path,
-    dst_backend: &Arc<dyn Backend>,
-    dst_path: &Path,
-) -> Result<()> {
-    let entry = src_backend
-        .metadata(src_path)
-        .await
-        .with_context(|| format!("reading source metadata {}", src_path.display()))?;
-    let data = src_backend
-        .download(&entry)
-        .await
-        .with_context(|| format!("downloading source {}", src_path.display()))?;
-    let parent_id = resolve_parent_id(dst_backend, dst_path).await?;
-    dst_backend
-        .upload(dst_path, &data, &parent_id)
-        .await
-        .with_context(|| format!("uploading to destination {}", dst_path.display()))?;
-    Ok(())
-}
-
-/// Resolve the parent directory's [`FileId`] for a destination path.
-///
-/// The destination's parent is the path minus its final component. An empty
-/// parent (the backend root) resolves to the backend's root native id via
-/// [`Backend::metadata`] on `/`.
-async fn resolve_parent_id(backend: &Arc<dyn Backend>, path: &Path) -> Result<FileId> {
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    if parent.as_os_str().is_empty() {
-        // The backend root: resolve its native id through metadata on the root
-        // path, which every backend recognises.
-        let root_entry = backend.metadata(Path::new("/")).await?;
-        Ok(FileId(root_entry.id.0))
-    } else {
-        let entry = backend.metadata(parent).await?;
-        Ok(FileId(entry.id.0))
-    }
 }
 
 /// Convert a backend-relative path to the string form
@@ -359,7 +332,9 @@ mod tests {
     async fn seed_file(ctx: &CliContext, path: &str, contents: &[u8]) {
         let engine = build_engine(ctx).unwrap();
         let (backend, backend_path) = resolve_in_vfs(&engine, Path::new(path));
-        let parent_id = resolve_parent_id(&backend, &backend_path).await.unwrap();
+        let parent_id = transfer::parent_file_id(backend.as_ref(), &backend_path)
+            .await
+            .unwrap();
         backend
             .upload(&backend_path, contents, &parent_id)
             .await

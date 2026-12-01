@@ -1,6 +1,5 @@
 //! HTTP client, rate limiting, retry for Google Drive API.
 
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use cascade_engine::backend::BackendError;
@@ -20,6 +19,13 @@ pub enum ListQuery {
     ChildrenOf {
         parent_id: String,
         drive_id: Option<String>,
+    },
+    /// The children of a directory named exactly `name`, scoped like
+    /// [`ListQuery::ChildrenOf`].
+    NamedChildOf {
+        parent_id: String,
+        drive_id: Option<String>,
+        name: String,
     },
     /// Items shared directly with the authenticated user (`sharedWithMe=true`).
     SharedWithMe,
@@ -76,42 +82,69 @@ fn build_query_url(base_url: &str, params: &[(&str, &str)]) -> String {
     }
 }
 
+/// Escape `value` for a single-quoted string in a Drive `q` expression: a
+/// backslash and a single quote are each preceded by a backslash.
+fn escape_query_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
 // ── Rate limiter ──────────────────────────────────────────────────────────────
 
-/// Token-bucket rate limiter for Google Drive API.
-/// Allows ~10,000 requests per 100 seconds per user.
+/// The window Drive's per-user request quota is stated over.
+const QUOTA_WINDOW: Duration = Duration::from_secs(100);
+
+/// Token-bucket rate limiter for the Google Drive API.
+///
+/// Holds up to `max_requests_per_100s` tokens and regains them continuously
+/// at that rate, so a burst can spend the whole bucket and later requests
+/// proceed at the quota's steady rate. Tokens are added when a caller asks
+/// for one, from the time elapsed since the last addition; nothing has to
+/// refill the bucket in the background.
 #[derive(Debug)]
 pub struct RateLimiter {
-    tokens: AtomicU32,
     max_tokens: u32,
-    refill_rate: u32,
+    bucket: std::sync::Mutex<Bucket>,
+}
+
+#[derive(Debug)]
+struct Bucket {
+    tokens: u32,
+    refilled_at: tokio::time::Instant,
 }
 
 impl RateLimiter {
     #[must_use]
-    pub const fn new(max_requests_per_100s: u32) -> Self {
+    pub fn new(max_requests_per_100s: u32) -> Self {
         Self {
-            tokens: AtomicU32::new(max_requests_per_100s),
             max_tokens: max_requests_per_100s,
-            refill_rate: max_requests_per_100s / 100,
+            bucket: std::sync::Mutex::new(Bucket {
+                tokens: max_requests_per_100s,
+                refilled_at: tokio::time::Instant::now(),
+            }),
         }
     }
 
     /// Try to acquire a token. Returns true if successful.
     pub fn try_acquire(&self) -> bool {
-        loop {
-            let current = self.tokens.load(Ordering::Relaxed);
-            if current == 0 {
-                return false;
-            }
-            if self
-                .tokens
-                .compare_exchange_weak(current, current - 1, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                return true;
-            }
+        let mut bucket = self
+            .bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = tokio::time::Instant::now();
+        let elapsed = now.saturating_duration_since(bucket.refilled_at);
+        let earned = elapsed.as_millis() * u128::from(self.max_tokens) / QUOTA_WINDOW.as_millis();
+        if earned > 0 {
+            // Whole tokens only; the fraction of a token left over is given
+            // up, which errs towards fewer requests than the quota allows.
+            let total = (u128::from(bucket.tokens) + earned).min(u128::from(self.max_tokens));
+            bucket.tokens = u32::try_from(total).unwrap_or(self.max_tokens);
+            bucket.refilled_at = now;
         }
+        if bucket.tokens == 0 {
+            return false;
+        }
+        bucket.tokens -= 1;
+        true
     }
 
     /// Wait for a token to become available.
@@ -119,13 +152,6 @@ impl RateLimiter {
         while !self.try_acquire() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    }
-
-    /// Refill tokens (called periodically).
-    pub fn refill(&self) {
-        let current = self.tokens.load(Ordering::Relaxed);
-        let new = (current + self.refill_rate).min(self.max_tokens);
-        self.tokens.store(new, Ordering::Relaxed);
     }
 }
 
@@ -380,8 +406,19 @@ impl DriveClient {
             ListQuery::ChildrenOf {
                 parent_id,
                 drive_id,
+            }
+            | ListQuery::NamedChildOf {
+                parent_id,
+                drive_id,
+                ..
             } => {
-                q_str = format!("'{parent_id}' in parents and trashed = false");
+                q_str = match query {
+                    ListQuery::NamedChildOf { name, .. } => format!(
+                        "'{parent_id}' in parents and name = '{}' and trashed = false",
+                        escape_query_string(name)
+                    ),
+                    _ => format!("'{parent_id}' in parents and trashed = false"),
+                };
                 params.push(("q", &q_str));
                 if let Some(did) = drive_id {
                     drive_id_str = did.clone();
@@ -809,6 +846,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn query_string_escapes_quotes_and_backslashes() {
+        assert_eq!(escape_query_string(r"it's a\b"), r"it\'s a\\b");
+    }
+
+    #[test]
     fn rate_limiter_acquire_and_exhaust() {
         let limiter = RateLimiter::new(5);
         for _ in 0..5 {
@@ -817,15 +859,19 @@ mod tests {
         assert!(!limiter.try_acquire());
     }
 
-    #[test]
-    fn rate_limiter_refill() {
+    /// The Drive quota is a rate, so a limiter that has spent its tokens
+    /// regains them as time passes, with no caller having to refill it.
+    #[tokio::test(start_paused = true)]
+    async fn rate_limiter_refills_as_time_passes() {
         let limiter = RateLimiter::new(100);
         for _ in 0..100 {
             assert!(limiter.try_acquire());
         }
         assert!(!limiter.try_acquire());
-        limiter.refill();
-        assert!(limiter.try_acquire());
+        // 100 tokens per 100 s is one a second.
+        tokio::time::timeout(Duration::from_secs(2), limiter.acquire())
+            .await
+            .expect("a token returns within two seconds");
     }
 
     /// The native convenience constructor builds a `DriveClient` backed by a

@@ -410,6 +410,8 @@ struct RecordingBackend {
     /// When set, the backend is unreachable for downloads and refuses every
     /// `upload` and `update` with a conflict, writing nothing.
     refuses: bool,
+    /// The backend's root native id, as `Backend::root_native_id` reports it.
+    root_native: &'static str,
 }
 
 /// Lets a test hold a backend write open: see [`RecordingBackend::gate`].
@@ -437,7 +439,14 @@ impl RecordingBackend {
             gate: None,
             download_races: None,
             refuses: false,
+            root_native: "root",
         }
+    }
+
+    /// Report `native` as the backend's root native id.
+    const fn with_root_native_id(mut self, native: &'static str) -> Self {
+        self.root_native = native;
+        self
     }
 
     /// Register the children `list_children(parent_native_id)` returns.
@@ -454,6 +463,9 @@ impl Backend for RecordingBackend {
     }
     fn display_name(&self) -> &'static str {
         "Recording"
+    }
+    fn root_native_id(&self) -> &'static str {
+        self.root_native
     }
     async fn quota(&self) -> anyhow::Result<Option<Quota>> {
         Ok(None)
@@ -1017,6 +1029,55 @@ async fn expand_root_under_non_root_mount_prefixes_child_paths() {
     let bytes = resp.bytes().await.unwrap();
     assert_eq!(bytes.as_ref(), b"recording-backend-contents");
 
+    server.stop().unwrap();
+}
+
+/// A backend root is listed by the backend's own root native id: S3's is
+/// `/`, so asking it for `root` lists nothing.
+#[tokio::test]
+async fn expand_root_lists_the_backends_own_root_id() {
+    let backend = Arc::new(
+        RecordingBackend::new("s3-bucket")
+            .with_root_native_id("/")
+            .with_children(
+                "/",
+                vec![FileEntry::file(
+                    ItemId::new("s3-bucket", "report.txt"),
+                    ItemId::new("s3-bucket", "/"),
+                    "report.txt".to_string(),
+                )],
+            ),
+    );
+    let backend_dyn: Arc<dyn Backend> = backend;
+    let mounts = mount_table(vec![(PathBuf::from("bucket"), backend_dyn.clone())]);
+    let server = WebDavServer::start(
+        "127.0.0.1:0",
+        Arc::new(RwLock::new(HashMap::new())),
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+        backend_list(vec![backend_dyn.clone()]),
+        mounts,
+        None,
+    )
+    .await
+    .unwrap();
+    let port = server.port();
+
+    let body = reqwest::Client::new()
+        .request(
+            reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
+            format!("http://127.0.0.1:{port}/bucket"),
+        )
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        body.contains("/bucket/report.txt"),
+        "the root's children must be listed; body: {body}"
+    );
     server.stop().unwrap();
 }
 

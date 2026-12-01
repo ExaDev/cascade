@@ -48,6 +48,11 @@ pub struct FusePresenter {
     /// content fetch. Without it `fetch_contents` cannot recover the entry that
     /// a non-root mount needs to route to its owning backend.
     db: Option<Arc<cascade_engine::db::StateDb>>,
+    /// Runtime that serves the FUSE callbacks' backend calls. fuser runs the
+    /// callbacks on its own session thread, outside any Tokio runtime, so the
+    /// handle is passed in by the daemon rather than taken from the thread.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Read on Linux in start()
+    runtime: tokio::runtime::Handle,
     /// Active FUSE background session. Populated by `start()`, cleared by `stop()`.
     /// Dropping the session unmounts the filesystem and joins the FUSE thread.
     #[cfg(target_os = "linux")]
@@ -56,7 +61,14 @@ pub struct FusePresenter {
 
 impl FusePresenter {
     /// Create a new FUSE presenter for the given root `ItemId` and VFS tree.
-    pub fn with_vfs(root_id: ItemId, vfs: Arc<RwLock<VfsTree>>) -> Self {
+    ///
+    /// `runtime` drives the backend calls made from FUSE callbacks; it has the
+    /// requirements documented on [`ops::FuseOps::new_with_vfs`].
+    pub fn with_vfs(
+        root_id: ItemId,
+        vfs: Arc<RwLock<VfsTree>>,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
         let inode_map = Arc::new(std::sync::Mutex::new(InodeMap::new(root_id.clone())));
         let cache_dir = dirs_cache_dir();
         Self {
@@ -66,6 +78,7 @@ impl FusePresenter {
             inode_map,
             cache_dir,
             db: None,
+            runtime,
             #[cfg(target_os = "linux")]
             session: Arc::new(std::sync::Mutex::new(None)),
         }
@@ -81,11 +94,11 @@ impl FusePresenter {
 
     /// Create a new FUSE presenter for the given root `ItemId`.
     #[must_use]
-    pub fn new(root_id: ItemId) -> Self {
+    pub fn new(root_id: ItemId, runtime: tokio::runtime::Handle) -> Self {
         let vfs = Arc::new(RwLock::new(VfsTree::new(Arc::new(
             cascade_engine::backend::NullBackend::new("null"),
         ))));
-        Self::with_vfs(root_id, vfs)
+        Self::with_vfs(root_id, vfs, runtime)
     }
 
     /// Set a custom mount point.
@@ -225,8 +238,11 @@ impl VfsPresenter for FusePresenter {
         {
             tracing::info!(mount_point = %mount_display, "starting FUSE presenter");
 
-            let ops =
-                crate::ops::FuseOps::new_with_vfs(self.root_id.clone(), Arc::clone(&self.vfs));
+            let ops = crate::ops::FuseOps::new_with_vfs(
+                self.root_id.clone(),
+                Arc::clone(&self.vfs),
+                self.runtime.clone(),
+            );
             let mp = mount_point.to_path_buf();
             let mut config = fuser::Config::default();
             config.mount_options = vec![
@@ -298,6 +314,19 @@ impl VfsPresenter for FusePresenter {
     }
 }
 
+/// Handle to a process-wide multi-thread runtime for unit tests.
+///
+/// Presenter and `FuseOps` constructors take a runtime handle explicitly; a
+/// shared static runtime gives synchronous tests one, and lets async tests
+/// pass one without reaching for their own thread's ambient runtime.
+#[cfg(test)]
+pub(crate) fn test_runtime_handle() -> tokio::runtime::Handle {
+    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+        tokio::runtime::Runtime::new().expect("build the shared test runtime")
+    });
+    RUNTIME.handle().clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,7 +342,7 @@ mod tests {
     #[test]
     fn fuse_presenter_new() {
         let root = ItemId::new("gdrive", "root");
-        let presenter = FusePresenter::new(root.clone());
+        let presenter = FusePresenter::new(root.clone(), test_runtime_handle());
         assert_eq!(presenter.root_id, root);
         assert_eq!(presenter.mount_point, PathBuf::from("/mnt/cascade"));
     }
@@ -321,7 +350,8 @@ mod tests {
     #[test]
     fn fuse_presenter_custom_mount() {
         let root = ItemId::new("gdrive", "root");
-        let presenter = FusePresenter::new(root).with_mount_point("/media/cascade");
+        let presenter =
+            FusePresenter::new(root, test_runtime_handle()).with_mount_point("/media/cascade");
         assert_eq!(presenter.mount_point, PathBuf::from("/media/cascade"));
     }
 
@@ -330,7 +360,7 @@ mod tests {
         #[cfg(not(target_os = "linux"))]
         {
             let root = ItemId::new("gdrive", "root");
-            let presenter = FusePresenter::new(root);
+            let presenter = FusePresenter::new(root, test_runtime_handle());
             let result = presenter.start(Path::new("/mnt/test")).await;
             assert!(result.is_err());
             let err = result
@@ -355,7 +385,7 @@ mod tests {
     #[tokio::test]
     async fn stop_without_start_is_noop() -> anyhow::Result<()> {
         let root = ItemId::new("gdrive", "root");
-        let presenter = FusePresenter::new(root);
+        let presenter = FusePresenter::new(root, test_runtime_handle());
         // Must not panic or error.
         presenter.stop().await?;
         // Session must still be absent.
@@ -378,7 +408,7 @@ mod tests {
     #[tokio::test]
     async fn stop_is_idempotent() -> anyhow::Result<()> {
         let root = ItemId::new("gdrive", "root");
-        let presenter = FusePresenter::new(root);
+        let presenter = FusePresenter::new(root, test_runtime_handle());
         presenter.stop().await?;
         presenter.stop().await?;
         #[cfg(target_os = "linux")]
@@ -401,7 +431,7 @@ mod tests {
     #[test]
     fn session_starts_none() {
         let root = ItemId::new("gdrive", "root");
-        let presenter = FusePresenter::new(root);
+        let presenter = FusePresenter::new(root, test_runtime_handle());
         let guard = presenter
             .session
             .lock()
@@ -412,7 +442,7 @@ mod tests {
     #[tokio::test]
     async fn upsert_allocates_inode() -> anyhow::Result<()> {
         let root = ItemId::new("gdrive", "root");
-        let presenter = FusePresenter::new(root);
+        let presenter = FusePresenter::new(root, test_runtime_handle());
         let item = VfsItem {
             id: ItemId::new("gdrive", "file1"),
             parent_id: ItemId::new("gdrive", "root"),
@@ -437,7 +467,7 @@ mod tests {
     #[tokio::test]
     async fn delete_removes_inode() -> anyhow::Result<()> {
         let root = ItemId::new("gdrive", "root");
-        let presenter = FusePresenter::new(root);
+        let presenter = FusePresenter::new(root, test_runtime_handle());
         let id = ItemId::new("gdrive", "file1");
 
         let item = VfsItem {
@@ -464,7 +494,7 @@ mod tests {
     #[tokio::test]
     async fn update_state_is_ok() -> anyhow::Result<()> {
         let root = ItemId::new("gdrive", "root");
-        let presenter = FusePresenter::new(root);
+        let presenter = FusePresenter::new(root, test_runtime_handle());
         let id = ItemId::new("gdrive", "file1");
         presenter.update_state(&id, CacheState::Cached).await?;
         Ok(())
@@ -474,7 +504,7 @@ mod tests {
     async fn evict_removes_cached_file() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = ItemId::new("gdrive", "root");
-        let presenter = FusePresenter::new(root).with_cache_dir(tmp.path());
+        let presenter = FusePresenter::new(root, test_runtime_handle()).with_cache_dir(tmp.path());
         let id = ItemId::new("test", "file1");
         let cache_path = presenter.cache_path_for(&id);
 
@@ -496,7 +526,7 @@ mod tests {
         // but we can test the caching path by pre-placing a file.
         let tmp = tempfile::tempdir()?;
         let root = ItemId::new("gdrive", "root");
-        let presenter = FusePresenter::new(root).with_cache_dir(tmp.path());
+        let presenter = FusePresenter::new(root, test_runtime_handle()).with_cache_dir(tmp.path());
         let id = ItemId::new("test", "cached");
         let cache_path = presenter.cache_path_for(&id);
 
@@ -522,6 +552,14 @@ mod tests {
 
     #[async_trait]
     impl Backend for FixedBackend {
+        // This double serves no directory tree, so its listings are empty.
+        async fn list_children(
+            &self,
+            _parent_native_id: &str,
+        ) -> anyhow::Result<Vec<cascade_engine::types::FileEntry>> {
+            Ok(Vec::new())
+        }
+
         fn id(&self) -> &str {
             &self.id
         }
@@ -609,9 +647,10 @@ mod tests {
         db.upsert_file(&entry)?;
 
         let tmp = tempfile::tempdir()?;
-        let presenter = FusePresenter::with_vfs(ItemId::new("vfs", "root"), vfs)
-            .with_db(db)
-            .with_cache_dir(tmp.path());
+        let presenter =
+            FusePresenter::with_vfs(ItemId::new("vfs", "root"), vfs, test_runtime_handle())
+                .with_db(db)
+                .with_cache_dir(tmp.path());
 
         let path = presenter.fetch_contents(&id).await?;
         let body = tokio::fs::read(&path).await?;

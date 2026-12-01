@@ -30,9 +30,13 @@ use tokio::sync::{Mutex, RwLock};
 
 use auth::AuthTokens;
 use client::{DriveClient, ListQuery};
+use model::DriveFile;
 #[cfg(not(feature = "portable"))]
 use token_store::PlatformTokenStore;
 use token_store::TokenStore;
+
+/// The MIME type Drive gives a folder.
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 
 /// The synthetic virtual top-level directories Google Drive presents:
 /// `My Drive`, `Shared drives`, `Shared with me`, and `Bin`. These are the
@@ -410,23 +414,13 @@ impl GdriveBackend {
     ) -> anyhow::Result<Vec<FileEntry>> {
         let mut all = Vec::new();
         let mut page_token: Option<String> = None;
-        let mut drive_id_updates: Vec<(String, String)> = Vec::new();
 
         loop {
             let resp = self
                 .drive
                 .list_files(query, token, page_token.as_deref())
                 .await?;
-
-            for file in &resp.files {
-                // Record drive_id so nested folders can be listed with the
-                // correct shared-drive scope.
-                if let Some(did) = &file.drive_id
-                    && file.mime_type == "application/vnd.google-apps.folder"
-                {
-                    drive_id_updates.push((file.id.clone(), did.clone()));
-                }
-            }
+            self.record_folder_drive_ids(&resp.files).await;
 
             for file in resp.files {
                 if let Some(entry) = file.to_file_entry(&self.instance_id) {
@@ -440,14 +434,24 @@ impl GdriveBackend {
             }
         }
 
-        if !drive_id_updates.is_empty() {
-            let mut cache = self.folder_drive_ids.write().await;
-            for (id, did) in drive_id_updates {
-                cache.insert(id, did);
-            }
-        }
-
         Ok(all)
+    }
+
+    /// Record the shared drive of every folder in `files`, so a later listing
+    /// of one of them is scoped to its drive.
+    async fn record_folder_drive_ids(&self, files: &[DriveFile]) {
+        let updates: Vec<(String, String)> = files
+            .iter()
+            .filter(|file| file.mime_type == FOLDER_MIME)
+            .filter_map(|file| {
+                file.drive_id
+                    .as_ref()
+                    .map(|did| (file.id.clone(), did.clone()))
+            })
+            .collect();
+        if !updates.is_empty() {
+            self.folder_drive_ids.write().await.extend(updates);
+        }
     }
 
     /// Resolve and cache the real Drive folder ID of the user's My Drive root.
@@ -836,22 +840,47 @@ impl Backend for GdriveBackend {
             }
         };
 
-        for component in walk_components {
-            let q = ListQuery::ChildrenOf {
+        // Each component is looked up with a query for that name alone, so
+        // only same-named entries are fetched, through every page. Drive lets
+        // several entries share a name; the walk picks among them by the rule
+        // every presenter's listing uses (the smallest id, see
+        // `cascade_engine::vfs::transfer::keep_one_per_name`), and a
+        // component with more path after it must be a folder.
+        let last = walk_components.len().saturating_sub(1);
+        for (index, component) in walk_components.iter().enumerate() {
+            let q = ListQuery::NamedChildOf {
                 parent_id: current_id.clone(),
                 drive_id: drive_id.clone(),
+                name: (*component).to_owned(),
             };
-            let resp = self.drive.list_files(&q, &token, None).await?;
-            let found = resp.files.iter().find(|f| f.name == *component);
-            match found {
-                Some(f) => current_id.clone_from(&f.id),
-                None => anyhow::bail!("Path not found: {path_str}"),
+            let mut chosen: Option<String> = None;
+            let mut page_token: Option<String> = None;
+            loop {
+                let resp = self
+                    .drive
+                    .list_files(&q, &token, page_token.as_deref())
+                    .await?;
+                self.record_folder_drive_ids(&resp.files).await;
+                for file in resp.files {
+                    let usable = !file.trashed
+                        && file.name == *component
+                        && (index == last || file.mime_type == FOLDER_MIME);
+                    if usable && chosen.as_ref().is_none_or(|best| file.id < *best) {
+                        chosen = Some(file.id);
+                    }
+                }
+                match resp.next_page_token {
+                    Some(next) => page_token = Some(next),
+                    None => break,
+                }
             }
+            current_id = chosen
+                .ok_or_else(|| BackendError::NotFound(format!("Path not found: {path_str}")))?;
         }
 
         let file = self.drive.get_file(&current_id, &token).await?;
         file.to_file_entry(&self.instance_id)
-            .ok_or_else(|| anyhow::anyhow!("File not found: {path_str}"))
+            .ok_or_else(|| BackendError::NotFound(format!("File not found: {path_str}")).into())
     }
 
     async fn download(&self, file: &FileEntry) -> anyhow::Result<Vec<u8>> {
@@ -1060,6 +1089,11 @@ impl Backend for GdriveBackend {
     async fn delete(&self, file: &FileEntry) -> anyhow::Result<()> {
         let token = self.access_token().await?;
         let file_id = file.id.native_id();
+        // Trashing a folder takes everything in it, and `delete` is never
+        // recursive, so a folder that still lists anything is refused.
+        if file.is_dir && !self.list_children(file_id).await?.is_empty() {
+            return Err(BackendError::Conflict(format!("folder not empty: {}", file.name)).into());
+        }
         self.drive.trash_file(file_id, &token).await
     }
 

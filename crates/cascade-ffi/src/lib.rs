@@ -321,7 +321,11 @@ impl CascadeNode {
         Ok(())
     }
 
-    /// Delete the file or directory at `path` (a VFS-absolute path).
+    /// Delete the file or directory at `path` (a VFS-absolute path), with
+    /// everything a directory holds: Android's `DocumentsProvider.deleteDocument`
+    /// and iOS's recursive `deleteItem` both remove a directory's descendants
+    /// with it, so this empties the directory first through
+    /// [`cascade_engine::vfs::transfer::delete_tree`].
     pub async fn delete(&self, path: String) -> Result<(), CascadeError> {
         let tree = self.engine.vfs().clone();
         let path = normalise_vfs_path(&path);
@@ -338,8 +342,7 @@ impl CascadeNode {
             .map_err(|e| CascadeError::Write {
                 detail: format!("metadata {path}: {e}"),
             })?;
-        backend
-            .delete(&entry)
+        cascade_engine::vfs::transfer::delete_tree(backend.as_ref(), &entry)
             .await
             .map_err(|e| CascadeError::Write {
                 detail: format!("delete {path}: {e}"),
@@ -350,8 +353,8 @@ impl CascadeNode {
     /// Rename or move `src` to `dst` (both VFS-absolute paths).
     ///
     /// Same-backend renames call the backend's `move_entry` directly;
-    /// cross-backend moves download from the source, upload to the destination,
-    /// and delete the original, matching [`cascade_engine::vfs::VfsTree::rename`].
+    /// cross-backend moves copy the file or whole directory tree, verify it and
+    /// then delete the source, matching [`cascade_engine::vfs::VfsTree::rename`].
     pub async fn rename(&self, src: String, dst: String) -> Result<(), CascadeError> {
         let tree = self.engine.vfs().clone();
         let src_path = normalise_vfs_path(&src);
@@ -378,32 +381,16 @@ impl CascadeNode {
                     detail: format!("rename {src_path} -> {dst_path}: {e}"),
                 })?;
         } else {
-            // Cross-backend move: download, upload, delete. Matches VfsTree::rename.
-            let entry = src_backend
-                .metadata(&src_rel)
-                .await
-                .map_err(|e| CascadeError::Write {
-                    detail: format!("metadata {src_path}: {e}"),
-                })?;
-            let data = src_backend
-                .download(&entry)
-                .await
-                .map_err(|e| CascadeError::Write {
-                    detail: format!("download {src_path}: {e}"),
-                })?;
-            let parent_id = resolve_parent_id(&dst_backend, &dst_rel).await;
-            dst_backend
-                .upload(&dst_rel, &data, &parent_id)
-                .await
-                .map_err(|e| CascadeError::Write {
-                    detail: format!("upload {dst_path}: {e}"),
-                })?;
-            src_backend
-                .delete(&entry)
-                .await
-                .map_err(|e| CascadeError::Write {
-                    detail: format!("delete {src_path}: {e}"),
-                })?;
+            cascade_engine::vfs::transfer::move_across(
+                src_backend.as_ref(),
+                &src_rel,
+                dst_backend.as_ref(),
+                &dst_rel,
+            )
+            .await
+            .map_err(|e| CascadeError::Write {
+                detail: format!("rename {src_path} -> {dst_path}: {e}"),
+            })?;
         }
         Ok(())
     }
