@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.144](https://github.com/ExaDev/cascade/compare/cascade-v0.1.143...cascade-v0.1.144) - 2026-12-01
+
+### Fixed
+
+- *(backend-p2p)* send offline changes on reconnect
+
 ## [0.1.143](https://github.com/ExaDev/cascade/compare/cascade-v0.1.142...cascade-v0.1.143) - 2026-12-01
 
 ### Fixed
