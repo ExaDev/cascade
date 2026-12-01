@@ -476,7 +476,8 @@ impl FolderIndex {
 
     /// List direct children of a parent path (no recursion).
     ///
-    /// Pass `""` for the root.
+    /// Pass `""` for the root. The parent is compared byte for byte, not with
+    /// `LIKE`, which treats `_` and `%` as wildcards and ignores ASCII case.
     pub fn list_children(&self, parent: &str) -> Result<Vec<IndexEntry>> {
         let prefix = if parent.is_empty() {
             String::new()
@@ -487,7 +488,7 @@ impl FolderIndex {
         let mut stmt = conn.prepare(
             "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob
              FROM files
-             WHERE path LIKE ?1 || '%'
+             WHERE substr(path, 1, length(?1)) = ?1
                AND deleted = 0
                AND instr(substr(path, length(?1) + 1), '/') = 0
                AND length(path) > length(?1)",
@@ -845,6 +846,42 @@ mod tests {
         // version_blob` and one would error with `duplicate column
         // name`. The user_version guard short-circuits that probe.
         drop(FolderIndex::open(&path).unwrap());
+    }
+
+    /// A parent path is matched byte for byte: SQL `LIKE` treats `_` and `%`
+    /// as wildcards and ignores ASCII case, which would list another
+    /// directory's children under this one.
+    #[test]
+    fn list_children_matches_the_parent_exactly() {
+        let dir = tempdir().unwrap();
+        let idx = FolderIndex::open(&dir.path().join("t.db")).unwrap();
+        for path in [
+            "a_b",
+            "a_b/mine.txt",
+            "axb",
+            "axb/wildcard.txt",
+            "A_B",
+            "A_B/case.txt",
+        ] {
+            idx.upsert(&entry(path, !path.contains('/'), 0)).unwrap();
+        }
+        idx.upsert(&entry("100%", true, 0)).unwrap();
+        idx.upsert(&entry("100%/pct.txt", false, 0)).unwrap();
+        idx.upsert(&entry("100x", true, 0)).unwrap();
+        idx.upsert(&entry("100x/other.txt", false, 0)).unwrap();
+
+        let names = |parent: &str| {
+            let mut paths: Vec<String> = idx
+                .list_children(parent)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.path)
+                .collect();
+            paths.sort();
+            paths
+        };
+        assert_eq!(names("a_b"), vec!["a_b/mine.txt".to_string()]);
+        assert_eq!(names("100%"), vec!["100%/pct.txt".to_string()]);
     }
 
     #[test]
