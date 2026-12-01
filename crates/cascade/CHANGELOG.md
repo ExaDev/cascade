@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.143](https://github.com/ExaDev/cascade/compare/cascade-v0.1.142...cascade-v0.1.143) - 2026-12-01
+
+### Fixed
+
+- *(webdav)* keep the 10 MiB PUT body limit
+- report a response body that cannot be read
+- *(webdav)* reject a PUT whose body cannot be read whole
+
 ## [0.1.142](https://github.com/ExaDev/cascade/compare/cascade-v0.1.141...cascade-v0.1.142) - 2026-11-16
 
 ### Other
