@@ -140,7 +140,14 @@ pub trait Backend: Send + Sync {
         self.create_dir(Path::new(name)).await
     }
 
-    /// Delete a file or directory.
+    /// Delete a file, or a directory that is empty.
+    ///
+    /// This is never recursive: a directory that still holds anything is
+    /// refused with [`BackendError::Conflict`] and left untouched, so a
+    /// non-recursive remove (NFS `RMDIR` and `REMOVE`, `cascade rm`) can rely
+    /// on it to report "not empty". A caller that means to remove a directory
+    /// with its contents uses [`crate::vfs::transfer::delete_tree`], which
+    /// empties it through this method first.
     async fn delete(&self, file: &FileEntry) -> anyhow::Result<()>;
 
     /// Move/rename a file or directory by path.
