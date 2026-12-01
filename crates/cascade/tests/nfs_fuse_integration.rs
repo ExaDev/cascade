@@ -101,7 +101,7 @@ async fn nfs_multiple_upserts() {
 async fn fuse_upsert_delete_cycle() {
     let vfs = make_vfs();
     let root = ItemId::new("test-backend", "root");
-    let presenter = FusePresenter::with_vfs(root, vfs);
+    let presenter = FusePresenter::with_vfs(root, vfs, tokio::runtime::Handle::current());
 
     let item = make_item("notes.txt", false);
     let id = item.id.clone();
@@ -122,7 +122,7 @@ async fn fuse_upsert_delete_cycle() {
 async fn fuse_update_state_is_ok() {
     let vfs = make_vfs();
     let root = ItemId::new("test-backend", "root");
-    let presenter = FusePresenter::with_vfs(root, vfs);
+    let presenter = FusePresenter::with_vfs(root, vfs, tokio::runtime::Handle::current());
 
     presenter
         .update_state(&ItemId::new("test-backend", "file1"), CacheState::Pinned)
@@ -134,7 +134,7 @@ async fn fuse_update_state_is_ok() {
 async fn fuse_evict_nonexistent_is_ok() {
     let vfs = make_vfs();
     let root = ItemId::new("test-backend", "root");
-    let presenter = FusePresenter::with_vfs(root, vfs);
+    let presenter = FusePresenter::with_vfs(root, vfs, tokio::runtime::Handle::current());
 
     presenter
         .evict_item(&ItemId::new("test-backend", "phantom"))
@@ -146,7 +146,7 @@ async fn fuse_evict_nonexistent_is_ok() {
 async fn fuse_multiple_upserts_allocate_unique_inodes() {
     let vfs = make_vfs();
     let root = ItemId::new("test-backend", "root");
-    let presenter = FusePresenter::with_vfs(root, vfs);
+    let presenter = FusePresenter::with_vfs(root, vfs, tokio::runtime::Handle::current());
 
     let names = vec!["a", "b", "c", "d", "e"];
     let mut inodes = Vec::new();
@@ -176,7 +176,7 @@ async fn both_presenters_share_vfs() {
     let root = ItemId::new("test-backend", "root");
 
     let nfs = NfsPresenter::with_vfs("/mnt/nfs", Arc::clone(&vfs));
-    let fuse = FusePresenter::with_vfs(root, vfs);
+    let fuse = FusePresenter::with_vfs(root, vfs, tokio::runtime::Handle::current());
 
     // Both presenters should work with the same VFS.
     let item = make_item("shared.txt", false);
