@@ -46,14 +46,16 @@ Full setup steps are in [`crates/relay-server/README.md`](../crates/relay-server
 ### Install
 
 ```sh
-cargo install --git https://github.com/Mearman/cascade --bin cascade-relay
+cargo install --git https://github.com/ExaDev/cascade --bin cascade-relay
 ```
 
 Or pull the Docker image:
 
 ```sh
-docker pull ghcr.io/mearman/cascade-relay:latest
+docker pull ghcr.io/exadev/cascade-relay:latest
 ```
+
+Releases published before the repository moved to ExaDev have their images at `ghcr.io/mearman/cascade` and `ghcr.io/mearman/cascade-relay`. They are not republished under `ghcr.io/exadev/`, so use the old name to pull one of those versions.
 
 ### Run (systemd — recommended for an always-on host)
 
@@ -87,7 +89,7 @@ docker run -d \
   -e CASCADE_RELAY_SHARED_SECRET="$(cat /etc/cascade/relay.secret)" \
   -e CASCADE_RELAY_LISTEN="0.0.0.0:9999" \
   -e CASCADE_RELAY_METRICS="0.0.0.0:9998" \
-  ghcr.io/mearman/cascade-relay:latest
+  ghcr.io/exadev/cascade-relay:latest
 ```
 
 ### Ports
@@ -153,8 +155,8 @@ Keep secrets out of shell history. Prefer reading from a file or a secrets manag
 
 ## Running the daemon on a NAS or UnRAID server
 
-The `ghcr.io/mearman/cascade` image packages the Cascade daemon for container
-deployment. It is a separate image from `ghcr.io/mearman/cascade-relay` and
+The `ghcr.io/exadev/cascade` image packages the Cascade daemon for container
+deployment. It is a separate image from `ghcr.io/exadev/cascade-relay` and
 built for both `linux/amd64` and `linux/arm64`. Full operator documentation —
 environment variables, volume layout, the two operating modes, backend-specific
 setup — is in [`docs/docker.md`](docker.md). This section covers the
@@ -180,7 +182,7 @@ docker run -d \
   -e CASCADE_RELAY_SHARED_SECRET="<shared-secret>" \
   -e CASCADE_RELAY_LISTEN="0.0.0.0:9999" \
   -e CASCADE_RELAY_METRICS="0.0.0.0:9998" \
-  ghcr.io/mearman/cascade-relay:latest
+  ghcr.io/exadev/cascade-relay:latest
 
 # On the NAS (headless seed mode, P2P backend, public posture):
 docker run -d \
@@ -195,7 +197,7 @@ docker run -d \
   -e CASCADE_P2P_RELAY_ENDPOINT=relay.example.com:9999 \
   -e CASCADE_P2P_RELAY_SECRET="<shared-secret>" \
   -p 22000:22000 \
-  ghcr.io/mearman/cascade:latest
+  ghcr.io/exadev/cascade:latest
 ```
 
 With this setup the NAS node registers its current candidates with the

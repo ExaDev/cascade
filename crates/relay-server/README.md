@@ -37,8 +37,10 @@ docker run -d \
   -p 9998:9998 \
   -e CASCADE_RELAY_SHARED_SECRET="$(cat /etc/cascade/relay.secret)" \
   -e CASCADE_RELAY_METRICS="0.0.0.0:9998" \
-  ghcr.io/mearman/cascade-relay:latest
+  ghcr.io/exadev/cascade-relay:latest
 ```
+
+Releases published before the repository moved to ExaDev have their images at `ghcr.io/mearman/cascade` and `ghcr.io/mearman/cascade-relay`. They are not republished under `ghcr.io/exadev/`, so use the old name to pull one of those versions.
 
 ### Run with systemd
 
