@@ -306,6 +306,22 @@ impl FuseOps {
             })
             .and_then(|entry| entry.size)
     }
+
+    /// Build the attributes `lookup` and `getattr` report for a listed entry.
+    ///
+    /// A file's size comes from the owning backend's metadata, or zero when it
+    /// cannot be resolved. The kernel bounds page-cache reads by the size the
+    /// last `LOOKUP` or `GETATTR` reply gave, and it refreshes an expired entry
+    /// with `LOOKUP` alone, so a placeholder size in either reply makes every
+    /// read of the file return no data.
+    #[allow(dead_code)] // Used in #[cfg(target_os = "linux")] Filesystem impl
+    fn entry_attr_sync(&self, inode: u64, stored_path: &str, is_dir: bool) -> FileAttr {
+        if is_dir {
+            FileAttr::directory(inode)
+        } else {
+            FileAttr::file(inode, self.metadata_size_sync(stored_path).unwrap_or(0))
+        }
+    }
 }
 
 // --- Linux: implement fuser::Filesystem -----------------------------------
@@ -400,14 +416,7 @@ mod linux {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.allocate_path(&child_path)
             };
-            // A directory's size is reported as zero; a file's size is fetched
-            // lazily on read, so report zero here too — the kernel re-queries
-            // via getattr/read.
-            let attr = if entry.is_dir {
-                FileAttr::directory(inode)
-            } else {
-                FileAttr::file(inode, 0)
-            };
+            let attr = self.entry_attr_sync(inode, &child_path, entry.is_dir);
             let fuse_attr: FuseFileAttr = attr.into();
             reply.entry(&Duration::from_secs(1), &fuse_attr, Generation(0));
         }
@@ -439,19 +448,12 @@ mod linux {
 
             // Determine whether the path is a directory by listing its parent
             // through the VFS — this recognises injected synthetic mount
-            // directories, which have no backing `FileEntry`. Fall back to a
-            // direct metadata probe for the file size.
+            // directories, which have no backing `FileEntry`.
             let (parent_path, name) = super::split_vfs_path(&path);
             if let Ok(entries) = self.read_dir_sync(&parent_path)
                 && let Some(entry) = entries.iter().find(|e| e.name == name)
             {
-                let attr = if entry.is_dir {
-                    FileAttr::directory(ino_u64)
-                } else {
-                    // Resolve the concrete size via the owning backend.
-                    let size = self.metadata_size_sync(&path).unwrap_or(0);
-                    FileAttr::file(ino_u64, size)
-                };
+                let attr = self.entry_attr_sync(ino_u64, &path, entry.is_dir);
                 let fuse_attr: FuseFileAttr = attr.into();
                 reply.attr(&Duration::from_secs(1), &fuse_attr);
                 return;
@@ -970,16 +972,17 @@ mod tests {
 
     /// fuser invokes every `Filesystem` callback on its own session thread,
     /// which belongs to no Tokio runtime, and every callback that touches a
-    /// backend does so through `read_dir_sync`, `read_sync` or
-    /// `metadata_size_sync`. Calling those helpers from a plain thread while a
-    /// runtime exists elsewhere in the process reproduces the daemon's thread
-    /// model: a helper that depends on an ambient runtime panics here.
+    /// backend does so through `read_dir_sync`, `read_sync`,
+    /// `metadata_size_sync` or `entry_attr_sync`. Calling those helpers from a
+    /// plain thread while a runtime exists elsewhere in the process reproduces
+    /// the daemon's thread model: a helper that depends on an ambient runtime
+    /// panics here.
     #[test]
     fn sync_helpers_serve_a_thread_outside_any_runtime() {
         let runtime = tokio::runtime::Runtime::new().expect("build runtime");
         let ops = make_flat_ops(runtime.handle().clone());
 
-        let (names, head, size) = std::thread::scope(|scope| {
+        let (names, head, size, attr) = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let names: Vec<String> = ops
@@ -990,7 +993,8 @@ mod tests {
                         .collect();
                     let head = ops.read_sync("hello.txt", 0, 3).expect("read hello.txt");
                     let size = ops.metadata_size_sync("hello.txt");
-                    (names, head, size)
+                    let attr = ops.entry_attr_sync(7, "hello.txt", false);
+                    (names, head, size, attr)
                 })
                 .join()
                 .expect("a FUSE helper panicked on a thread outside the runtime")
@@ -998,6 +1002,12 @@ mod tests {
 
         assert_eq!(names, vec!["hello.txt".to_string()]);
         assert_eq!(head, b"pre".to_vec());
+        // `lookup` reports this size, and the kernel reads no further than it.
+        assert_eq!(
+            attr.size,
+            u64::try_from(HELLO_CONTENTS.len()).expect("small fixture")
+        );
+        assert!(!attr.is_dir);
         assert_eq!(
             size,
             Some(u64::try_from(HELLO_CONTENTS.len()).expect("small fixture"))
