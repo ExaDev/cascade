@@ -1,13 +1,13 @@
 # Cascade daemon — browsable FUSE-mount mode (CASCADE_MOUNT=1).
 #
 # The daemon mounts the virtual tree at CASCADE_MOUNT_POINT inside the
-# container using libfuse3.  With rshared bind propagation the mount is
+# container through fusermount3.  With rshared bind propagation the mount is
 # visible on the host and to sibling containers that bind-mount the same
 # host path.
 #
 # REQUIRED privileges for this configuration:
 #   cap_add: [SYS_ADMIN]
-#     libfuse3's fusermount3 requires the SYS_ADMIN capability inside a
+#     fusermount3 requires the SYS_ADMIN capability inside a
 #     container — the mount(2) syscall is otherwise blocked.
 #   devices: [/dev/fuse]
 #     The kernel FUSE character device must be exposed to the container.

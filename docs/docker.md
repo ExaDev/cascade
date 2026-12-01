@@ -49,7 +49,7 @@ without overriding the presenter. On Linux the daemon attempts a FUSE mount at
 visible outside the container's mount namespace — on the host and in sibling
 containers — the operator must:
 
-1. Add `--cap-add SYS_ADMIN` (libfuse3's `fusermount3` requires it inside a
+1. Add `--cap-add SYS_ADMIN` (`fusermount3` requires it inside a
    container; without it the mount syscall is blocked by the container
    runtime's seccomp filter).
 2. Expose `/dev/fuse` with `--device /dev/fuse` (the kernel FUSE device must
@@ -68,7 +68,7 @@ containers — the operator must:
          propagation: rshared
    ```
 
-The runtime image ships `libfuse3-3` and `fusermount3` for this path.
+The runtime image ships the `fuse3` package, which provides `fusermount3`, for this path.
 `ca-certificates` is present in both modes for Google Drive and S3 TLS.
 
 On Linux `--no-mount` suppresses the FUSE mount and the daemon serves the tree

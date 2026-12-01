@@ -1660,7 +1660,7 @@ The daemon exits cleanly with a log message and exit code 0 when no backends are
 
 - Rust 1.85+ (edition 2024)
 - On macOS: Xcode Command Line Tools (for Swift compilation of File Provider extension)
-- On Linux: `libfuse3-dev` (for FUSE)
+- On Linux: `fuse3` (provides `fusermount3`, which the FUSE presenter mounts through)
 - On Windows: WinFSP installed
 
 ### Build
