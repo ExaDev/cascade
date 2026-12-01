@@ -587,6 +587,7 @@ async fn read_dir(
             Change::Created(entry) => Some(DirEntry {
                 name: entry.name,
                 is_dir: entry.is_dir,
+                size: entry.size,
             }),
             _ => None,
         })

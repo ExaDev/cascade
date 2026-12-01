@@ -72,6 +72,7 @@ pub async fn list_dir(engine: &NativeEngine, path: &str) -> Result<Vec<DirEntry>
         .map(|child| DirEntry {
             name: child.name,
             is_dir: child.is_dir,
+            size: child.size,
         })
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));

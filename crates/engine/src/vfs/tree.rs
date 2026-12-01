@@ -354,6 +354,7 @@ pub fn merge_listing(backend_children: Vec<FileEntry>, mount_names: &[String]) -
         .map(|entry| DirEntry {
             name: entry.name,
             is_dir: entry.is_dir,
+            size: entry.size,
         })
         .collect();
 
@@ -403,6 +404,27 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Duration;
+
+    /// A listing carries each file's size as the backend reported it, and an
+    /// unknown size stays unknown rather than becoming zero.
+    #[test]
+    fn merge_listing_carries_each_files_size() {
+        let parent = ItemId::new("b", "root");
+        let mut sized = FileEntry::file(ItemId::new("b", "a"), parent.clone(), "a".to_string());
+        sized.size = Some(42);
+        let no_size = FileEntry::file(ItemId::new("b", "doc"), parent, "doc".to_string());
+
+        let entries = merge_listing(vec![sized, no_size], &["mnt".to_string()]);
+        let size_of = |name: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| entry.size)
+        };
+        assert_eq!(size_of("a"), Some(Some(42)));
+        assert_eq!(size_of("doc"), Some(None));
+        assert_eq!(size_of("mnt"), Some(None));
+    }
 
     /// Minimal in-memory backend that supports `list_children` so the
     /// VFS-level cursor derivation can be exercised without a real
