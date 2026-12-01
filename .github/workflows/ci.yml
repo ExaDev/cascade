@@ -171,6 +171,8 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - name: Check no production source file exceeds the line cap
         run: python3 scripts/check-source-file-length.py
+      - name: Check no workflow or deploy file hard-codes a repository owner
+        run: python3 scripts/check-repo-owner.py
 
   # Builds the iOS File Provider extension: cross-compiles the cascade-ffi
   # static slices, generates the UniFFI Swift bindings, and ad-hoc-signs the
