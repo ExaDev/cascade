@@ -20,6 +20,13 @@ pub enum ListQuery {
         parent_id: String,
         drive_id: Option<String>,
     },
+    /// The children of a directory named exactly `name`, scoped like
+    /// [`ListQuery::ChildrenOf`].
+    NamedChildOf {
+        parent_id: String,
+        drive_id: Option<String>,
+        name: String,
+    },
     /// Items shared directly with the authenticated user (`sharedWithMe=true`).
     SharedWithMe,
     /// Items currently in the user's Bin (`trashed=true`).
@@ -73,6 +80,12 @@ fn build_query_url(base_url: &str, params: &[(&str, &str)]) -> String {
     } else {
         format!("{base_url}?{qs}")
     }
+}
+
+/// Escape `value` for a single-quoted string in a Drive `q` expression: a
+/// backslash and a single quote are each preceded by a backslash.
+fn escape_query_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
 // ── Rate limiter ──────────────────────────────────────────────────────────────
@@ -393,8 +406,19 @@ impl DriveClient {
             ListQuery::ChildrenOf {
                 parent_id,
                 drive_id,
+            }
+            | ListQuery::NamedChildOf {
+                parent_id,
+                drive_id,
+                ..
             } => {
-                q_str = format!("'{parent_id}' in parents and trashed = false");
+                q_str = match query {
+                    ListQuery::NamedChildOf { name, .. } => format!(
+                        "'{parent_id}' in parents and name = '{}' and trashed = false",
+                        escape_query_string(name)
+                    ),
+                    _ => format!("'{parent_id}' in parents and trashed = false"),
+                };
                 params.push(("q", &q_str));
                 if let Some(did) = drive_id {
                     drive_id_str = did.clone();
@@ -820,6 +844,11 @@ impl DriveClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_string_escapes_quotes_and_backslashes() {
+        assert_eq!(escape_query_string(r"it's a\b"), r"it\'s a\\b");
+    }
 
     #[test]
     fn rate_limiter_acquire_and_exhaust() {
