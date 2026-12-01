@@ -12,7 +12,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{BlockHash, IndexEntry, Result, SyncEngine, unix_timestamp_seconds, warn};
+use super::{BlockHash, IndexEntry, Result, SyncEngine, Version, unix_timestamp_seconds, warn};
 
 /// Most block fetches one pass of the worker attempts. Blocks are fetched
 /// one at a time, so this bounds both the work and the disk one pass takes;
@@ -112,13 +112,28 @@ impl SyncEngine {
     }
 
     /// Write the conflict copy of `loser`, whose blocks are held, unless one
-    /// is no longer needed, and stop waiting for it.
+    /// is no longer needed, then give the row at its path the merged vector
+    /// if it does not yet supersede the loser, and stop waiting for it.
     fn write_pending_copy(&self, loser: &IndexEntry) -> Result<()> {
         self.index.write_atomically(|write| {
-            Ok(self
+            let mut rows: Vec<IndexEntry> = self
                 .plan_conflict_copy(&loser.path, loser, &|path| write.get(path))?
                 .into_iter()
-                .collect())
+                .collect();
+            if let Some(mut current) = write.get(&loser.path)? {
+                let mut version = Version {
+                    counters: current.version.clone(),
+                };
+                let lost = Version {
+                    counters: loser.version.clone(),
+                };
+                if version != lost && !version.dominates(&lost) {
+                    version.merge(&lost);
+                    current.version = version.counters;
+                    rows.push(current);
+                }
+            }
+            Ok(rows)
         })?;
         self.index.clear_pending_copy(loser)
     }

@@ -55,11 +55,13 @@ impl SyncEngine {
     /// never at version vectors that earlier resolutions merged. Whichever
     /// side loses, this node preserves the loser as a conflict copy (unless
     /// its content equals the winner's) and writes the winner under the
-    /// merged vector, which then dominates both sides' versions. The winner
-    /// is written at once. A copy row is written only with its content held
-    /// here: when the loser's blocks are not, its copy waits in the index
-    /// (see [`Self::retry_pending_copies`]) until they are fetched, so no
-    /// copy is ever advertised that no peer can read.
+    /// merged vector, which then dominates both sides' versions. The
+    /// winner's content is taken at once. A copy row is written only with
+    /// its content held here, and the merged vector only with the copy: when
+    /// the loser's blocks are not held, its copy waits in the index (see
+    /// [`Self::retry_pending_copies`]) and the winner keeps its own vector
+    /// meanwhile, so every holder of the loser still meets a conflict and
+    /// keeps its own copy, and no copy is advertised that no peer can read.
     ///
     /// Each row is read, decided and written in one step (see
     /// [`crate::index::FolderIndex::write_atomically`]), so a local write
@@ -156,26 +158,39 @@ impl SyncEngine {
             let mut union = local_version;
             union.merge(&file.version);
             let differ = !same_content(&local, file);
-            let (mut winner, loser) = if incoming_wins_conflict(&local, file) {
+            let incoming_wins = incoming_wins_conflict(&local, file);
+            let (mut winner, loser) = if incoming_wins {
                 (incoming, local)
             } else {
                 (local, incoming)
             };
-            let mut rows = Vec::with_capacity(2);
-            let mut copy_deferred = false;
-            if differ {
-                if self.holds_blocks(&loser) {
-                    rows.extend(
-                        self.plan_conflict_copy(&file.name, &loser, &|path| write.get(path))?,
-                    );
+            if differ && !self.holds_blocks(&loser) {
+                // The loser cannot be kept here yet. Its copy waits for the
+                // blocks, and the winner's content is taken at once, but not
+                // the merged vector: a vector that supersedes the loser would
+                // let the loser's holders drop it without a copy. Under its
+                // own vector the winner stays concurrent with the loser, so
+                // each holder of the loser keeps its own copy, with the
+                // blocks, when the winner reaches it.
+                write.defer_copy(loser);
+                merged = Merged::Resolved {
+                    copy_deferred: true,
+                };
+                return Ok(if incoming_wins {
+                    take_unchanged(winner, session)
                 } else {
-                    write.defer_copy(loser);
-                    copy_deferred = true;
-                }
+                    Vec::new()
+                });
+            }
+            let mut rows = Vec::with_capacity(2);
+            if differ {
+                rows.extend(self.plan_conflict_copy(&file.name, &loser, &|path| write.get(path))?);
             }
             winner.version = union.counters;
             rows.push(winner);
-            merged = Merged::Resolved { copy_deferred };
+            merged = Merged::Resolved {
+                copy_deferred: false,
+            };
             Ok(rows)
         })?;
         Ok((merged, rows))
