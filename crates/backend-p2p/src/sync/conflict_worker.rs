@@ -129,6 +129,11 @@ impl SyncEngine {
                 };
                 if version != lost && !version.dominates(&lost) {
                     version.merge(&lost);
+                    // A vector over the limit may not be stored; the row then
+                    // keeps its own, with the copy written all the same.
+                    if version.exceeds_limit() {
+                        return Ok(rows);
+                    }
                     current.version = version.counters;
                     rows.push(current);
                 }

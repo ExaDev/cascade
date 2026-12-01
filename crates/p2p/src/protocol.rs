@@ -246,6 +246,13 @@ impl Version {
         }
     }
 
+    /// Whether this vector carries more than [`MAX_VERSION_COUNTERS`]
+    /// counters, so a row carrying it cannot be exchanged.
+    #[must_use]
+    pub const fn exceeds_limit(&self) -> bool {
+        self.counters.len() > MAX_VERSION_COUNTERS as usize
+    }
+
     /// Merge `other` into `self`, taking the maximum of each device's
     /// counter. Entries present only in `other` are inserted.
     ///
@@ -276,11 +283,14 @@ impl Version {
     }
 }
 
-/// Most device counters a version vector carries on the wire.
+/// Most device counters a version vector may carry.
 ///
 /// Each device that ever edited a file adds one, so this is far above any
-/// real folder's device count; a frame carrying more is rejected rather than
-/// merged.
+/// real folder's device count. A row whose vector is longer is never
+/// exchanged: the encoder sends it as an invalid row with an empty vector,
+/// and the decoder reads such a vector as an invalid row, so every receiver
+/// passes it over and the frame, and the session, carry on. See
+/// [`Version::exceeds_limit`].
 pub const MAX_VERSION_COUNTERS: u32 = 1024;
 
 /// Description of a file's blocks as announced in Index messages.
@@ -1469,9 +1479,24 @@ fn encode_file_infos(buf: &mut Vec<u8>, files: &[FileInfo]) -> Result<()> {
         encode_u64(buf, fi.sequence);
         encode_u32(buf, fi.block_size);
         encode_u32(buf, u32::from(fi.deleted));
-        encode_u32(buf, u32::from(fi.invalid));
+        // A vector over the limit is never sent: the row goes as invalid
+        // with an empty vector, which every receiver passes over.
+        let over_limit = fi.version.exceeds_limit();
+        if over_limit {
+            tracing::warn!(
+                target: "cascade::p2p",
+                path = %fi.name,
+                counters = fi.version.counters.len(),
+                "version vector over the limit; sending the row as invalid",
+            );
+        }
+        encode_u32(buf, u32::from(fi.invalid || over_limit));
         encode_u32(buf, u32::from(fi.no_permissions));
-        encode_version(buf, &fi.version)?;
+        if over_limit {
+            encode_version(buf, &Version::default())?;
+        } else {
+            encode_version(buf, &fi.version)?;
+        }
         encode_u32(
             buf,
             u32::try_from(fi.block_hashes.len())
@@ -2366,6 +2391,10 @@ fn decode_file_infos(data: &[u8]) -> Result<(Vec<FileInfo>, &[u8])> {
         let (invalid_flag, rest) = decode_u32(rest)?;
         let (no_permissions_flag, rest) = decode_u32(rest)?;
         let (version, rest) = decode_version(rest)?;
+        // A vector over the limit marks its row invalid, which every
+        // receiver passes over.
+        let over_limit = version.is_none();
+        let version = version.unwrap_or_default();
         let (hash_count, mut rest) = decode_u32(rest)?;
         let mut block_hashes = Vec::with_capacity(hash_count as usize);
         for _ in 0..hash_count {
@@ -2386,7 +2415,7 @@ fn decode_file_infos(data: &[u8]) -> Result<(Vec<FileInfo>, &[u8])> {
             sequence,
             block_size,
             deleted: deleted_flag != 0,
-            invalid: invalid_flag != 0,
+            invalid: invalid_flag != 0 || over_limit,
             no_permissions: no_permissions_flag != 0,
             version,
             block_hashes,
@@ -2396,10 +2425,19 @@ fn decode_file_infos(data: &[u8]) -> Result<(Vec<FileInfo>, &[u8])> {
     Ok((files, data))
 }
 
-fn decode_version(data: &[u8]) -> Result<(Version, &[u8])> {
+/// Decode a version vector, or `None` for one over [`MAX_VERSION_COUNTERS`],
+/// whose counters are skipped without being read into memory.
+fn decode_version(data: &[u8]) -> Result<(Option<Version>, &[u8])> {
     let (count, mut rest) = decode_u32(data)?;
     if count > MAX_VERSION_COUNTERS {
-        anyhow::bail!("version vector has {count} counters, more than {MAX_VERSION_COUNTERS}");
+        let len = usize::try_from(count)
+            .ok()
+            .and_then(|n| n.checked_mul(16))
+            .ok_or_else(|| anyhow::anyhow!("version vector length {count} overflows"))?;
+        let (_, after) = rest
+            .split_at_checked(len)
+            .ok_or_else(|| anyhow::anyhow!("version vector of {count} counters is truncated"))?;
+        return Ok((None, after));
     }
     let mut counters = Vec::with_capacity(count as usize);
     for _ in 0..count {
@@ -2425,7 +2463,7 @@ fn decode_version(data: &[u8]) -> Result<(Version, &[u8])> {
             }
         });
     }
-    Ok((Version { counters }, rest))
+    Ok((Some(Version { counters }), rest))
 }
 
 // XDR primitive codecs live in a child module to keep this file under the

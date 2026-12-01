@@ -1215,6 +1215,7 @@ impl Backend for P2pBackend {
                 counters: write.get(&path_str)?.map(|e| e.version).unwrap_or_default(),
             };
             version.bump(short_id);
+            ensure_version_fits(&version, &path_str)?;
             let entry = IndexEntry {
                 path: path_str.clone(),
                 is_dir: false,
@@ -1302,6 +1303,7 @@ impl Backend for P2pBackend {
                 counters: existing.version,
             };
             version.bump(short_id);
+            ensure_version_fits(&version, native)?;
             Ok(vec![IndexEntry {
                 path: existing.path,
                 is_dir: existing.is_dir,
@@ -1347,6 +1349,7 @@ impl Backend for P2pBackend {
                 });
             }
             dst_version.bump(short_id);
+            ensure_version_fits(&dst_version, dst_str)?;
             let new_entry = IndexEntry {
                 path: dst_str.to_string(),
                 is_dir: existing.is_dir,
@@ -1365,6 +1368,7 @@ impl Backend for P2pBackend {
                 counters: existing.version,
             };
             src_version.bump(short_id);
+            ensure_version_fits(&src_version, src_str)?;
             let tombstone = IndexEntry {
                 path: src_str.to_string(),
                 is_dir: false,
@@ -2285,3 +2289,17 @@ fn default_data_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+/// Refuse a local write that would give `path`'s row a version vector over
+/// [`cascade_p2p::protocol::MAX_VERSION_COUNTERS`]: no peer could be sent it.
+fn ensure_version_fits(version: &Version, path: &str) -> Result<()> {
+    if version.exceeds_limit() {
+        anyhow::bail!(
+            "{path} has been edited on more devices than its version can record ({} counters, \
+             at most {}); copy it to a new path to keep editing it",
+            version.counters.len(),
+            cascade_p2p::protocol::MAX_VERSION_COUNTERS,
+        );
+    }
+    Ok(())
+}

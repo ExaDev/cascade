@@ -962,6 +962,29 @@ async fn a_write_waits_for_an_atomic_decision_in_progress() {
     );
 }
 
+/// A conflict whose merged vector would exceed the limit leaves the local
+/// row as it is rather than store a vector no peer could be sent.
+#[tokio::test]
+async fn a_conflict_whose_merged_vector_is_too_long_keeps_the_local_row() {
+    let (_dir, engine) = make_engine("f");
+    let full: Vec<(u64, u64)> = (0..u64::from(cascade_p2p::protocol::MAX_VERSION_COUNTERS))
+        .map(|id| (id, 1))
+        .collect();
+    seed_doc(&engine, 100, full.clone(), 1).await;
+    hold(&engine, &[2u8; 32]).await;
+    let outcome = engine
+        .merge_files(
+            "peer-test",
+            &[concurrent_row(200, vec![(u64::MAX, 1)], 2)],
+            None,
+        )
+        .unwrap();
+    assert!(outcome.accepted.is_empty() && outcome.resolved.is_empty());
+    let row = engine.index.get("doc.txt").unwrap().unwrap();
+    assert_eq!(row.version, full);
+    assert_eq!(row.block_hashes, vec![1u8; 32]);
+}
+
 #[test]
 fn incoming_wins_conflict_is_antisymmetric() {
     let cases: [(i64, Vec<(u64, u64)>, i64, Vec<(u64, u64)>); 4] = [

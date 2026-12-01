@@ -1516,20 +1516,66 @@ fn encode_oplog_data_rejects_overflow() {
     assert!(err.contains("exceeds maximum"), "got: {err}");
 }
 
-/// An index frame whose version vector carries more counters than
-/// [`MAX_VERSION_COUNTERS`] is rejected; one at the limit is accepted.
+/// A row whose vector is over [`MAX_VERSION_COUNTERS`] (from a peer that
+/// does not enforce it) decodes as an invalid row with an empty vector, and
+/// the rest of the frame decodes as sent, so the session carries on.
 #[test]
-fn version_vector_over_the_counter_limit_is_rejected() {
-    let frame_with = |count: u32| {
-        let counters = (0..u64::from(count)).map(|id| (id, 1)).collect();
-        encode_message(&BepMessage::IndexUpdate {
-            folder: "f".into(),
-            files: vec![version_file(Version { counters })],
-        })
-        .unwrap()
+fn a_row_over_the_counter_limit_is_set_aside_not_the_frame() {
+    let over: Vec<(u64, u64)> = (0..=u64::from(MAX_VERSION_COUNTERS))
+        .map(|id| (id, 1))
+        .collect();
+    // Encode the over-limit row by hand, as a peer without the limit would.
+    let mut body = Vec::new();
+    encode_string(&mut body, "f").unwrap();
+    encode_u32(&mut body, 2);
+    let mut long = version_file(Version {
+        counters: Vec::new(),
+    });
+    long.name = "long".into();
+    let mut one = Vec::new();
+    encode_file_infos(&mut one, std::slice::from_ref(&long)).unwrap();
+    // Swap the empty vector (a zero count) for the long one: the count sits
+    // 8 bytes from the end of the row (count, then the block-hash count).
+    let at = one.len() - 8;
+    let mut row = one[..at].to_vec();
+    encode_u32(&mut row, MAX_VERSION_COUNTERS + 1);
+    for (id, ctr) in &over {
+        encode_u64(&mut row, *id);
+        encode_u64(&mut row, *ctr);
+    }
+    row.extend_from_slice(&one[at + 4..]);
+    body.extend_from_slice(&row);
+    let fine = version_file(Version {
+        counters: vec![(1, 1)],
+    });
+    encode_file_infos(&mut body, std::slice::from_ref(&fine)).unwrap();
+    let BepMessage::IndexUpdate { files, .. } = decode_index_update(&body).unwrap() else {
+        panic!("expected IndexUpdate");
     };
-    assert!(decode_message(&frame_with(MAX_VERSION_COUNTERS)).is_ok());
-    assert!(decode_message(&frame_with(MAX_VERSION_COUNTERS + 1)).is_err());
+    assert!(files[0].invalid && files[0].version.counters.is_empty());
+    assert_eq!(files[1], fine);
+}
+
+/// A row whose vector is over the limit is never sent with it: it goes as
+/// an invalid row with an empty vector.
+#[test]
+fn a_row_over_the_counter_limit_is_sent_invalid() {
+    let counters = (0..=u64::from(MAX_VERSION_COUNTERS))
+        .map(|id| (id, 1))
+        .collect();
+    let frame = encode_message(&BepMessage::IndexUpdate {
+        folder: "f".into(),
+        files: vec![version_file(Version { counters })],
+    })
+    .unwrap();
+    assert!(
+        frame.len() < 16 * MAX_VERSION_COUNTERS as usize,
+        "the counters are not on the wire"
+    );
+    let BepMessage::IndexUpdate { files, .. } = decode_message(&frame).unwrap() else {
+        panic!("expected IndexUpdate");
+    };
+    assert!(files[0].invalid && files[0].version.counters.is_empty());
 }
 
 /// A vector that arrives out of device-id order, or with a device repeated,
