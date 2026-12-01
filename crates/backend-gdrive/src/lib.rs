@@ -836,15 +836,17 @@ impl Backend for GdriveBackend {
             }
         };
 
+        // Page through each listing: Drive splits `files.list` into pages, and
+        // a component on a later page must resolve as `list_children` lists it.
         for component in walk_components {
             let q = ListQuery::ChildrenOf {
                 parent_id: current_id.clone(),
                 drive_id: drive_id.clone(),
             };
-            let resp = self.drive.list_files(&q, &token, None).await?;
-            let found = resp.files.iter().find(|f| f.name == *component);
+            let children = self.list_files_all_pages(&q, &token).await?;
+            let found = children.into_iter().find(|e| e.name == *component);
             match found {
-                Some(f) => current_id.clone_from(&f.id),
+                Some(entry) => entry.id.native_id().clone_into(&mut current_id),
                 None => anyhow::bail!("Path not found: {path_str}"),
             }
         }
