@@ -7,9 +7,9 @@
 #
 # Stage 2: minimal Debian slim runtime.  A shell is required so that the
 # entrypoint script can expand CASCADE_* environment variables into
-# config files and CLI flags.  FUSE userspace packages (fuse3 and
-# libfuse3-3) are installed so the optional in-container FUSE mount
-# (CASCADE_MOUNT=1) works without a separate layer.  ca-certificates is
+# config files and CLI flags.  The FUSE userspace package (fuse3) is
+# installed so the optional in-container FUSE mount (CASCADE_MOUNT=1)
+# works without a separate layer.  ca-certificates is
 # installed for gdrive and S3 TLS — the daemon connects to cloud APIs
 # over HTTPS in both seed and mount modes.
 
@@ -28,18 +28,16 @@ RUN cargo build --release -p cascade && \
 FROM debian:bookworm-slim
 
 # Install:
-#   fuse3        — fuse3 userspace (provides fusermount3, required by libfuse3)
-#   libfuse3-3   — libfuse3 runtime, required when CASCADE_MOUNT=1
-#   ca-certificates — TLS root CAs for gdrive OAuth2 and S3 HTTPS endpoints
-#   wget         — used by the HEALTHCHECK (matches relay image; curl not installed)
+#   fuse3        : provides fusermount3, which the daemon calls to mount when
+#                  CASCADE_MOUNT=1 (the binary links no libfuse)
+#   ca-certificates : TLS root CAs for gdrive OAuth2 and S3 HTTPS endpoints
+#   wget         : used by the HEALTHCHECK (matches relay image; curl not installed)
 #
-# fuse3 and libfuse3-3 are not used in default seed mode (CASCADE_MOUNT
-# unset or 0) but are present so the same image serves both modes without
-# a separate variant.
+# fuse3 is not used in default seed mode (CASCADE_MOUNT unset or 0) but is
+# present so the same image serves both modes without a separate variant.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         fuse3 \
-        libfuse3-3 \
         ca-certificates \
         wget \
     && rm -rf /var/lib/apt/lists/*

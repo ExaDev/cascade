@@ -34,7 +34,7 @@ The bet is that one filesystem client that works the same on every laptop is mor
 - Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (currently 1.96.0, edition 2024). `rustup` installs it automatically on first build.
     - **rustup (recommended)** — the project pins its Rust toolchain in `rust-toolchain.toml`. Install rustup from <https://rustup.rs/> so local builds, the pre-push hook, and CI all use the same compiler.
 - macOS: Xcode Command Line Tools (for Swift File Provider and FSKit extensions). FSKit requires macOS 15.4+ (Sequoia).
-- Linux: `libfuse3` runtime libraries for the FUSE presenter (`apt install libfuse3-dev` on Debian/Ubuntu, `yum install fuse3-devel` on RHEL/Fedora). NFS fallback additionally needs root to bind a privileged port.
+- Linux: `fusermount3` for the FUSE presenter (`apt install fuse3` on Debian/Ubuntu, `dnf install fuse3` on RHEL/Fedora). The binary links no libfuse library. NFS fallback additionally needs root to bind a privileged port.
 - Windows: the built-in `WebClient` service for the WebDAV mount. It ships with Windows but is often set to manual start — `sc config WebClient start= auto` (in an elevated shell) makes it come up automatically. A native ProjFS presenter (`presenter-projfs`) is implemented and tried first by `cascade start` — it serves directory browsing and on-demand file reads through an engine-backed content provider — with WebDAV as the fallback if ProjFS cannot start (for example when the Client-ProjFS optional feature is disabled).
 
 ### Install
@@ -211,7 +211,7 @@ SQLite at `~/.config/cascade/state.db`. Tables: `files`, `backends`, `pin_rules`
 
 ## Gotchas and quirks
 
-- **Linux FUSE runs without root.** The FUSE presenter mounts as the calling user via `fusermount3`. NFS fallback is different — binding a privileged port for NFS still needs `sudo`, so if FUSE is unavailable (missing `libfuse3`, no `/dev/fuse`) and you don't want to escalate, the daemon will fail rather than silently downgrade.
+- **Linux FUSE runs without root.** The FUSE presenter mounts as the calling user via `fusermount3`. NFS fallback is different: binding a privileged port for NFS still needs `sudo`, so if FUSE is unavailable (missing `fusermount3`, no `/dev/fuse`) and you don't want to escalate, the daemon will fail rather than silently downgrade.
 - **Windows mounts go via WebDAV and the WebClient service.** `cascade start` runs `net use * http://localhost:<port>/` which lets the OS pick the next free drive letter. If `WebClient` isn't running the mount fails immediately; start it once with `sc start WebClient` or set it to auto-start (see Prerequisites).
 - **Google Drive auth tokens are stored per platform.** macOS and Linux: `$XDG_CONFIG_HOME/cascade/gdrive-tokens/<account>.json`, falling back to `~/.config/cascade/...`. Windows: `%APPDATA%\cascade\gdrive-tokens\<account>.json`, with the default NTFS ACLs restricting access to the current user.
 - **NFS cache mode** controls write support, typed as the `NfsCacheMode` enum (`off`/`minimal`/`full`). `off` is read-only — writes are refused with `NFS3ERR_ROFS`/`NFS4ERR_ROFS`. `minimal` (default) is write-capable with minimal disk usage; `full` caches everything eagerly. Write-capable modes implement the full NFSv3 and NFSv4 write procedure set: `WRITE`, `CREATE`, `SETATTR` (size/mtime), `MKDIR`, `REMOVE`, `RMDIR`, `RENAME`, and `COMMIT`. All write procedures route through the same backend operations (`upload`, `update`, `create_dir`, `delete`, `rename`) as the WebDAV presenter.
