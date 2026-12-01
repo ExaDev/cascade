@@ -362,6 +362,57 @@ impl Drop for P2pBackend {
 }
 
 impl P2pBackend {
+    /// Write `existing` at `dst_path` and tombstone its old path, each with
+    /// the local counter bumped, returning the new row.
+    fn move_row(&self, existing: IndexEntry, dst_path: &str, now: i64) -> Result<IndexEntry> {
+        let short_id = self.sync.device_short_id();
+        // The destination row inherits the source's vector with the local
+        // counter bumped, merged with any prior destination vector so we
+        // don't accidentally regress against a peer.
+        let mut dst_version = Version {
+            counters: existing.version.clone(),
+        };
+        if let Some(existing_dst) = self.index.get(dst_path)? {
+            dst_version.merge(&Version {
+                counters: existing_dst.version,
+            });
+        }
+        dst_version.bump(short_id);
+        let mut new_entry = IndexEntry {
+            path: dst_path.to_string(),
+            is_dir: existing.is_dir,
+            size: existing.size,
+            modified: now,
+            block_hashes: existing.block_hashes,
+            deleted: false,
+            row_version: 0,
+            version: dst_version.counters,
+        };
+        self.sync.check_row_fits_frame(&new_entry)?;
+        new_entry.row_version = self.index.upsert(&new_entry)?;
+
+        // The source row becomes a tombstone with its own counter bumped so
+        // peers see the delete as causally newer than the row they last
+        // received. Peers learn of a rename as the new row plus the old
+        // path's tombstone, in the order they were written.
+        let mut src_version = Version {
+            counters: existing.version,
+        };
+        src_version.bump(short_id);
+        let tombstone = IndexEntry {
+            path: existing.path,
+            is_dir: existing.is_dir,
+            size: 0,
+            modified: now,
+            block_hashes: vec![],
+            deleted: true,
+            row_version: 0,
+            version: src_version.counters,
+        };
+        self.index.upsert(&tombstone)?;
+        Ok(new_entry)
+    }
+
     /// F3 opt-in / opt-out. A deployment that wires the data authority
     /// post-construction calls `set_data_plane_ready(false)` immediately
     /// after `P2pBackend::open` to mark the BEP listener as not yet
@@ -1037,10 +1088,8 @@ impl Backend for P2pBackend {
         let entry = self
             .index
             .get(&path_str)?
-            .ok_or_else(|| anyhow::anyhow!("not found: {path_str}"))?;
-        if entry.deleted {
-            anyhow::bail!("not found (deleted): {path_str}");
-        }
+            .filter(|entry| !entry.deleted)
+            .ok_or_else(|| cascade_engine::backend::BackendError::NotFound(path_str.clone()))?;
         Ok(self.entry_to_file(&entry))
     }
 
@@ -1297,6 +1346,14 @@ impl Backend for P2pBackend {
             .index
             .get(native)?
             .ok_or_else(|| anyhow::anyhow!("not in index: {native}"))?;
+        // `delete` is never recursive: a directory that still has live
+        // children is refused, so its children are never orphaned.
+        if existing.is_dir && !self.index.list_children(native)?.is_empty() {
+            return Err(cascade_engine::backend::BackendError::Conflict(format!(
+                "directory not empty: {native}"
+            ))
+            .into());
+        }
         let mut version = Version {
             counters: existing.version,
         };
@@ -1317,6 +1374,12 @@ impl Backend for P2pBackend {
         Ok(())
     }
 
+    /// Move a file, or a directory with every row under it.
+    ///
+    /// Each moved row is written at its new path with the local counter
+    /// bumped and its old path becomes a tombstone, so peers see the move as
+    /// new rows plus deletes. A destination that already holds a live entry of
+    /// the other kind is refused.
     async fn move_entry(&self, src: &Path, dst: &Path) -> Result<FileEntry> {
         let src_str = src
             .to_str()
@@ -1329,56 +1392,32 @@ impl Backend for P2pBackend {
         let existing = self
             .index
             .get(src_str)?
-            .ok_or_else(|| anyhow::anyhow!("not in index: {src_str}"))?;
-        let now = chrono::Utc::now().timestamp();
-        let short_id = self.sync.device_short_id();
-
-        // The destination row inherits the source's vector with the
-        // local counter bumped, merged with any prior destination
-        // vector so we don't accidentally regress against a peer.
-        let mut dst_version = Version {
-            counters: existing.version.clone(),
-        };
-        if let Some(existing_dst) = self.index.get(dst_str)? {
-            dst_version.merge(&Version {
-                counters: existing_dst.version,
-            });
+            .filter(|row| !row.deleted)
+            .ok_or_else(|| cascade_engine::backend::BackendError::NotFound(src_str.to_owned()))?;
+        if let Some(target) = self.index.get(dst_str)?.filter(|row| !row.deleted)
+            && (target.is_dir || existing.is_dir)
+        {
+            return Err(cascade_engine::backend::BackendError::Conflict(format!(
+                "cannot move {src_str} onto existing {dst_str}"
+            ))
+            .into());
         }
-        dst_version.bump(short_id);
-        let mut new_entry = IndexEntry {
-            path: dst_str.to_string(),
-            is_dir: existing.is_dir,
-            size: existing.size,
-            modified: now,
-            block_hashes: existing.block_hashes,
-            deleted: false,
-            row_version: 0,
-            version: dst_version.counters,
+        let descendants = if existing.is_dir {
+            self.index.list_descendants(src_str)?
+        } else {
+            Vec::new()
         };
-        self.sync.check_row_fits_frame(&new_entry)?;
-        new_entry.row_version = self.index.upsert(&new_entry)?;
-
-        // The source row becomes a tombstone with its own counter
-        // bumped so peers see the delete as causally newer than the
-        // row they last received.
-        let mut src_version = Version {
-            counters: existing.version,
-        };
-        src_version.bump(short_id);
-        let tombstone = IndexEntry {
-            path: src_str.to_string(),
-            is_dir: false,
-            size: 0,
-            modified: now,
-            block_hashes: vec![],
-            deleted: true,
-            row_version: 0,
-            version: src_version.counters,
-        };
-        // Peers learn of a rename as the new row plus the old path's
-        // tombstone, in the order they were written.
-        self.index.upsert(&tombstone)?;
-        Ok(self.entry_to_file(&new_entry))
+        let now = chrono::Utc::now().timestamp();
+        let moved = self.move_row(existing, dst_str, now)?;
+        for row in descendants {
+            let rest = row
+                .path
+                .strip_prefix(src_str)
+                .unwrap_or(&row.path)
+                .to_owned();
+            self.move_row(row, &format!("{dst_str}{rest}"), now)?;
+        }
+        Ok(self.entry_to_file(&moved))
     }
 
     async fn list_children(&self, parent_native_id: &str) -> Result<Vec<FileEntry>> {
