@@ -182,3 +182,136 @@ async fn listing_an_object_key_is_an_error_not_an_empty_folder() {
     let backend = backend(&server.url());
     assert!(backend.list_children("a.txt").await.is_err());
 }
+
+fn folder_entry(prefix: &str) -> cascade_engine::types::FileEntry {
+    cascade_engine::types::FileEntry::dir(
+        cascade_engine::types::ItemId::new("s3", prefix),
+        cascade_engine::types::ItemId::new("s3", "/"),
+        prefix.trim_end_matches('/').to_string(),
+    )
+}
+
+/// `delete` is never recursive: a folder with keys under it is refused and
+/// nothing is deleted.
+#[tokio::test]
+async fn deleting_a_non_empty_folder_is_refused_and_deletes_nothing() {
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("GET", bucket_path().as_str())
+        .match_query(Matcher::Regex("^list-type=2&prefix=photos%2F$".to_string()))
+        .with_body(list_xml(&[("photos/", 0), ("photos/a.jpg", 7)], &[], None))
+        .create_async()
+        .await;
+    let deletes = server
+        .mock("DELETE", Matcher::Any)
+        .expect(0)
+        .create_async()
+        .await;
+
+    let backend = backend(&server.url());
+    let err = backend.delete(&folder_entry("photos/")).await.unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<cascade_engine::backend::BackendError>(),
+            Some(cascade_engine::backend::BackendError::Conflict(_))
+        ),
+        "got {err}"
+    );
+    deletes.assert_async().await;
+}
+
+#[tokio::test]
+async fn deleting_an_empty_folder_removes_its_marker() {
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("GET", bucket_path().as_str())
+        .match_query(Matcher::Regex("^list-type=2&prefix=photos%2F$".to_string()))
+        .with_body(list_xml(&[("photos/", 0)], &[], None))
+        .create_async()
+        .await;
+    let marker = server
+        .mock("DELETE", format!("/{BUCKET}/photos/").as_str())
+        .with_status(204)
+        .create_async()
+        .await;
+
+    let backend = backend(&server.url());
+    backend.delete(&folder_entry("photos/")).await.unwrap();
+    marker.assert_async().await;
+}
+
+/// A folder moves key by key: every key is copied and checked before any
+/// source key is deleted.
+#[tokio::test]
+async fn moving_a_folder_moves_every_key_under_it() {
+    let mut server = mockito::Server::new_async().await;
+    for name in ["photos", "albums"] {
+        server
+            .mock("HEAD", format!("/{BUCKET}/{name}").as_str())
+            .with_status(404)
+            .create_async()
+            .await;
+    }
+    server
+        .mock("GET", bucket_path().as_str())
+        .match_query(Matcher::Regex("max-keys=1&prefix=photos%2F$".to_string()))
+        .with_body(list_xml(&[("photos/a.jpg", 7)], &[], None))
+        .create_async()
+        .await;
+    server
+        .mock("GET", bucket_path().as_str())
+        .match_query(Matcher::Regex("max-keys=1&prefix=albums%2F$".to_string()))
+        .with_body(list_xml(&[], &[], None))
+        .create_async()
+        .await;
+    server
+        .mock("GET", bucket_path().as_str())
+        .match_query(Matcher::Regex("^list-type=2&prefix=photos%2F$".to_string()))
+        .with_body(list_xml(&[("photos/a.jpg", 7)], &[], Some("more")))
+        .create_async()
+        .await;
+    server
+        .mock("GET", bucket_path().as_str())
+        .match_query(Matcher::Regex(
+            "^continuation-token=more&list-type=2&prefix=photos%2F$".to_string(),
+        ))
+        .with_body(list_xml(&[("photos/sub/b.jpg", 4)], &[], None))
+        .create_async()
+        .await;
+    let mut copies = Vec::new();
+    for (key, size) in [("albums/a.jpg", 7_usize), ("albums/sub/b.jpg", 4)] {
+        copies.push(
+            server
+                .mock("PUT", format!("/{BUCKET}/{key}").as_str())
+                .match_header("x-amz-copy-source", Matcher::Any)
+                .create_async()
+                .await,
+        );
+        server
+            .mock("HEAD", format!("/{BUCKET}/{key}").as_str())
+            .with_header("content-length", &size.to_string())
+            .create_async()
+            .await;
+    }
+    let mut deletes = Vec::new();
+    for key in ["photos/a.jpg", "photos/sub/b.jpg"] {
+        deletes.push(
+            server
+                .mock("DELETE", format!("/{BUCKET}/{key}").as_str())
+                .with_status(204)
+                .create_async()
+                .await,
+        );
+    }
+
+    let backend = backend(&server.url());
+    let moved = backend
+        .move_entry(Path::new("photos"), Path::new("albums"))
+        .await
+        .unwrap();
+    assert!(moved.is_dir);
+    assert_eq!(moved.id.native_id(), "albums/");
+    for mock in copies.iter().chain(deletes.iter()) {
+        mock.assert_async().await;
+    }
+}

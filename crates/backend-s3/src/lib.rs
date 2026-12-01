@@ -653,6 +653,61 @@ fn xml_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(content)
 }
 
+/// The decoded text of the first `<tag>…</tag>` in `xml`.
+///
+/// S3 escapes `&`, `<`, `>`, `"` and `'` in element text and may use numeric
+/// character references, so every value read from a response goes through
+/// [`xml_unescape`].
+fn xml_value(xml: &str, tag: &str) -> anyhow::Result<Option<String>> {
+    xml_text(xml, tag).map(xml_unescape).transpose()
+}
+
+/// Decode XML character data: the five predefined entities and decimal or
+/// hexadecimal character references. Any other `&…;` is an error, since an
+/// undecoded entity would become part of a key.
+fn xml_unescape(raw: &str) -> anyhow::Result<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some((before, after)) = rest.split_once('&') {
+        out.push_str(before);
+        let (entity, tail) = after
+            .split_once(';')
+            .ok_or_else(|| anyhow::anyhow!("unterminated entity in {raw:?}"))?;
+        let decoded = match entity {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let code = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .map_or_else(
+                        || {
+                            entity
+                                .strip_prefix('#')
+                                .and_then(|dec| dec.parse::<u32>().ok())
+                        },
+                        |hex| u32::from_str_radix(hex, 16).ok(),
+                    );
+                code.and_then(char::from_u32)
+                    .ok_or_else(|| anyhow::anyhow!("unknown entity &{entity}; in {raw:?}"))?
+            }
+        };
+        out.push(decoded);
+        rest = tail;
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Whether a key segment is `.` or `..`, which cannot name a file or folder
+/// in a path and would resolve to a different place than the key.
+fn is_dot_segment(segment: &str) -> bool {
+    segment == "." || segment == ".."
+}
+
 /// Iterate over the inner text of all `<tag>…</tag>` occurrences in `xml`,
 /// calling `f` with each block (including the enclosing tags).
 fn for_each_xml_block<F>(xml: &str, tag: &str, mut f: F) -> anyhow::Result<()>
@@ -684,25 +739,25 @@ fn parse_list_response(
     let mut entries = Vec::new();
 
     for_each_xml_block(xml, "Contents", |block| {
-        let key = xml_text(block, "Key")
+        let key = xml_value(block, "Key")?
             .ok_or_else(|| anyhow::anyhow!("ListObjectsV2 <Contents> missing <Key>"))?;
 
         if !key.ends_with('/') {
-            let size: u64 = xml_text(block, "Size")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let size: u64 = xml_value(block, "Size")?
+                .ok_or_else(|| anyhow::anyhow!("ListObjectsV2 <Contents> missing <Size>"))?
+                .parse()?;
 
-            let last_modified = xml_text(block, "LastModified")
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            let last_modified = xml_value(block, "LastModified")?
+                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
 
             let name = key
                 .strip_prefix(list_prefix)
-                .unwrap_or(key)
+                .unwrap_or(&key)
                 .trim_end_matches('/');
 
-            if !name.is_empty() && !name.contains('/') {
-                let id = ItemId::new(backend_id, key);
+            if !name.is_empty() && !name.contains('/') && !is_dot_segment(name) {
+                let id = ItemId::new(backend_id, &key);
                 let mut entry =
                     FileEntry::file(id, parent_id.clone(), name.to_string()).with_size(Some(size));
                 entry.mod_time = last_modified;
@@ -713,22 +768,22 @@ fn parse_list_response(
     })?;
 
     for_each_xml_block(xml, "CommonPrefixes", |block| {
-        let prefix = xml_text(block, "Prefix")
+        let prefix = xml_value(block, "Prefix")?
             .ok_or_else(|| anyhow::anyhow!("ListObjectsV2 <CommonPrefixes> missing <Prefix>"))?;
 
         let name = prefix
             .strip_prefix(list_prefix)
-            .unwrap_or(prefix)
+            .unwrap_or(&prefix)
             .trim_end_matches('/');
 
-        if !name.is_empty() && !name.contains('/') {
-            let id = ItemId::new(backend_id, prefix);
+        if !name.is_empty() && !name.contains('/') && !is_dot_segment(name) {
+            let id = ItemId::new(backend_id, &prefix);
             entries.push(FileEntry::dir(id, parent_id.clone(), name.to_string()));
         }
         Ok(())
     })?;
 
-    let next_token = xml_text(xml, "NextContinuationToken").map(String::from);
+    let next_token = xml_value(xml, "NextContinuationToken")?;
 
     Ok((entries, next_token))
 }
@@ -744,19 +799,19 @@ fn parse_flat_list_response(
     let mut entries = Vec::new();
 
     for_each_xml_block(xml, "Contents", |block| {
-        let key = xml_text(block, "Key")
+        let key = xml_value(block, "Key")?
             .ok_or_else(|| anyhow::anyhow!("ListObjectsV2 <Contents> missing <Key>"))?;
 
-        if !key.ends_with('/') {
-            let size: u64 = xml_text(block, "Size")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+        if !key.ends_with('/') && !key.split('/').any(is_dot_segment) {
+            let size: u64 = xml_value(block, "Size")?
+                .ok_or_else(|| anyhow::anyhow!("ListObjectsV2 <Contents> missing <Size>"))?
+                .parse()?;
 
-            let last_modified = xml_text(block, "LastModified")
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            let last_modified = xml_value(block, "LastModified")?
+                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
 
-            let relative = key.strip_prefix(prefix).unwrap_or(key);
+            let relative = key.strip_prefix(prefix).unwrap_or(&key);
 
             let name = relative
                 .rsplit('/')
@@ -765,7 +820,7 @@ fn parse_flat_list_response(
                 .unwrap_or(relative);
 
             if !name.is_empty() {
-                let id = ItemId::new(backend_id, key);
+                let id = ItemId::new(backend_id, &key);
                 let mut entry =
                     FileEntry::file(id, parent_id.clone(), name.to_string()).with_size(Some(size));
                 entry.mod_time = last_modified;
@@ -775,15 +830,14 @@ fn parse_flat_list_response(
         Ok(())
     })?;
 
-    let next_token = xml_text(xml, "NextContinuationToken").map(String::from);
+    let next_token = xml_value(xml, "NextContinuationToken")?;
 
     Ok((entries, next_token))
 }
 
 /// Parse the `<UploadId>` from a `CreateMultipartUpload` XML response body.
 fn parse_upload_id(xml: &str) -> anyhow::Result<String> {
-    xml_text(xml, "UploadId")
-        .map(String::from)
+    xml_value(xml, "UploadId")?
         .ok_or_else(|| anyhow::anyhow!("CreateMultipartUpload response missing <UploadId>"))
 }
 
@@ -1092,8 +1146,32 @@ impl Backend for S3Backend {
         ))
     }
 
+    /// Delete an object, or an empty folder. A folder is a key prefix: it is
+    /// refused with `Conflict` while any key other than its own `prefix/`
+    /// marker sits under it, and otherwise its marker (if any) is removed.
     async fn delete(&self, file: &FileEntry) -> anyhow::Result<()> {
         let key = file.id.native_id();
+        if file.is_dir {
+            let prefix = if key.ends_with('/') {
+                key.to_owned()
+            } else {
+                format!("{key}/")
+            };
+            let contents = self.keys_under(&prefix).await?;
+            if contents.iter().any(|(k, _)| *k != prefix) {
+                return Err(cascade_engine::backend::BackendError::Conflict(format!(
+                    "folder not empty: {prefix}"
+                ))
+                .into());
+            }
+            // Deleting a key that does not exist succeeds in S3, so a folder
+            // with no marker object is simply gone already.
+            let resp = self
+                .signed_request("DELETE", &self.object_url(&prefix), &[], &[], &[])
+                .await?;
+            Self::check_response(resp)?;
+            return Ok(());
+        }
         let url = self.object_url(key);
 
         let resp = self.signed_request("DELETE", &url, &[], &[], &[]).await?;
@@ -1103,52 +1181,82 @@ impl Backend for S3Backend {
         Ok(())
     }
 
+    /// Move an object, or a folder with everything under it.
+    ///
+    /// A folder moves key by key: every key under the source prefix is
+    /// copied to the destination prefix and its size checked, and only once
+    /// all are copied are the source keys deleted. A destination of the other
+    /// kind, or an existing destination folder, is refused.
     async fn move_entry(&self, src: &Path, dst: &Path) -> anyhow::Result<FileEntry> {
-        let src_key = self.key_for_path(src);
-        let dst_key = self.key_for_path(dst);
-        let dst_url = self.object_url(&dst_key);
-
-        let copy_source = format!("{}/{}", self.config.bucket, uri_encode(&src_key, false));
-
-        let resp = self
-            .signed_request(
-                "PUT",
-                &dst_url,
-                &[],
-                &[],
-                &[("x-amz-copy-source", &copy_source)],
-            )
-            .await?;
-        Self::check_response(resp)?;
-
-        let src_url = self.object_url(&src_key);
-        let del_resp = self
-            .signed_request("DELETE", &src_url, &[], &[], &[])
-            .await?;
-        Self::check_response(del_resp)?;
+        let src_entry = self.metadata(src).await?;
+        let dst_entry = match self.metadata(dst).await {
+            Ok(entry) => Some(entry),
+            Err(err) if cascade_engine::vfs::transfer::is_not_found(&err) => None,
+            Err(err) => return Err(err),
+        };
+        if let Some(existing) = &dst_entry
+            && (existing.is_dir || src_entry.is_dir)
+        {
+            return Err(cascade_engine::backend::BackendError::Conflict(format!(
+                "cannot move {} onto existing {}",
+                src.display(),
+                dst.display()
+            ))
+            .into());
+        }
 
         let name = dst
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_else(|| dst.to_str().unwrap_or(""))
             .to_string();
-
         let parent_path = dst.parent().unwrap_or_else(|| Path::new("/"));
-        let parent_key = self.key_for_path(parent_path);
-        let parent_id = ItemId::new(&self.backend_id, &parent_key);
+        let parent_id = ItemId::new(&self.backend_id, &self.key_for_path(parent_path));
 
-        let head_resp = self.signed_request("HEAD", &dst_url, &[], &[], &[]).await?;
-        let head_resp = Self::check_response(head_resp)?;
-        let dst_entry =
-            parse_head_response(&head_resp, &dst_key, &name, &parent_id, &self.backend_id);
+        if src_entry.is_dir {
+            let src_prefix = src_entry.id.native_id().to_owned();
+            let dst_prefix = format!("{}/", self.key_for_path(dst));
+            let keys = self.keys_under(&src_prefix).await?;
+            for (key, size) in &keys {
+                let rest = key.strip_prefix(&src_prefix).unwrap_or(key);
+                self.copy_object(key, &format!("{dst_prefix}{rest}"), *size)
+                    .await?;
+            }
+            for (key, _) in &keys {
+                let resp = self
+                    .signed_request("DELETE", &self.object_url(key), &[], &[], &[])
+                    .await?;
+                Self::check_response(resp)?;
+            }
+            tracing::debug!(src = %src.display(), dst = %dst.display(), keys = keys.len(), "moved folder in S3");
+            return Ok(FileEntry::dir(
+                ItemId::new(&self.backend_id, &dst_prefix),
+                parent_id,
+                name,
+            ));
+        }
 
-        tracing::debug!(
-            src = %src.display(),
-            dst = %dst.display(),
-            "moved in S3"
-        );
+        let src_key = src_entry.id.native_id().to_owned();
+        let dst_key = self.key_for_path(dst);
+        let size = src_entry.size.unwrap_or_default();
+        self.copy_object(&src_key, &dst_key, size).await?;
+        let resp = self
+            .signed_request("DELETE", &self.object_url(&src_key), &[], &[], &[])
+            .await?;
+        Self::check_response(resp)?;
 
-        Ok(dst_entry)
+        let head = self
+            .signed_request("HEAD", &self.object_url(&dst_key), &[], &[], &[])
+            .await?;
+        let head = Self::check_response(head)?;
+        tracing::debug!(src = %src.display(), dst = %dst.display(), "moved in S3");
+        Ok(parse_head_response(
+            &head,
+            &dst_key,
+            &name,
+            &parent_id,
+            &self.backend_id,
+        ))
     }
 
     async fn poll_interval(&self) -> Option<Duration> {
@@ -1207,6 +1315,66 @@ impl S3Backend {
         self.list_prefix_one_level(&list_prefix, &parent_id).await
     }
 
+    /// Every key under `prefix` (the prefix's own marker included) with its
+    /// size, following continuation tokens through every page.
+    async fn keys_under(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        let base_url = self.list_base_url();
+        let mut keys = Vec::new();
+        let mut continuation_token: Option<String> = None;
+        loop {
+            let mut params: Vec<(&str, &str)> = vec![("list-type", "2"), ("prefix", prefix)];
+            if let Some(ref token) = continuation_token {
+                params.push(("continuation-token", token.as_str()));
+            }
+            let resp = self
+                .signed_request("GET", &base_url, &params, &[], &[])
+                .await?;
+            let xml = Self::check_response(resp)?.text();
+            for_each_xml_block(&xml, "Contents", |block| {
+                let key = xml_value(block, "Key")?
+                    .ok_or_else(|| anyhow::anyhow!("ListObjectsV2 <Contents> missing <Key>"))?;
+                let size: u64 = xml_value(block, "Size")?
+                    .ok_or_else(|| anyhow::anyhow!("ListObjectsV2 <Contents> missing <Size>"))?
+                    .parse()?;
+                keys.push((key, size));
+                Ok(())
+            })?;
+            match xml_value(&xml, "NextContinuationToken")? {
+                Some(token) => continuation_token = Some(token),
+                None => break,
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Copy object `from` to `to` server side, then read `to` back and check
+    /// it holds `size` bytes.
+    async fn copy_object(&self, from: &str, to: &str, size: u64) -> anyhow::Result<()> {
+        let copy_source = format!("{}/{}", self.config.bucket, uri_encode(from, false));
+        let resp = self
+            .signed_request(
+                "PUT",
+                &self.object_url(to),
+                &[],
+                &[],
+                &[("x-amz-copy-source", &copy_source)],
+            )
+            .await?;
+        Self::check_response(resp)?;
+        let head = self
+            .signed_request("HEAD", &self.object_url(to), &[], &[], &[])
+            .await?;
+        let head = Self::check_response(head)?;
+        let copied: u64 = head
+            .header("content-length")
+            .ok_or_else(|| anyhow::anyhow!("HEAD {to} has no content-length"))?
+            .parse()?;
+        if copied != size {
+            anyhow::bail!("copy of {from} to {to} holds {copied} bytes, expected {size}");
+        }
+        Ok(())
+    }
+
     /// Whether any key starts with `prefix`, read from one `ListObjectsV2`
     /// request for at most one key or common prefix.
     async fn prefix_has_keys(&self, prefix: &str) -> anyhow::Result<bool> {
@@ -1220,7 +1388,7 @@ impl S3Backend {
             .signed_request("GET", &self.list_base_url(), &params, &[], &[])
             .await?;
         let xml = Self::check_response(resp)?.text();
-        let count: u64 = xml_text(&xml, "KeyCount")
+        let count: u64 = xml_value(&xml, "KeyCount")?
             .ok_or_else(|| anyhow::anyhow!("ListObjectsV2 response missing <KeyCount>"))?
             .parse()?;
         Ok(count > 0)
@@ -1487,6 +1655,48 @@ mod tests {
             S3Backend::strip_key_prefix("file.txt", ""),
             Some("file.txt")
         );
+    }
+
+    /// Keys, prefixes and continuation tokens arrive XML-escaped; a listing
+    /// must decode them, and a key segment of `.` or `..` cannot name a file
+    /// or folder, so it is left out of the listing.
+    #[test]
+    fn parse_list_response_decodes_entities_and_skips_dot_segments() {
+        let xml = r"<ListBucketResult>
+    <Contents><Key>docs/a&amp;b &lt;1&gt;.txt</Key><Size>3</Size></Contents>
+    <Contents><Key>docs/&#233;t&#xE9;.txt</Key><Size>4</Size></Contents>
+    <Contents><Key>docs/..</Key><Size>1</Size></Contents>
+    <CommonPrefixes><Prefix>docs/R&amp;D/</Prefix></CommonPrefixes>
+    <CommonPrefixes><Prefix>docs/./</Prefix></CommonPrefixes>
+    <NextContinuationToken>tok&amp;en</NextContinuationToken>
+</ListBucketResult>";
+        let parent_id = ItemId::new("s3", "docs/");
+        let (entries, next_token) = parse_list_response(xml, "s3", "docs/", &parent_id).unwrap();
+
+        let mut summary: Vec<(String, String)> = entries
+            .iter()
+            .map(|e| (e.name.clone(), e.id.native_id().to_string()))
+            .collect();
+        summary.sort();
+        assert_eq!(
+            summary,
+            vec![
+                ("R&D".to_string(), "docs/R&D/".to_string()),
+                ("a&b <1>.txt".to_string(), "docs/a&b <1>.txt".to_string()),
+                (
+                    "\u{e9}t\u{e9}.txt".to_string(),
+                    "docs/\u{e9}t\u{e9}.txt".to_string()
+                ),
+            ]
+        );
+        assert_eq!(next_token.as_deref(), Some("tok&en"));
+    }
+
+    #[test]
+    fn parse_list_response_rejects_an_unknown_entity() {
+        let xml = "<ListBucketResult><Contents><Key>a&bogus;</Key><Size>1</Size></Contents></ListBucketResult>";
+        let parent_id = ItemId::new("s3", "/");
+        assert!(parse_list_response(xml, "s3", "", &parent_id).is_err());
     }
 
     #[test]
