@@ -187,14 +187,14 @@ pub struct FuseOps {
     /// method on its own session thread, which belongs to no Tokio runtime,
     /// so the handle is carried here rather than looked up from the thread.
     runtime: tokio::runtime::Handle,
-    /// The `FileEntry` of every file each directory's latest listing returned:
-    /// directory query path to file name to entry. A kernel read names an
-    /// inode it learned from `lookup` or `readdir`, both of which list the
-    /// parent, so a read finds its entry here and goes straight to
-    /// `Backend::read_range` with no path walk. Each listing replaces its
-    /// directory's map whole, so a file the backend no longer lists is
-    /// forgotten.
-    listed_files: std::sync::Mutex<HashMap<String, HashMap<String, FileEntry>>>,
+    /// The `FileEntry` of every entry each directory's latest listing kept:
+    /// directory query path to name to entry. The kernel only reads or lists
+    /// an inode it learned from `lookup` or `readdir`, both of which list the
+    /// parent, so a read goes straight to `Backend::read_range` and a
+    /// directory is listed by its entry's native id, with no path walk. Each
+    /// listing replaces its directory's map whole, so an entry the backend no
+    /// longer lists is forgotten.
+    listed: std::sync::Mutex<HashMap<String, HashMap<String, FileEntry>>>,
     /// Bound on each backend call made from fuser's session thread.
     call_timeout: Duration,
 }
@@ -203,6 +203,18 @@ impl std::fmt::Debug for FuseOps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FuseOps").finish_non_exhaustive()
     }
+}
+
+/// Keep one entry per name from a directory listing.
+///
+/// A backend may list several entries under one name (Google Drive allows
+/// it); a mount can show only one. The entry kept is the one with the smallest
+/// [`ItemId`], a rule that does not depend on
+/// listing order, so `readdir`, `lookup`, `getattr`, `read` and opening a
+/// directory all resolve a name to the same entry.
+fn keep_one_per_name(children: &mut Vec<FileEntry>) {
+    children.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.0.cmp(&b.id.0)));
+    children.dedup_by(|later, kept| later.name == kept.name);
 }
 
 impl FuseOps {
@@ -238,7 +250,7 @@ impl FuseOps {
             inode_map: std::sync::Mutex::new(InodeMap::new(root_id)),
             vfs,
             runtime,
-            listed_files: std::sync::Mutex::new(HashMap::new()),
+            listed: std::sync::Mutex::new(HashMap::new()),
             call_timeout: BACKEND_CALL_TIMEOUT,
         }
     }
@@ -280,42 +292,50 @@ impl FuseOps {
     #[allow(dead_code)] // Used in #[cfg(target_os = "linux")] Filesystem impl
     fn read_dir_sync(&self, stored_path: &str) -> anyhow::Result<Vec<DirEntry>> {
         let query = vfs_query_path(stored_path);
-        let children = self.run_bounded("listing a directory", async {
-            // Resolve routing and the injected child-mount names under the lock,
-            // clone the owning backend `Arc`, then drop the guard before the
-            // await — `VfsTree::resolve_listing` returns owned data so the
-            // `RwLockReadGuard` is never held across the await point.
-            let (backend, backend_path, mount_names) = {
-                let vfs = self
-                    .vfs
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                vfs.resolve_listing(std::path::Path::new(&query))?
-            };
-            // `list_children` is contracted on the directory's native id, not its
-            // path; resolve the backend-relative path to that native id before the
-            // call, mirroring `VfsTree::read_dir` exactly.
-            let native_id =
-                cascade_engine::vfs::resolve_listing_native_id(backend.as_ref(), &backend_path)
-                    .await?;
-            Ok((backend.list_children(&native_id).await?, mount_names))
+        // Resolve routing and the injected child-mount names under the lock,
+        // cloning the owning backend `Arc` so no guard is held across an await.
+        let (backend, backend_path, mount_names) = {
+            let vfs = self
+                .vfs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            vfs.resolve_listing(std::path::Path::new(&query))?
+        };
+        // A backend's root is listed by its root id. Any other directory is
+        // listed by the identity of the entry its parent's listing chose for
+        // this name, never by resolving the path again: a path lookup may pick
+        // a different one of several same-named entries, or a file.
+        let native_id = if backend_path.is_empty() {
+            backend.root_native_id().to_owned()
+        } else {
+            let (parent, name) = split_vfs_path(stored_path);
+            let listed = self
+                .listed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&vfs_query_path(&parent))
+                .and_then(|entries| entries.get(&name))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("{stored_path} was not in its parent's listing"))?;
+            if !listed.is_dir || listed.id.backend_id() != backend.id() {
+                anyhow::bail!("{stored_path} is not a directory of {}", backend.id());
+            }
+            listed.id.native_id().to_owned()
+        };
+        let mut children = self.run_bounded("listing a directory", async {
+            backend.list_children(&native_id).await
         })?;
-        let (mut children, mount_names) = children;
-        // A backend may list several entries under one name (Drive allows
-        // it), and a mount can show only one. Keep the entry with the smallest
-        // `ItemId`: a rule that does not depend on listing order, so `readdir`,
-        // `lookup`, `getattr` and `read` all resolve a name to the same entry.
-        children.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.0.cmp(&b.id.0)));
-        children.dedup_by(|later, kept| later.name == kept.name);
-        let files: HashMap<String, FileEntry> = children
+        // A backend may list several entries under one name (Drive allows it),
+        // and a mount can show only one: keep the one every caller picks.
+        keep_one_per_name(&mut children);
+        let entries: HashMap<String, FileEntry> = children
             .iter()
-            .filter(|child| !child.is_dir)
             .map(|child| (child.name.clone(), child.clone()))
             .collect();
-        self.listed_files
+        self.listed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(query, files);
+            .insert(query, entries);
         Ok(cascade_engine::vfs::merge_listing(children, &mount_names))
     }
 
@@ -329,12 +349,13 @@ impl FuseOps {
     fn read_sync(&self, stored_path: &str, offset: u64, size: u32) -> anyhow::Result<Vec<u8>> {
         let (parent, name) = split_vfs_path(stored_path);
         let entry = self
-            .listed_files
+            .listed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&vfs_query_path(&parent))
             .and_then(|files| files.get(&name))
             .cloned()
+            .filter(|entry| !entry.is_dir)
             .ok_or_else(|| anyhow::anyhow!("no listed file at {stored_path}"))?;
         if entry.size.is_none() {
             anyhow::bail!("{stored_path} has no byte size, so it has no readable content");
@@ -1240,6 +1261,53 @@ mod tests {
                     backend.remove(&ItemId::new("fake", "gone.txt"));
                     ops.read_dir_sync(ROOT_PATH).expect("second listing");
                     assert!(ops.read_sync("gone.txt", 0, 4).is_err());
+                })
+                .join()
+                .expect("thread panicked");
+        });
+        drop(runtime);
+    }
+
+    /// A directory is listed by the identity of the entry its parent's listing
+    /// chose, not by resolving its path again: with two folders named `dup`,
+    /// the one kept (smallest id, `fake:a-dup`) is the one whose contents
+    /// show, although a path lookup of `dup` would find `fake:dup`.
+    #[test]
+    fn a_directory_lists_the_contents_of_the_entry_its_parent_chose() {
+        use cascade_engine::types::FileEntry;
+        use fake_backend::FakeBackend;
+
+        let runtime = tokio::runtime::Runtime::new().expect("build runtime");
+        let backend = std::sync::Arc::new(FakeBackend::new("fake"));
+        let root_id = ItemId::new("fake", "root");
+        for (native, child) in [("a-dup", "x.txt"), ("dup", "y.txt")] {
+            let folder = ItemId::new("fake", native);
+            backend.insert(FileEntry::dir(
+                folder.clone(),
+                root_id.clone(),
+                "dup".to_string(),
+            ));
+            backend.insert(FileEntry::file(
+                ItemId::new("fake", child),
+                folder,
+                child.to_string(),
+            ));
+        }
+        let vfs = Arc::new(RwLock::new(VfsTree::new(backend)));
+        let ops = FuseOps::new_with_vfs(root_id, vfs, runtime.handle().clone());
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let root = ops.read_dir_sync(ROOT_PATH).expect("list the root");
+                    assert_eq!(root.len(), 1);
+                    let names: Vec<String> = ops
+                        .read_dir_sync("dup")
+                        .expect("list dup")
+                        .into_iter()
+                        .map(|entry| entry.name)
+                        .collect();
+                    assert_eq!(names, vec!["x.txt".to_string()]);
                 })
                 .join()
                 .expect("thread panicked");
