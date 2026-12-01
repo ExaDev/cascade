@@ -355,6 +355,11 @@ pub struct Quota {
 pub struct DirEntry {
     pub name: String,
     pub is_dir: bool,
+    /// The file's size in bytes as the backend listed it. `None` for a
+    /// directory, and for a file the backend records no byte size for (a
+    /// Google Docs, Sheets or Slides document has none): that is "unknown",
+    /// never zero.
+    pub size: Option<u64>,
 }
 
 impl DirEntry {
@@ -362,13 +367,15 @@ impl DirEntry {
         Self {
             name: name.into(),
             is_dir: true,
+            size: None,
         }
     }
 
-    pub fn file(name: impl Into<String>) -> Self {
+    pub fn file(name: impl Into<String>, size: Option<u64>) -> Self {
         Self {
             name: name.into(),
             is_dir: false,
+            size,
         }
     }
 }
