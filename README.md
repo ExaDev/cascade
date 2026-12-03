@@ -168,6 +168,7 @@ crates/
   backend-s3/             S3-compatible
   backend-local/          Local filesystem (adopt-and-sync)
   backend-p2p/            P2P-only content-addressed store (no cloud authority; blocks local, metadata in SQLite)
+  backend-composite/      One tree over several children (a P2P member plus whole-object stores), placed by replication policy
   presenter-nfs/          NFSv3 server
   presenter-fuse/         Linux FUSE presenter
   presenter-webdav/       WebDAV server presenter (cross-platform)
@@ -206,7 +207,7 @@ SQLite at `~/.config/cascade/state.db`. Tables: `files`, `backends`, `pin_rules`
 - **Serde** for all serialisation (JSON wire protocol, TOML/YAML/JSON config, SQLite bridge types).
 - **Platform context** is injected via traits (`PlatformContext`), not pulled from global APIs. Each OS provides its own implementation behind the same contract.
 - **Backend crates** are self-contained: each exposes exactly one `create_backend` function and implements the `Backend` trait.
-- **Config merge semantics** differ by concern: ignore rules and pins accumulate, lifecycle policies are child-first first-match-wins, cache settings are nearest-wins, scope policy keys are nearest-wins per key, device config is root-only.
+- **Config merge semantics** differ by concern: ignore rules and pins accumulate, lifecycle policies are child-first first-match-wins, cache settings are nearest-wins, scope policy keys (replication keys included, a list such as `must_hold` replaced whole) are nearest-wins per key, device config and `[[target]]` replication targets are root-only.
 - **Conditional writes** go through `Backend::commit` (create-if-absent or replace-if-version, optionally fenced by a lease token). A backend that cannot check atomically returns `CommitError::Unsupported`; the S3 backend offers commits only with `conditional_writes = true`, since some S3-compatible stores ignore `If-Match`. `commit_with_policy` applies the scope's `writers`, `conflicts` and `block_size`. The daemon wraps every mounted backend in `ScopedBackend`, which reads each path's policy from the `.cascade` files the backend stores, so mount writes into a `writers = lease` scope are refused unless the node holds a covering lease, and `reads = latest` reads are version-checked and bypass the WebDAV cache.
 - **Strict workspace lints** in `Cargo.toml`: pedantic, nursery, and cargo Clippy groups are denied, plus `unwrap_used`, `expect_used`, `indexing_slicing`, `string_slice`, and `unsafe_code`. New code must satisfy these without `#[allow]` escapes.
 
