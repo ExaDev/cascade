@@ -78,9 +78,15 @@ impl S3Backend {
             )
             .await?;
         // 412: the condition did not hold. 409: a concurrent conditional
-        // write to the key is in flight (AWS). 404: `If-Match` on a missing
-        // object (some stores answer 404 rather than 412).
-        if matches!(resp.status, 404 | 409 | 412) {
+        // write to the key is in flight (AWS). 404 under `If-Match`: the
+        // object is missing (some stores answer 404 rather than 412); under
+        // `If-None-Match` a 404 is a missing bucket or prefix, an error.
+        let refused = match resp.status {
+            409 | 412 => true,
+            404 => matches!(commit.precondition, Precondition::ReplaceIfVersion(_)),
+            _ => false,
+        };
+        if refused {
             return Err(CommitError::PreconditionFailed {
                 path: commit.path.to_path_buf(),
                 expected: match &commit.precondition {

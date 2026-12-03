@@ -172,6 +172,25 @@ async fn if_match_on_a_missing_object_is_a_failed_precondition() {
     ));
 }
 
+/// Under `If-None-Match` a 404 means a missing bucket or prefix, not a file
+/// that changed: it is an error, never a failed precondition.
+#[tokio::test]
+async fn a_404_on_create_is_an_error_not_a_precondition() {
+    let mut server = mockito::Server::new_async().await;
+    server
+        .mock("PUT", OBJECT)
+        .with_status(404)
+        .with_body("NoSuchBucket")
+        .create_async()
+        .await;
+    let error = backend(&server.url(), Some(true))
+        .commit(&commit(Precondition::CreateIfAbsent))
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<CommitError>().is_none(), "{error:#}");
+    assert!(error.to_string().contains("404"), "{error:#}");
+}
+
 #[tokio::test]
 async fn fencing_is_never_offered() {
     let mut server = mockito::Server::new_async().await;
