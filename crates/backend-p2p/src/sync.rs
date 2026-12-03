@@ -460,6 +460,18 @@ struct PeerHandle {
     next_request_id: Arc<AtomicU64>,
 }
 
+/// How long a session's writer may go without sending a frame before it sends
+/// a [`BepMessage::Ping`], so a quiet but healthy session still carries a
+/// frame each way at least this often.
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a session may go without receiving any frame before it is ended
+/// as dead: three keepalive intervals, so a live peer misses two pings before
+/// its session is at risk. A half-open session (the peer gone without closing
+/// its end) is ended within this bound instead of when the operating system
+/// gives up on the socket.
+pub(crate) const SESSION_READ_DEADLINE: Duration = Duration::from_secs(90);
+
 /// Why one peer did not supply a requested block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PeerFetchFailure {
