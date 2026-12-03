@@ -391,3 +391,56 @@ async fn a_local_read_is_served_as_read() {
     inner.racing_downloads.store(1, Ordering::SeqCst);
     assert_eq!(backend.download(&file).await.unwrap(), b"old");
 }
+
+fn conditional(path: &'static str, version: &str) -> Commit<'static> {
+    Commit {
+        path: Path::new(path),
+        data: b"api",
+        precondition: Precondition::ReplaceIfVersion(ContentVersion::new(version)),
+        fence: None,
+        block_size: None,
+    }
+}
+
+/// A direct commit (the HTTP API's conditional PUT) in a lease scope is held
+/// to the lease like a mount write: refused without a held lease, given the
+/// held lease's fence otherwise; elsewhere it gets the scope's block size.
+#[tokio::test]
+async fn a_direct_commit_follows_the_scope_policy() {
+    let inner = PathBackend::with(&[
+        ("sessions/.cascade", ":policy writers=lease\n"),
+        ("sessions/a.jsonl", "old"),
+        ("vol/.cascade", ":policy class=volume\n"),
+        ("vol/disk.img", "old"),
+        ("db/.cascade", ":policy block_size=64KiB\n"),
+        ("db/rows", "old"),
+    ]);
+    let backend = scoped(&inner);
+    let error = backend
+        .commit(&conditional("sessions/a.jsonl", "1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        commit_error(&error),
+        CommitError::FenceRequired { .. }
+    ));
+    let error = backend
+        .commit(&conditional("vol/disk.img", "1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        commit_error(&error),
+        CommitError::PolicyUnavailable { key: "class", .. }
+    ));
+    assert!(inner.commits.lock().unwrap().is_empty());
+
+    backend.hold_lease(lease("sessions", 4));
+    backend
+        .commit(&conditional("sessions/a.jsonl", "1"))
+        .await
+        .unwrap();
+    backend.commit(&conditional("db/rows", "1")).await.unwrap();
+    let commits = inner.commits.lock().unwrap().clone();
+    assert_eq!(commits[0].fence, Some(lease("sessions", 4)));
+    assert_eq!(commits[1].block_size, Some(64 * 1024));
+}

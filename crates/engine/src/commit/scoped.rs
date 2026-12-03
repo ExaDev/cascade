@@ -485,11 +485,33 @@ impl Backend for ScopedBackend {
         self.inner.poll_interval().await
     }
 
+    /// A direct commit (the HTTP API's conditional `PUT`, a session store)
+    /// is held to the scope policy too: refused in a volume scope, and in a
+    /// lease scope given this node's covering lease when it carries none
+    /// (refused when the node holds none); the scope's block size applies
+    /// when the commit names none. Its precondition outcome is the caller's.
     async fn commit(&self, commit: &Commit<'_>) -> anyhow::Result<Committed> {
+        let mut commit = commit.clone();
+        if commit.fence.is_none() {
+            let (policy, fence) = self.admit(commit.path).await?;
+            commit.fence = fence;
+            commit.block_size = commit.block_size.or(policy.block_size);
+        } else {
+            let policy = self.policy.policy_for(commit.path).await?;
+            if policy.class == ScopeClass::Volume {
+                return Err(CommitError::PolicyUnavailable {
+                    key: "class",
+                    value: "volume".to_owned(),
+                    reason: "positional block writes are not built; a volume scope cannot be written",
+                }
+                .into());
+            }
+            commit.block_size = commit.block_size.or(policy.block_size);
+        }
         if is_cascade_file(commit.path) {
             self.policy.invalidate();
         }
-        self.inner.commit(commit).await
+        self.inner.commit(&commit).await
     }
 
     async fn committed_version(&self, path: &Path) -> anyhow::Result<Option<ContentVersion>> {
