@@ -90,6 +90,17 @@ impl ConfigResolver {
         ignored
     }
 
+    /// The scope policy for a file at `file_path`, from the `.cascade` walk
+    /// down to its parent directory, with unset keys defaulted.
+    #[cfg(any(
+        feature = "native",
+        all(feature = "portable", not(target_arch = "wasm32"))
+    ))]
+    pub fn policy_for(&self, file_path: &Path) -> crate::commit::policy::ScopePolicy {
+        let parent = file_path.parent().unwrap_or_else(|| Path::new("/"));
+        crate::commit::policy::ScopePolicy::resolve(self.resolve_for_dir(parent).policy.as_ref())
+    }
+
     /// Resolve the config for a directory, using the cache if available.
     fn resolve_for_dir(&self, dir: &Path) -> ResolvedConfig {
         // Check cache first.
@@ -192,6 +203,23 @@ fn star_match(pattern: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_for_reads_the_walk_to_the_parent_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = root.path().join("sessions");
+        std::fs::create_dir_all(scope.join("a")).unwrap();
+        std::fs::write(root.path().join(".cascade"), ":policy block_size=64KiB\n").unwrap();
+        std::fs::write(scope.join(".cascade"), ":policy writers=lease\n").unwrap();
+        let resolver = ConfigResolver::new(root.path().to_path_buf());
+        let policy = resolver.policy_for(&scope.join("a/log.jsonl"));
+        assert_eq!(policy.writers, cascade_config::Writers::Lease);
+        assert_eq!(policy.conflicts, cascade_config::Conflicts::Reject);
+        assert_eq!(policy.block_size, Some(64 * 1024));
+        let outside = resolver.policy_for(&root.path().join("notes.txt"));
+        assert_eq!(outside.writers, cascade_config::Writers::Any);
+        assert_eq!(outside.block_size, Some(64 * 1024));
+    }
 
     #[test]
     fn config_resolver_caches_results() {
