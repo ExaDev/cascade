@@ -1,0 +1,327 @@
+//! Replication policy and placement: which targets hold a complete copy of a
+//! file, decided the same way on every node.
+//!
+//! A scope's `min_copies`, `max_copies` and `must_hold` keys resolve to a
+//! [`ReplicationPolicy`]; the root `.cascade`'s `[[target]]` entries resolve
+//! to [`Target`]s. [`place`] then names the targets that should hold a file.
+//! It is a pure function of the path, the policy, the targets and which of
+//! them are reachable, so every node computes the same answer with no
+//! coordinator: a node that finds itself named fetches the file, and when a
+//! target goes away the ranking moves its share to the next target, which
+//! fetches it in turn (repair).
+//!
+//! Targets are ranked per path by rendezvous hashing (highest SHA-256 of the
+//! path and target name first), so adding or removing one target moves only
+//! the files that target held or now wins.
+
+use std::num::NonZeroU32;
+
+use cascade_config::{PolicyConfig, TargetClass, TargetConfig, TargetRole};
+use sha2::{Digest, Sha256};
+
+/// A scope's replication keys with defaults applied and checked against each
+/// other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicationPolicy {
+    /// Store targets that must each hold a complete copy. Default 1.
+    pub min_copies: u32,
+    /// The most store targets placement uses. Default unbounded.
+    pub max_copies: Option<u32>,
+    /// Targets that must hold a complete copy whatever the ranking says.
+    pub must_hold: Vec<String>,
+}
+
+impl Default for ReplicationPolicy {
+    fn default() -> Self {
+        Self {
+            min_copies: 1,
+            max_copies: None,
+            must_hold: Vec::new(),
+        }
+    }
+}
+
+/// Why a scope's replication keys or targets cannot be honoured.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReplicationError {
+    /// `min_copies` is above `max_copies`.
+    #[error("min_copies {min} is above max_copies {max}")]
+    MinAboveMax {
+        /// The resolved `min_copies`.
+        min: u32,
+        /// The resolved `max_copies`.
+        max: u32,
+    },
+    /// `must_hold` names more targets than `max_copies` allows.
+    #[error("must_hold names {named} targets but max_copies is {max}")]
+    MustHoldAboveMax {
+        /// How many targets `must_hold` names.
+        named: usize,
+        /// The resolved `max_copies`.
+        max: u32,
+    },
+    /// A policy names a target the root `.cascade` does not declare.
+    #[error("{key} names target {name}, which no [[target]] declares")]
+    UnknownTarget {
+        /// The policy key that names it.
+        key: &'static str,
+        /// The undeclared name.
+        name: String,
+    },
+    /// `must_hold` names a cache, which never counts as a held copy.
+    #[error("must_hold names {0}, a cache target; only a store holds a required copy")]
+    MustHoldCache(String),
+    /// Two `[[target]]` entries share a name.
+    #[error("target {0} is declared twice")]
+    DuplicateTarget(String),
+}
+
+impl ReplicationPolicy {
+    /// Resolve the replication keys of a `.cascade` walk.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplicationError::MinAboveMax`] or
+    /// [`ReplicationError::MustHoldAboveMax`]. These are checked here rather
+    /// than when each file is parsed because a child may set one key and
+    /// inherit the other.
+    pub fn resolve(config: Option<&PolicyConfig>) -> Result<Self, ReplicationError> {
+        let min_copies = config
+            .and_then(|c| c.min_copies)
+            .map_or(1, NonZeroU32::get);
+        let max_copies = config.and_then(|c| c.max_copies).map(NonZeroU32::get);
+        let must_hold = config
+            .and_then(|c| c.must_hold.clone())
+            .unwrap_or_default();
+        if let Some(max) = max_copies {
+            if min_copies > max {
+                return Err(ReplicationError::MinAboveMax {
+                    min: min_copies,
+                    max,
+                });
+            }
+            if must_hold.len() > usize::try_from(max).unwrap_or(usize::MAX) {
+                return Err(ReplicationError::MustHoldAboveMax {
+                    named: must_hold.len(),
+                    max,
+                });
+            }
+        }
+        Ok(Self {
+            min_copies,
+            max_copies,
+            must_hold,
+        })
+    }
+
+    /// Check every target the policy names is declared and `must_hold` names
+    /// no cache.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplicationError::UnknownTarget`] or [`ReplicationError::MustHoldCache`].
+    pub fn check_against(&self, targets: &[Target]) -> Result<(), ReplicationError> {
+        for name in &self.must_hold {
+            let target = targets
+                .iter()
+                .find(|t| &t.name == name)
+                .ok_or_else(|| ReplicationError::UnknownTarget {
+                    key: "must_hold",
+                    name: name.clone(),
+                })?;
+            if target.role == TargetRole::Cache {
+                return Err(ReplicationError::MustHoldCache(name.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// How many store targets placement names: `min_copies` or the size of
+    /// `must_hold`, whichever is more, but never above `max_copies`.
+    #[must_use]
+    pub fn wanted_copies(&self) -> usize {
+        let wanted = usize::try_from(self.min_copies)
+            .unwrap_or(usize::MAX)
+            .max(self.must_hold.len());
+        self.max_copies
+            .map_or(wanted, |max| wanted.min(usize::try_from(max).unwrap_or(usize::MAX)))
+    }
+}
+
+/// A replication target with its settings resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// The name policies refer to it by.
+    pub name: String,
+    /// How fast it serves reads.
+    pub class: TargetClass,
+    /// Store or cache.
+    pub role: TargetRole,
+    /// Failure domain, if declared.
+    pub zone: Option<String>,
+    /// Most bytes placement stores on it (`None`: unbounded).
+    pub capacity: Option<u64>,
+    /// The P2P device id of a machine target.
+    pub device: Option<String>,
+}
+
+impl From<&TargetConfig> for Target {
+    fn from(config: &TargetConfig) -> Self {
+        Self {
+            name: config.name.clone(),
+            class: config.class,
+            role: config.role,
+            zone: config.zone.clone(),
+            capacity: config.capacity.map(cascade_config::MaxSize::as_bytes),
+            device: config.device.clone(),
+        }
+    }
+}
+
+/// Resolve the root `.cascade`'s `[[target]]` entries.
+///
+/// # Errors
+///
+/// [`ReplicationError::DuplicateTarget`].
+pub fn resolve_targets(configs: &[TargetConfig]) -> Result<Vec<Target>, ReplicationError> {
+    let mut targets: Vec<Target> = Vec::with_capacity(configs.len());
+    for config in configs {
+        if targets.iter().any(|t| t.name == config.name) {
+            return Err(ReplicationError::DuplicateTarget(config.name.clone()));
+        }
+        targets.push(Target::from(config));
+    }
+    Ok(targets)
+}
+
+/// What placement knows about a target right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetState {
+    /// Whether the target can be reached (a connected peer, a configured
+    /// cloud child, this node).
+    pub live: bool,
+    /// Bytes the target already stores, counted against its capacity.
+    pub used_bytes: u64,
+}
+
+/// The targets that should hold a file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Placement {
+    /// The store targets that should each hold a complete copy, `must_hold`
+    /// first, then the rendezvous ranking.
+    pub holders: Vec<String>,
+    /// How many copies the policy asks for that no live target with room can
+    /// take: the file is under-replicated until a target returns or joins.
+    pub shortfall: usize,
+}
+
+/// Name the store targets that should hold a complete copy of `path`, of
+/// `size` bytes.
+///
+/// `must_hold` targets come first, live or not (a required target that is
+/// down still owes a copy, and counts as a shortfall until it is back). The
+/// rest are live store targets with room for the file, in rendezvous order,
+/// taking one per zone before a second in any zone. Caches are never named.
+#[must_use]
+pub fn place(
+    path: &str,
+    size: u64,
+    policy: &ReplicationPolicy,
+    targets: &[Target],
+    state: impl Fn(&Target) -> TargetState,
+) -> Placement {
+    let wanted = policy.wanted_copies();
+    let mut holders: Vec<String> = Vec::with_capacity(wanted);
+    let mut shortfall = 0;
+    for name in &policy.must_hold {
+        if holders.len() == wanted {
+            break;
+        }
+        holders.push(name.clone());
+        let up = targets
+            .iter()
+            .find(|t| &t.name == name)
+            .is_some_and(|t| state(t).live);
+        if !up {
+            shortfall += 1;
+        }
+    }
+    let mut ranked: Vec<&Target> = targets
+        .iter()
+        .filter(|t| t.role == TargetRole::Store && !holders.contains(&t.name))
+        .filter(|t| {
+            let s = state(t);
+            s.live
+                && t.capacity
+                    .is_none_or(|cap| s.used_bytes.saturating_add(size) <= cap)
+        })
+        .collect();
+    ranked.sort_by_key(|t| std::cmp::Reverse(rendezvous(path, &t.name)));
+    let mut zones: Vec<&str> = targets
+        .iter()
+        .filter(|t| holders.contains(&t.name))
+        .filter_map(|t| t.zone.as_deref())
+        .collect();
+    // First pass: one target per zone not yet holding a copy (a target with no
+    // zone is its own zone). Second pass: fill from what is left, in order.
+    let mut chosen: Vec<&str> = Vec::new();
+    for target in &ranked {
+        if holders.len() + chosen.len() == wanted {
+            break;
+        }
+        match target.zone.as_deref() {
+            Some(zone) if zones.contains(&zone) => {}
+            Some(zone) => {
+                zones.push(zone);
+                chosen.push(&target.name);
+            }
+            None => chosen.push(&target.name),
+        }
+    }
+    for target in &ranked {
+        if holders.len() + chosen.len() == wanted {
+            break;
+        }
+        if !chosen.contains(&target.name.as_str()) {
+            chosen.push(&target.name);
+        }
+    }
+    // Keep the rendezvous order among the chosen.
+    holders.extend(
+        ranked
+            .iter()
+            .filter(|t| chosen.contains(&t.name.as_str()))
+            .map(|t| t.name.clone()),
+    );
+    shortfall += wanted.saturating_sub(holders.len());
+    Placement { holders, shortfall }
+}
+
+/// Order `holders` for a read: fastest class first, then name.
+#[must_use]
+pub fn read_order<'a>(holders: &[&'a Target]) -> Vec<&'a Target> {
+    let mut ordered = holders.to_vec();
+    ordered.sort_by(|a, b| a.class.cmp(&b.class).then_with(|| a.name.cmp(&b.name)));
+    ordered
+}
+
+/// The rendezvous weight of `target` for `path`: the first eight bytes of
+/// SHA-256 over the path, a zero byte and the target name. SHA-256 rather
+/// than the standard library's hasher because every node, on every build,
+/// must compute the same ranking.
+fn rendezvous(path: &str, target: &str) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(path.as_bytes());
+    hasher.update([0]);
+    hasher.update(target.as_bytes());
+    let digest = hasher.finalize();
+    let mut weight = [0u8; 8];
+    for (slot, byte) in weight.iter_mut().zip(digest.iter()) {
+        *slot = *byte;
+    }
+    u64::from_be_bytes(weight)
+}
+
+#[cfg(test)]
+#[path = "replication_tests.rs"]
+mod tests;

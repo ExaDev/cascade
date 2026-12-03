@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::commit::{Commit, CommitError, Committed, ContentVersion, Fence};
+use crate::holdings::BlockHolder;
 #[cfg(feature = "p2p")]
 use crate::manage::{DataAuthority, ManageDispatch};
 use crate::types::{Change, Cursor, FileEntry, FileId, Quota};
@@ -233,6 +234,21 @@ pub trait Backend: Send + Sync {
     async fn reads_latest(&self, file: &FileEntry) -> anyhow::Result<bool> {
         let _ = file;
         Ok(false)
+    }
+
+    /// The block-level view of this backend's content, for a backend that
+    /// stores files as blocks it fetches on demand (see
+    /// [`crate::holdings`]). `None`, the default, means the backend stores
+    /// whole objects: a file it has is a file it holds completely.
+    fn block_holder(&self) -> Option<&dyn BlockHolder> {
+        None
+    }
+
+    /// Whether a commit to this backend can count `target`'s acknowledgement
+    /// towards a scope's `durability`. A plain backend acknowledges only for
+    /// itself; a composite backend also for each of its targets.
+    fn acknowledges(&self, target: &str) -> bool {
+        target == self.id()
     }
 
     /// List immediate children of a directory by its native ID.
