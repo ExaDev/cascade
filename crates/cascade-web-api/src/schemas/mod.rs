@@ -21,6 +21,7 @@ pub mod config;
 pub mod files;
 pub mod grants;
 pub mod health;
+pub mod holdings;
 pub mod peers;
 pub mod pins;
 pub mod policies;
