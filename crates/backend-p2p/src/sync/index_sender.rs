@@ -38,6 +38,13 @@ const INDEX_FRAMES_QUEUED: usize = 2;
 /// written meanwhile are then sent from where the sender left off.
 pub(super) const ACCESS_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How often a sender whose peer may read reads the index again with no
+/// write signalled. The write signal is published by this process's own
+/// index handle only, so a row another process commits to the same database
+/// file (a second `cascade` command opening the backend) is otherwise not
+/// sent until this process next writes; this bounds that delay.
+pub(super) const EXTERNAL_WRITE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Bytes an `Index` or `IndexUpdate` frame's length prefix adds to its body.
 const FRAME_LENGTH_PREFIX: usize = 4;
 
@@ -298,7 +305,11 @@ impl SyncEngine {
                     }
                 }
                 () = session.wake.notified() => {}
-                () = tokio::time::sleep(ACCESS_RECHECK_INTERVAL), if !readable => {}
+                () = tokio::time::sleep(if readable {
+                    EXTERNAL_WRITE_INTERVAL
+                } else {
+                    ACCESS_RECHECK_INTERVAL
+                }) => {}
             }
         }
     }
