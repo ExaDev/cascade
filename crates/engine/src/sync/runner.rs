@@ -315,13 +315,7 @@ impl<R: RuntimeHandle> SyncRunner<R> {
                         .upsert_file(entry)
                         .await
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    // Auto-pin if the file matches any pin rule.
-                    if self.is_pinned_entry(entry).await {
-                        self.storage
-                            .update_cache_state(&entry.id, CacheState::Pinned)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    }
+                    self.apply_pin_rules(entry).await?;
                     // Index cached files for P2P sharing.
                     #[cfg(feature = "p2p")]
                     if let Some(bridge) = &self.p2p
@@ -416,6 +410,7 @@ impl<R: RuntimeHandle> SyncRunner<R> {
                         .upsert_file(new)
                         .await
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    self.apply_pin_rules(new).await?;
                     let item: VfsItem = new.clone().into();
                     self.presenter.upsert_item(item).await?;
                 }
@@ -441,6 +436,7 @@ impl<R: RuntimeHandle> SyncRunner<R> {
                         .upsert_file(to)
                         .await
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    self.apply_pin_rules(to).await?;
                     let item: VfsItem = to.clone().into();
                     self.presenter.upsert_item(item).await?;
                 }
@@ -502,6 +498,19 @@ impl<R: RuntimeHandle> SyncRunner<R> {
     /// the prefix is empty, so the matched string is byte-identical to the
     /// pre-refactor mount-relative path and existing pin rules behave
     /// unchanged.
+    /// Pin `entry` when it matches a pin rule. Storing an entry resets its
+    /// cache state to online, so this runs after every store of a created or
+    /// updated entry.
+    async fn apply_pin_rules(&self, entry: &crate::types::FileEntry) -> anyhow::Result<()> {
+        if self.is_pinned_entry(entry).await {
+            self.storage
+                .update_cache_state(&entry.id, CacheState::Pinned)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        Ok(())
+    }
+
     async fn is_pinned_entry(&self, entry: &crate::types::FileEntry) -> bool {
         let path = Path::new(&entry.path);
         PinMatcher::load(&*self.storage)
@@ -1731,6 +1740,63 @@ mod tests {
         assert_eq!(applied.len(), 1);
         assert!(db.get_file(&ItemId::new("scr", "big")).unwrap().is_none());
         assert!(db.get_file(&ItemId::new("scr", "small")).unwrap().is_some());
+    }
+
+    /// Storing an entry resets its cache state, so the pin rules apply to an
+    /// updated or moved entry exactly as they apply to a created one.
+    #[tokio::test]
+    async fn apply_changes_pins_updated_and_moved_entries_matching_a_rule() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.register_backend("scr", "scripted", "Scripted", None, None)
+            .unwrap();
+        db.add_pin_rule("pinme.txt", false, None).unwrap();
+        let presenter = Arc::new(MockPresenter::default());
+        let config = Arc::new(ConfigResolver::new(PathBuf::from("/tmp/pin")));
+        let runner = make_native_runner(db.clone(), vec![], presenter, config);
+
+        runner
+            .apply_changes(&scr_mount(), &[created("scr", "p1", "pinme.txt")])
+            .await
+            .unwrap();
+        let entry = FileEntry::file(
+            ItemId::new("scr", "p1"),
+            ItemId::new("scr", "root"),
+            "pinme.txt".to_string(),
+        );
+        let update = Change::Updated {
+            old: entry.clone(),
+            new: entry.with_hash(Some("new-content".to_owned())),
+        };
+        runner.apply_changes(&scr_mount(), &[update]).await.unwrap();
+
+        assert_eq!(
+            db.get_cache_state(&ItemId::new("scr", "p1")).unwrap(),
+            Some(CacheState::Pinned)
+        );
+
+        // A move onto a pinned name is pinned the same way.
+        runner
+            .apply_changes(&scr_mount(), &[created("scr", "p2", "other.txt")])
+            .await
+            .unwrap();
+        let from = FileEntry::file(
+            ItemId::new("scr", "p2"),
+            ItemId::new("scr", "root"),
+            "other.txt".to_string(),
+        );
+        let to = FileEntry::file(
+            ItemId::new("scr", "p3"),
+            ItemId::new("scr", "root"),
+            "pinme.txt".to_string(),
+        );
+        runner
+            .apply_changes(&scr_mount(), &[Change::Moved { from, to }])
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_cache_state(&ItemId::new("scr", "p3")).unwrap(),
+            Some(CacheState::Pinned)
+        );
     }
 
     #[tokio::test]
