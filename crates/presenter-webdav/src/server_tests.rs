@@ -1640,3 +1640,160 @@ async fn server_starts_when_the_cache_directory_cannot_be_swept() {
     .unwrap();
     server.stop().unwrap();
 }
+
+/// A backend whose every file is, or is not, in a `reads = latest` scope.
+struct LatestBackend {
+    latest: bool,
+}
+
+#[async_trait::async_trait]
+impl Backend for LatestBackend {
+    fn id(&self) -> &'static str {
+        "mem"
+    }
+    fn display_name(&self) -> &'static str {
+        "mem"
+    }
+    async fn quota(&self) -> anyhow::Result<Option<cascade_engine::types::Quota>> {
+        Ok(None)
+    }
+    async fn changes(
+        &self,
+        _: Option<&cascade_engine::types::Cursor>,
+    ) -> anyhow::Result<(
+        Vec<cascade_engine::types::Change>,
+        cascade_engine::types::Cursor,
+    )> {
+        anyhow::bail!("unused")
+    }
+    async fn metadata(&self, _: &Path) -> anyhow::Result<cascade_engine::types::FileEntry> {
+        anyhow::bail!("unused")
+    }
+    async fn download(&self, _: &cascade_engine::types::FileEntry) -> anyhow::Result<Vec<u8>> {
+        Ok(b"fresh".to_vec())
+    }
+    async fn upload(
+        &self,
+        _: &Path,
+        _: &[u8],
+        _: &cascade_engine::types::FileId,
+    ) -> anyhow::Result<cascade_engine::types::FileEntry> {
+        anyhow::bail!("unused")
+    }
+    async fn update(
+        &self,
+        _: &cascade_engine::types::FileId,
+        _: &[u8],
+    ) -> anyhow::Result<cascade_engine::types::FileEntry> {
+        anyhow::bail!("unused")
+    }
+    async fn create_dir(&self, _: &Path) -> anyhow::Result<cascade_engine::types::FileEntry> {
+        anyhow::bail!("unused")
+    }
+    async fn delete(&self, _: &cascade_engine::types::FileEntry) -> anyhow::Result<()> {
+        anyhow::bail!("unused")
+    }
+    async fn move_entry(
+        &self,
+        _: &Path,
+        _: &Path,
+    ) -> anyhow::Result<cascade_engine::types::FileEntry> {
+        anyhow::bail!("unused")
+    }
+    async fn poll_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+    async fn reads_latest(&self, _: &cascade_engine::types::FileEntry) -> anyhow::Result<bool> {
+        Ok(self.latest)
+    }
+}
+
+/// A GET of a file whose scope reads `latest` drops the cached copy first, so
+/// the content is fetched from the backend; a `local` scope keeps it.
+#[tokio::test]
+async fn a_latest_scope_drops_the_cached_copy_before_a_get() {
+    for latest in [true, false] {
+        let backend: Arc<dyn Backend> = Arc::new(LatestBackend { latest });
+        let mut state = empty_state(mount_table(Vec::new()), backend_list(vec![backend]));
+        let cache = tempfile::tempdir().unwrap();
+        state.cache_dir = cache.path().to_path_buf();
+        let entry = cascade_engine::types::FileEntry::file(
+            ItemId::new("mem", "doc.txt"),
+            ItemId::new("mem", ""),
+            "doc.txt".into(),
+        );
+        state
+            .items
+            .write()
+            .await
+            .insert("mem:doc.txt".into(), VfsItem::from(entry));
+        let cache_path = state.cache_dir.join(safe_filename("mem:doc.txt"));
+        std::fs::write(&cache_path, b"stale").unwrap();
+        drop_cache_if_latest(&state, "mem:doc.txt", "mem", &cache_path)
+            .await
+            .unwrap();
+        assert_eq!(cache_path.exists(), !latest, "latest = {latest}");
+    }
+}
+
+/// Each scope-policy refusal reaches a `WebDAV` client as a specific status,
+/// never a bare 500.
+#[test]
+fn scope_policy_refusals_map_to_specific_statuses() {
+    use cascade_engine::commit::{CommitError, ContentVersion, FencingToken};
+    let cases = [
+        (
+            CommitError::FenceRequired { path: "a".into() },
+            StatusCode::LOCKED,
+        ),
+        (
+            CommitError::StaleFence {
+                scope: "a".into(),
+                presented: FencingToken(1),
+                highest: FencingToken(2),
+            },
+            StatusCode::LOCKED,
+        ),
+        (
+            CommitError::FenceOutOfScope {
+                path: "a".into(),
+                scope: "b".into(),
+            },
+            StatusCode::LOCKED,
+        ),
+        (
+            CommitError::Rejected {
+                path: "a".into(),
+                actual: Some(ContentVersion::new("1")),
+            },
+            StatusCode::CONFLICT,
+        ),
+        (
+            CommitError::PreconditionFailed {
+                path: "a".into(),
+                expected: None,
+                actual: None,
+            },
+            StatusCode::CONFLICT,
+        ),
+        (
+            CommitError::PolicyUnavailable {
+                key: "class",
+                value: "volume".into(),
+                reason: "test",
+            },
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            CommitError::Unsupported {
+                backend: "mem".into(),
+                operation: "test",
+            },
+            StatusCode::FORBIDDEN,
+        ),
+    ];
+    for (refusal, status) in cases {
+        let error = anyhow::Error::from(refusal.clone());
+        assert_eq!(backend_error_status(&error), status, "{refusal}");
+    }
+}

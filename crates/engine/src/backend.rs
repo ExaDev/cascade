@@ -216,6 +216,25 @@ pub trait Backend: Send + Sync {
         Err(unsupported(self.id(), "fencing"))
     }
 
+    /// The backend-relative path a native id names, for a backend whose ids
+    /// are paths. `None` (the default) for a backend whose ids are opaque.
+    fn path_of_native_id(&self, native_id: &str) -> Option<std::path::PathBuf> {
+        let _ = native_id;
+        None
+    }
+
+    /// Whether `file` must be read from the backend each time rather than
+    /// from a presenter's own cached copy, because its scope reads `latest`.
+    /// The default, for a backend that applies no scope policy, is `false`.
+    ///
+    /// # Errors
+    ///
+    /// The scope's policy cannot be read.
+    async fn reads_latest(&self, file: &FileEntry) -> anyhow::Result<bool> {
+        let _ = file;
+        Ok(false)
+    }
+
     /// List immediate children of a directory by its native ID.
     /// Used for on-demand directory expansion in presenters.
     /// Returns an empty vec for backends that don't support this; such a

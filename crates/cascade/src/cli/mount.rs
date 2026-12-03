@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
+use cascade_engine::commit::scoped::ScopedBackend;
 use cascade_engine::engine::{EngineConfig, NativeEngine};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use cascade_engine::presenter::VfsPresenter;
@@ -1754,7 +1755,25 @@ fn cli_backend_factory() -> Arc<dyn cascade_engine::backend::BackendFactory> {
 /// When `shared_http` is `Some`, the gdrive backend uses the daemon's shared
 /// pooled client; when `None` (the management-plane hot-reload path), it builds
 /// its own default pooled client. All other backend types ignore it.
+///
+/// Every backend is wrapped in a [`ScopedBackend`] reading the `.cascade`
+/// files it stores, so every presenter's reads and writes follow each path's
+/// scope policy (lease scopes, block size, volume class, latest reads).
 fn create_backend(
+    name: &str,
+    backend_type: &str,
+    config: &toml::Value,
+    shared_http: Option<Arc<dyn cascade_engine::portable::HttpClient>>,
+) -> Result<Box<dyn cascade_engine::backend::Backend>> {
+    let inner = create_unscoped_backend(name, backend_type, config, shared_http)?;
+    Ok(Box::new(ScopedBackend::reading_own_policy(
+        Arc::from(inner),
+        name,
+    )))
+}
+
+/// Instantiate the backend `create_backend` wraps.
+fn create_unscoped_backend(
     name: &str,
     backend_type: &str,
     config: &toml::Value,

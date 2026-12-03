@@ -560,6 +560,10 @@ impl Backend for LocalBackend {
         tokio::task::spawn_blocking(move || content_version(&abs)).await?
     }
 
+    fn path_of_native_id(&self, native_id: &str) -> Option<PathBuf> {
+        Some(PathBuf::from(native_id.trim_start_matches('/')))
+    }
+
     async fn advance_fence(&self, fence: &Fence) -> anyhow::Result<()> {
         let (root, fence) = (self.root.clone(), fence.clone());
         tokio::task::spawn_blocking(move || CommitLock::acquire(&root)?.admit_fence(&fence)).await?

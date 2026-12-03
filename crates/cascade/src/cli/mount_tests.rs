@@ -564,3 +564,38 @@ fn rebuild_backends_is_alphabetically_ordered() {
     assert_eq!(result[1].mount.as_deref(), Some("m-middle"));
     assert_eq!(result[2].mount.as_deref(), Some("z-last"));
 }
+
+/// Every backend the daemon mounts follows the scope policy its own
+/// `.cascade` files set: a presenter's plain write into a `writers = lease`
+/// subtree of a local backend is refused, and one outside it lands.
+#[tokio::test]
+async fn mounted_backends_refuse_writes_into_a_lease_scope() {
+    let root = TempDir::new().unwrap();
+    std::fs::create_dir_all(root.path().join("sessions")).unwrap();
+    std::fs::write(
+        root.path().join("sessions/.cascade"),
+        ":policy writers=lease\n",
+    )
+    .unwrap();
+    let config: toml::Value =
+        toml::from_str(&format!("root_path = {:?}", root.path().to_str().unwrap())).unwrap();
+    let backend = create_backend("local", "local", &config, None).unwrap();
+    let parent = cascade_engine::types::FileId("/".into());
+    let error = backend
+        .upload(Path::new("sessions/a.jsonl"), b"x", &parent)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<cascade_engine::commit::CommitError>(),
+            Some(cascade_engine::commit::CommitError::FenceRequired { .. })
+        ),
+        "{error:#}"
+    );
+    assert!(!root.path().join("sessions/a.jsonl").exists());
+    backend
+        .upload(Path::new("notes.txt"), b"x", &parent)
+        .await
+        .unwrap();
+    assert!(root.path().join("notes.txt").exists());
+}

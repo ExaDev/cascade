@@ -31,6 +31,11 @@ use crate::types::FileEntry;
     all(feature = "portable", not(target_arch = "wasm32"))
 ))]
 pub mod policy;
+#[cfg(any(
+    feature = "native",
+    all(feature = "portable", not(target_arch = "wasm32"))
+))]
+pub mod scoped;
 
 /// An opaque identifier of one committed version of a file, as the backend
 /// that holds it reports it. Only equality is meaningful, and only between

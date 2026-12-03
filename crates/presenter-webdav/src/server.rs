@@ -17,6 +17,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use cascade_engine::backend::BackendError;
+use cascade_engine::commit::CommitError;
 use cascade_engine::sync::mount_path::apply_mount_prefix;
 use cascade_engine::types::{FileId, ItemId, VfsItem};
 use tokio::net::TcpListener;
@@ -25,12 +26,33 @@ use tokio::net::TcpListener;
 /// permission / not-found / read-only / conflict via `BackendError`; anything
 /// else falls back to 500 Internal Server Error.
 fn backend_error_status(e: &anyhow::Error) -> StatusCode {
+    if let Some(refused) = e.downcast_ref::<CommitError>() {
+        return commit_error_status(refused);
+    }
     e.downcast_ref::<BackendError>()
         .map_or(StatusCode::INTERNAL_SERVER_ERROR, |be| match be {
             BackendError::Forbidden(_) | BackendError::ReadOnly(_) => StatusCode::FORBIDDEN,
             BackendError::NotFound(_) => StatusCode::NOT_FOUND,
             BackendError::Conflict(_) => StatusCode::CONFLICT,
         })
+}
+
+/// The status for a write the scope policy refused: `423 Locked` when the
+/// scope is held by a lease this node does not hold (or no longer holds),
+/// `409 Conflict` when the file moved on, `403 Forbidden` when the scope
+/// allows no such write here.
+const fn commit_error_status(refused: &CommitError) -> StatusCode {
+    match refused {
+        CommitError::FenceRequired { .. }
+        | CommitError::StaleFence { .. }
+        | CommitError::FenceOutOfScope { .. } => StatusCode::LOCKED,
+        CommitError::PreconditionFailed { .. } | CommitError::Rejected { .. } => {
+            StatusCode::CONFLICT
+        }
+        CommitError::PolicyUnavailable { .. } | CommitError::Unsupported { .. } => {
+            StatusCode::FORBIDDEN
+        }
+    }
 }
 
 /// Return true for filenames macOS generates as filesystem metadata that
@@ -618,6 +640,12 @@ async fn handle_get(state: &AppState, path: &str, headers: &HeaderMap) -> Respon
 
     let cache_path = state.cache_dir.join(safe_filename(&item_id));
 
+    // A file whose scope reads `latest` is fetched from the backend on every
+    // GET: the cached copy may be older than the newest commit.
+    if let Err(resp) = drop_cache_if_latest(state, &item_id, &backend_id, &cache_path).await {
+        return resp;
+    }
+
     // Opening the entry is the existence check, so an entry removed after a separate check cannot turn into a 404. On a miss the file is downloaded into the cache and opened again; a `PUT` may remove the new entry before that open, so the download is repeated up to `GET_CACHE_FETCHES` times.
     let mut fetches = 0;
     let file = loop {
@@ -681,6 +709,43 @@ const BACKEND_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 /// Download `item_id` from its backend into `cache_path`. Returns
 /// `Err(response)` if the download failed so the caller can pass that
 /// response through unmodified.
+/// Remove the cached copy of `item_id` when its scope reads `latest`, so the
+/// GET that follows downloads it.
+async fn drop_cache_if_latest(
+    state: &AppState,
+    item_id: &str,
+    backend_id: &str,
+    cache_path: &Path,
+) -> Result<(), Response> {
+    let backend = {
+        let backends = state.backends.read().await;
+        backends.iter().find(|b| b.id() == backend_id).cloned()
+    };
+    let file_entry = {
+        let items = state.items.read().await;
+        items
+            .get(item_id)
+            .map(cascade_engine::types::FileEntry::from)
+    };
+    let (Some(backend), Some(file_entry)) = (backend, file_entry) else {
+        return Ok(());
+    };
+    match backend.reads_latest(&file_entry).await {
+        Ok(false) => Ok(()),
+        Ok(true) => match tokio::fs::remove_file(cache_path).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(%error, path = %cache_path.display(), "could not drop a latest-read cache entry");
+                Err(empty_response(StatusCode::INTERNAL_SERVER_ERROR))
+            }
+            _ => Ok(()),
+        },
+        Err(error) => {
+            tracing::warn!(%error, item_id, "could not read the scope policy");
+            Err(empty_response(backend_error_status(&error)))
+        }
+    }
+}
+
 async fn populate_cache(
     state: &AppState,
     item_id: &str,

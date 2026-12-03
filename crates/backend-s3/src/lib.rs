@@ -28,7 +28,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cascade_engine::backend::Backend;
+use cascade_engine::backend::{Backend, BackendError};
 use cascade_engine::commit::{Commit, Committed, ContentVersion};
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use chrono::{DateTime, Utc};
@@ -907,6 +907,9 @@ impl Backend for S3Backend {
         let parent_id = ItemId::new(&self.backend_id, &parent_key);
 
         let resp = self.signed_request("HEAD", &url, &[], &[], &[]).await?;
+        if resp.status == 404 {
+            return Err(BackendError::NotFound(key).into());
+        }
         let resp = Self::check_response(resp)?;
 
         Ok(parse_head_response(
@@ -1029,6 +1032,15 @@ impl Backend for S3Backend {
 
     async fn commit(&self, commit: &Commit<'_>) -> anyhow::Result<Committed> {
         self.conditional_put(commit).await
+    }
+
+    fn path_of_native_id(&self, native_id: &str) -> Option<std::path::PathBuf> {
+        let key = self.config.prefix.as_ref().map_or(native_id, |prefix| {
+            native_id
+                .strip_prefix(prefix.as_str())
+                .map_or(native_id, |rest| rest.trim_start_matches('/'))
+        });
+        Some(std::path::PathBuf::from(key))
     }
 
     async fn committed_version(&self, path: &Path) -> anyhow::Result<Option<ContentVersion>> {

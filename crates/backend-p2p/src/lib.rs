@@ -52,7 +52,7 @@ use crate::index::{FolderIndex, IndexEntry};
 use crate::sync::SyncEngine;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use cascade_engine::backend::Backend;
+use cascade_engine::backend::{Backend, BackendError};
 use cascade_engine::commit::{Commit, Committed, ContentVersion, Fence};
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use cascade_p2p::block::BlockHash;
@@ -1084,9 +1084,9 @@ impl Backend for P2pBackend {
         let entry = self
             .index
             .get(&path_str)?
-            .ok_or_else(|| anyhow::anyhow!("not found: {path_str}"))?;
+            .ok_or_else(|| BackendError::NotFound(path_str.clone()))?;
         if entry.deleted {
-            anyhow::bail!("not found (deleted): {path_str}");
+            return Err(BackendError::NotFound(format!("{path_str} (deleted)")).into());
         }
         Ok(self.entry_to_file(&entry))
     }
@@ -1262,6 +1262,14 @@ impl Backend for P2pBackend {
 
     async fn advance_fence(&self, fence: &Fence) -> Result<()> {
         self.advance_fence_to(fence)
+    }
+
+    fn path_of_native_id(&self, native_id: &str) -> Option<PathBuf> {
+        Some(if native_id == "root" {
+            PathBuf::new()
+        } else {
+            PathBuf::from(native_id)
+        })
     }
 
     async fn update(&self, file_id: &FileId, data: &[u8]) -> Result<FileEntry> {

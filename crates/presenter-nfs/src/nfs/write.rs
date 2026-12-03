@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cascade_engine::backend::{Backend, BackendError};
+use cascade_engine::commit::CommitError;
 use cascade_engine::types::FileId;
 
 use super::context::NfsContext;
@@ -44,9 +45,16 @@ pub enum WriteError {
 impl WriteError {
     /// Categorise an `anyhow::Error` from a backend call, downcasting to
     /// [`BackendError`] where the backend tagged the failure, otherwise
-    /// inspecting the error chain for a disk-full `io::Error`, and finally
+    /// mapping a scope-policy refusal ([`CommitError`]) to
+    /// [`Self::Forbidden`], inspecting the error chain for a disk-full `io::Error`, and finally
     /// falling back to a generic I/O failure.
     fn from_backend(err: &anyhow::Error) -> Self {
+        // A write the scope policy refused (a lease this node does not hold,
+        // a rejected conflict, a volume scope) is a permission refusal to an
+        // NFS client: NFS has no lock or precondition status for a WRITE.
+        if err.downcast_ref::<CommitError>().is_some() {
+            return Self::Forbidden;
+        }
         if let Some(backend_err) = err.downcast_ref::<BackendError>() {
             return match backend_err {
                 BackendError::NotFound(_) => Self::NotFound,
@@ -484,6 +492,27 @@ async fn parent_file_id(backend: &dyn Backend, relative: &Path) -> FileId {
 
 #[cfg(test)]
 mod tests {
+    /// A write the scope policy refused reaches an NFS client as a permission
+    /// refusal, never as a generic I/O error.
+    #[test]
+    fn scope_policy_refusals_are_permission_refusals() {
+        let refusal = anyhow::Error::from(cascade_engine::commit::CommitError::FenceRequired {
+            path: "sessions/a".into(),
+        });
+        assert!(matches!(
+            WriteError::from_backend(&refusal),
+            WriteError::Forbidden
+        ));
+        let rejected = anyhow::Error::from(cascade_engine::commit::CommitError::Rejected {
+            path: "a".into(),
+            actual: None,
+        });
+        assert!(matches!(
+            WriteError::from_backend(&rejected),
+            WriteError::Forbidden
+        ));
+    }
+
     use super::*;
 
     #[test]
