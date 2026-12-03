@@ -643,6 +643,11 @@ impl Backend for CompositeBackend {
         Ok(())
     }
 
+    /// Composite ids are backend-relative paths.
+    fn path_of_native_id(&self, native_id: &str) -> Option<PathBuf> {
+        Some(PathBuf::from(native_id.trim_start_matches('/')))
+    }
+
     fn acknowledges(&self, target: &str) -> bool {
         target == self.inner.id
             || self.inner.child(target).is_some_and(|c| c.target.is_some())
