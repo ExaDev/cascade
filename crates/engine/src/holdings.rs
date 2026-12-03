@@ -71,6 +71,9 @@ pub struct PathHoldings {
     pub path: String,
     /// One entry per holder that knows the path.
     pub holders: Vec<HolderBlocks>,
+    /// The complete copies the path's replication policy requires, when the
+    /// answering backend applies one (a composite backend); `None` otherwise.
+    pub required_copies: Option<u32>,
 }
 
 impl PathHoldings {
@@ -81,6 +84,16 @@ impl PathHoldings {
             .iter()
             .filter(|h| h.state == HoldState::Complete)
             .count()
+    }
+
+    /// Whether fewer holders have every block than the policy requires
+    /// (cascade issue 58's under-replicated state). `false` when no policy
+    /// applies.
+    #[must_use]
+    pub fn degraded(&self) -> bool {
+        self.required_copies.is_some_and(|required| {
+            self.complete_holders() < usize::try_from(required).unwrap_or(usize::MAX)
+        })
     }
 
     /// Whether at least `copies` holders have every block.

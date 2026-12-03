@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::commit::{Commit, CommitError, Committed, ContentVersion, Fence};
-use crate::holdings::BlockHolder;
+use crate::holdings::{BlockHolder, HolderBlocks, PathHoldings};
 #[cfg(feature = "p2p")]
 use crate::manage::{DataAuthority, ManageDispatch};
 use crate::types::{Change, Cursor, FileEntry, FileId, Quota};
@@ -242,6 +242,27 @@ pub trait Backend: Send + Sync {
     /// whole objects: a file it has is a file it holds completely.
     fn block_holder(&self) -> Option<&dyn BlockHolder> {
         None
+    }
+
+    /// Every holder's blocks of `path` this backend can see: its
+    /// [`BlockHolder`] view when it has one, otherwise one whole-object holder
+    /// named after the backend when the path exists. A composite backend
+    /// reports each of its targets and the copies its policy requires. This
+    /// is the verification query of cascade issue 57.
+    ///
+    /// # Errors
+    ///
+    /// The path is unknown or the backend cannot be read.
+    async fn path_holdings(&self, path: &Path) -> anyhow::Result<PathHoldings> {
+        let holder = match self.block_holder() {
+            Some(holder) => holder.holdings(path).await?,
+            None => HolderBlocks::whole_object(self.id(), self.metadata(path).await?.hash),
+        };
+        Ok(PathHoldings {
+            path: path.to_string_lossy().trim_start_matches('/').to_owned(),
+            holders: vec![holder],
+            required_copies: None,
+        })
     }
 
     /// Whether a commit to this backend can count `target`'s acknowledgement
