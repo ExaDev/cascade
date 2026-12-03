@@ -539,6 +539,18 @@ impl Backend for ScopedBackend {
         self.inner.path_of_native_id(native_id)
     }
 
+    fn block_holder(&self) -> Option<&dyn crate::holdings::BlockHolder> {
+        self.inner.block_holder()
+    }
+
+    fn acknowledges(&self, target: &str) -> bool {
+        self.inner.acknowledges(target)
+    }
+
+    async fn path_holdings(&self, path: &Path) -> anyhow::Result<crate::holdings::PathHoldings> {
+        self.inner.path_holdings(path).await
+    }
+
     async fn reads_latest(&self, file: &FileEntry) -> anyhow::Result<bool> {
         let path = self.path_of(file.id.native_id());
         Ok(self.policy.policy_for(&path).await?.reads == Reads::Latest)
