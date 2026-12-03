@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.151](https://github.com/ExaDev/cascade/compare/cascade-v0.1.150...cascade-v0.1.151) - 2026-12-03
+
+### Added
+
+- *(engine)* close backends on removal and daemon shutdown
+
+### Other
+
+- *(cascade)* move presenter teardown into its own module
+
 ## [0.1.150](https://github.com/ExaDev/cascade/compare/cascade-v0.1.149...cascade-v0.1.150) - 2026-12-03
 
 ### Other
