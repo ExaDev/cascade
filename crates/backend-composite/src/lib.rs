@@ -575,14 +575,17 @@ impl Backend for CompositeBackend {
     async fn upload(&self, path: &Path, data: &[u8], parent_id: &FileId) -> Result<FileEntry> {
         // Under the root the path is the whole backend-relative path, as a
         // wrapping `ScopedBackend` admitted it; under a directory it is the
-        // file's name in that directory.
+        // file's name in that directory, joined with `/` because children
+        // name paths with `/` on every platform.
         let full = match self.path_of_native_id(parent_id.native_id()) {
             Some(parent) if parent.as_os_str().is_empty() => {
                 PathBuf::from(path.to_string_lossy().trim_start_matches('/'))
             }
-            parent => parent
-                .unwrap_or_default()
-                .join(path.file_name().unwrap_or_default()),
+            parent => PathBuf::from(format!(
+                "{}/{}",
+                parent.unwrap_or_default().to_string_lossy(),
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )),
         };
         self.inner.check_durability(&full)?;
         let authority = self.inner.authority()?;
