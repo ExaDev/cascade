@@ -94,8 +94,8 @@ pub enum CommitOutcome {
 /// # Errors
 ///
 /// [`CommitError::PolicyUnavailable`] for `class = volume` and for a
-/// `durability` naming any target other than `backend` (acknowledgement by
-/// other targets needs the composite backend), [`CommitError::FenceRequired`],
+/// `durability` naming a target `backend` cannot collect an acknowledgement
+/// from ([`Backend::acknowledges`]: only itself, unless it is a composite), [`CommitError::FenceRequired`],
 /// [`CommitError::Rejected`], and any error the backend's commit returns other
 /// than a failed precondition.
 pub async fn commit_with_policy(
@@ -115,12 +115,12 @@ pub async fn commit_with_policy(
     if policy
         .durability
         .iter()
-        .any(|target| target != backend.id())
+        .any(|target| !backend.acknowledges(target))
     {
         return Err(CommitError::PolicyUnavailable {
             key: "durability",
             value: policy.durability.join(","),
-            reason: "a commit is acknowledged only by the backend serving its path",
+            reason: "the backend serving the path cannot collect an acknowledgement from that target",
         }
         .into());
     }

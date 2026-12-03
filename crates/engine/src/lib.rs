@@ -34,6 +34,7 @@ pub mod db;
     all(feature = "portable", not(target_arch = "wasm32"))
 ))]
 pub mod engine;
+pub mod holdings;
 pub mod manage;
 #[cfg(feature = "p2p")]
 pub mod p2p_bridge;
@@ -41,6 +42,7 @@ pub mod p2p_bridge;
 pub mod portable;
 pub mod presenter;
 pub mod protocol;
+pub mod replication;
 #[cfg(any(
     feature = "native",
     all(feature = "portable", not(target_arch = "wasm32"))
