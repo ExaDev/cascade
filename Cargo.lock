@@ -443,6 +443,7 @@ version = "0.1.153"
 dependencies = [
  "anyhow",
  "async-trait",
+ "cascade-backend-composite",
  "cascade-backend-gdrive",
  "cascade-backend-local",
  "cascade-backend-p2p",
@@ -490,6 +491,26 @@ dependencies = [
  "sha2 0.11.0",
  "thiserror 2.0.18",
  "tokio",
+]
+
+[[package]]
+name = "cascade-backend-composite"
+version = "0.1.149"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cascade-backend-local",
+ "cascade-backend-p2p",
+ "cascade-config",
+ "cascade-engine",
+ "cascade-p2p",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokio",
+ "toml 1.1.2+spec-1.1.0",
+ "tracing",
 ]
 
 [[package]]
