@@ -381,6 +381,8 @@ trait Backend: Send + Sync {
 | S3 | the object's ETag | `If-None-Match: *` or `If-Match` on one `PutObject`, only with `conditional_writes = true` (stores such as Garage accept and ignore both headers) | not offered |
 | Google Drive and the test backends | none | not offered | not offered |
 
+Writes that name what they read go through the commit. The HTTP file API's `PUT` with `If-Match` commits with the named etag as a replace-if-version precondition (one of several racing writers gets `200`, the rest `412`), and a file's etag there is the version its backend committed (the content hash on a backend without versions). NFS `WRITE` and size `SETATTR` read, patch and store the whole file; the store names the version read and is retried on fresh content when another write landed in between, and `GUARDED` and `EXCLUSIVE` `CREATE` create with create-if-absent. WebDAV does not yet evaluate conditional requests (#148).
+
 The engine's `commit_with_policy` applies the scope's policy (below) around a backend commit. The P2P check is against the rows the node holds when the commit is made: a late write after a peer's edit has arrived is caught, while two peers committing while cut off from each other still meet as concurrent rows and resolve as conflict copies.
 
 ### Backend registration
