@@ -87,6 +87,9 @@ impl ResolvedConfigBuilder {
             self.config.p2p = layer.p2p;
         }
 
+        // Policy: field-wise nearest-wins (see `PolicyConfig::overlay`)
+        crate::types::overlay_policy(&mut self.config.policy, layer.policy);
+
         // Device config is root-only — child configs are ignored
     }
 

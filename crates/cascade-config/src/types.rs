@@ -6,6 +6,8 @@ use std::time::Duration;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::policy::PolicyConfig;
+
 /// Parsed contents of a `.cascade` file.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +35,11 @@ pub struct CascadeConfig {
 
     #[serde(default)]
     pub device: Option<DeviceConfig>,
+
+    /// How writes to this subtree are committed. Field-wise nearest-wins: see
+    /// [`PolicyConfig::overlay`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyConfig>,
 }
 
 impl CascadeConfig {
@@ -57,6 +64,7 @@ impl CascadeConfig {
             self.p2p = other.p2p;
         }
         // Device config is root-only — ignore from children
+        overlay_policy(&mut self.policy, other.policy);
     }
 }
 
@@ -333,6 +341,18 @@ pub struct ResolvedConfig {
     pub max_file_length: Vec<MaxFileLengthRule>,
     pub cache: Option<CacheConfig>,
     pub p2p: Option<P2PConfig>,
+    pub policy: Option<PolicyConfig>,
+}
+
+/// Lay a nearer layer's policy over the one gathered so far, key by key.
+pub(crate) fn overlay_policy(current: &mut Option<PolicyConfig>, nearer: Option<PolicyConfig>) {
+    let Some(nearer) = nearer else {
+        return;
+    };
+    match current {
+        Some(policy) => policy.overlay(nearer),
+        None => *current = Some(nearer),
+    }
 }
 
 impl ResolvedConfig {
