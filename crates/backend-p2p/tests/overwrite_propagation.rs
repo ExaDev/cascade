@@ -117,3 +117,27 @@ async fn changes_cursor_misses_no_row_written_during_a_poll() {
         "rows were skipped by the changes() cursor"
     );
 }
+
+/// A row written through a second handle on the same index file, as another
+/// process on the host would write it, must still reach the peer.
+#[tokio::test]
+async fn row_from_a_second_index_handle_reaches_the_peer() {
+    let a = Node::new("a");
+    let mut b = Node::new("b");
+    trust_all(&[&a, &b]).await;
+    let _link = link(&a, &mut b).await;
+    a.put("first.txt", "first").await;
+    assert_eventually("b to receive first.txt", || async {
+        b.has("first.txt").await
+    })
+    .await;
+
+    let second = FolderIndex::open(&a.index_path()).unwrap();
+    let mut row = second.get("first.txt").unwrap().unwrap();
+    row.path = "second.txt".into();
+    second.upsert(&row).unwrap();
+    assert_eventually("b to receive the row the second handle wrote", || async {
+        b.has("second.txt").await
+    })
+    .await;
+}
