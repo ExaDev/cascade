@@ -640,3 +640,51 @@ async fn composite_backend_builds_children_through_the_factory() {
     .unwrap();
     assert!(crate::cli::backends::create_backend("all", "composite", &unknown, None).is_err());
 }
+
+/// A composite mount applies one policy, the tree at its `config_root`: a
+/// write into a lease scope declared there is refused without a lease, and a
+/// `.cascade` a child stores does not wrap that child in a second policy
+/// layer (one that would hold none of the composite's leases).
+#[tokio::test]
+async fn composite_mount_applies_the_config_root_policy_once() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join(".cascade"),
+        ":target name=vault class=fast\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.path().join("sessions")).unwrap();
+    std::fs::write(
+        root.path().join("sessions/.cascade"),
+        ":policy writers=lease\n",
+    )
+    .unwrap();
+    std::fs::write(vault.path().join(".cascade"), ":policy writers=lease\n").unwrap();
+    let config: toml::Value = toml::from_str(&format!(
+        "config_root = {root:?}\n[children.vault]\ntype = \"local\"\nroot_path = {vault:?}\nid = \"vault\"\n",
+        root = root.path().to_str().unwrap(),
+        vault = vault.path().to_str().unwrap(),
+    ))
+    .unwrap();
+    let backend = crate::cli::backends::create_backend("all", "composite", &config, None).unwrap();
+    let parent = cascade_engine::types::FileId("all:root".into());
+    let error = backend
+        .upload(std::path::Path::new("sessions/a.jsonl"), b"x", &parent)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<cascade_engine::commit::CommitError>(),
+            Some(cascade_engine::commit::CommitError::FenceRequired { .. })
+        ),
+        "{error:#}"
+    );
+    assert!(!vault.path().join("sessions/a.jsonl").exists());
+    backend
+        .upload(std::path::Path::new("notes/b.txt"), b"y", &parent)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(vault.path().join("notes/b.txt")).unwrap(), b"y");
+    backend.close().await.unwrap();
+}
