@@ -327,7 +327,7 @@ pub fn parse_config_fragment(
 ) -> Result<cascade_config::CascadeConfig> {
     use cascade_p2p::protocol::ManageConfigFormat;
     match format {
-        ManageConfigFormat::Gitignore => Ok(cascade_config::parse::gitignore::parse(body)),
+        ManageConfigFormat::Gitignore => cascade_config::parse::gitignore::parse(body),
         ManageConfigFormat::Toml => cascade_config::parse::toml::parse(body),
         ManageConfigFormat::Yaml => cascade_config::parse::yaml::parse(body),
         ManageConfigFormat::Json => cascade_config::parse::json::parse(body),

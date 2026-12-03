@@ -4,11 +4,16 @@
 //! Directives start with `:` for cache, lifecycle, pin, unpin, p2p.
 //! Conditional blocks: `:[<expr>]` opens, `:[end]` closes.
 
+use crate::policy::PolicyConfig;
 use crate::types::{CascadeConfig, IgnoreRule};
 
 /// Parse a gitignore-style `.cascade` file.
-#[must_use]
-pub fn parse(content: &str) -> CascadeConfig {
+///
+/// # Errors
+///
+/// A `:policy` directive whose pairs [`PolicyConfig::parse_directive`]
+/// refuses.
+pub fn parse(content: &str) -> anyhow::Result<CascadeConfig> {
     let mut config = CascadeConfig::empty();
     let condition_stack: Vec<String> = Vec::new();
 
@@ -32,7 +37,7 @@ pub fn parse(content: &str) -> CascadeConfig {
 
         // Directive
         if let Some(directive) = trimmed.strip_prefix(':') {
-            parse_directive(directive.trim(), &condition_stack, &mut config);
+            parse_directive(directive.trim(), &condition_stack, &mut config)?;
             continue;
         }
 
@@ -51,15 +56,27 @@ pub fn parse(content: &str) -> CascadeConfig {
         });
     }
 
-    config
+    Ok(config)
 }
 
 /// Parse a directive line (after the `:` prefix).
-const fn parse_directive(directive: &str, _conditions: &[String], _config: &mut CascadeConfig) {
-    // Phase 1 only supports ignore rules.
-    // Directives like `:cache`, `:lifecycle`, `:pin`, `:unpin`, `:p2p`
-    // will be implemented in Phase 2+.
-    let _ = directive;
+///
+/// `:policy` is parsed into [`CascadeConfig::policy`]; a repeated `:policy`
+/// line overlays the earlier one key by key. The other directives (`:cache`,
+/// `:lifecycle`, `:pin`, `:unpin`, `:p2p`) are not read by this format yet.
+fn parse_directive(
+    directive: &str,
+    _conditions: &[String],
+    config: &mut CascadeConfig,
+) -> anyhow::Result<()> {
+    let (name, body) = directive
+        .split_once(char::is_whitespace)
+        .unwrap_or((directive, ""));
+    if name == "policy" {
+        let policy = PolicyConfig::parse_directive(body)?;
+        crate::types::overlay_policy(&mut config.policy, Some(policy));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -77,7 +94,7 @@ target/
 # Editor files
 *.swp
 ";
-        let config = parse(input);
+        let config = parse(input).unwrap();
         assert_eq!(config.ignore.len(), 4);
 
         assert_eq!(config.ignore[0].pattern, "target/");
@@ -97,7 +114,7 @@ target/
 *.log
 !important.log
 ";
-        let config = parse(input);
+        let config = parse(input).unwrap();
         assert_eq!(config.ignore.len(), 2);
         assert!(!config.ignore[0].negated);
         assert!(config.ignore[1].negated);
@@ -106,7 +123,7 @@ target/
 
     #[test]
     fn parse_empty_input() {
-        let config = parse("");
+        let config = parse("").unwrap();
         assert!(config.ignore.is_empty());
     }
 
@@ -118,7 +135,7 @@ target/
 # Comment 2
 
 ";
-        let config = parse(input);
+        let config = parse(input).unwrap();
         assert!(config.ignore.is_empty());
     }
 }
