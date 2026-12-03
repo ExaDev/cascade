@@ -13,6 +13,7 @@
 //! Change detection uses a sidecar manifest (`.cascade-cache/manifest.jsonl`)
 //! that records each file's mtime, size, and SHA-256 hash.
 
+mod commit;
 pub mod manifest;
 
 use std::path::{Path, PathBuf};
@@ -21,7 +22,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cascade_engine::backend::{Backend, BackendError};
+use cascade_engine::commit::{Commit, Committed, ContentVersion, Fence};
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
+use commit::{CommitLock, content_version};
 use manifest::{FileState, Manifest, walk_tree};
 use sha2::Digest;
 use tokio::sync::RwLock;
@@ -188,6 +191,41 @@ impl LocalBackend {
             }
         }
         Ok((abs, components.join("/")))
+    }
+
+    /// Record the file just written at `abs` (VFS-relative `relative`) with
+    /// content `data` in the manifest, and return its state.
+    async fn record_written(
+        &self,
+        abs: &Path,
+        relative: String,
+        data: &[u8],
+    ) -> anyhow::Result<FileState> {
+        let metadata = tokio::fs::metadata(abs).await?;
+        let modified = metadata
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+
+        let hash = {
+            let mut hasher = sha2::Sha256::new();
+            sha2::Digest::update(&mut hasher, data);
+            hex::encode(hasher.finalize())
+        };
+
+        let state = FileState {
+            path: relative,
+            mtime_secs: i64::try_from(modified.as_secs()).unwrap_or(i64::MAX),
+            mtime_nanos: modified.subsec_nanos(),
+            size: metadata.len(),
+            hash,
+        };
+
+        let mut manifest = self.manifest.write().await;
+        manifest.update(std::slice::from_ref(&state));
+        drop(manifest);
+        self.save_manifest().await?;
+        Ok(state)
     }
 
     /// Convert a `FileState` into a `FileEntry`.
@@ -480,34 +518,48 @@ impl Backend for LocalBackend {
 
         tracing::debug!(path = %relative, size = data.len(), "uploaded to local");
 
-        // Build FileEntry for the newly written file.
-        let metadata = tokio::fs::metadata(&abs).await?;
-        let modified = metadata
-            .modified()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-
-        let hash = {
-            let mut hasher = sha2::Sha256::new();
-            sha2::Digest::update(&mut hasher, data);
-            hex::encode(hasher.finalize())
-        };
-
-        let state = FileState {
-            path: relative,
-            mtime_secs: i64::try_from(modified.as_secs()).unwrap_or(i64::MAX),
-            mtime_nanos: modified.subsec_nanos(),
-            size: metadata.len(),
-            hash,
-        };
-
-        // Update manifest.
-        let mut manifest = self.manifest.write().await;
-        manifest.update(std::slice::from_ref(&state));
-        drop(manifest);
-        self.save_manifest().await?;
-
+        let state = self.record_written(&abs, relative, data).await?;
         Ok(self.state_to_entry(&state, false))
+    }
+
+    async fn commit(&self, commit: &Commit<'_>) -> anyhow::Result<Committed> {
+        if self.mode == LocalMode::UploadOnly {
+            anyhow::bail!("local backend is in upload-only mode");
+        }
+        let (abs, relative) = self.resolve_under_root(commit.path)?;
+        let (root, target, name, data, precondition, fence) = (
+            self.root.clone(),
+            abs.clone(),
+            relative.clone(),
+            commit.data.to_vec(),
+            commit.precondition.clone(),
+            commit.fence.clone(),
+        );
+        let version = tokio::task::spawn_blocking(move || {
+            let lock = CommitLock::acquire(&root)?;
+            if let Some(fence) = &fence {
+                lock.admit_fence(fence)?;
+            }
+            lock.write(&target, &name, &data, &precondition)?;
+            content_version(&target)?
+                .ok_or_else(|| anyhow::anyhow!("{name} vanished as it was committed"))
+        })
+        .await??;
+        let state = self.record_written(&abs, relative, commit.data).await?;
+        Ok(Committed {
+            entry: self.state_to_entry(&state, false),
+            version,
+        })
+    }
+
+    async fn committed_version(&self, path: &Path) -> anyhow::Result<Option<ContentVersion>> {
+        let (abs, _) = self.resolve_under_root(path)?;
+        tokio::task::spawn_blocking(move || content_version(&abs)).await?
+    }
+
+    async fn advance_fence(&self, fence: &Fence) -> anyhow::Result<()> {
+        let (root, fence) = (self.root.clone(), fence.clone());
+        tokio::task::spawn_blocking(move || CommitLock::acquire(&root)?.admit_fence(&fence)).await?
     }
 
     async fn update(&self, file_id: &FileId, data: &[u8]) -> anyhow::Result<FileEntry> {
