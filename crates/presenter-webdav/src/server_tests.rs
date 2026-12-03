@@ -1774,7 +1774,7 @@ fn scope_policy_refusals_map_to_specific_statuses() {
                 expected: None,
                 actual: None,
             },
-            StatusCode::CONFLICT,
+            StatusCode::PRECONDITION_FAILED,
         ),
         (
             CommitError::PolicyUnavailable {
@@ -1789,11 +1789,150 @@ fn scope_policy_refusals_map_to_specific_statuses() {
                 backend: "mem".into(),
                 operation: "test",
             },
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_IMPLEMENTED,
         ),
     ];
     for (refusal, status) in cases {
         let error = anyhow::Error::from(refusal.clone());
         assert_eq!(backend_error_status(&error), status, "{refusal}");
     }
+}
+
+/// State serving one local backend mounted at the root, with a cache
+/// directory of its own.
+fn local_state(root: &Path, cache: &Path) -> (AppState, Arc<dyn Backend>) {
+    let config: toml::Value =
+        toml::from_str(&format!("root_path = {:?}", root.to_str().unwrap())).unwrap();
+    let backend: Arc<dyn Backend> =
+        Arc::from(cascade_backend_local::create_backend(&config).unwrap());
+    let mut state = empty_state(
+        mount_table(vec![(PathBuf::new(), backend.clone())]),
+        backend_list(vec![backend.clone()]),
+    );
+    state.cache_dir = cache.to_path_buf();
+    (state, backend)
+}
+
+fn conditional_put(body: &str, conditions: &[(header::HeaderName, String)]) -> Request {
+    let mut builder = axum::http::Request::builder().method("PUT").uri("/doc.txt");
+    for (name, value) in conditions {
+        builder = builder.header(name, value);
+    }
+    builder.body(Body::from(body.to_owned())).unwrap()
+}
+
+/// Several `WebDAV` `PUT`s naming the same `If-Match` version, racing: exactly
+/// one lands and the rest get `412`, in every round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_conditional_puts_have_one_winner() {
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 20;
+    for round in 0..ROUNDS {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let (state, backend) = local_state(root.path(), cache.path());
+        std::fs::write(root.path().join("doc.txt"), b"base").unwrap();
+        let version = backend
+            .committed_version(Path::new("doc.txt"))
+            .await
+            .unwrap()
+            .unwrap();
+        let etag = format!("\"{}\"", version.as_str());
+        let barrier = Arc::new(tokio::sync::Barrier::new(WRITERS));
+        let mut writers = Vec::new();
+        for writer in 0..WRITERS {
+            let (state, barrier) = (state.clone(), Arc::clone(&barrier));
+            let req = conditional_put(
+                &format!("writer {writer}"),
+                &[(header::IF_MATCH, etag.clone())],
+            );
+            writers.push(tokio::spawn(async move {
+                barrier.wait().await;
+                handle_put(&state, "/doc.txt", req).await.status()
+            }));
+        }
+        let mut statuses = Vec::new();
+        for writer in writers {
+            statuses.push(writer.await.unwrap());
+        }
+        let won = statuses.iter().filter(|s| s.is_success()).count();
+        let refused = statuses
+            .iter()
+            .filter(|s| **s == StatusCode::PRECONDITION_FAILED)
+            .count();
+        assert_eq!(
+            (won, refused),
+            (1, WRITERS - 1),
+            "round {round}: {statuses:?}"
+        );
+    }
+}
+
+/// `If-Match` on a missing resource is `412`; `If-None-Match: *` creates only
+/// when absent; a stale `If-Match` writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conditional_puts_follow_rfc_9110() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (state, _) = local_state(root.path(), cache.path());
+    let missing = handle_put(
+        &state,
+        "/doc.txt",
+        conditional_put("x", &[(header::IF_MATCH, "\"nope\"".to_owned())]),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::PRECONDITION_FAILED);
+    assert!(!root.path().join("doc.txt").exists());
+    let create = |body: &str| conditional_put(body, &[(header::IF_NONE_MATCH, "*".to_owned())]);
+    assert!(
+        handle_put(&state, "/doc.txt", create("one"))
+            .await
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        handle_put(&state, "/doc.txt", create("two")).await.status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(std::fs::read(root.path().join("doc.txt")).unwrap(), b"one");
+}
+
+/// A `GET` of a file on a backend with committed versions carries that
+/// version as its `ETag`, the value a later `If-Match` names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_get_sends_the_committed_version_as_etag() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (state, backend) = local_state(root.path(), cache.path());
+    assert!(
+        handle_put(&state, "/doc.txt", conditional_put("one", &[]))
+            .await
+            .status()
+            .is_success()
+    );
+    let version = backend
+        .committed_version(Path::new("doc.txt"))
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = format!("\"{}\"", version.as_str());
+    let get = handle_get(&state, "/doc.txt", &HeaderMap::new()).await;
+    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(get.headers().get(header::ETAG).unwrap(), expected.as_str());
+    let head = handle_head(&state, "/doc.txt").await;
+    assert_eq!(head.headers().get(header::ETAG).unwrap(), expected.as_str());
+    let current = handle_put(
+        &state,
+        "/doc.txt",
+        conditional_put("two", &[(header::IF_MATCH, expected.clone())]),
+    )
+    .await;
+    assert!(current.status().is_success());
+    let late = handle_put(
+        &state,
+        "/doc.txt",
+        conditional_put("three", &[(header::IF_MATCH, expected)]),
+    )
+    .await;
+    assert_eq!(late.status(), StatusCode::PRECONDITION_FAILED);
 }

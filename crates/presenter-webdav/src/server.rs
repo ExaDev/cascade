@@ -17,7 +17,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use cascade_engine::backend::BackendError;
-use cascade_engine::commit::CommitError;
+use cascade_engine::commit::{Commit, CommitError, ContentVersion, Precondition};
 use cascade_engine::sync::mount_path::apply_mount_prefix;
 use cascade_engine::types::{FileId, ItemId, VfsItem};
 use tokio::net::TcpListener;
@@ -37,21 +37,22 @@ fn backend_error_status(e: &anyhow::Error) -> StatusCode {
         })
 }
 
-/// The status for a write the scope policy refused: `423 Locked` when the
-/// scope is held by a lease this node does not hold (or no longer holds),
-/// `409 Conflict` when the file moved on, `403 Forbidden` when the scope
-/// allows no such write here.
+/// The status for a write the backend's commit or the scope policy refused:
+/// `423 Locked` when the scope is held by a lease this node does not hold (or
+/// no longer holds), `412 Precondition Failed` when a conditional request's
+/// version no longer holds, `409 Conflict` when a reject scope refused the
+/// write, `403 Forbidden` when the scope allows no such write here, and
+/// `501 Not Implemented` when the backend cannot check a condition in the
+/// same step as the write.
 const fn commit_error_status(refused: &CommitError) -> StatusCode {
     match refused {
         CommitError::FenceRequired { .. }
         | CommitError::StaleFence { .. }
         | CommitError::FenceOutOfScope { .. } => StatusCode::LOCKED,
-        CommitError::PreconditionFailed { .. } | CommitError::Rejected { .. } => {
-            StatusCode::CONFLICT
-        }
-        CommitError::PolicyUnavailable { .. } | CommitError::Unsupported { .. } => {
-            StatusCode::FORBIDDEN
-        }
+        CommitError::PreconditionFailed { .. } => StatusCode::PRECONDITION_FAILED,
+        CommitError::Rejected { .. } => StatusCode::CONFLICT,
+        CommitError::PolicyUnavailable { .. } => StatusCode::FORBIDDEN,
+        CommitError::Unsupported { .. } => StatusCode::NOT_IMPLEMENTED,
     }
 }
 
@@ -646,6 +647,21 @@ async fn handle_get(state: &AppState, path: &str, headers: &HeaderMap) -> Respon
         return resp;
     }
 
+    // On a backend with committed versions the response carries the version
+    // as its `ETag`. The cached copy records no version, so the content is
+    // fetched afresh and the tag sent only if the version held still across
+    // the fetch: a client's `If-Match` then names exactly what it read.
+    let etag_before = current_etag(state, &item_id, &backend_id).await;
+    if etag_before.is_some() {
+        match tokio::fs::remove_file(&cache_path).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(%error, path = %cache_path.display(), "could not drop a cache entry");
+                return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            _ => {}
+        }
+    }
+
     // Opening the entry is the existence check, so an entry removed after a separate check cannot turn into a 404. On a miss the file is downloaded into the cache and opened again; a `PUT` may remove the new entry before that open, so the download is repeated up to `GET_CACHE_FETCHES` times.
     let mut fetches = 0;
     let file = loop {
@@ -665,7 +681,13 @@ async fn handle_get(state: &AppState, path: &str, headers: &HeaderMap) -> Respon
             }
         }
     };
-    serve_from_cache(file, headers).await
+    let mut response = serve_from_cache(file, headers).await;
+    if let Some(etag) = etag_before
+        && current_etag(state, &item_id, &backend_id).await.as_ref() == Some(&etag)
+    {
+        response.headers_mut().insert(header::ETAG, etag);
+    }
+    response
 }
 
 /// Times a `GET` downloads a file into the cache before giving up on opening the entry, which a concurrent `PUT` can remove between the download and the open.
@@ -683,6 +705,9 @@ async fn handle_head(state: &AppState, path: &str) -> Response {
         return empty_response(StatusCode::NOT_FOUND);
     };
     let size = item.size.unwrap_or(0);
+    let (item_id, backend_id) = (item.id.0.clone(), item.id.backend_id().to_string());
+    drop(items);
+    let etag = current_etag(state, &item_id, &backend_id).await;
     let accept_ranges = HeaderValue::from_static("bytes");
     let content_type = HeaderValue::from_static("application/octet-stream");
     let mut resp = Response::new(Body::empty());
@@ -692,6 +717,9 @@ async fn handle_head(state: &AppState, path: &str) -> Response {
     h.insert(header::ACCEPT_RANGES, accept_ranges);
     if let Ok(v) = HeaderValue::from_str(&size.to_string()) {
         h.insert(header::CONTENT_LENGTH, v);
+    }
+    if let Some(etag) = etag {
+        h.insert(header::ETAG, etag);
     }
     resp
 }
@@ -744,6 +772,54 @@ async fn drop_cache_if_latest(
             Err(empty_response(backend_error_status(&error)))
         }
     }
+}
+
+/// The precondition a `PUT`'s conditional headers state (RFC 9110 section
+/// 13.1): `If-Match` with one entity tag replaces only that version, and
+/// `If-None-Match: *` creates only when nothing is there. Forms the commit
+/// cannot check in one step (`If-Match: *`, several tags, `If-None-Match`
+/// with tags) are answered `501`.
+fn put_condition(headers: &HeaderMap) -> Result<Option<Precondition>, StatusCode> {
+    let text = |name| -> Result<Option<String>, StatusCode> {
+        headers
+            .get(name)
+            .map(|value| {
+                value
+                    .to_str()
+                    .map(|v| v.trim().to_owned())
+                    .map_err(|_| StatusCode::BAD_REQUEST)
+            })
+            .transpose()
+    };
+    if let Some(tags) = text(header::IF_MATCH)? {
+        let tag = tags.trim_start_matches("W/").trim_matches('"');
+        if tags == "*" || tags.contains(',') || tag.is_empty() {
+            return Err(StatusCode::NOT_IMPLEMENTED);
+        }
+        return Ok(Some(Precondition::ReplaceIfVersion(ContentVersion::new(
+            tag,
+        ))));
+    }
+    match text(header::IF_NONE_MATCH)? {
+        Some(tags) if tags == "*" => Ok(Some(Precondition::CreateIfAbsent)),
+        Some(_) => Err(StatusCode::NOT_IMPLEMENTED),
+        None => Ok(None),
+    }
+}
+
+/// The `ETag` for an item: the version its backend has committed, quoted,
+/// when the backend reports versions; `None` otherwise.
+async fn current_etag(state: &AppState, item_id: &str, backend_id: &str) -> Option<HeaderValue> {
+    let backend = {
+        let backends = state.backends.read().await;
+        backends.iter().find(|b| b.id() == backend_id).cloned()
+    }?;
+    let native = item_id
+        .split_once(':')
+        .map_or(item_id, |(_, native)| native);
+    let path = backend.path_of_native_id(native)?;
+    let version = backend.committed_version(&path).await.ok()??;
+    HeaderValue::from_str(&format!("\"{}\"", version.as_str().trim_matches('"'))).ok()
 }
 
 async fn populate_cache(
@@ -1129,6 +1205,11 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
     let relative_path = Path::new(&relative_path_str);
     let backend_id = backend.id().to_string();
 
+    let condition = match put_condition(req.headers()) {
+        Ok(condition) => condition,
+        Err(status) => return empty_response(status),
+    };
+
     let bytes = match read_put_body(req.into_body(), state.max_body_bytes).await {
         Ok(bytes) => bytes,
         Err(status) => return empty_response(status),
@@ -1223,7 +1304,24 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
     let mut stale_entry = existing_file_id
         .as_ref()
         .map(|file_id| StaleCacheEntry::new(state.cache_dir.join(safe_filename(&file_id.0))));
-    let backend_result = if let Some(file_id) = existing_file_id {
+    // A conditional PUT is checked and written by the backend's commit in one
+    // step, so of several clients that read the same version exactly one
+    // lands and the rest get 412.
+    let backend_result = if let Some(precondition) = condition {
+        tokio::time::timeout(BACKEND_UPLOAD_TIMEOUT, async {
+            backend
+                .commit(&Commit {
+                    path: relative_path,
+                    data: &upload_bytes,
+                    precondition,
+                    fence: None,
+                    block_size: None,
+                })
+                .await
+                .map(|committed| committed.entry)
+        })
+        .await
+    } else if let Some(file_id) = existing_file_id {
         tokio::time::timeout(
             BACKEND_UPLOAD_TIMEOUT,
             backend.update(&file_id, &upload_bytes),
