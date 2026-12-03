@@ -96,6 +96,23 @@ impl AtomicWrite<'_> {
         FolderIndex::get_with(self.conn, path)
     }
 
+    /// Every live row strictly under `path` (children, grandchildren and so
+    /// on). The prefix is compared byte for byte, never with `LIKE`, whose
+    /// `_` and `%` wildcards and ASCII case folding would match other paths.
+    pub fn live_descendants(&self, path: &str) -> Result<Vec<IndexEntry>> {
+        let prefix = format!("{path}/");
+        let mut stmt = self.conn.prepare(
+            "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob
+             FROM files
+             WHERE substr(path, 1, length(?1)) = ?1
+               AND deleted = 0",
+        )?;
+        let rows = stmt
+            .query_map(params![prefix], FolderIndex::map_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Keep `loser`, at the path it lost at, waiting until its blocks are
     /// held so its conflict copy can be written with content behind it.
     pub fn defer_copy(&mut self, loser: IndexEntry) {
