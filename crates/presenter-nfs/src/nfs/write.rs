@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cascade_engine::backend::{Backend, BackendError};
-use cascade_engine::commit::CommitError;
+use cascade_engine::commit::{Commit, CommitError, Precondition};
 use cascade_engine::types::FileId;
 
 use super::context::NfsContext;
@@ -167,9 +167,11 @@ where
 ///
 /// Mirrors a POSIX `pwrite`: the existing content is fetched, `data` is spliced
 /// in at `offset` (extending with zero bytes if `offset` is past the current
-/// end), and the whole content is written back through `Backend::update` when
-/// the file already exists or `Backend::upload` when it does not. The download
-/// is required because the engine's write contract replaces whole-file content;
+/// end), and the whole content is written back. On a backend that commits,
+/// the write back names the version the content was read at and is retried on
+/// fresh content when another write landed in between (see [`rewrite`]). The
+/// download is required because the engine's write contract replaces
+/// whole-file content;
 /// `Minimal` cache mode keeps nothing on local disk beyond this in-flight
 /// buffer.
 ///
@@ -187,18 +189,7 @@ pub fn write_file(
     let (backend, relative) = resolve(ctx, path);
     let off = usize::try_from(offset).map_err(|_| WriteError::Invalid)?;
 
-    block_on(async move {
-        let existing = lookup_existing(backend.as_ref(), &relative).await?;
-
-        let mut buf = if let Some(entry) = &existing {
-            backend
-                .download(entry)
-                .await
-                .map_err(|e| WriteError::from_backend(&e))?
-        } else {
-            Vec::new()
-        };
-
+    block_on(rewrite(backend.as_ref(), &relative, false, |mut buf| {
         if buf.len() < off {
             buf.resize(off, 0);
         }
@@ -206,30 +197,113 @@ pub fn write_file(
         if buf.len() < end {
             buf.resize(end, 0);
         }
-        if let Some(slot) = buf.get_mut(off..end) {
-            slot.copy_from_slice(data);
-        } else {
-            return Err(WriteError::Io);
+        buf.get_mut(off..end)
+            .ok_or(WriteError::Io)?
+            .copy_from_slice(data);
+        Ok(buf)
+    }))
+}
+
+/// How many times a read-patch-store is retried when the file is committed
+/// again between its read and its store, before the write fails.
+const REWRITE_ATTEMPTS: u32 = 16;
+
+/// Replace the file at `relative` with `patch` applied to its current content
+/// (empty when absent, refused with [`WriteError::NotFound`] when absent and
+/// `must_exist`), returning the new size.
+///
+/// On a backend that commits, the store names the version the content was
+/// read at, so a write landing in between makes it re-read and re-patch
+/// rather than overwrite that write. A backend without commits cannot check
+/// this in one step and keeps the plain read, patch, update sequence.
+async fn rewrite(
+    backend: &dyn Backend,
+    relative: &Path,
+    must_exist: bool,
+    patch: impl Fn(Vec<u8>) -> Result<Vec<u8>, WriteError> + Sync,
+) -> Result<u64, WriteError> {
+    for _ in 0..REWRITE_ATTEMPTS {
+        let version = match backend.committed_version(relative).await {
+            Ok(version) => version,
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<CommitError>(),
+                    Some(CommitError::Unsupported { .. })
+                ) =>
+            {
+                return rewrite_unchecked(backend, relative, must_exist, &patch).await;
+            }
+            Err(error) => return Err(WriteError::from_backend(&error)),
+        };
+        let current = match &version {
+            Some(_) => {
+                let entry = backend
+                    .metadata(relative)
+                    .await
+                    .map_err(|e| WriteError::from_backend(&e))?;
+                backend
+                    .download(&entry)
+                    .await
+                    .map_err(|e| WriteError::from_backend(&e))?
+            }
+            None if must_exist => return Err(WriteError::NotFound),
+            None => Vec::new(),
+        };
+        let buf = patch(current)?;
+        let precondition =
+            version.map_or(Precondition::CreateIfAbsent, Precondition::ReplaceIfVersion);
+        match backend
+            .commit(&Commit {
+                path: relative,
+                data: &buf,
+                precondition,
+                fence: None,
+                block_size: None,
+            })
+            .await
+        {
+            Ok(_) => return u64::try_from(buf.len()).map_err(|_| WriteError::Io),
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<CommitError>(),
+                    Some(CommitError::PreconditionFailed { .. })
+                ) => {}
+            Err(error) => return Err(WriteError::from_backend(&error)),
         }
+    }
+    Err(WriteError::Conflict)
+}
 
-        let new_size = u64::try_from(buf.len()).map_err(|_| WriteError::Io)?;
-
-        if let Some(entry) = existing {
-            let file_id = FileId(entry.id.0.clone());
-            backend
-                .update(&file_id, &buf)
-                .await
-                .map_err(|e| WriteError::from_backend(&e))?;
-        } else {
-            let parent_id = parent_file_id(backend.as_ref(), &relative).await;
-            backend
-                .upload(&relative, &buf, &parent_id)
-                .await
-                .map_err(|e| WriteError::from_backend(&e))?;
-        }
-
-        Ok(new_size)
-    })
+/// [`rewrite`] for a backend that cannot commit conditionally.
+async fn rewrite_unchecked(
+    backend: &dyn Backend,
+    relative: &Path,
+    must_exist: bool,
+    patch: &(impl Fn(Vec<u8>) -> Result<Vec<u8>, WriteError> + Sync),
+) -> Result<u64, WriteError> {
+    let existing = lookup_existing(backend, relative).await?;
+    let current = match &existing {
+        Some(entry) => backend
+            .download(entry)
+            .await
+            .map_err(|e| WriteError::from_backend(&e))?,
+        None if must_exist => return Err(WriteError::NotFound),
+        None => Vec::new(),
+    };
+    let buf = patch(current)?;
+    if let Some(entry) = existing {
+        backend
+            .update(&FileId(entry.id.0.clone()), &buf)
+            .await
+            .map_err(|e| WriteError::from_backend(&e))?;
+    } else {
+        let parent_id = parent_file_id(backend, relative).await;
+        backend
+            .upload(relative, &buf, &parent_id)
+            .await
+            .map_err(|e| WriteError::from_backend(&e))?;
+    }
+    u64::try_from(buf.len()).map_err(|_| WriteError::Io)
 }
 
 /// The RFC 1813 §3.3.8 `createmode3` discriminant governing how `CREATE`
@@ -286,12 +360,36 @@ pub fn create_file(
             // Absent for any mode: create empty.
             (_, None) => {}
         }
-        let parent_id = parent_file_id(backend.as_ref(), &relative).await;
-        backend
-            .upload(&relative, &[], &parent_id)
-            .await
-            .map_err(|e| WriteError::from_backend(&e))?;
-        Ok(child_path)
+        // The existence check above and the create are one step on a backend
+        // that commits: a file another writer created in between is not
+        // truncated, and GUARDED and EXCLUSIVE report it as existing.
+        let created = backend
+            .commit(&Commit {
+                path: &relative,
+                data: &[],
+                precondition: Precondition::CreateIfAbsent,
+                fence: None,
+                block_size: None,
+            })
+            .await;
+        match created {
+            Ok(_) => Ok(child_path),
+            Err(error) => match error.downcast_ref::<CommitError>() {
+                Some(CommitError::PreconditionFailed { .. }) => match mode {
+                    CreateMode::Unchecked => Ok(child_path),
+                    CreateMode::Guarded | CreateMode::Exclusive => Err(WriteError::Conflict),
+                },
+                Some(CommitError::Unsupported { .. }) => {
+                    let parent_id = parent_file_id(backend.as_ref(), &relative).await;
+                    backend
+                        .upload(&relative, &[], &parent_id)
+                        .await
+                        .map_err(|e| WriteError::from_backend(&e))?;
+                    Ok(child_path)
+                }
+                _ => Err(WriteError::from_backend(&error)),
+            },
+        }
     })
 }
 
@@ -306,25 +404,11 @@ pub fn truncate_file(ctx: &NfsContext, path: &str, size: u64) -> Result<(), Writ
     let (backend, relative) = resolve(ctx, path);
     let target = usize::try_from(size).map_err(|_| WriteError::Invalid)?;
 
-    block_on(async move {
-        let entry = backend
-            .metadata(&relative)
-            .await
-            .map_err(|e| WriteError::from_backend(&e))?;
-
-        let mut buf = backend
-            .download(&entry)
-            .await
-            .map_err(|e| WriteError::from_backend(&e))?;
+    block_on(rewrite(backend.as_ref(), &relative, true, |mut buf| {
         buf.resize(target, 0);
-
-        let file_id = FileId(entry.id.0.clone());
-        backend
-            .update(&file_id, &buf)
-            .await
-            .map_err(|e| WriteError::from_backend(&e))?;
-        Ok(())
-    })
+        Ok(buf)
+    }))
+    .map(|_| ())
 }
 
 /// Create a directory named `name` under `parent_path`, returning the new
@@ -642,5 +726,100 @@ mod discrimination_tests {
             !wrote.load(Ordering::SeqCst),
             "write_file truncated through a non-NotFound metadata error"
         );
+    }
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+    use std::sync::RwLock;
+
+    use cascade_engine::vfs::VfsTree;
+
+    /// Rounds of the race, each on a fresh file.
+    const ROUNDS: usize = 50;
+
+    /// Two NFS `WRITE`s to different bytes of one file, racing: each fetches,
+    /// patches and stores the whole file, so a store based on content the
+    /// other has since replaced must not land. Both bytes survive every round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_writes_to_one_file_lose_no_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: toml::Value =
+            toml::from_str(&format!("root_path = {:?}", dir.path().to_str().unwrap())).unwrap();
+        let backend: Arc<dyn Backend> =
+            Arc::from(cascade_backend_local::create_backend(&config).unwrap());
+        let ctx = Arc::new(NfsContext::new(Arc::new(RwLock::new(VfsTree::new(
+            backend,
+        )))));
+        for round in 0..ROUNDS {
+            let path = format!("/race-{round}");
+            {
+                let (ctx, path) = (Arc::clone(&ctx), path.clone());
+                tokio::task::spawn_blocking(move || write_file(&ctx, &path, 0, b"__"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let writers: Vec<_> = [(0u64, b"A"), (1u64, b"B")]
+                .into_iter()
+                .map(|(offset, byte)| {
+                    let (ctx, path, barrier) =
+                        (Arc::clone(&ctx), path.clone(), Arc::clone(&barrier));
+                    tokio::task::spawn_blocking(move || {
+                        barrier.wait();
+                        write_file(&ctx, &path, offset, byte)
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.await.unwrap().unwrap();
+            }
+            let content = std::fs::read(dir.path().join(format!("race-{round}"))).unwrap();
+            assert_eq!(
+                content,
+                b"AB",
+                "round {round}: {}",
+                String::from_utf8_lossy(&content)
+            );
+        }
+    }
+
+    /// Two GUARDED creates of one name, racing: exactly one creates the file
+    /// and the other is told it exists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_guarded_creates_have_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: toml::Value =
+            toml::from_str(&format!("root_path = {:?}", dir.path().to_str().unwrap())).unwrap();
+        let backend: Arc<dyn Backend> =
+            Arc::from(cascade_backend_local::create_backend(&config).unwrap());
+        let ctx = Arc::new(NfsContext::new(Arc::new(RwLock::new(VfsTree::new(
+            backend,
+        )))));
+        for round in 0..ROUNDS {
+            let name = format!("new-{round}");
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let creators: Vec<_> = (0..2)
+                .map(|_| {
+                    let (ctx, name, barrier) =
+                        (Arc::clone(&ctx), name.clone(), Arc::clone(&barrier));
+                    tokio::task::spawn_blocking(move || {
+                        barrier.wait();
+                        create_file(&ctx, "/", &name, CreateMode::Guarded)
+                    })
+                })
+                .collect();
+            let mut created = 0;
+            for creator in creators {
+                match creator.await.unwrap() {
+                    Ok(_) => created += 1,
+                    Err(WriteError::Conflict) => {}
+                    Err(other) => panic!("round {round}: {other:?}"),
+                }
+            }
+            assert_eq!(created, 1, "round {round}");
+        }
     }
 }
