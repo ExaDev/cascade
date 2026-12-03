@@ -41,6 +41,7 @@
 //! *whether* the source runs.
 
 mod commit;
+mod holdings;
 pub mod index;
 pub mod peer_relay;
 pub mod sync;
@@ -335,6 +336,9 @@ pub struct P2pBackend {
     /// [`Backend::close`] and on drop. Drop only signals: to wait until every
     /// task has ended and released the index, call [`Backend::close`].
     cancel: tokio::sync::watch::Sender<bool>,
+    /// Paths whose blocks a [`BlockHolder::prefetch`](cascade_engine::holdings::BlockHolder::prefetch)
+    /// is fetching now, reported as pending.
+    prefetching: tokio::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl std::fmt::Debug for P2pBackend {
@@ -705,6 +709,7 @@ impl P2pBackend {
             blocks,
             sync,
             cancel,
+            prefetching: tokio::sync::Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -1424,6 +1429,10 @@ impl Backend for P2pBackend {
             .next()
             .ok_or_else(|| anyhow::anyhow!("rename to {dst_str} wrote no row"))?;
         Ok(self.entry_to_file(&new_entry))
+    }
+
+    fn block_holder(&self) -> Option<&dyn cascade_engine::holdings::BlockHolder> {
+        Some(self)
     }
 
     async fn list_children(&self, parent_native_id: &str) -> Result<Vec<FileEntry>> {

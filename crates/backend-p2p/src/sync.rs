@@ -652,6 +652,9 @@ pub struct SyncEngine {
     /// Device IDs we are willing to talk to.
     trusted: Arc<Mutex<Vec<String>>>,
     peers: Arc<Mutex<HashMap<String, PeerHandle>>>,
+    /// Device ids to ask for a missing block first, in order; see
+    /// [`Self::prefer_peers`].
+    preferred_peers: Arc<Mutex<Vec<String>>>,
     /// Record of every peer we have successfully connected to (either
     /// direction), keyed by device ID. Populated as a local artefact for
     /// future gossip work; the transport itself is not wired yet.
@@ -857,6 +860,7 @@ impl SyncEngine {
             peer_names: Arc::new(RwLock::new(HashMap::new())),
             trusted: Arc::new(Mutex::new(Vec::new())),
             peers: Arc::new(Mutex::new(HashMap::new())),
+            preferred_peers: Arc::new(Mutex::new(Vec::new())),
             peer_book: Arc::new(RwLock::new(PeerBook::new())),
             local_nat_type: Arc::new(RwLock::new(NatType::Unknown)),
             local_external_addr: Arc::new(RwLock::new(None)),
@@ -1421,6 +1425,20 @@ impl SyncEngine {
     }
 
     /// `true` if a session to `device_id` is currently active.
+    /// Device ids of every peer with a live session.
+    pub async fn peer_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.peers.lock().await.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Ask the peers in `order` for a missing block before any other, first
+    /// named first, so a read goes to the fastest holder. Peers not named are
+    /// asked after them.
+    pub async fn prefer_peers(&self, order: Vec<String>) {
+        *self.preferred_peers.lock().await = order;
+    }
+
     pub async fn has_peer(&self, device_id: &str) -> bool {
         let peers = self.peers.lock().await;
         peers.contains_key(device_id)
@@ -2152,7 +2170,7 @@ impl SyncEngine {
         block_size: u32,
         hash: [u8; 32],
     ) -> Result<Vec<u8>, BlockFetchError> {
-        let peers: Vec<(String, PeerHandle)> = {
+        let mut peers: Vec<(String, PeerHandle)> = {
             let map = self.peers.lock().await;
             map.iter()
                 .map(|(id, h)| {
@@ -2170,6 +2188,18 @@ impl SyncEngine {
                 })
                 .collect()
         };
+        {
+            let preferred = self.preferred_peers.lock().await;
+            peers.sort_by_key(|(id, _)| {
+                (
+                    preferred
+                        .iter()
+                        .position(|p| p == id)
+                        .unwrap_or(preferred.len()),
+                    id.clone(),
+                )
+            });
+        }
         if peers.is_empty() {
             warn!(
                 target: "cascade::backend::p2p",
