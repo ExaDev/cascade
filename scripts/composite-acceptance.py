@@ -11,9 +11,11 @@ Hosts file (JSON; it holds bearer tokens, so keep it out of the repository):
       "must_hold": "vault",            # optional: a slow target that must hold every file
       "placement_interval_secs": 30,   # the composite's placement_interval_secs
       "writer": "m3-macbook",
+      "durable_without_writer": false, # true when the scope's durability names a store child, so an acknowledged file survives the writer's death
       "hosts": {
         "m3-macbook": {
           "url": "http://m3-macbook:7420", "bearer": "<base64 token json>", "device": "<device id>",
+          "target": "m3",              # this machine's [[target]] name in the config_root tree
           "role": "store",             # store or cache; a cache is read from but never counted
           "ssh": "m3", "data_dir": "~/.local/share/cascade",
           "kill": "...", "start": "...", "cut": "...", "heal": "..."   # shell run over ssh for the matrix
@@ -157,30 +159,35 @@ class Run:
             self.check(200 <= status < 300, f"PUT {path_of(index)} through {self.writer.name}: {status}")
 
     def wait_for_copies(self, readers, passes):
-        """Poll until every manifest file has min_copies complete holders as each reader sees them, for up to `passes` placement intervals."""
+        """Poll until every manifest file has min_copies complete store copies across `readers`, for up to `passes` placement intervals."""
         deadline = time.monotonic() + passes * self.config["placement_interval_secs"]
         while True:
-            short = [p for p in self.manifest["files"] if any(self.complete(r, p) < self.config["min_copies"] for r in readers)]
+            short = [p for p in self.manifest["files"] if len(self.complete_stores(readers, p)) < self.config["min_copies"]]
             if not short or time.monotonic() > deadline:
                 return short
             time.sleep(self.config["placement_interval_secs"])
 
-    @staticmethod
-    def complete(host, path):
-        holdings = host.holdings(path)
-        return 0 if holdings is None else holdings["complete_holders"]
+    def complete_stores(self, readers, path):
+        """The store targets holding every block of `path`, as the union of what each reader reports.
+
+        A node reports only its own blocks and its store children, never a peer's block store, so no single host's `complete_holders` can show copies on other machines.
+        """
+        caches = {h.spec.get("target") for h in self.hosts.values() if h.spec.get("role") == "cache"}
+        names = set()
+        for host in readers:
+            holdings = host.holdings(path) or {"holders": []}
+            names |= {h["holder"] for h in holdings["holders"] if h["state"] == "complete"}
+        return names - caches
 
     def verify(self, readers=None, passes=4):
         readers = readers or list(self.hosts.values())
         stores = [h for h in readers if h.spec.get("role", "store") == "store"]
-        short = self.wait_for_copies(stores, passes)
-        self.check(not short, f"every file has >= {self.config['min_copies']} complete copies as each store sees it ({len(short)} short: {short[:5]})")
+        short = self.wait_for_copies(readers, passes)
+        self.check(not short, f"every file has >= {self.config['min_copies']} complete store copies across the hosts ({len(short)} short: {short[:5]})")
         must_hold = self.config.get("must_hold")
         for path, sha in sorted(self.manifest["files"].items()):
             if must_hold:
-                holdings = self.writer.holdings(path) or {"holders": []}
-                held = any(h["holder"] == must_hold and h["state"] == "complete" for h in holdings["holders"])
-                self.check(held, f"{path} complete on must_hold target {must_hold}")
+                self.check(must_hold in self.complete_stores(readers, path), f"{path} complete on must_hold target {must_hold}")
             for host in readers:
                 self.check(host.sha256(path) == sha, f"{path} reads back with its SHA-256 from {host.name}")
         total = len(self.manifest["files"]) * (self.manifest["size_mib"] or 0) * CHUNK
@@ -226,11 +233,19 @@ class Run:
             self.no_partial_visible(next_index)
             self.verify(passes=passes)
         elif scenario == "writer-kill":
+            # An acknowledgement means the copies `durability` names exist: with only machine
+            # targets that is the writer alone, so the survivors cannot have the file until the
+            # writer is back. With a store child in `durability` (set "durable_without_writer"),
+            # the survivors must serve it while the writer is down.
             self.write(1, size, start=next_index)
             self.check(self.writer.ssh("kill").returncode == 0, f"kill {self.writer.name} straight after the acknowledgement")
-            survivors = [h for h in self.hosts.values() if h is not self.writer]
-            self.verify(readers=survivors, passes=passes)
+            if self.config.get("durable_without_writer"):
+                survivors = [h for h in self.hosts.values() if h is not self.writer]
+                path = path_of(next_index)
+                for host in survivors:
+                    self.check(host.sha256(path) == self.manifest["files"][path], f"{path} reads back on {host.name} with the writer down")
             self.check(self.writer.ssh("start").returncode == 0, f"restart {self.writer.name}")
+            self.verify(passes=passes)
         elif scenario == "cut-heal":
             reader, source = others[0], self.writer
             path = sorted(self.manifest["files"])[-1]
