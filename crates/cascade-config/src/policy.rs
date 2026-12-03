@@ -9,6 +9,7 @@
 //! independent decisions about one scope.
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -37,6 +38,17 @@ pub struct PolicyConfig {
     /// The workload class the scope serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<ScopeClass>,
+    /// The fewest store targets that must each hold a complete copy of every
+    /// file in the scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_copies: Option<NonZeroU32>,
+    /// The most store targets placement puts a copy on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_copies: Option<NonZeroU32>,
+    /// Targets (by name) that must each hold a complete copy, whatever else
+    /// placement chooses. A nearer layer's list replaces the whole list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub must_hold: Option<Vec<String>>,
 }
 
 impl PolicyConfig {
@@ -50,6 +62,9 @@ impl PolicyConfig {
             reads,
             block_size,
             class,
+            min_copies,
+            max_copies,
+            must_hold,
         } = nearer;
         if writers.is_some() {
             self.writers = writers;
@@ -69,12 +84,22 @@ impl PolicyConfig {
         if class.is_some() {
             self.class = class;
         }
+        if min_copies.is_some() {
+            self.min_copies = min_copies;
+        }
+        if max_copies.is_some() {
+            self.max_copies = max_copies;
+        }
+        if must_hold.is_some() {
+            self.must_hold = must_hold;
+        }
     }
 
     /// Parse the body of a gitignore-style `:policy` directive: whitespace
-    /// separated `key=value` pairs, with `durability` taking a comma separated
-    /// list (`durability=` alone is the empty list). Values are checked by the
-    /// same deserialiser the TOML, YAML and JSON formats use, so every format
+    /// separated `key=value` pairs, with `durability` and `must_hold` taking a
+    /// comma separated list (`durability=` alone is the empty list) and
+    /// `min_copies` and `max_copies` a number. Values are checked by the same
+    /// deserialiser the TOML, YAML and JSON formats use, so every format
     /// accepts and rejects the same values.
     ///
     /// # Errors
@@ -82,28 +107,56 @@ impl PolicyConfig {
     /// A pair without `=`, a key given twice, an unknown key or a value its
     /// key does not accept.
     pub fn parse_directive(body: &str) -> anyhow::Result<Self> {
-        let mut table = serde_json::Map::new();
-        for pair in body.split_whitespace() {
-            let (key, value) = pair
-                .split_once('=')
-                .ok_or_else(|| anyhow::anyhow!("policy entry `{pair}` is not key=value"))?;
-            let value = if key == "durability" {
-                serde_json::Value::Array(
-                    value
-                        .split(',')
-                        .filter(|target| !target.is_empty())
-                        .map(|target| serde_json::Value::String(target.to_owned()))
-                        .collect(),
-                )
-            } else {
-                serde_json::Value::String(value.to_owned())
-            };
-            if table.insert(key.to_owned(), value).is_some() {
-                anyhow::bail!("policy key `{key}` is given more than once");
-            }
-        }
-        Ok(serde_json::from_value(serde_json::Value::Object(table))?)
+        Ok(serde_json::from_value(directive_table(
+            "policy",
+            body,
+            &["durability", "must_hold"],
+            &["min_copies", "max_copies"],
+        )?)?)
     }
+}
+
+/// Turn the `key=value` pairs of a gitignore-style directive into the JSON
+/// object the other formats would deserialise from: each key in `lists` takes
+/// a comma separated list (empty items dropped), each key in `numbers` a
+/// decimal number (anything else is left a string, so the deserialiser
+/// rejects it with the key's expected type), and every other key a string.
+///
+/// # Errors
+///
+/// A pair without `=` or a key given twice.
+pub(crate) fn directive_table(
+    directive: &str,
+    body: &str,
+    lists: &[&str],
+    numbers: &[&str],
+) -> anyhow::Result<serde_json::Value> {
+    let mut table = serde_json::Map::new();
+    for pair in body.split_whitespace() {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("{directive} entry `{pair}` is not key=value"))?;
+        let value = if lists.contains(&key) {
+            serde_json::Value::Array(
+                value
+                    .split(',')
+                    .filter(|item| !item.is_empty())
+                    .map(|item| serde_json::Value::String(item.to_owned()))
+                    .collect(),
+            )
+        } else if numbers.contains(&key) {
+            value.parse::<u64>().map_or_else(
+                |_| serde_json::Value::String(value.to_owned()),
+                serde_json::Value::from,
+            )
+        } else {
+            serde_json::Value::String(value.to_owned())
+        };
+        if table.insert(key.to_owned(), value).is_some() {
+            anyhow::bail!("{directive} key `{key}` is given more than once");
+        }
+    }
+    Ok(serde_json::Value::Object(table))
 }
 
 /// Who may write a scope.

@@ -7,6 +7,7 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::policy::PolicyConfig;
+use crate::targets::TargetConfig;
 
 /// Parsed contents of a `.cascade` file.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -40,6 +41,10 @@ pub struct CascadeConfig {
     /// [`PolicyConfig::overlay`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<PolicyConfig>,
+
+    /// Replication targets. Root-only, like `device`: see [`crate::targets`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target: Vec<TargetConfig>,
 }
 
 impl CascadeConfig {
@@ -63,7 +68,7 @@ impl CascadeConfig {
         if other.p2p.is_some() {
             self.p2p = other.p2p;
         }
-        // Device config is root-only — ignore from children
+        // Device config and targets are root-only: ignore them from children
         overlay_policy(&mut self.policy, other.policy);
     }
 }
@@ -165,6 +170,12 @@ pub enum CacheStatePosture {
 pub struct MaxSize(bytesize::ByteSize);
 
 impl MaxSize {
+    /// A size of `bytes` bytes.
+    #[must_use]
+    pub const fn from_bytes(bytes: u64) -> Self {
+        Self(bytesize::ByteSize::b(bytes))
+    }
+
     /// The size in bytes.
     #[must_use]
     pub const fn as_bytes(self) -> u64 {

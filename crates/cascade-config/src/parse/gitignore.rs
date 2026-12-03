@@ -1,19 +1,20 @@
 //! Gitignore-style `.cascade` parser.
 //!
 //! Lines starting with `#` are comments. `!` negates an ignore.
-//! Directives start with `:`; only `:policy` is read here, and the others the
-//! design names are an error pointing at the structured formats.
+//! Directives start with `:`; only `:policy` and `:target` are read here, and
+//! the others the design names are an error pointing at the structured formats.
 //! Conditional blocks: `:[<expr>]` opens, `:[end]` closes.
 
 use crate::error::ConfigError;
 use crate::policy::PolicyConfig;
+use crate::targets::TargetConfig;
 use crate::types::{CascadeConfig, IgnoreRule};
 
 /// Parse a gitignore-style `.cascade` file.
 ///
 /// # Errors
 ///
-/// A `:policy` directive whose pairs [`PolicyConfig::parse_directive`]
+/// A `:policy` or `:target` directive whose pairs its `parse_directive`
 /// refuses, or any other directive ([`ConfigError`]).
 pub fn parse(content: &str) -> anyhow::Result<CascadeConfig> {
     let mut config = CascadeConfig::empty();
@@ -67,7 +68,8 @@ const STRUCTURED_FORMATS: &[&str] = &[".cascade.toml", ".cascade.yaml", ".cascad
 /// Parse a directive line (after the `:` prefix).
 ///
 /// `:policy` is parsed into [`CascadeConfig::policy`]; a repeated `:policy`
-/// line overlays the earlier one key by key. `:cache`, `:lifecycle`, `:pin`,
+/// line overlays the earlier one key by key. Each `:target` line adds one
+/// [`CascadeConfig::target`] entry. `:cache`, `:lifecycle`, `:pin`,
 /// `:unpin` and `:p2p` are read only by the structured formats, so here they
 /// are an error naming those formats rather than a line that silently does
 /// nothing; any other directive is unknown.
@@ -83,6 +85,10 @@ fn parse_directive(
         "policy" => {
             let policy = PolicyConfig::parse_directive(body)?;
             crate::types::overlay_policy(&mut config.policy, Some(policy));
+            Ok(())
+        }
+        "target" => {
+            config.target.push(TargetConfig::parse_directive(body)?);
             Ok(())
         }
         "cache" | "lifecycle" | "pin" | "unpin" | "p2p" => Err(ConfigError::DirectiveNotInFormat {
