@@ -117,6 +117,17 @@ async fn changes_report_each_path_once_under_one_cursor() {
     let (changes, cursor) = all.changes(Some(&cursor)).await.unwrap();
     assert_eq!(paths(&changes), ["new.txt"]);
 
+    // A replica reaching the vault in a later poll than its original is not
+    // reported again either.
+    mesh.upload(Path::new("later.txt"), b"four", &FileId("mesh:root".into()))
+        .await
+        .unwrap();
+    let (changes, cursor) = all.changes(Some(&cursor)).await.unwrap();
+    assert_eq!(paths(&changes), ["later.txt"]);
+    std::fs::write(vault_dir.path().join("later.txt"), b"four").unwrap();
+    let (changes, cursor) = all.changes(Some(&cursor)).await.unwrap();
+    assert!(changes.is_empty(), "{changes:?}");
+
     // A cursor naming a child that is gone still resumes the others.
     let mesh_only = composite(vec![("mesh".into(), mesh)], &[]);
     let (changes, _) = mesh_only.changes(Some(&cursor)).await.unwrap();
@@ -225,5 +236,8 @@ fn a_store_child_must_be_a_declared_target() {
 fn native_ids_name_paths() {
     let dir = tempfile::tempdir().unwrap();
     let all = composite(vec![("mesh".into(), p2p(&dir))], &[]);
-    assert_eq!(all.path_of_native_id("a/b.txt"), Some(PathBuf::from("a/b.txt")));
+    assert_eq!(
+        all.path_of_native_id("a/b.txt"),
+        Some(PathBuf::from("a/b.txt"))
+    );
 }
