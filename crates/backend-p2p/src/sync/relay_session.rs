@@ -539,6 +539,27 @@ impl SyncEngine {
 
         {
             let mut peers = self.peers.lock().await;
+            // Invariant: an unverified session never replaces a live verified
+            // one. The handle in `peers` is the route every block fetch and
+            // management request to the device takes, and a node with a
+            // data-plane authority serves no data over an unverified session,
+            // so the replacement would cut that device off from data on this
+            // side only. A device id on an unverified session is also only
+            // asserted, so it must not be able to displace the session that
+            // proved it. The verified session stays; this one is closed.
+            if !caller_auth.permits_data_write()
+                && peers.get(&device_id).is_some_and(|current| {
+                    current.caller_auth.permits_data_write() && !current.outbound.is_closed()
+                })
+            {
+                info!(
+                    target: "cascade::backend::p2p",
+                    peer = %device_id,
+                    "closing a relayed or hole-punched session: a verified session to the \
+                     peer is already live",
+                );
+                return Ok(());
+            }
             peers.insert(
                 device_id.clone(),
                 PeerHandle {
