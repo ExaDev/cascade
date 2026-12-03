@@ -599,3 +599,44 @@ async fn mounted_backends_refuse_writes_into_a_lease_scope() {
         .unwrap();
     assert!(root.path().join("notes.txt").exists());
 }
+
+/// The composite arm builds its children through the daemon's own factory
+/// and reads its targets from the root `.cascade` it names.
+#[tokio::test]
+async fn composite_backend_builds_children_through_the_factory() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join(".cascade"),
+        ":target name=vault\n:policy min_copies=1 must_hold=vault\n",
+    )
+    .unwrap();
+    let config: toml::Value = toml::from_str(&format!(
+        "config_root = {root:?}\n[children.vault]\ntype = \"local\"\nroot_path = {vault:?}\nid = \"vault\"\n",
+        root = root.path().to_str().unwrap(),
+        vault = vault.path().to_str().unwrap(),
+    ))
+    .unwrap();
+    let backend = crate::cli::backends::create_backend("all", "composite", &config, None).unwrap();
+    assert_eq!(backend.id(), "all");
+    let parent = cascade_engine::types::FileId("all:root".into());
+    backend
+        .upload(std::path::Path::new("a.txt"), b"held", &parent)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(vault.path().join("a.txt")).unwrap(), b"held");
+    let holdings = backend
+        .path_holdings(std::path::Path::new("a.txt"))
+        .await
+        .unwrap();
+    assert_eq!(holdings.required_copies, Some(1));
+    assert!(!holdings.degraded());
+
+    let unknown: toml::Value = toml::from_str(&format!(
+        "config_root = {root:?}\n[children.stray]\ntype = \"local\"\nroot_path = {vault:?}\n",
+        root = root.path().to_str().unwrap(),
+        vault = vault.path().to_str().unwrap(),
+    ))
+    .unwrap();
+    assert!(crate::cli::backends::create_backend("all", "composite", &unknown, None).is_err());
+}

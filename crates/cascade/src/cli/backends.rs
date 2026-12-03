@@ -82,6 +82,8 @@ fn create_unscoped_backend(
             .with_context(|| format!("failed to create local backend `{name}`")),
         "p2p" => cascade_backend_p2p::create_backend(config)
             .with_context(|| format!("failed to create p2p backend `{name}`")),
+        "composite" => cascade_backend_composite::create_backend(name, config, &CliBackendFactory)
+            .with_context(|| format!("failed to create composite backend `{name}`")),
         other => anyhow::bail!("unsupported backend type: {other}"),
     }
 }
