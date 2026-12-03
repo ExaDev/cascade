@@ -66,9 +66,18 @@ impl Node {
         self.backend = Arc::new(open_in(&self.dir, name));
     }
 
-    /// The directory holding this node's index, blocks and identity.
-    pub fn data_dir(&self) -> &Path {
-        self.dir.path()
+    /// Close this node's backend and drop it, as a daemon does when it removes
+    /// the backend or exits, returning the directory that held its files.
+    pub async fn shut_down(self) -> TempDir {
+        self.backend.close().await.unwrap();
+        let Self { dir, backend, .. } = self;
+        assert_eq!(
+            Arc::strong_count(&backend),
+            1,
+            "nothing but the node may hold the backend it shuts down",
+        );
+        drop(backend);
+        dir
     }
 
     pub fn id(&self) -> String {
