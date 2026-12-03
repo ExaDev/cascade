@@ -460,6 +460,60 @@ struct PeerHandle {
     next_request_id: Arc<AtomicU64>,
 }
 
+/// Why one peer did not supply a requested block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PeerFetchFailure {
+    /// The peer answered with no data: it does not hold the block, or it
+    /// refused to serve it. A peer reached over an unverified session
+    /// (relayed or hole-punched) refuses every block once its daemon has a
+    /// data-plane authority installed, because the device id on such a
+    /// session is asserted, not proven by peer TLS.
+    #[error(
+        "peer returned no data{}",
+        if *unverified_session {
+            " over an unverified (relayed or hole-punched) session, on which peers \
+             with a data-plane authority refuse to serve blocks"
+        } else {
+            " (it does not hold the block or may not share it)"
+        }
+    )]
+    Empty {
+        /// Whether the session to the peer ran no end-to-end peer TLS.
+        unverified_session: bool,
+    },
+    /// The peer returned data whose hash is not the one requested.
+    #[error("peer returned data that does not match the block hash")]
+    HashMismatch,
+    /// The peer did not answer within the request timeout.
+    #[error("peer did not answer in time")]
+    TimedOut,
+    /// The session ended before the peer answered.
+    #[error("the session to the peer ended before it answered")]
+    SessionDropped,
+    /// The session's outbound channel was already closed.
+    #[error("the session to the peer is closed")]
+    SessionClosed,
+}
+
+/// Why no peer supplied a requested block.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BlockFetchError {
+    /// No peer session is open.
+    #[error("no peer is connected")]
+    NoPeerConnected,
+    /// Every connected peer was asked and none supplied the block.
+    #[error("no connected peer supplied it ({})", describe_failures(.0))]
+    NotSupplied(Vec<(String, PeerFetchFailure)>),
+}
+
+fn describe_failures(failures: &[(String, PeerFetchFailure)]) -> String {
+    failures
+        .iter()
+        .map(|(peer, failure)| format!("{peer}: {failure}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 impl PeerHandle {
     /// Send a Request frame and await the matching Response payload,
     /// correlated by the `request_id` carried in both frames.
@@ -470,7 +524,7 @@ impl PeerHandle {
         offset: u64,
         size: u32,
         hash: [u8; 32],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Vec<u8>, PeerFetchFailure> {
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -486,21 +540,27 @@ impl PeerHandle {
                 block_size: size,
                 block_hash: hash,
             })
-            .map_err(|_| anyhow::anyhow!("peer outbound channel closed"))?;
+            .map_err(|_| PeerFetchFailure::SessionClosed)?;
 
         match tokio::time::timeout(BLOCK_REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(data)) if data.is_empty() => Err(PeerFetchFailure::Empty {
+                unverified_session: !self.caller_auth.permits_data_write(),
+            }),
+            Ok(Ok(data)) if BlockHash::from_data(&data).0 != hash => {
+                Err(PeerFetchFailure::HashMismatch)
+            }
             Ok(Ok(data)) => Ok(data),
             Ok(Err(_)) => {
                 // Responder dropped without sending — clean up the map
                 // entry so it doesn't leak if the session is still alive.
                 let mut pending = self.pending.lock().await;
                 pending.remove(&request_id);
-                anyhow::bail!("peer session dropped before responding");
+                Err(PeerFetchFailure::SessionDropped)
             }
             Err(_) => {
                 let mut pending = self.pending.lock().await;
                 pending.remove(&request_id);
-                anyhow::bail!("peer block request timed out");
+                Err(PeerFetchFailure::TimedOut)
             }
         }
     }
@@ -2026,14 +2086,21 @@ impl SyncEngine {
         }
     }
 
-    /// Try every connected peer for `hash`, returning the first match.
+    /// Try every connected peer for `hash`, returning the first block whose
+    /// content matches it.
+    ///
+    /// # Errors
+    ///
+    /// [`BlockFetchError::NoPeerConnected`] when no session is open, and
+    /// [`BlockFetchError::NotSupplied`] with each asked peer's reason when no
+    /// peer returned the block. Each peer's failure is logged at `warn`.
     pub async fn fetch_block(
         &self,
         name: &str,
         block_index: usize,
         block_size: u32,
         hash: [u8; 32],
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Vec<u8>, BlockFetchError> {
         let peers: Vec<(String, PeerHandle)> = {
             let map = self.peers.lock().await;
             map.iter()
@@ -2052,7 +2119,17 @@ impl SyncEngine {
                 })
                 .collect()
         };
+        if peers.is_empty() {
+            warn!(
+                target: "cascade::backend::p2p",
+                path = %name,
+                block = block_index,
+                "block is not held here and no peer is connected to fetch it from",
+            );
+            return Err(BlockFetchError::NoPeerConnected);
+        }
         let offset = (block_index as u64) * u64::from(block_size);
+        let mut failures = Vec::with_capacity(peers.len());
         for (device_id, handle) in peers {
             match handle
                 .request_block(
@@ -2064,14 +2141,21 @@ impl SyncEngine {
                 )
                 .await
             {
-                Ok(data) if !data.is_empty() && BlockHash::from_data(&data).0 == hash => {
-                    return Some(data);
+                Ok(data) => return Ok(data),
+                Err(failure) => {
+                    warn!(
+                        target: "cascade::backend::p2p",
+                        peer = %device_id,
+                        path = %name,
+                        block = block_index,
+                        reason = %failure,
+                        "peer did not supply a block",
+                    );
+                    failures.push((device_id, failure));
                 }
-                Ok(_) => debug!("peer {device_id} responded with empty/mismatched block"),
-                Err(e) => debug!("peer {device_id} block request failed: {e:#}"),
             }
         }
-        None
+        Err(BlockFetchError::NotSupplied(failures))
     }
 
     /// Manager side: send a [`ManageCommand`] to the connected peer identified

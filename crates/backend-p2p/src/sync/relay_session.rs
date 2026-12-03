@@ -552,6 +552,21 @@ impl SyncEngine {
             );
         }
 
+        // With a data-plane authority installed, a session that ran no peer
+        // TLS is no-share both ways (see `data_access_for`): it carries
+        // management refusals and nothing else. Say so once per session, at a
+        // level a default log shows, rather than letting every read through
+        // it fail as an unexplained miss.
+        if !caller_auth.permits_data_write() && self.data_authority.read().await.is_some() {
+            tracing::warn!(
+                target: "cascade::backend::p2p",
+                peer = %device_id,
+                folder = %self.folder_id,
+                "session is relayed or hole-punched with no peer TLS, so no index rows or \
+                 blocks are exchanged over it; reach the peer directly over TLS to share data",
+            );
+        }
+
         // A new peer may hold blocks a waiting conflict copy needs.
         self.retry_copies_for_new_peer()?;
 
@@ -973,11 +988,14 @@ impl SyncEngine {
                 // the block store on its behalf. Default-open (port unset) serves
                 // the block as before.
                 if !self.data_access_for(peer_device_id, caller_auth).await.read {
-                    debug!(
+                    // The peer is told nothing, but the operator here is told
+                    // why, at a level a default log shows.
+                    tracing::warn!(
                         target: "cascade::backend::p2p",
                         peer = %peer_device_id,
                         folder = %self.folder_id,
-                        "data:read denied — refusing block request with empty response",
+                        unverified_session = !caller_auth.permits_data_write(),
+                        "data:read denied, refusing block request with empty response",
                     );
                     outbound
                         .send(BepMessage::Response {
