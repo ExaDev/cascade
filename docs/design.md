@@ -323,6 +323,19 @@ trait Backend: Send + Sync {
     /// Replace the content of an existing file by id.
     async fn update(&self, file_id: &FileId, data: &[u8]) -> Result<FileEntry>;
 
+    /// Write a file's whole content only if a precondition holds
+    /// (create-if-absent, or replace-if-version with the version the writer
+    /// read) and its fencing token, if any, is not below the highest this
+    /// target has seen for the fence scope. Default: CommitError::Unsupported.
+    async fn commit(&self, commit: &Commit<'_>) -> Result<Committed>;
+
+    /// The version committed at a path, to pass to a later commit.
+    async fn committed_version(&self, path: &Path) -> Result<Option<ContentVersion>>;
+
+    /// Raise the fence high-water mark for a scope, as a new lease holder
+    /// does before its first commit.
+    async fn advance_fence(&self, fence: &Fence) -> Result<()>;
+
     /// List the immediate children of a directory by its NATIVE parent id —
     /// the `root` sentinel (see `root_native_id`) or a backend node id such as
     /// a Drive folder id. This is the on-demand listing path `VfsTree::read_dir`
@@ -356,6 +369,19 @@ trait Backend: Send + Sync {
     // it needs to serve remote-administration and authority decisions.
 }
 ```
+
+### Commits and preconditions
+
+`upload` and `update` overwrite unconditionally, so a late write silently supersedes a newer one. A commit names what the writer last read and the target checks that and writes in one atomic step, refusing with `CommitError::PreconditionFailed` when the path has moved on. A fenced commit also carries a lease's fencing token; the target keeps the highest token per fence scope and refuses a lower one with `CommitError::StaleFence`. The high-water mark is per target. A backend that cannot make the check atomic returns `CommitError::Unsupported` rather than writing unchecked.
+
+| Backend | Content version | Atomic check | Fencing |
+|---------|-----------------|--------------|---------|
+| P2P | the row's version vector (a tombstone has none) | `IMMEDIATE` index transaction | `fences` table in the index, same transaction |
+| Local | SHA-256 of the content with its modification time | exclusive lock on `.cascade-cache/commit.lock` across processes; hard link for create, rename for replace | `.cascade-cache/fences.json` under the lock |
+| S3 | the object's ETag | `If-None-Match: *` or `If-Match` on one `PutObject`, only with `conditional_writes = true` (stores such as Garage accept and ignore both headers) | not offered |
+| Google Drive and the test backends | none | not offered | not offered |
+
+The engine's `commit_with_policy` applies the scope's policy (below) around a backend commit. The P2P check is against the rows the node holds when the commit is made: a late write after a peer's edit has arrived is caught, while two peers committing while cut off from each other still meet as concurrent rows and resolve as conflict copies.
 
 ### Backend registration
 
@@ -890,6 +916,22 @@ impl ResolvedConfig {
 | Cache settings | **Nearest-wins** — child overrides parent's scalar values |
 | Device config | **Root only** — child configs cannot reidentify the machine |
 | P2P settings | **Nearest-wins** for folder-level config; global settings from root |
+| Scope policy | **Nearest-wins per key**: a child that sets only `block_size` keeps its parent's `writers` |
+
+### Scope policy
+
+A `[policy]` table (`:policy key=value ...` in the gitignore-style format, with `durability=a,b` as a comma list) decides how writes in a subtree are committed:
+
+| Key | Values | Default | Effect |
+|-----|--------|---------|--------|
+| `writers` | `any`, `lease` | `any` | `lease`: a commit without a fencing token is refused (`CommitError::FenceRequired`) |
+| `conflicts` | `fork`, `reject` | `reject` under `writers = lease`, else `fork` | on a failed precondition, `fork` commits the content as a conflict copy beside the current version; `reject` returns `CommitError::Rejected` and writes nothing |
+| `durability` | list of backend ids | empty (the serving backend) | naming any other target is refused (`CommitError::PolicyUnavailable`): acknowledgement by other targets needs the composite backend |
+| `reads` | `local`, `latest` | `local` | resolved into the scope policy; reads do not consult it yet |
+| `block_size` | a size such as `64KiB` | the block store's adaptive size | P2P rows record it and peers fetch and range-read by it; at most 8 MiB, half the frame body limit |
+| `class` | `sync`, `volume` | `sync` | `volume` parses but every commit to the scope is refused: positional block writes are not built |
+
+`conflicts = reject` acts at commit time only: a row a peer sends is merged as before, since it was already accepted where it was written.
 
 The config walk crosses backend boundaries — a `.cascade` at the mount root applies to `Work/` even though that subtree is served by a different backend.
 
@@ -1098,10 +1140,12 @@ impl BlockStore {
 }
 ```
 
-Block size is adaptive:
+Block size is adaptive unless a scope policy sets `block_size`:
 - Files under 250MB: 128KB blocks
 - Files 250MB–1GB: 512KB blocks
 - Files over 1GB: 1MB blocks
+
+A row written with a policy block size records it (the adaptive size is recorded as none) and sends it in `FileInfo.block_size`; block fetches and range reads use the row's size.
 
 ### P2P as layer, not backend
 
@@ -1614,6 +1658,8 @@ When the same file is modified in two places simultaneously:
 3. **Store** — the conflict copy is upserted into the state database and surfaced in the presenter at the same VFS path as the original, with the conflict filename replacing the basename. The full mount-prefixed VFS path is preserved: a file at `personal/Documents/report.pdf` produces a conflict copy at `personal/Documents/report (cascade 2026-06-11).conflict.pdf`.
 
 Conflict copies are never deleted automatically — the user resolves them manually or via the CLI.
+
+A commit under a scope with `conflicts = reject` makes no conflict copy: a commit whose precondition fails is refused instead (see Scope policy).
 
 For P2P-only folders (no cloud authority), each file carries a version vector. When two versions are concurrent, every peer picks the same winner: the newer modification time, with ties broken at the lowest device id whose counters differ, as in Syncthing. The other version is kept as `<name>.conflict-<content id>-<unix time>.<ext>`, where the content id is a short hash of the losing version's blocks and the time is its modification time, so every peer that preserves the same loser names it identically and different losers never share a name; that copy syncs to every peer as an ordinary file. The holder of the losing version writes the winner under the union of both vectors, which then supersedes both versions everywhere.
 
