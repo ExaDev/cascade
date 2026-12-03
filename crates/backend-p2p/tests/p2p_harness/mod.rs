@@ -9,7 +9,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,6 +84,12 @@ impl Node {
             .unwrap();
         self.listener = Some((addr, cancel));
         addr
+    }
+
+    /// The `SQLite` index file this node's backend writes, for opening a
+    /// second handle on it the way another process on the host would.
+    pub fn index_path(&self) -> PathBuf {
+        self.dir.path().join("index.db")
     }
 
     fn root(&self) -> FileId {
