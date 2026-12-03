@@ -880,8 +880,11 @@ dependencies = [
 name = "cascade-web-api"
 version = "0.1.151"
 dependencies = [
+ "anyhow",
  "async-trait",
  "axum",
+ "cascade-backend-local",
+ "cascade-backend-p2p",
  "cascade-engine",
  "cascade-exec",
  "cascade-p2p",
@@ -896,6 +899,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "toml 1.1.2+spec-1.1.0",
  "tower",
  "tower-http 0.7.0",
  "tracing",
