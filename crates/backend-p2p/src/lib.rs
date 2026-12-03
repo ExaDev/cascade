@@ -971,7 +971,7 @@ impl P2pBackend {
             size: if entry.is_dir { None } else { Some(entry.size) },
             mod_time: modified,
             mime_type: None,
-            hash: None,
+            hash: content_hash(entry),
         }
     }
 
@@ -983,6 +983,24 @@ impl P2pBackend {
             "P2P".to_string(),
         )
     }
+}
+
+/// The content identity of a file row: the hex SHA-256 of its ordered block
+/// hashes, so two rows carry the same value exactly when their content is the
+/// same. Directories carry none.
+fn content_hash(entry: &IndexEntry) -> Option<String> {
+    (!entry.is_dir).then(|| BlockHash::from_data(&entry.block_hashes).to_string())
+}
+
+/// Whether the row has been written more than once (its version vector counts
+/// more than one write across all devices), so a change to it is an update of
+/// an earlier version rather than the path's first appearance.
+fn has_been_superseded(entry: &IndexEntry) -> bool {
+    entry
+        .version
+        .iter()
+        .fold(0_u64, |total, (_, counter)| total.saturating_add(*counter))
+        > 1
 }
 
 #[async_trait]
@@ -1002,17 +1020,37 @@ impl Backend for P2pBackend {
 
     async fn changes(&self, cursor: Option<&Cursor>) -> Result<(Vec<Change>, Cursor)> {
         let since: i64 = cursor.and_then(|c| c.0.parse().ok()).unwrap_or(0);
+        // The rows and the cursor come from one read: the cursor is the
+        // highest sequence among the rows returned, so a row written after
+        // the read is never passed over by the cursor this poll reports.
         let entries = self.index.entries_since(since)?;
-        let mut changes = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let file = self.entry_to_file(entry);
-            if entry.deleted {
-                changes.push(Change::Deleted(file));
-            } else {
-                changes.push(Change::Created(file));
-            }
-        }
-        let new_cursor = self.index.max_version()?;
+        let new_cursor = entries
+            .iter()
+            .map(|entry| entry.row_version)
+            .max()
+            .unwrap_or(since);
+        let changes = entries
+            .iter()
+            .map(|entry| {
+                let file = self.entry_to_file(entry);
+                if entry.deleted {
+                    Change::Deleted(file)
+                } else if cursor.is_some() && has_been_superseded(entry) {
+                    // The index keeps only a path's current row, so the
+                    // previous version is not available: `old` carries the
+                    // same identity with no content hash.
+                    Change::Updated {
+                        old: FileEntry {
+                            hash: None,
+                            ..file.clone()
+                        },
+                        new: file,
+                    }
+                } else {
+                    Change::Created(file)
+                }
+            })
+            .collect();
         Ok((changes, Cursor(new_cursor.to_string())))
     }
 

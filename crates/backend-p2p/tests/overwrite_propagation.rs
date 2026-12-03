@@ -1,0 +1,119 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice
+)]
+//! An overwrite of an existing file must reach a peer's engine as a change it can tell apart from the previous content, and every row written to the index, by this process or another one sharing the database file, must reach the `changes()` feed and the peers.
+
+mod p2p_harness;
+
+use cascade_backend_p2p::index::{FolderIndex, IndexEntry};
+use cascade_engine::backend::Backend;
+use cascade_engine::types::{Change, Cursor, FileEntry};
+use p2p_harness::{Node, assert_eventually, link, trust_all};
+
+const DOC: &str = "doc.txt";
+
+/// The surviving entry a change carries for `name`, if it names it.
+fn entry_for<'a>(change: &'a Change, name: &str) -> Option<&'a FileEntry> {
+    match change {
+        Change::Created(entry) | Change::Deleted(entry) | Change::Updated { new: entry, .. } => {
+            (entry.name == name).then_some(entry)
+        }
+        Change::Moved { to, .. } => (to.name == name).then_some(to),
+    }
+}
+
+/// An overwrite with content of the same length, in the same second, must
+/// reach the receiving peer's `changes()` as an update whose content hash
+/// differs from the one reported for the first version. Size and the
+/// one-second modification time cannot tell the two versions apart, so
+/// without a content hash the engine has no way to see that the file changed.
+#[tokio::test]
+async fn overwrite_reaches_peer_changes_as_update_with_new_hash() {
+    let a = Node::new("a");
+    let mut b = Node::new("b");
+    trust_all(&[&a, &b]).await;
+    let _link = link(&a, &mut b).await;
+
+    a.put(DOC, "version one").await;
+    assert_eventually("b to read version one", || async {
+        b.read(DOC).await.as_deref() == Some("version one")
+    })
+    .await;
+    let (first, cursor) = b.backend.changes(None).await.unwrap();
+    let first_hash = first
+        .iter()
+        .find_map(|c| entry_for(c, DOC))
+        .and_then(|e| e.hash.clone());
+    assert!(
+        first_hash.is_some(),
+        "changes() must report a content hash for {DOC}, got {first:?}",
+    );
+
+    a.put(DOC, "version two").await;
+    assert_eventually("b to read version two", || async {
+        b.read(DOC).await.as_deref() == Some("version two")
+    })
+    .await;
+    let (second, _) = b.backend.changes(Some(&cursor)).await.unwrap();
+    let update = second
+        .iter()
+        .find(|c| entry_for(c, DOC).is_some())
+        .unwrap_or_else(|| panic!("the overwrite of {DOC} is missing from {second:?}"));
+    let Change::Updated { new, .. } = update else {
+        panic!("an overwrite of an existing path must be an update, got {update:?}");
+    };
+    assert!(
+        new.hash.is_some() && new.hash != first_hash,
+        "the update must carry the new content hash, got {:?} after {first_hash:?}",
+        new.hash,
+    );
+}
+
+/// Rows written while `changes()` polls must each appear in some poll: the
+/// cursor a poll returns may not run past a row the poll did not return.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_cursor_misses_no_row_written_during_a_poll() {
+    const ROWS: usize = 2000;
+    let node = Node::new("node");
+    let writer_index = FolderIndex::open(&node.index_path()).unwrap();
+    let writer = std::thread::spawn(move || {
+        for n in 0..ROWS {
+            writer_index
+                .upsert(&IndexEntry {
+                    path: format!("f{n}"),
+                    is_dir: false,
+                    size: 0,
+                    modified: 0,
+                    block_hashes: Vec::new(),
+                    deleted: false,
+                    row_version: 0,
+                    version: vec![(1, 1)],
+                })
+                .unwrap();
+        }
+    });
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor: Option<Cursor> = None;
+    loop {
+        let finished = writer.is_finished();
+        let (changes, next) = node.backend.changes(cursor.as_ref()).await.unwrap();
+        for change in &changes {
+            if let Change::Created(e) | Change::Updated { new: e, .. } = change {
+                seen.insert(e.name.clone());
+            }
+        }
+        cursor = Some(next);
+        if finished {
+            break;
+        }
+    }
+    writer.join().unwrap();
+    assert_eq!(
+        seen.len(),
+        ROWS,
+        "rows were skipped by the changes() cursor"
+    );
+}
