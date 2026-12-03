@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.149](https://github.com/ExaDev/cascade/compare/cascade-v0.1.148...cascade-v0.1.149) - 2026-12-03
+
+### Added
+
+- *(engine)* carry each listed file's size in DirEntry
+
+### Fixed
+
+- *(presenter-fuse)* give FUSE callbacks the daemon's runtime handle
+
 ## [0.1.148](https://github.com/ExaDev/cascade/compare/cascade-v0.1.147...cascade-v0.1.148) - 2026-12-02
 
 ### Other
