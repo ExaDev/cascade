@@ -11,6 +11,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use cascade_backend_p2p::index::FolderIndex;
@@ -221,24 +222,75 @@ pub async fn trust_all(nodes: &[&Node]) {
 }
 
 /// A live connection between two nodes through a TCP forwarder, so it can be
-/// cut the way a network outage would cut it.
+/// cut the way a network outage would cut it, slowed, and its traffic counted.
 pub struct Link {
     forwarder: JoinHandle<()>,
+    bytes: Arc<AtomicU64>,
+}
+
+impl Link {
+    /// Bytes carried so far in both directions, frames and blocks alike.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
+/// Copy `from` to `to`, adding every byte to `bytes`, and when `rate` is set
+/// sleeping after each chunk so the pipe carries at most `rate` bytes a second.
+async fn pump(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    bytes: Arc<AtomicU64>,
+    rate: Option<u64>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match from.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        if to.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+        let n = u64::try_from(n).unwrap();
+        bytes.fetch_add(n, Ordering::Relaxed);
+        if let Some(rate) = rate {
+            tokio::time::sleep(Duration::from_nanos(n * 1_000_000_000 / rate)).await;
+        }
+    }
 }
 
 /// Connect `dialler` to `listener` through a forwarder and wait until both
 /// sides register the session.
 pub async fn link(dialler: &Node, listener: &mut Node) -> Link {
+    link_limited(dialler, listener, None).await
+}
+
+/// [`link`] with the forwarder carrying at most `rate` bytes a second each
+/// way (`None`: unlimited).
+pub async fn link_limited(dialler: &Node, listener: &mut Node, rate: Option<u64>) -> Link {
     let target = listener.listen().await;
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
+    let bytes = Arc::new(AtomicU64::new(0));
+    let counted = bytes.clone();
     let forwarder = tokio::spawn(async move {
         let mut pipes = JoinSet::new();
         loop {
-            let (mut inbound, _) = socket.accept().await.unwrap();
+            let (inbound, _) = socket.accept().await.unwrap();
+            let counted = counted.clone();
             pipes.spawn(async move {
-                let mut outbound = TcpStream::connect(target).await.unwrap();
-                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                let outbound = TcpStream::connect(target).await.unwrap();
+                let (in_read, in_write) = inbound.into_split();
+                let (out_read, out_write) = outbound.into_split();
+                let up = pump(in_read, out_write, counted.clone(), rate);
+                let down = pump(out_read, in_write, counted, rate);
+                // Either direction closing ends the connection, as a cut does.
+                tokio::select! {
+                    () = up => {}
+                    () = down => {}
+                }
             });
         }
     });
@@ -257,7 +309,50 @@ pub async fn link(dialler: &Node, listener: &mut Node) -> Link {
             && listener.backend.sync().has_peer(&dialler.id()).await
     })
     .await;
-    Link { forwarder }
+    Link { forwarder, bytes }
+}
+
+/// Every node of a test with a link between each pair, so any node can be
+/// killed (all its links cut) while the rest stay connected.
+pub struct Mesh {
+    pub nodes: Vec<Node>,
+    links: Vec<(usize, usize, Link)>,
+}
+
+impl Mesh {
+    /// `names.len()` trusted nodes, each linked to every other.
+    pub async fn new(names: &[&str]) -> Self {
+        let mut nodes: Vec<Node> = names.iter().map(|name| Node::new(name)).collect();
+        trust_all(&nodes.iter().collect::<Vec<_>>()).await;
+        let mut links = Vec::new();
+        for a in 0..nodes.len() {
+            for b in (a + 1)..nodes.len() {
+                let (left, right) = nodes.split_at_mut(b);
+                links.push((a, b, link(&left[a], &mut right[0]).await));
+            }
+        }
+        Self { nodes, links }
+    }
+
+    /// Bytes carried so far on the link between nodes `a` and `b`.
+    pub fn link_bytes(&self, a: usize, b: usize) -> u64 {
+        self.links
+            .iter()
+            .find(|(x, y, _)| (*x, *y) == (a.min(b), a.max(b)))
+            .map_or(0, |(_, _, link)| link.bytes())
+    }
+
+    /// Cut every link of node `i`, as if its host went down, and wait until
+    /// no other node holds a session to it.
+    pub async fn kill(&mut self, i: usize) {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.links)
+            .into_iter()
+            .partition(|(a, b, _)| *a == i || *b == i);
+        self.links = kept;
+        for (a, b, link) in gone {
+            cut(&self.nodes[a], &self.nodes[b], link).await;
+        }
+    }
 }
 
 /// Cut `link` between `a` and `b` and wait until neither side holds the
