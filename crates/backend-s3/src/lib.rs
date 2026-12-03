@@ -21,6 +21,7 @@
 //!   When this feature is active, use `create_backend_with_http_client` instead
 //!   of `create_backend`.
 
+mod commit;
 pub mod signing;
 
 use std::path::Path;
@@ -28,6 +29,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cascade_engine::backend::Backend;
+use cascade_engine::commit::{Commit, Committed, ContentVersion};
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use chrono::{DateTime, Utc};
 use signing::{SigningParams, build_canonical_query_string, sha256_hex, sign, uri_encode};
@@ -111,6 +113,12 @@ pub struct S3Config {
     pub secret_access_key: String,
     /// Optional key prefix / virtual folder (no leading or trailing slash).
     pub prefix: Option<String>,
+    /// Whether the store honours `If-None-Match: *` and `If-Match` on
+    /// `PutObject`. Only then does the backend offer conditional commits:
+    /// some S3-compatible stores (Garage among them) accept both headers and
+    /// overwrite regardless, which would turn a refused commit into a silent
+    /// overwrite. Set from the `conditional_writes` config key, default off.
+    pub conditional_writes: bool,
 }
 
 // ── Backend struct ───────────────────────────────────────────────────────────
@@ -215,6 +223,15 @@ fn parse_s3_config(config: &toml::Value) -> anyhow::Result<S3Config> {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from),
+        conditional_writes: config
+            .get("conditional_writes")
+            .map(|v| {
+                v.as_bool().ok_or_else(|| {
+                    anyhow::anyhow!("S3 backend 'conditional_writes' must be true or false")
+                })
+            })
+            .transpose()?
+            .unwrap_or(false),
     })
 }
 
@@ -1010,6 +1027,15 @@ impl Backend for S3Backend {
         Ok(self.object_entry(&key, &name, size, Some(Utc::now()), &parent_id))
     }
 
+    async fn commit(&self, commit: &Commit<'_>) -> anyhow::Result<Committed> {
+        self.conditional_put(commit).await
+    }
+
+    async fn committed_version(&self, path: &Path) -> anyhow::Result<Option<ContentVersion>> {
+        self.require_conditional_writes("committed versions")?;
+        self.head_etag(&self.key_for_path(path)).await
+    }
+
     async fn update(&self, file_id: &FileId, data: &[u8]) -> anyhow::Result<FileEntry> {
         let key = file_id.native_id();
         let url = self.object_url(key);
@@ -1245,6 +1271,7 @@ impl S3Backend {
                 access_key_id: access_key_id.to_string(),
                 secret_access_key: secret_access_key.to_string(),
                 prefix: None,
+                conditional_writes: false,
             },
             http: reqwest::Client::new(),
             backend_id: "s3".to_string(),
@@ -1277,6 +1304,7 @@ impl S3Backend {
                 access_key_id: access_key_id.to_string(),
                 secret_access_key: secret_access_key.to_string(),
                 prefix: None,
+                conditional_writes: false,
             },
             http,
             backend_id: "s3".to_string(),
@@ -1345,6 +1373,7 @@ mod tests {
                 access_key_id: "KEY".to_string(),
                 secret_access_key: "SECRET".to_string(),
                 prefix: prefix.map(String::from),
+                conditional_writes: false,
             },
             http: reqwest::Client::new(),
             backend_id: "s3".to_string(),
