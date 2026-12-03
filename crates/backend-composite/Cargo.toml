@@ -1,0 +1,28 @@
+[package]
+name = "cascade-backend-composite"
+description = "Cascade backend that places files on several child backends by a replication policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cascade-engine = { path = "../engine" }
+cascade-config = { path = "../cascade-config" }
+async-trait.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+tracing.workspace = true
+
+[dev-dependencies]
+cascade-backend-p2p = { path = "../backend-p2p" }
+cascade-backend-local = { path = "../backend-local" }
+cascade-p2p = { path = "../p2p" }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+tempfile = "3"
+sha2 = "0.11"
+
+[lints]
+workspace = true

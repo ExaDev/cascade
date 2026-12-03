@@ -1,0 +1,772 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::string_slice
+    )
+)]
+//! A backend that stores one tree on several child backends and keeps each
+//! file on the targets its replication policy names.
+//!
+//! The children are the backends a node can reach directly: at most one P2P
+//! backend (the *mesh child*, the node's own member of the P2P folder, through
+//! which every machine target is reached) and any number of whole-object
+//! stores such as S3, Google Drive or a local directory, each of which is a
+//! target in its own right. Machine targets are the `[[target]]` entries with
+//! a `device`; every other target names a child.
+//!
+//! - **Writes** go to the *authority* child (the mesh child when there is one,
+//!   otherwise the first fast store child), through [`Backend::commit`] when
+//!   the caller commits, and then to every target the scope's `durability`
+//!   names before the write returns. Every other target the placement names
+//!   receives the file eventually, from [`CompositeBackend::reconcile`].
+//! - **Reads** go to the fastest child that has the file, and through the mesh
+//!   child its peers are asked for blocks fastest target first.
+//! - **Placement** ([`CompositeBackend::reconcile`]) runs the same
+//!   [`cascade_engine::replication::place`] on every node: a node whose own
+//!   machine target is named fetches every block it lacks (this is how merged
+//!   rows are prefetched, by policy and not for every row), the first live
+//!   named machine holding the file copies it to each named store child that
+//!   lacks it, and a cache target evicts what it read once it is over its
+//!   capacity, never a file whose other confirmed copies are below
+//!   `min_copies`.
+//! - **Changes** merge every child's feed under one cursor (a JSON map of child
+//!   name to child cursor), one change per path: a path the authority knows is
+//!   reported from the authority alone, so a replica arriving on a store child
+//!   does not report the file again.
+
+mod cursor;
+mod placement;
+mod policy;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use cascade_config::{TargetClass, TargetRole};
+use cascade_engine::backend::{Backend, BackendFactory};
+use cascade_engine::commit::{Commit, CommitError, Committed, ContentVersion, Fence, Precondition};
+use cascade_engine::holdings::PathHoldings;
+use cascade_engine::replication::{ReplicationError, Target, read_order};
+use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
+use tokio::sync::Mutex;
+
+pub use placement::ReconcileReport;
+pub use policy::{FixedPolicy, PolicySource, ResolvedScope, TreePolicy};
+
+/// One child backend and the target it is, if it is one.
+struct Child {
+    name: String,
+    backend: Arc<dyn Backend>,
+    /// The declared target this child is; `None` for the mesh child, whose
+    /// targets are the machines.
+    target: Option<Target>,
+    /// Bytes reads have taken from this child.
+    served: AtomicU64,
+}
+
+impl std::fmt::Debug for Child {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Child")
+            .field("name", &self.name)
+            .field("backend", &self.backend.id())
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Child {
+    const fn class(&self) -> TargetClass {
+        match &self.target {
+            Some(target) => target.class,
+            None => TargetClass::Fast,
+        }
+    }
+
+    /// The id of the child's root container, the parent of its top-level
+    /// entries.
+    fn root(&self) -> FileId {
+        FileId(format!(
+            "{}:{}",
+            self.backend.id(),
+            self.backend.root_native_id()
+        ))
+    }
+
+    fn is_mesh(&self) -> bool {
+        self.backend.block_holder().is_some()
+    }
+}
+
+/// How to build a [`CompositeBackend`].
+pub struct CompositeConfig {
+    /// The backend id.
+    pub id: String,
+    /// Display name.
+    pub display_name: String,
+    /// The children, by name. A child that stores blocks (P2P) is the mesh
+    /// child; every other child must be a declared target of the same name.
+    pub children: Vec<(String, Arc<dyn Backend>)>,
+    /// Every declared target: one per store child, plus machine targets.
+    pub targets: Vec<Target>,
+    /// Where each path's scope and replication policy come from.
+    pub policy: Arc<dyn PolicySource>,
+}
+
+impl std::fmt::Debug for CompositeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompositeConfig")
+            .field("id", &self.id)
+            .field(
+                "children",
+                &self
+                    .children
+                    .iter()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>(),
+            )
+            .field("targets", &self.targets)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Inner {
+    id: String,
+    display_name: String,
+    children: Vec<Child>,
+    targets: Vec<Target>,
+    policy: Arc<dyn PolicySource>,
+    /// When each path was last read through this composite, for cache
+    /// eviction (least recently read first). A counter, not a clock.
+    last_read: Mutex<HashMap<String, u64>>,
+    reads: AtomicU64,
+}
+
+/// A backend over several children; see the [crate documentation](crate).
+pub struct CompositeBackend {
+    inner: Arc<Inner>,
+    /// Stops the placement loop when the backend is dropped.
+    stop: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl std::fmt::Debug for CompositeBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompositeBackend")
+            .field("id", &self.inner.id)
+            .field("children", &self.inner.children)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for CompositeBackend {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.stop {
+            // No receiver left means the loop already ended.
+            let _ = stop.send(true);
+        }
+    }
+}
+
+impl CompositeBackend {
+    /// Build a composite from its children and targets.
+    ///
+    /// # Errors
+    ///
+    /// More than one child stores blocks, a store child has no declared target
+    /// of its name, a target is declared twice, or no child can take writes.
+    pub fn new(config: CompositeConfig) -> Result<Self> {
+        let CompositeConfig {
+            id,
+            display_name,
+            children,
+            targets,
+            policy,
+        } = config;
+        for (i, target) in targets.iter().enumerate() {
+            if targets.iter().skip(i + 1).any(|t| t.name == target.name) {
+                return Err(ReplicationError::DuplicateTarget(target.name.clone()).into());
+            }
+        }
+        let mut built = Vec::with_capacity(children.len());
+        for (name, backend) in children {
+            let target = if backend.block_holder().is_some() {
+                if built.iter().any(Child::is_mesh) {
+                    anyhow::bail!(
+                        "composite {id}: more than one child stores blocks; at most one P2P child"
+                    );
+                }
+                None
+            } else {
+                Some(
+                    targets
+                        .iter()
+                        .find(|t| t.name == name)
+                        .cloned()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "composite {id}: child {name} has no [[target]] of its name"
+                            )
+                        })?,
+                )
+            };
+            built.push(Child {
+                name,
+                backend,
+                target,
+                served: AtomicU64::new(0),
+            });
+        }
+        let inner = Inner {
+            id,
+            display_name,
+            children: built,
+            targets,
+            policy,
+            last_read: Mutex::new(HashMap::new()),
+            reads: AtomicU64::new(0),
+        };
+        inner.authority()?;
+        Ok(Self {
+            inner: Arc::new(inner),
+            stop: None,
+        })
+    }
+
+    /// Run [`Self::reconcile`] every `interval` until the backend is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Called outside a Tokio runtime.
+    pub fn start_placement(&mut self, interval: Duration) -> Result<()> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .context("the composite backend's placement loop needs a Tokio runtime")?;
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let inner = Arc::clone(&self.inner);
+        runtime.spawn(async move {
+            loop {
+                match placement::reconcile(&inner).await {
+                    Ok(report) => tracing::debug!(target: "cascade::backend::composite", ?report, "placement pass"),
+                    Err(error) => tracing::warn!(target: "cascade::backend::composite", %error, "placement pass failed"),
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(interval) => {}
+                    _ = stopped.changed() => return,
+                }
+            }
+        });
+        self.stop = Some(stop);
+        Ok(())
+    }
+
+    /// One placement pass: fetch what this node's target is named for, copy to
+    /// named store children, evict from a cache over capacity.
+    ///
+    /// # Errors
+    ///
+    /// A child cannot be read or written, or a scope's policy is invalid.
+    pub async fn reconcile(&self) -> Result<ReconcileReport> {
+        placement::reconcile(&self.inner).await
+    }
+
+    /// Bytes reads have taken from the child named `child`, or `None` for an
+    /// unknown child.
+    #[must_use]
+    pub fn bytes_served(&self, child: &str) -> Option<u64> {
+        self.inner
+            .child(child)
+            .map(|c| c.served.load(Ordering::Relaxed))
+    }
+}
+
+impl Inner {
+    fn child(&self, name: &str) -> Option<&Child> {
+        self.children.iter().find(|c| c.name == name)
+    }
+
+    fn mesh(&self) -> Option<&Child> {
+        self.children.iter().find(|c| c.is_mesh())
+    }
+
+    /// The child writes land on first: the mesh child, else the first fast
+    /// store child.
+    fn authority(&self) -> Result<&Child> {
+        self.mesh()
+            .or_else(|| {
+                self.children.iter().find(|c| {
+                    c.target.as_ref().is_some_and(|t| {
+                        t.role == TargetRole::Store && t.class == TargetClass::Fast
+                    })
+                })
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "composite {}: no P2P child and no fast store child to write to",
+                    self.id
+                )
+            })
+    }
+
+    /// This node's own machine target: the one whose device is the mesh
+    /// child's device id.
+    fn own_target(&self) -> Option<&Target> {
+        let me = self.mesh()?.backend.block_holder()?.holder_id();
+        self.targets
+            .iter()
+            .find(|t| t.device.as_deref() == Some(me.as_str()))
+    }
+
+    fn entry(&self, path: &str, child: &FileEntry) -> FileEntry {
+        let parent = path.rsplit_once('/').map_or("root", |(parent, _)| parent);
+        FileEntry {
+            id: ItemId::new(&self.id, path),
+            parent_id: ItemId::new(&self.id, parent),
+            ..child.clone()
+        }
+    }
+
+    /// Children that have `path`, fastest first, with their entries.
+    async fn sources(&self, path: &Path) -> Vec<(&Child, FileEntry)> {
+        let mut found = Vec::new();
+        for child in &self.children {
+            if let Ok(entry) = child.backend.metadata(path).await {
+                found.push((child, entry));
+            }
+        }
+        found.sort_by_key(|(child, _)| child.class());
+        found
+    }
+
+    /// Point the mesh child's block fetches at the machine targets fastest
+    /// first.
+    async fn prefer_fast_machines(&self) {
+        let Some(holder) = self.mesh().and_then(|m| m.backend.block_holder()) else {
+            return;
+        };
+        let machines: Vec<&Target> = self.targets.iter().filter(|t| t.device.is_some()).collect();
+        let order = read_order(&machines)
+            .into_iter()
+            .filter_map(|t| t.device.clone())
+            .collect();
+        holder.prefer_holders(order).await;
+    }
+
+    async fn note_read(&self, path: &str) {
+        let tick = self.reads.fetch_add(1, Ordering::Relaxed);
+        self.last_read.lock().await.insert(path.to_owned(), tick);
+    }
+
+    /// Write `data` at `path` to every target the scope's `durability` names,
+    /// besides the authority, before the write returns. A store child is
+    /// written with a conditional commit against the version it holds now.
+    async fn acknowledge(&self, path: &Path, data: &[u8]) -> Result<()> {
+        let scope = self.policy.resolve(path)?.scope;
+        let authority = self.authority()?;
+        for name in &scope.durability {
+            if name == &self.id || name == &authority.name {
+                continue;
+            }
+            if self.own_target().is_some_and(|t| &t.name == name) {
+                continue;
+            }
+            let child = self.child(name).ok_or_else(|| CommitError::PolicyUnavailable {
+                key: "durability",
+                value: name.clone(),
+                reason: "only this node and the composite's store children can acknowledge a write before it returns",
+            })?;
+            let precondition = child
+                .backend
+                .committed_version(path)
+                .await?
+                .map_or(Precondition::CreateIfAbsent, Precondition::ReplaceIfVersion);
+            child
+                .backend
+                .commit(&Commit {
+                    path,
+                    data,
+                    precondition,
+                    fence: None,
+                    block_size: None,
+                })
+                .await
+                .with_context(|| {
+                    format!(
+                        "durability target {name} did not acknowledge {}",
+                        path.display()
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Refuse, before anything is written, a `durability` naming a target
+    /// that cannot acknowledge.
+    fn check_durability(&self, path: &Path) -> Result<()> {
+        let scope = self.policy.resolve(path)?.scope;
+        let own = self.own_target().map(|t| t.name.as_str());
+        for name in &scope.durability {
+            let acknowledges = name == &self.id
+                || own == Some(name.as_str())
+                || self.child(name).is_some_and(|c| c.target.is_some());
+            if !acknowledges {
+                return Err(CommitError::PolicyUnavailable {
+                    key: "durability",
+                    value: name.clone(),
+                    reason: "only this node and the composite's store children can acknowledge a write before it returns",
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn path_of(file: &FileEntry) -> &str {
+    file.id.native_id().trim_start_matches('/')
+}
+
+fn split_version<'a>(authority: &str, version: &'a ContentVersion) -> Option<&'a str> {
+    version
+        .as_str()
+        .strip_prefix(authority)
+        .and_then(|rest| rest.strip_prefix(':'))
+}
+
+#[async_trait]
+impl Backend for CompositeBackend {
+    fn id(&self) -> &str {
+        &self.inner.id
+    }
+
+    fn display_name(&self) -> &str {
+        &self.inner.display_name
+    }
+
+    async fn quota(&self) -> Result<Option<Quota>> {
+        Ok(None)
+    }
+
+    async fn changes(&self, cursor: Option<&Cursor>) -> Result<(Vec<Change>, Cursor)> {
+        cursor::merged_changes(&self.inner, cursor).await
+    }
+
+    async fn metadata(&self, path: &Path) -> Result<FileEntry> {
+        let key = path.to_string_lossy().trim_start_matches('/').to_owned();
+        let (_, entry) = self
+            .inner
+            .sources(path)
+            .await
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("not found: {key}"))?;
+        Ok(self.inner.entry(&key, &entry))
+    }
+
+    async fn download(&self, file: &FileEntry) -> Result<Vec<u8>> {
+        let path = path_of(file).to_owned();
+        self.inner.prefer_fast_machines().await;
+        let mut failures = Vec::new();
+        for (child, entry) in self.inner.sources(Path::new(&path)).await {
+            match child.backend.download(&entry).await {
+                Ok(data) => {
+                    child
+                        .served
+                        .fetch_add(u64::try_from(data.len())?, Ordering::Relaxed);
+                    self.inner.note_read(&path).await;
+                    return Ok(data);
+                }
+                Err(error) => failures.push(format!("{}: {error:#}", child.name)),
+            }
+        }
+        anyhow::bail!("no child could read {path}: {}", failures.join("; "))
+    }
+
+    async fn read_range(&self, file: &FileEntry, offset: u64, length: u32) -> Result<Vec<u8>> {
+        let path = path_of(file).to_owned();
+        self.inner.prefer_fast_machines().await;
+        let mut failures = Vec::new();
+        for (child, entry) in self.inner.sources(Path::new(&path)).await {
+            match child.backend.read_range(&entry, offset, length).await {
+                Ok(data) => {
+                    child
+                        .served
+                        .fetch_add(u64::try_from(data.len())?, Ordering::Relaxed);
+                    self.inner.note_read(&path).await;
+                    return Ok(data);
+                }
+                Err(error) => failures.push(format!("{}: {error:#}", child.name)),
+            }
+        }
+        anyhow::bail!("no child could read {path}: {}", failures.join("; "))
+    }
+
+    async fn upload(&self, path: &Path, data: &[u8], parent_id: &FileId) -> Result<FileEntry> {
+        let full = match parent_id.native_id() {
+            "root" | "" | "/" => path.file_name().map(PathBuf::from).unwrap_or_default(),
+            parent => Path::new(parent).join(path.file_name().unwrap_or_default()),
+        };
+        self.inner.check_durability(&full)?;
+        let authority = self.inner.authority()?;
+        let written = authority
+            .backend
+            .upload(&full, data, &authority.root())
+            .await?;
+        self.inner.acknowledge(&full, data).await?;
+        Ok(self.inner.entry(&full.to_string_lossy(), &written))
+    }
+
+    async fn update(&self, file_id: &FileId, data: &[u8]) -> Result<FileEntry> {
+        let path = file_id.native_id().trim_start_matches('/').to_owned();
+        self.inner.check_durability(Path::new(&path))?;
+        let authority = self.inner.authority()?;
+        let current = authority.backend.metadata(Path::new(&path)).await?;
+        let written = authority
+            .backend
+            .update(&FileId(current.id.0.clone()), data)
+            .await?;
+        self.inner.acknowledge(Path::new(&path), data).await?;
+        Ok(self.inner.entry(&path, &written))
+    }
+
+    async fn create_dir(&self, path: &Path) -> Result<FileEntry> {
+        let authority = self.inner.authority()?;
+        let entry = authority.backend.create_dir(path).await?;
+        Ok(self.inner.entry(&path.to_string_lossy(), &entry))
+    }
+
+    async fn delete(&self, file: &FileEntry) -> Result<()> {
+        let path = path_of(file).to_owned();
+        let mut deleted = false;
+        for (child, entry) in self.inner.sources(Path::new(&path)).await {
+            child
+                .backend
+                .delete(&entry)
+                .await
+                .with_context(|| format!("deleting {path} from {}", child.name))?;
+            deleted = true;
+        }
+        if !deleted {
+            anyhow::bail!("not found: {path}");
+        }
+        Ok(())
+    }
+
+    async fn move_entry(&self, src: &Path, dst: &Path) -> Result<FileEntry> {
+        let mut moved = None;
+        for (child, _) in self.inner.sources(src).await {
+            let entry = child
+                .backend
+                .move_entry(src, dst)
+                .await
+                .with_context(|| format!("moving {} on {}", src.display(), child.name))?;
+            moved.get_or_insert(entry);
+        }
+        let entry = moved.ok_or_else(|| anyhow::anyhow!("not found: {}", src.display()))?;
+        Ok(self.inner.entry(&dst.to_string_lossy(), &entry))
+    }
+
+    /// Commit to the authority child, then to every `durability` target.
+    /// Versions are the authority's, prefixed with its name.
+    async fn commit(&self, commit: &Commit<'_>) -> Result<Committed> {
+        self.inner.check_durability(commit.path)?;
+        let authority = self.inner.authority()?;
+        let precondition = match &commit.precondition {
+            Precondition::CreateIfAbsent => Precondition::CreateIfAbsent,
+            Precondition::ReplaceIfVersion(version) => {
+                match split_version(&authority.name, version) {
+                    Some(own) => Precondition::ReplaceIfVersion(ContentVersion::new(own)),
+                    None => {
+                        return Err(CommitError::PreconditionFailed {
+                            path: commit.path.to_path_buf(),
+                            expected: Some(version.clone()),
+                            actual: self.committed_version(commit.path).await?,
+                        }
+                        .into());
+                    }
+                }
+            }
+        };
+        let landed = authority
+            .backend
+            .commit(&Commit {
+                precondition,
+                ..commit.clone()
+            })
+            .await
+            .map_err(|error| prefix_versions(error, &authority.name))?;
+        self.inner.acknowledge(commit.path, commit.data).await?;
+        Ok(Committed {
+            entry: self
+                .inner
+                .entry(&commit.path.to_string_lossy(), &landed.entry),
+            version: ContentVersion::new(format!("{}:{}", authority.name, landed.version)),
+        })
+    }
+
+    async fn committed_version(&self, path: &Path) -> Result<Option<ContentVersion>> {
+        let authority = self.inner.authority()?;
+        Ok(authority
+            .backend
+            .committed_version(path)
+            .await?
+            .map(|v| ContentVersion::new(format!("{}:{v}", authority.name))))
+    }
+
+    /// Raise the fence on every child that keeps fences. A store child that
+    /// cannot (S3 offers no fencing) is skipped: it is written only through
+    /// conditional commits against the version it holds. The authority must
+    /// keep fences.
+    async fn advance_fence(&self, fence: &Fence) -> Result<()> {
+        let authority = self.inner.authority()?;
+        authority.backend.advance_fence(fence).await?;
+        for child in self
+            .inner
+            .children
+            .iter()
+            .filter(|c| c.name != authority.name)
+        {
+            match child.backend.advance_fence(fence).await {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<CommitError>(),
+                        Some(CommitError::Unsupported { .. })
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn acknowledges(&self, target: &str) -> bool {
+        target == self.inner.id
+            || self.inner.child(target).is_some_and(|c| c.target.is_some())
+            || self.inner.own_target().is_some_and(|t| t.name == target)
+    }
+
+    async fn path_holdings(&self, path: &Path) -> Result<PathHoldings> {
+        placement::holdings(&self.inner, path).await
+    }
+
+    async fn list_children(&self, parent_native_id: &str) -> Result<Vec<FileEntry>> {
+        let mut seen: Vec<FileEntry> = Vec::new();
+        for child in &self.inner.children {
+            for entry in child.backend.list_children(parent_native_id).await? {
+                if !seen.iter().any(|e| e.name == entry.name) {
+                    let path = entry.id.native_id().trim_start_matches('/').to_owned();
+                    seen.push(self.inner.entry(&path, &entry));
+                }
+            }
+        }
+        Ok(seen)
+    }
+
+    async fn poll_interval(&self) -> Option<Duration> {
+        let mut shortest: Option<Duration> = None;
+        for child in &self.inner.children {
+            if let Some(interval) = child.backend.poll_interval().await {
+                shortest = Some(shortest.map_or(interval, |s| s.min(interval)));
+            }
+        }
+        shortest
+    }
+}
+
+/// Prefix the versions a child's commit error carries with the child's name,
+/// so the caller can pass them back as preconditions.
+fn prefix_versions(error: anyhow::Error, authority: &str) -> anyhow::Error {
+    let prefix =
+        |v: Option<ContentVersion>| v.map(|v| ContentVersion::new(format!("{authority}:{v}")));
+    match error.downcast::<CommitError>() {
+        Ok(CommitError::PreconditionFailed {
+            path,
+            expected,
+            actual,
+        }) => CommitError::PreconditionFailed {
+            path,
+            expected: prefix(expected),
+            actual: prefix(actual),
+        }
+        .into(),
+        Ok(other) => other.into(),
+        Err(error) => error,
+    }
+}
+
+/// Build a composite backend from its TOML config, constructing each child
+/// through `factory`.
+///
+/// ```toml
+/// config_root = "/path/to/tree"      # its .cascade declares [[target]] and [policy]
+/// placement_interval_secs = 30
+/// [children.mesh]
+/// type = "p2p"
+/// # ...the P2P backend's own keys
+/// [children.r2]
+/// type = "s3"
+/// # ...the S3 backend's own keys
+/// ```
+///
+/// # Errors
+///
+/// A missing or malformed key, a child the factory cannot build, an invalid
+/// target list, or no Tokio runtime for the placement loop.
+pub fn create_backend(
+    name: &str,
+    config: &toml::Value,
+    factory: &dyn BackendFactory,
+) -> Result<Box<dyn Backend>> {
+    let root = config
+        .get("config_root")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("composite {name}: config_root is required"))?;
+    let interval = config
+        .get("placement_interval_secs")
+        .map(|v| {
+            v.as_integer()
+                .and_then(|secs| u64::try_from(secs).ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "composite {name}: placement_interval_secs must be a positive integer"
+                    )
+                })
+        })
+        .transpose()?
+        .unwrap_or(30);
+    let tree = TreePolicy::new(PathBuf::from(root))?;
+    let targets = tree.targets().to_vec();
+    let mut children = Vec::new();
+    let table = config
+        .get("children")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| anyhow::anyhow!("composite {name}: [children] is required"))?;
+    for (child_name, child_config) in table {
+        let child_type = child_config
+            .get("type")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("composite {name}: child {child_name} has no type"))?;
+        let body = toml::to_string(child_config)?;
+        children.push((
+            child_name.clone(),
+            factory.create(child_name, child_type, &body)?,
+        ));
+    }
+    let mut backend = CompositeBackend::new(CompositeConfig {
+        id: name.to_owned(),
+        display_name: name.to_owned(),
+        children,
+        targets,
+        policy: Arc::new(tree),
+    })?;
+    backend.start_placement(Duration::from_secs(interval))?;
+    Ok(Box::new(backend))
+}
+
+#[cfg(test)]
+#[path = "lib_tests.rs"]
+mod tests;
