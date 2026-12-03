@@ -925,9 +925,11 @@ A `[policy]` table (`:policy key=value ...` in the gitignore-style format, with 
 | `writers` | `any`, `lease` | `any` | `lease`: a commit without a fencing token is refused (`CommitError::FenceRequired`) |
 | `conflicts` | `fork`, `reject` | `reject` under `writers = lease`, else `fork` | on a failed precondition, `fork` commits the content as a conflict copy beside the current version; `reject` returns `CommitError::Rejected` and writes nothing |
 | `durability` | list of backend ids | empty (the serving backend) | naming any other target is refused (`CommitError::PolicyUnavailable`): acknowledgement by other targets needs the composite backend |
-| `reads` | `local`, `latest` | `local` | resolved into the scope policy; no read path consults it (#131) |
+| `reads` | `local`, `latest` | `local` | `latest`: a read returns content whose committed version held still while it was read (retried, then an error), and the WebDAV presenter refetches instead of serving its cached copy. "Latest" is the newest version the serving target holds; asking the lease holder or every durability target is the composite backend's part |
 | `block_size` | a size such as `64KiB` | the block store's adaptive size | P2P rows record it and peers fetch and range-read by it; at most 8 MiB, half the frame body limit |
 | `class` | `sync`, `volume` | `sync` | `volume` parses but every commit to the scope is refused: positional block writes are not built |
+
+**Mounts follow the policy.** The daemon wraps every backend it mounts in a `ScopedBackend`, which reads the `.cascade` files stored in that backend along each path (cached for `POLICY_CACHE_TTL`; a `.cascade` written through the node applies at once; one that cannot be read or parsed fails the operation rather than defaulting to `writers = any`). In a `writers = lease` scope every presenter write, delete, move and new directory is refused with `CommitError::FenceRequired` (WebDAV `423 Locked`, NFS `ACCES`) unless the node holds a lease covering the path (`ScopedBackend::hold_lease`), in which case the write is committed under that fence with the path's current version as its precondition. A scope that sets `block_size` commits mount writes so the size applies; a `class = volume` scope refuses them.
 
 `conflicts = reject` acts at commit time only: a row a peer sends is merged as before, since it was already accepted where it was written.
 
