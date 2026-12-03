@@ -3947,3 +3947,88 @@ async fn block_fetch_over_an_unverified_session_names_the_cause() {
         "the failure must name the unverified session, got {rendered}",
     );
 }
+
+/// An inbound peer-relay terminal for a device that already holds a live
+/// TLS-verified session must not replace that session's handle with an
+/// unverified one: block fetches to the device keep going over the verified
+/// session and keep working.
+#[tokio::test]
+async fn inbound_relay_terminal_leaves_a_live_verified_session_in_place() {
+    let (_dir, engine) = make_engine("f");
+    engine
+        .set_data_authority(FixedDataAuthority::new(true, true))
+        .await;
+    let handle =
+        |tx: &mpsc::UnboundedSender<BepMessage>,
+         pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>>| PeerHandle {
+            caller_auth: CallerAuthentication::TlsVerified,
+            peer_domains: vec![CapabilityDomain::Content],
+            outbound: tx.clone(),
+            pending: pending.clone(),
+            manage_pending: Arc::new(Mutex::new(HashMap::new())),
+            next_request_id: Arc::new(AtomicU64::new(0)),
+        };
+    let (carry_tx, _carry_rx) = mpsc::unbounded_channel();
+    let carry_pending = Arc::new(Mutex::new(HashMap::new()));
+    engine
+        .peers
+        .lock()
+        .await
+        .insert("carry".into(), handle(&carry_tx, &carry_pending));
+    let (verified_tx, mut verified_rx) = mpsc::unbounded_channel();
+    let verified_pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    engine
+        .peers
+        .lock()
+        .await
+        .insert("source".into(), handle(&verified_tx, &verified_pending));
+    // The verified peer serves the block.
+    let block = b"held by the verified peer".to_vec();
+    let hash = BlockHash::from_data(&block);
+    let serving = block.clone();
+    let answers = verified_pending.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = verified_rx.recv().await {
+            if let BepMessage::Request { request_id, .. } = msg
+                && let Some(waiter) = answers.lock().await.remove(&request_id)
+            {
+                let _ = waiter.send(serving.clone());
+            }
+        }
+    });
+
+    engine.spawn_relay_terminal("carry", "source".into()).await;
+
+    // Wait until the inner session has either been turned away (its terminal
+    // is removed) or has registered itself in place of the verified handle.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let terminal_gone = !engine.relay_terminals.lock().await.contains_key("carry");
+        let replaced = engine
+            .peers
+            .lock()
+            .await
+            .get("source")
+            .is_none_or(|h| !h.outbound.same_channel(&verified_tx));
+        if terminal_gone || replaced {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the inner session neither ended nor registered",
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let peers = engine.peers.lock().await;
+    let current = peers.get("source").unwrap();
+    assert_eq!(current.caller_auth, CallerAuthentication::TlsVerified);
+    assert!(current.outbound.same_channel(&verified_tx));
+    drop(peers);
+    let fetched = engine
+        .fetch_block("x.bin", 0, u32::try_from(block.len()).unwrap(), hash.0)
+        .await
+        .unwrap();
+    assert_eq!(fetched, block);
+}
