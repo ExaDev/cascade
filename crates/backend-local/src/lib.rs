@@ -527,6 +527,9 @@ impl Backend for LocalBackend {
             anyhow::bail!("local backend is in upload-only mode");
         }
         let (abs, relative) = self.resolve_under_root(commit.path)?;
+        if let Some(fence) = &commit.fence {
+            fence.check_covers(Path::new(&relative))?;
+        }
         let (root, target, name, data, precondition, fence) = (
             self.root.clone(),
             abs.clone(),

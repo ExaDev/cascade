@@ -124,6 +124,9 @@ pub async fn commit_with_policy(
         }
         .into());
     }
+    if let Some(fence) = &commit.fence {
+        fence.check_covers(commit.path)?;
+    }
     if policy.writers == Writers::Lease && commit.fence.is_none() {
         return Err(CommitError::FenceRequired {
             path: commit.path.to_path_buf(),
@@ -151,21 +154,52 @@ pub async fn commit_with_policy(
         }
         .into()),
         Conflicts::Fork => {
-            let copy_path = PathBuf::from(conflict_vfs_path(&path_str(commit.path)?, device_name));
-            let copy = backend
-                .commit(&Commit {
-                    path: &copy_path,
-                    precondition: Precondition::CreateIfAbsent,
-                    ..commit
-                })
-                .await?;
-            Ok(CommitOutcome::Forked {
-                current: actual,
-                copy_path,
-                copy,
-            })
+            let base = conflict_vfs_path(&path_str(commit.path)?, device_name);
+            // A copy from the same device on the same day already holds the
+            // base name: number the next one rather than refuse the write.
+            for attempt in 1u32.. {
+                let copy_path = PathBuf::from(numbered_copy(&base, attempt));
+                match backend
+                    .commit(&Commit {
+                        path: &copy_path,
+                        precondition: Precondition::CreateIfAbsent,
+                        ..commit.clone()
+                    })
+                    .await
+                {
+                    Ok(copy) => {
+                        return Ok(CommitOutcome::Forked {
+                            current: actual,
+                            copy_path,
+                            copy,
+                        });
+                    }
+                    Err(error)
+                        if matches!(
+                            error.downcast_ref::<CommitError>(),
+                            Some(CommitError::PreconditionFailed { .. })
+                        ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            anyhow::bail!("no free conflict-copy name for {}", commit.path.display())
         }
     }
+}
+
+/// The `attempt`th conflict-copy name for `base`: `base` itself first, then
+/// `report (laptop 2026-05-27 2).conflict.pdf` and so on.
+fn numbered_copy(base: &str, attempt: u32) -> String {
+    if attempt == 1 {
+        return base.to_owned();
+    }
+    base.rfind(").conflict").map_or_else(
+        || format!("{base} {attempt}"),
+        |at| {
+            let (head, tail) = base.split_at(at);
+            format!("{head} {attempt}{tail}")
+        },
+    )
 }
 
 fn path_str(path: &Path) -> anyhow::Result<String> {

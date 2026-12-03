@@ -87,6 +87,35 @@ pub struct Fence {
     pub token: FencingToken,
 }
 
+impl Fence {
+    /// Whether `path` lies in this fence's scope: the scope's components are
+    /// a prefix of the path's (leading and trailing slashes ignored), so
+    /// scope `a/b` covers `a/b` and `a/b/c` but not `a/bc`.
+    #[must_use]
+    pub fn covers(&self, path: &Path) -> bool {
+        let scope = Path::new(self.scope.trim_matches('/'));
+        let path = path.strip_prefix("/").unwrap_or(path);
+        path.starts_with(scope)
+    }
+
+    /// Refuse a commit to `path` under this fence unless the fence covers it,
+    /// so writers of one lease always compare tokens under one scope.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitError::FenceOutOfScope`].
+    pub fn check_covers(&self, path: &Path) -> Result<(), CommitError> {
+        if self.covers(path) {
+            Ok(())
+        } else {
+            Err(CommitError::FenceOutOfScope {
+                path: path.to_path_buf(),
+                scope: self.scope.clone(),
+            })
+        }
+    }
+}
+
 /// One conditional write.
 #[derive(Debug, Clone)]
 pub struct Commit<'a> {
@@ -157,6 +186,14 @@ pub enum CommitError {
         path: PathBuf,
         /// The version the path holds (`None` for nothing).
         actual: Option<ContentVersion>,
+    },
+    /// The commit's fence is for a scope that does not contain its path.
+    #[error("{} is outside the fenced scope {scope}", .path.display())]
+    FenceOutOfScope {
+        /// The committed path.
+        path: PathBuf,
+        /// The fence's scope.
+        scope: String,
     },
     /// The scope's policy is `writers = lease` and the commit carried no
     /// fencing token.

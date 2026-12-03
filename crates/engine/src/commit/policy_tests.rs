@@ -332,3 +332,60 @@ async fn the_default_commit_is_refused_as_unsupported() {
         CommitError::Unsupported { .. }
     ));
 }
+
+#[tokio::test]
+async fn a_second_fork_on_the_same_day_is_kept_beside_the_first() {
+    let backend = MemBackend::with("doc.txt", 3);
+    let path = Path::new("doc.txt");
+    let mut copies = Vec::new();
+    for _ in 0..3 {
+        let outcome = commit_with_policy(
+            &backend,
+            &policy("conflicts=fork"),
+            &commit_to(path, 1, None),
+            "laptop",
+        )
+        .await
+        .unwrap();
+        let CommitOutcome::Forked { copy_path, .. } = outcome else {
+            panic!("expected a fork, got {outcome:?}");
+        };
+        copies.push(copy_path);
+    }
+    copies.sort();
+    copies.dedup();
+    assert_eq!(copies.len(), 3, "{copies:?}");
+    assert_eq!(backend.files.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn a_fence_covers_its_scope_component_wise() {
+    let fence = |scope: &str| Fence {
+        scope: scope.to_owned(),
+        token: FencingToken(1),
+    };
+    assert!(fence("").covers(Path::new("a/b.txt")));
+    assert!(fence("a").covers(Path::new("a/b.txt")));
+    assert!(fence("a/b.txt").covers(Path::new("a/b.txt")));
+    assert!(fence("/a/").covers(Path::new("/a/b.txt")));
+    assert!(!fence("a/b").covers(Path::new("a/bc.txt")));
+    assert!(!fence("x").covers(Path::new("a/b.txt")));
+}
+
+#[tokio::test]
+async fn a_fence_for_another_scope_is_refused() {
+    let backend = MemBackend::with("a/doc.txt", 1);
+    let mut commit = commit_to(Path::new("a/doc.txt"), 1, Some(1));
+    commit.fence = Some(Fence {
+        scope: "b".into(),
+        token: FencingToken(1),
+    });
+    let error = commit_with_policy(&backend, &policy("writers=lease"), &commit, "laptop")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        commit_error(&error),
+        CommitError::FenceOutOfScope { .. }
+    ));
+    assert!(backend.block_sizes.lock().unwrap().is_empty());
+}

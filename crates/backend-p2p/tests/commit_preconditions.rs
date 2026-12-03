@@ -192,6 +192,27 @@ async fn a_stale_fencing_token_is_refused() {
 /// holder's late commit is refused even though it expects the current
 /// version (the new holder has not written yet).
 #[tokio::test]
+async fn a_fence_for_another_scope_is_refused() {
+    let node = Node::new("a");
+    let error = node
+        .backend
+        .commit(&Commit {
+            fence: Some(Fence {
+                scope: "elsewhere".into(),
+                token: FencingToken(1),
+            }),
+            ..commit("doc.txt", b"one", Precondition::CreateIfAbsent)
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        commit_error(&error),
+        CommitError::FenceOutOfScope { .. }
+    ));
+    assert!(!node.has("doc.txt").await);
+}
+
+#[tokio::test]
 async fn an_advanced_fence_refuses_the_previous_holder() {
     let node = Node::new("a");
     let first = node

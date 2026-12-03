@@ -372,7 +372,7 @@ trait Backend: Send + Sync {
 
 ### Commits and preconditions
 
-`upload` and `update` overwrite unconditionally, so a late write silently supersedes a newer one. A commit names what the writer last read and the target checks that and writes in one atomic step, refusing with `CommitError::PreconditionFailed` when the path has moved on. A fenced commit also carries a lease's fencing token; the target keeps the highest token per fence scope and refuses a lower one with `CommitError::StaleFence`. The high-water mark is per target. A backend that cannot make the check atomic returns `CommitError::Unsupported` rather than writing unchecked.
+`upload` and `update` overwrite unconditionally, so a late write silently supersedes a newer one. A commit names what the writer last read and the target checks that and writes in one atomic step, refusing with `CommitError::PreconditionFailed` when the path has moved on. A fenced commit also carries a lease's fencing token; the target keeps the highest token per fence scope and refuses a lower one with `CommitError::StaleFence`, and refuses a fence whose scope does not contain the committed path (`CommitError::FenceOutOfScope`), so every writer of one lease compares tokens under one scope. The high-water mark is per target. A backend that cannot make the check atomic returns `CommitError::Unsupported` rather than writing unchecked.
 
 | Backend | Content version | Atomic check | Fencing |
 |---------|-----------------|--------------|---------|
@@ -927,7 +927,7 @@ A `[policy]` table (`:policy key=value ...` in the gitignore-style format, with 
 | `writers` | `any`, `lease` | `any` | `lease`: a commit without a fencing token is refused (`CommitError::FenceRequired`) |
 | `conflicts` | `fork`, `reject` | `reject` under `writers = lease`, else `fork` | on a failed precondition, `fork` commits the content as a conflict copy beside the current version; `reject` returns `CommitError::Rejected` and writes nothing |
 | `durability` | list of backend ids | empty (the serving backend) | naming any other target is refused (`CommitError::PolicyUnavailable`): acknowledgement by other targets needs the composite backend |
-| `reads` | `local`, `latest` | `local` | resolved into the scope policy; reads do not consult it yet |
+| `reads` | `local`, `latest` | `local` | resolved into the scope policy; no read path consults it (#131) |
 | `block_size` | a size such as `64KiB` | the block store's adaptive size | P2P rows record it and peers fetch and range-read by it; at most 8 MiB, half the frame body limit |
 | `class` | `sync`, `volume` | `sync` | `volume` parses but every commit to the scope is refused: positional block writes are not built |
 
