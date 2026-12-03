@@ -9,6 +9,7 @@
 mod p2p_harness;
 
 use cascade_backend_p2p::index::{FolderIndex, IndexEntry};
+use cascade_backend_p2p::{P2pBackend, P2pBackendConfig};
 use cascade_engine::backend::Backend;
 use cascade_engine::types::{Change, Cursor, FileEntry};
 use p2p_harness::{Node, assert_eventually, link, trust_all};
@@ -140,4 +141,91 @@ async fn row_from_a_second_index_handle_reaches_the_peer() {
         b.has("second.txt").await
     })
     .await;
+}
+
+/// Open the backend whose files live in `dir`, as a daemon start would.
+fn open_backend(dir: &std::path::Path) -> P2pBackend {
+    P2pBackend::open(P2pBackendConfig {
+        instance_id: "p2p-node".into(),
+        folder_id: "shared".into(),
+        display_name: "node".into(),
+        index_path: dir.join("index.db"),
+        block_store_root: dir.join("blocks"),
+        identity_dir: dir.join("identity"),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+/// A row in `dir`'s index for `path`, written through a handle of its own.
+fn write_row(dir: &std::path::Path, path: &str) {
+    FolderIndex::open(&dir.join("index.db"))
+        .unwrap()
+        .upsert(&IndexEntry {
+            path: path.into(),
+            is_dir: false,
+            size: 0,
+            modified: 0,
+            block_hashes: Vec::new(),
+            deleted: false,
+            row_version: 0,
+            version: vec![(1, 1)],
+        })
+        .unwrap();
+}
+
+/// The names of the live entries `changes` reports after `cursor`.
+async fn names_after(backend: &P2pBackend, cursor: &Cursor) -> Vec<String> {
+    let (changes, _) = backend.changes(Some(cursor)).await.unwrap();
+    changes
+        .iter()
+        .filter_map(|change| match change {
+            Change::Created(e) | Change::Updated { new: e, .. } => Some(e.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An engine keeps its cursor across a daemon restart. When the index file
+/// was replaced meanwhile (deleted and created again), its sequences start
+/// over, and a cursor from the old index must not hide the new index's rows.
+#[tokio::test]
+async fn cursor_from_a_replaced_index_misses_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..5 {
+        write_row(dir.path(), &format!("old{n}"));
+    }
+    let (_, cursor) = open_backend(dir.path()).changes(None).await.unwrap();
+
+    std::fs::remove_file(dir.path().join("index.db")).unwrap();
+    write_row(dir.path(), "new.txt");
+    let backend = open_backend(dir.path());
+    assert_eq!(
+        names_after(&backend, &cursor).await,
+        vec!["new.txt".to_string()]
+    );
+}
+
+/// An index restored from a backup keeps its id but goes back to a lower
+/// sequence. A cursor taken before the restore must not hide the rows written
+/// after it.
+#[tokio::test]
+async fn cursor_from_before_an_index_restore_misses_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    write_row(dir.path(), "kept.txt");
+    let backup = dir.path().join("index.db.backup");
+    std::fs::copy(dir.path().join("index.db"), &backup).unwrap();
+    for n in 0..5 {
+        write_row(dir.path(), &format!("lost{n}"));
+    }
+    let (_, cursor) = open_backend(dir.path()).changes(None).await.unwrap();
+
+    std::fs::copy(&backup, dir.path().join("index.db")).unwrap();
+    write_row(dir.path(), "after-restore.txt");
+    let backend = open_backend(dir.path());
+    let names = names_after(&backend, &cursor).await;
+    assert!(
+        names.contains(&"after-restore.txt".to_string()),
+        "the row written after the restore is missing from {names:?}",
+    );
 }
