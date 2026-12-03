@@ -685,6 +685,9 @@ async fn composite_mount_applies_the_config_root_policy_once() {
         .upload(std::path::Path::new("notes/b.txt"), b"y", &parent)
         .await
         .unwrap();
-    assert_eq!(std::fs::read(vault.path().join("notes/b.txt")).unwrap(), b"y");
+    assert_eq!(
+        std::fs::read(vault.path().join("notes/b.txt")).unwrap(),
+        b"y"
+    );
     backend.close().await.unwrap();
 }

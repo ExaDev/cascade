@@ -60,7 +60,9 @@ impl TreePolicy {
     /// A root `.cascade` file cannot be read or parsed, or a target is
     /// declared twice.
     pub fn new(root: PathBuf) -> Result<Self> {
-        let declared = layer(&root)?.map(|config| config.target).unwrap_or_default();
+        let declared = layer(&root)?
+            .map(|config| config.target)
+            .unwrap_or_default();
         let targets = resolve_targets(&declared)?;
         Ok(Self { root, targets })
     }
@@ -115,10 +117,11 @@ impl PolicySource for TreePolicy {
     }
 }
 
-/// The scope half of a composite's [`PolicySource`], as the engine's
-/// [`ScopedBackend`](cascade_engine::commit::scoped::ScopedBackend) reads it,
-/// so the wrapper around a composite and the composite itself apply one
-/// policy to every path.
+/// The scope half of a composite's [`PolicySource`].
+///
+/// The engine's [`ScopedBackend`](cascade_engine::commit::scoped::ScopedBackend)
+/// reads it, so the wrapper around a composite and the composite itself apply
+/// one policy to every path.
 pub struct ScopeSource(pub Arc<dyn PolicySource>);
 
 impl std::fmt::Debug for ScopeSource {

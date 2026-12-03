@@ -155,7 +155,10 @@ struct Inner {
 }
 
 /// The running placement loop: the signal that stops it and its task.
-type PlacementLoop = (tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>);
+type PlacementLoop = (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+);
 
 /// A backend over several children; see the [crate documentation](crate).
 pub struct CompositeBackend {
@@ -176,7 +179,8 @@ impl std::fmt::Debug for CompositeBackend {
 
 impl Drop for CompositeBackend {
     fn drop(&mut self) {
-        if let Some((stop, _)) = self.placement_loop().take() {
+        let running = self.placement_loop().take();
+        if let Some((stop, _)) = running {
             // No receiver left means the loop already ended.
             let _ = stop.send(true);
         }
@@ -375,9 +379,9 @@ impl Inner {
                 Ok(entry) => found.push((child, entry)),
                 Err(error) if is_not_found(&error) => {}
                 Err(error) => {
-                    failure.get_or_insert(
-                        error.context(format!("{} on {}", path.display(), child.name)),
-                    );
+                    failure.get_or_insert_with(|| {
+                        error.context(format!("{} on {}", path.display(), child.name))
+                    });
                 }
             }
         }
@@ -739,7 +743,11 @@ impl Backend for CompositeBackend {
         if failures.is_empty() {
             Ok(())
         } else {
-            anyhow::bail!("closing composite {}: {}", self.inner.id, failures.join("; "))
+            anyhow::bail!(
+                "closing composite {}: {}",
+                self.inner.id,
+                failures.join("; ")
+            )
         }
     }
 

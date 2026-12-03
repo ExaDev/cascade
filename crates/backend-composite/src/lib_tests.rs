@@ -280,7 +280,10 @@ async fn a_path_no_child_holds_is_not_found_and_an_unanswered_one_is_an_error() 
         ],
         &[],
     );
-    let error = unanswered.metadata(Path::new(".cascade")).await.unwrap_err();
+    let error = unanswered
+        .metadata(Path::new(".cascade"))
+        .await
+        .unwrap_err();
     assert!(
         !matches!(
             error.downcast_ref::<BackendError>(),
@@ -350,7 +353,7 @@ async fn close_reaches_every_child() {
         policy: Arc::new(FixedPolicy::default()),
     })
     .unwrap();
-    all.start_placement(std::time::Duration::from_secs(3600))
+    all.start_placement(std::time::Duration::from_hours(1))
         .unwrap();
     let error = all.close().await.unwrap_err();
     assert!(format!("{error:#}").contains("vault"), "{error:#}");
@@ -423,7 +426,11 @@ impl Backend for Unreachable {
 fn a_malformed_cascade_file_fails_the_tree_policy() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("sessions")).unwrap();
-    std::fs::write(root.path().join("sessions/.cascade"), ":polcy writers=lease\n").unwrap();
+    std::fs::write(
+        root.path().join("sessions/.cascade"),
+        ":polcy writers=lease\n",
+    )
+    .unwrap();
     let tree = TreePolicy::new(root.path().to_path_buf()).unwrap();
     assert!(tree.resolve(Path::new("notes.txt")).is_ok());
     assert!(tree.resolve(Path::new("sessions/a.jsonl")).is_err());
