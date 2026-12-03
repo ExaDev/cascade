@@ -38,7 +38,7 @@ impl SyncEngine {
     pub(crate) fn wake_conflict_worker(&self) {
         if !self.conflict_worker_started.swap(true, Ordering::AcqRel) {
             let engine = self.clone();
-            tokio::spawn(async move { engine.run_conflict_worker().await });
+            self.spawn_tracked(async move { engine.run_conflict_worker().await });
         }
         self.conflict_wake.notify_one();
     }
