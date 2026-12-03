@@ -1,0 +1,179 @@
+//! Applying a scope's `.cascade` policy to a commit.
+//!
+//! The backend checks the precondition and the fence; this module decides
+//! what the scope's policy makes of the outcome: whether a commit needs a
+//! fence at all, what block size it uses, and whether a commit whose
+//! precondition failed is refused or kept as a conflict copy.
+
+use std::path::{Path, PathBuf};
+
+use cascade_config::{Conflicts, PolicyConfig, Reads, ScopeClass, Writers};
+
+use super::{Commit, CommitError, Committed, ContentVersion, Precondition};
+use crate::backend::Backend;
+use crate::sync::conflict::conflict_vfs_path;
+
+/// A scope's policy with every unset key resolved to its default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopePolicy {
+    /// Who may write. Default `any`.
+    pub writers: Writers,
+    /// Targets that must acknowledge a commit. Default empty: the backend
+    /// serving the path alone.
+    pub durability: Vec<String>,
+    /// What a commit whose precondition failed does. Default `reject` in a
+    /// `writers = lease` scope (a lease exists so one writer's history is the
+    /// file's history) and `fork` otherwise.
+    pub conflicts: Conflicts,
+    /// Where reads are served from. Default `local`.
+    pub reads: Reads,
+    /// Block size override in bytes. Default `None`: the block store's
+    /// size-adaptive choice.
+    pub block_size: Option<u32>,
+    /// Workload class. Default `sync`.
+    pub class: ScopeClass,
+}
+
+impl Default for ScopePolicy {
+    fn default() -> Self {
+        Self::resolve(None)
+    }
+}
+
+impl ScopePolicy {
+    /// Resolve the policy a `.cascade` walk produced, defaulting unset keys.
+    #[must_use]
+    pub fn resolve(config: Option<&PolicyConfig>) -> Self {
+        let writers = config.and_then(|c| c.writers).unwrap_or(Writers::Any);
+        let default_conflicts = match writers {
+            Writers::Any => Conflicts::Fork,
+            Writers::Lease => Conflicts::Reject,
+        };
+        Self {
+            writers,
+            durability: config
+                .and_then(|c| c.durability.clone())
+                .unwrap_or_default(),
+            conflicts: config
+                .and_then(|c| c.conflicts)
+                .unwrap_or(default_conflicts),
+            reads: config.and_then(|c| c.reads).unwrap_or(Reads::Local),
+            block_size: config
+                .and_then(|c| c.block_size)
+                .map(cascade_config::BlockSize::as_bytes),
+            class: config.and_then(|c| c.class).unwrap_or(ScopeClass::Sync),
+        }
+    }
+}
+
+/// How a commit under a scope policy ended, short of an error.
+#[derive(Debug, Clone)]
+pub enum CommitOutcome {
+    /// The commit landed at its path.
+    Landed(Committed),
+    /// The path had moved on and the scope forks conflicts: the commit was
+    /// kept as a conflict copy beside the current version, which is unchanged.
+    Forked {
+        /// The version the path holds (`None` for nothing).
+        current: Option<ContentVersion>,
+        /// Where the conflict copy landed.
+        copy_path: PathBuf,
+        /// The conflict copy.
+        copy: Committed,
+    },
+}
+
+/// Commit `commit` to `backend` under `policy`.
+///
+/// The policy's block size, when set, replaces the commit's. A `writers =
+/// lease` scope refuses a commit without a fence. A failed precondition is
+/// refused with [`CommitError::Rejected`] under `conflicts = reject`, and
+/// under `conflicts = fork` the content is committed as a conflict copy named
+/// for `device_name` (created only if absent, under the same fence).
+///
+/// # Errors
+///
+/// [`CommitError::PolicyUnavailable`] for `class = volume` and for a
+/// `durability` naming any target other than `backend` (acknowledgement by
+/// other targets needs the composite backend), [`CommitError::FenceRequired`],
+/// [`CommitError::Rejected`], and any error the backend's commit returns other
+/// than a failed precondition.
+pub async fn commit_with_policy(
+    backend: &dyn Backend,
+    policy: &ScopePolicy,
+    commit: &Commit<'_>,
+    device_name: &str,
+) -> anyhow::Result<CommitOutcome> {
+    if policy.class == ScopeClass::Volume {
+        return Err(CommitError::PolicyUnavailable {
+            key: "class",
+            value: "volume".to_owned(),
+            reason: "positional block writes are not built; a volume scope cannot be committed to",
+        }
+        .into());
+    }
+    if policy
+        .durability
+        .iter()
+        .any(|target| target != backend.id())
+    {
+        return Err(CommitError::PolicyUnavailable {
+            key: "durability",
+            value: policy.durability.join(","),
+            reason: "a commit is acknowledged only by the backend serving its path",
+        }
+        .into());
+    }
+    if policy.writers == Writers::Lease && commit.fence.is_none() {
+        return Err(CommitError::FenceRequired {
+            path: commit.path.to_path_buf(),
+        }
+        .into());
+    }
+    let mut commit = commit.clone();
+    if policy.block_size.is_some() {
+        commit.block_size = policy.block_size;
+    }
+    let failure = match backend.commit(&commit).await {
+        Ok(committed) => return Ok(CommitOutcome::Landed(committed)),
+        Err(error) => error,
+    };
+    let Some(CommitError::PreconditionFailed { actual, .. }) =
+        failure.downcast_ref::<CommitError>()
+    else {
+        return Err(failure);
+    };
+    let actual = actual.clone();
+    match policy.conflicts {
+        Conflicts::Reject => Err(CommitError::Rejected {
+            path: commit.path.to_path_buf(),
+            actual,
+        }
+        .into()),
+        Conflicts::Fork => {
+            let copy_path = PathBuf::from(conflict_vfs_path(&path_str(commit.path)?, device_name));
+            let copy = backend
+                .commit(&Commit {
+                    path: &copy_path,
+                    precondition: Precondition::CreateIfAbsent,
+                    ..commit
+                })
+                .await?;
+            Ok(CommitOutcome::Forked {
+                current: actual,
+                copy_path,
+                copy,
+            })
+        }
+    }
+}
+
+fn path_str(path: &Path) -> anyhow::Result<String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path {}", path.display()))
+}
+
+#[cfg(test)]
+#[path = "policy_tests.rs"]
+mod tests;

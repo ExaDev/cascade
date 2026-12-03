@@ -22,6 +22,7 @@ pub mod backend;
 pub mod cache;
 #[cfg(any(feature = "native", feature = "portable"))]
 pub mod changefeed;
+pub mod commit;
 pub mod config;
 pub mod db;
 // The engine owns the cache manager and sync runner (daemon-level concerns) as

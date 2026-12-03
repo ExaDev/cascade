@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use crate::commit::{Commit, CommitError, Committed, ContentVersion, Fence};
 #[cfg(feature = "p2p")]
 use crate::manage::{DataAuthority, ManageDispatch};
 use crate::types::{Change, Cursor, FileEntry, FileId, Quota};
@@ -33,6 +34,15 @@ pub enum BackendError {
     /// The operation conflicts with the current state (e.g. name taken).
     #[error("conflict: {0}")]
     Conflict(String),
+}
+
+/// The error a backend returns for a commit operation it cannot perform.
+fn unsupported(backend: &str, operation: &'static str) -> anyhow::Error {
+    CommitError::Unsupported {
+        backend: backend.to_owned(),
+        operation,
+    }
+    .into()
 }
 
 // Note: Box<dyn Backend> is the owned concrete return type from create_backend.
@@ -158,6 +168,52 @@ pub trait Backend: Send + Sync {
     ) -> anyhow::Result<FileEntry> {
         let _ = (src_id, dst_parent_id, new_name);
         anyhow::bail!("move_by_id not implemented, use move_entry")
+    }
+
+    /// Write `commit.data` at `commit.path` only if `commit.precondition`
+    /// holds and `commit.fence` (when present) is not stale, checking both and
+    /// writing in one atomic step. See [`crate::commit`].
+    ///
+    /// The default refuses with [`CommitError::Unsupported`]: a backend that
+    /// cannot make the check atomic must not fall back to an unchecked write.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitError::PreconditionFailed`] when the path moved on,
+    /// [`CommitError::StaleFence`] when the token is behind this target's
+    /// high-water mark, [`CommitError::Unsupported`] when the backend cannot
+    /// check, or any I/O error.
+    async fn commit(&self, commit: &Commit<'_>) -> anyhow::Result<Committed> {
+        let _ = commit;
+        Err(unsupported(self.id(), "conditional commit"))
+    }
+
+    /// The version currently committed at `path` (`None` when nothing is),
+    /// to pass as [`Precondition::ReplaceIfVersion`](crate::commit::Precondition)
+    /// later. Read it before reading the content the next commit is based on:
+    /// a write landing between the two then fails that commit rather than
+    /// being overwritten.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitError::Unsupported`] by default, or any I/O error.
+    async fn committed_version(&self, path: &Path) -> anyhow::Result<Option<ContentVersion>> {
+        let _ = path;
+        Err(unsupported(self.id(), "committed versions"))
+    }
+
+    /// Record that a lease with `fence.token` now holds `fence.scope`, so this
+    /// target refuses any later commit with a lower token even before the new
+    /// holder commits. Raising the mark to a token it already holds, or below
+    /// it, leaves it unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitError::StaleFence`] when the target already holds a higher
+    /// token, [`CommitError::Unsupported`] by default, or any I/O error.
+    async fn advance_fence(&self, fence: &Fence) -> anyhow::Result<()> {
+        let _ = fence;
+        Err(unsupported(self.id(), "fencing"))
     }
 
     /// List immediate children of a directory by its native ID.
