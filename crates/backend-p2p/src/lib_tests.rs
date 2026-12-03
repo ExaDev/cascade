@@ -992,3 +992,44 @@ async fn close_waits_for_every_task_to_release_the_index() {
     assert_eq!(Arc::strong_count(&b.index), own_handles);
     assert!(!b.sync().has_peer(a.sync().device_id()).await);
 }
+
+/// The daemon mounts every backend inside a `ScopedBackend`; closing the
+/// wrapper must close the P2P backend inside it, so its tasks end and release
+/// the index.
+#[tokio::test]
+async fn closing_the_scoped_wrapper_closes_the_backend_inside() {
+    let (_dir_a, a) = make_backend();
+    let (_dir_b, b) = make_backend();
+    let b = Arc::new(b);
+    a.sync().trust(b.sync().device_id().to_string()).await;
+    b.sync().trust(a.sync().device_id().to_string()).await;
+    let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
+    let (addr, _) = b
+        .sync()
+        .start_listener("127.0.0.1:0".parse().unwrap(), cancel_rx)
+        .await
+        .unwrap();
+    a.sync()
+        .connect_to(crate::sync::Peer {
+            device_id: b.sync().device_id().to_string(),
+            address: addr,
+        })
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if b.sync().has_peer(a.sync().device_id()).await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(b.sync().has_peer(a.sync().device_id()).await);
+    let own_handles = 2;
+    assert!(Arc::strong_count(&b.index) > own_handles);
+
+    let inner: Arc<dyn Backend> = b.clone();
+    let wrapper = cascade_engine::commit::scoped::ScopedBackend::reading_own_policy(inner, "b");
+    wrapper.close().await.unwrap();
+
+    assert_eq!(Arc::strong_count(&b.index), own_handles);
+    assert!(!b.sync().has_peer(a.sync().device_id()).await);
+}

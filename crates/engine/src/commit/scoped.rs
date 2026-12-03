@@ -509,6 +509,10 @@ impl Backend for ScopedBackend {
         Ok(self.policy.policy_for(&path).await?.reads == Reads::Latest)
     }
 
+    async fn close(&self) -> anyhow::Result<()> {
+        self.inner.close().await
+    }
+
     #[cfg(feature = "p2p")]
     async fn set_manage_dispatch(&self, dispatch: Arc<dyn crate::manage::ManageDispatch>) {
         self.inner.set_manage_dispatch(dispatch).await;
