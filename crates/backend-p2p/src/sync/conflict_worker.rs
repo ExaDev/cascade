@@ -164,8 +164,8 @@ impl SyncEngine {
                 .fetch_block(&entry.path, index, block_size, hash.0)
                 .await
             {
-                Some(data) => self.blocks.store_block(&hash, &data).await,
-                None => Err(anyhow::anyhow!("no connected peer has it")),
+                Ok(data) => self.blocks.store_block(&hash, &data).await,
+                Err(e) => Err(e.into()),
             };
             match held {
                 Ok(()) => stored += 1,

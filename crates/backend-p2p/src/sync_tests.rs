@@ -3904,3 +3904,46 @@ async fn handle_message_drops_exec_exit_without_exec_domain() {
         "consumer must not receive an exit from a non-exec peer, got {result:?}",
     );
 }
+
+/// A block request over an unverified (relayed or hole-punched) session, with
+/// the data-plane authority installed as the daemon installs it, comes back
+/// empty because the serving side refuses data on such sessions. The failure
+/// must name that cause, not report a generic miss.
+#[tokio::test]
+async fn block_fetch_over_an_unverified_session_names_the_cause() {
+    let (_dir, engine) = make_engine("f");
+    engine
+        .set_data_authority(FixedDataAuthority::new(true, true))
+        .await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    engine.peers.lock().await.insert(
+        "relayed-peer".into(),
+        PeerHandle {
+            caller_auth: CallerAuthentication::Unverified,
+            peer_domains: vec![CapabilityDomain::Content],
+            outbound: tx,
+            pending: pending.clone(),
+            manage_pending: Arc::new(Mutex::new(HashMap::new())),
+            next_request_id: Arc::new(AtomicU64::new(0)),
+        },
+    );
+    // The serving side's answer to a refused request: an empty response.
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if let BepMessage::Request { request_id, .. } = msg
+                && let Some(waiter) = pending.lock().await.remove(&request_id)
+            {
+                let _ = waiter.send(Vec::new());
+            }
+        }
+    });
+
+    let outcome = engine.fetch_block("x.bin", 0, 4, [7u8; 32]).await;
+    let rendered = format!("{outcome:?}");
+    assert!(
+        rendered.contains("unverified"),
+        "the failure must name the unverified session, got {rendered}",
+    );
+}
