@@ -1,9 +1,11 @@
 //! Gitignore-style `.cascade` parser.
 //!
 //! Lines starting with `#` are comments. `!` negates an ignore.
-//! Directives start with `:` for cache, lifecycle, pin, unpin, p2p.
+//! Directives start with `:`; only `:policy` is read here, and the others the
+//! design names are an error pointing at the structured formats.
 //! Conditional blocks: `:[<expr>]` opens, `:[end]` closes.
 
+use crate::error::ConfigError;
 use crate::policy::PolicyConfig;
 use crate::types::{CascadeConfig, IgnoreRule};
 
@@ -12,7 +14,7 @@ use crate::types::{CascadeConfig, IgnoreRule};
 /// # Errors
 ///
 /// A `:policy` directive whose pairs [`PolicyConfig::parse_directive`]
-/// refuses.
+/// refuses, or any other directive ([`ConfigError`]).
 pub fn parse(content: &str) -> anyhow::Result<CascadeConfig> {
     let mut config = CascadeConfig::empty();
     let condition_stack: Vec<String> = Vec::new();
@@ -59,11 +61,16 @@ pub fn parse(content: &str) -> anyhow::Result<CascadeConfig> {
     Ok(config)
 }
 
+/// The `.cascade` formats that read every setting.
+const STRUCTURED_FORMATS: &[&str] = &[".cascade.toml", ".cascade.yaml", ".cascade.json"];
+
 /// Parse a directive line (after the `:` prefix).
 ///
 /// `:policy` is parsed into [`CascadeConfig::policy`]; a repeated `:policy`
-/// line overlays the earlier one key by key. The other directives (`:cache`,
-/// `:lifecycle`, `:pin`, `:unpin`, `:p2p`) are not read by this format yet.
+/// line overlays the earlier one key by key. `:cache`, `:lifecycle`, `:pin`,
+/// `:unpin` and `:p2p` are read only by the structured formats, so here they
+/// are an error naming those formats rather than a line that silently does
+/// nothing; any other directive is unknown.
 fn parse_directive(
     directive: &str,
     _conditions: &[String],
@@ -72,16 +79,63 @@ fn parse_directive(
     let (name, body) = directive
         .split_once(char::is_whitespace)
         .unwrap_or((directive, ""));
-    if name == "policy" {
-        let policy = PolicyConfig::parse_directive(body)?;
-        crate::types::overlay_policy(&mut config.policy, Some(policy));
+    match name {
+        "policy" => {
+            let policy = PolicyConfig::parse_directive(body)?;
+            crate::types::overlay_policy(&mut config.policy, Some(policy));
+            Ok(())
+        }
+        "cache" | "lifecycle" | "pin" | "unpin" | "p2p" => Err(ConfigError::DirectiveNotInFormat {
+            directive: name.to_owned(),
+            supported_in: STRUCTURED_FORMATS,
+        }
+        .into()),
+        other => Err(ConfigError::UnknownDirective {
+            directive: other.to_owned(),
+        }
+        .into()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every directive the design names but this format does not read is a
+    /// typed error naming it and the formats that do read it, never a line
+    /// silently skipped.
+    #[test]
+    fn unread_directives_fail_naming_the_formats_that_read_them() {
+        for directive in ["cache", "lifecycle", "pin", "unpin", "p2p"] {
+            let error = parse(&format!(":{directive} max_size=5GB\n")).unwrap_err();
+            let typed = error.downcast_ref::<crate::ConfigError>().unwrap();
+            assert_eq!(
+                typed,
+                &crate::ConfigError::DirectiveNotInFormat {
+                    directive: directive.to_owned(),
+                    supported_in: &[".cascade.toml", ".cascade.yaml", ".cascade.json"],
+                }
+            );
+            assert!(error.to_string().contains(".cascade.toml"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_directive_is_an_error() {
+        let error = parse(":quorum 3\n").unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<crate::ConfigError>(),
+            Some(&crate::ConfigError::UnknownDirective {
+                directive: "quorum".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn a_conditional_block_line_is_not_a_directive() {
+        let config = parse(":[device.tag == \"laptop\"]\n*.tmp\n:[end]\n").unwrap();
+        assert_eq!(config.ignore.len(), 1);
+    }
 
     #[test]
     fn parse_simple_ignores() {

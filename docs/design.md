@@ -828,11 +828,9 @@ For `.cascade` files (no extension). Every line is one of:
 | `#` | Comment — skipped |
 | `:[<expr>]` | Open conditional block |
 | `:[end]` | Close conditional block |
-| `:cache ...` | Cache directive |
-| `:lifecycle ...` | Lifecycle directive |
-| `:pin <pattern>` | Pin directive |
-| `:unpin <pattern>` | Unpin directive |
-| `:p2p ...` | P2P directive |
+| `:policy key=value ...` | Scope policy directive |
+| `:cache`, `:lifecycle`, `:pin`, `:unpin`, `:p2p` | Not read by this format: a parse error (`ConfigError::DirectiveNotInFormat`) naming `.cascade.toml`, `.cascade.yaml` and `.cascade.json`, which read them |
+| any other `:name` | A parse error (`ConfigError::UnknownDirective`) |
 | `!pattern` | Negated ignore (un-ignore) |
 | blank | Skipped |
 | anything else | Ignore pattern (`.gitignore` semantics) |
