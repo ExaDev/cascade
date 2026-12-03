@@ -19,6 +19,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use cascade_engine::backend::Backend;
+use cascade_engine::commit::{Commit, CommitError, ContentVersion, Precondition};
 use cascade_engine::manage::{Capability, Scope};
 use cascade_engine::types::{Change, DirEntry, FileEntry as EngineFileEntry, FileId};
 use serde::Deserialize;
@@ -101,7 +103,9 @@ fn dir_entry_to_schema(parent_path: &str, entry: &DirEntry) -> FileEntry {
 }
 
 /// Map an engine [`FileEntry`](EngineFileEntry) to the schema view.
-fn engine_entry_to_schema(path: &str, entry: &EngineFileEntry) -> FileEntry {
+///
+/// `etag` is the entry's [`file_etag`], the value a conditional `PUT` names.
+fn engine_entry_to_schema(path: &str, entry: &EngineFileEntry, etag: Option<String>) -> FileEntry {
     FileEntry {
         name: entry.name.clone(),
         path: path.to_owned(),
@@ -112,7 +116,73 @@ fn engine_entry_to_schema(path: &str, entry: &EngineFileEntry) -> FileEntry {
         },
         size: entry.size,
         mtime: entry.mod_time,
-        etag: entry.hash.clone(),
+        etag,
+    }
+}
+
+/// The etag of the file at `backend_rel`: the version the backend has
+/// committed there when it reports one (so an `If-Match` naming it can be
+/// checked by the backend's commit in the same step as the write), otherwise
+/// the content hash. Surrounding quotes a backend's version carries (an S3
+/// `ETag`) are left off, as `If-Match` values are read without them.
+async fn file_etag(
+    backend: &dyn Backend,
+    backend_rel: &FsPath,
+    entry: &EngineFileEntry,
+) -> Result<Option<String>, ApiError> {
+    match backend.committed_version(backend_rel).await {
+        Ok(Some(version)) => Ok(Some(version.as_str().trim_matches('"').to_owned())),
+        Ok(None) => Ok(entry.hash.clone()),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<CommitError>(),
+                Some(CommitError::Unsupported { .. })
+            ) =>
+        {
+            Ok(entry.hash.clone())
+        }
+        Err(error) => Err(ApiError::internal(format!(
+            "could not read the file version: {error}"
+        ))),
+    }
+}
+
+/// The backend serving `path` in `folder`, with the path relative to it.
+fn resolve(state: &AppState, folder: &str, path: &str) -> (Arc<dyn Backend>, PathBuf) {
+    let rel = folder_base(folder).join(path.trim_start_matches('/'));
+    let vfs = state.engine.vfs();
+    let tree = vfs
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (backend, backend_rel) = tree.resolve(&rel);
+    (backend.clone(), backend_rel)
+}
+
+/// The API error for a write the backend's commit, or the scope policy around
+/// it, refused: `412` when the file is not at the version the request named,
+/// `409` when a lease this node does not hold covers the path, `403` when the
+/// scope allows no such write, `422` when the backend cannot check a
+/// precondition atomically. Any other failure is internal.
+fn write_error(error: &anyhow::Error, what: &str) -> ApiError {
+    match error.downcast_ref::<CommitError>() {
+        Some(CommitError::PreconditionFailed { .. } | CommitError::Rejected { .. }) => {
+            ApiError::new(
+                ErrorCode::PreconditionFailed,
+                "If-Match etag does not match the current entry",
+            )
+        }
+        Some(
+            refused @ (CommitError::FenceRequired { .. }
+            | CommitError::StaleFence { .. }
+            | CommitError::FenceOutOfScope { .. }),
+        ) => ApiError::new(ErrorCode::Conflict, refused.to_string()),
+        Some(refused @ CommitError::PolicyUnavailable { .. }) => {
+            ApiError::new(ErrorCode::Forbidden, refused.to_string())
+        }
+        Some(refused @ CommitError::Unsupported { .. }) => ApiError::unprocessable(format!(
+            "this folder's backend cannot check If-Match in the same step as the write: {refused}"
+        )),
+        None => ApiError::internal(format!("could not {what}: {error}")),
     }
 }
 
@@ -176,7 +246,13 @@ async fn folder_entry(
     )?;
     require_known_folder(&state, &folder)?;
     let entry = metadata(&state, &folder, &path).await?;
-    Ok(Json(engine_entry_to_schema(&path, &entry)))
+    let (backend, backend_rel) = resolve(&state, &folder, &path);
+    let etag = if entry.is_dir {
+        None
+    } else {
+        file_etag(backend.as_ref(), &backend_rel, &entry).await?
+    };
+    Ok(Json(engine_entry_to_schema(&path, &entry, etag)))
 }
 
 /// `GET /v1/folders/{folder}/search` — capability: `status:read`. Substring
@@ -265,8 +341,9 @@ async fn fetch_file(
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type);
-    if let Some(hash) = &entry.hash {
-        builder = builder.header(header::ETAG, format!("\"{hash}\""));
+    let (backend, backend_rel) = resolve(state, folder, path);
+    if let Some(etag) = file_etag(backend.as_ref(), &backend_rel, &entry).await? {
+        builder = builder.header(header::ETAG, format!("\"{etag}\""));
     }
 
     let body = if include_body {
@@ -307,28 +384,38 @@ async fn put_file(
         ));
     }
 
-    let base = folder_base(&folder);
-    let rel = base.join(path.trim_start_matches('/'));
-    let vfs = state.engine.vfs();
-    let (backend, backend_rel) = {
-        let tree = vfs
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (backend, backend_rel) = tree.resolve(&rel);
-        (backend.clone(), backend_rel)
-    };
+    let (backend, backend_rel) = resolve(&state, &folder, &path);
+
+    // A conditional write names the version it read: the backend checks it
+    // and writes in one step, so of two writers that read the same version
+    // exactly one lands and the other gets 412.
+    if let Some(expected) = if_match(&headers)? {
+        let committed = backend
+            .commit(&Commit {
+                path: &backend_rel,
+                data: &body,
+                precondition: Precondition::ReplaceIfVersion(ContentVersion::new(expected)),
+                fence: None,
+                block_size: None,
+            })
+            .await
+            .map_err(|e| write_error(&e, "write file"))?;
+        let etag = committed.version.as_str().trim_matches('"').to_owned();
+        return Ok((
+            StatusCode::OK,
+            Json(engine_entry_to_schema(&path, &committed.entry, Some(etag))),
+        )
+            .into_response());
+    }
 
     let written = match backend.metadata(&backend_rel).await {
         Ok(existing) if existing.is_dir => {
             return Err(ApiError::unprocessable("path is a directory, not a file"));
         }
-        Ok(existing) => {
-            check_if_match(&headers, existing.hash.as_deref())?;
-            backend
-                .update(&FileId(existing.id.0.clone()), &body)
-                .await
-                .map_err(|e| ApiError::internal(format!("could not write file: {e}")))?
-        }
+        Ok(existing) => backend
+            .update(&FileId(existing.id.0.clone()), &body)
+            .await
+            .map_err(|e| write_error(&e, "write file"))?,
         Err(_) => {
             // New file: address it under its parent directory.
             let parent_rel = backend_rel
@@ -342,13 +429,14 @@ async fn put_file(
             backend
                 .upload(&backend_rel, &body, &FileId(parent.id.0.clone()))
                 .await
-                .map_err(|e| ApiError::internal(format!("could not write file: {e}")))?
+                .map_err(|e| write_error(&e, "write file"))?
         }
     };
+    let etag = file_etag(backend.as_ref(), &backend_rel, &written).await?;
 
     Ok((
         StatusCode::OK,
-        Json(engine_entry_to_schema(&path, &written)),
+        Json(engine_entry_to_schema(&path, &written, etag)),
     )
         .into_response())
 }
@@ -381,7 +469,7 @@ async fn delete_file(
     backend
         .delete(&entry)
         .await
-        .map_err(|e| ApiError::internal(format!("could not delete file: {e}")))?;
+        .map_err(|e| write_error(&e, "delete file"))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -438,13 +526,13 @@ async fn create_dir_handler(
         backend
             .create_dir(&backend_rel)
             .await
-            .map_err(|e| ApiError::internal(format!("could not create directory: {e}")))?
+            .map_err(|e| write_error(&e, "create directory"))?
     } else {
         match backend.metadata(&parent_rel).await {
             Ok(parent) => backend
                 .create_dir_with_parent(&dir_name, &FileId(parent.id.0.clone()))
                 .await
-                .map_err(|e| ApiError::internal(format!("could not create directory: {e}")))?,
+                .map_err(|e| write_error(&e, "create directory"))?,
             Err(e) => {
                 return Err(ApiError::not_found(format!(
                     "parent directory not found: {e}"
@@ -455,7 +543,7 @@ async fn create_dir_handler(
 
     Ok((
         StatusCode::CREATED,
-        Json(engine_entry_to_schema(&path, &created)),
+        Json(engine_entry_to_schema(&path, &created, None)),
     )
         .into_response())
 }
@@ -507,11 +595,16 @@ async fn move_entry_handler(
     let moved = backend
         .move_entry(&backend_src, &backend_dst)
         .await
-        .map_err(|e| ApiError::internal(format!("could not move entry: {e}")))?;
+        .map_err(|e| write_error(&e, "move entry"))?;
+    let moved_etag = if moved.is_dir {
+        None
+    } else {
+        file_etag(backend.as_ref(), &backend_dst, &moved).await?
+    };
 
     Ok((
         StatusCode::OK,
-        Json(engine_entry_to_schema(&body.to, &moved)),
+        Json(engine_entry_to_schema(&body.to, &moved, moved_etag)),
     )
         .into_response())
 }
@@ -683,22 +776,15 @@ fn build_targz(files: &[(String, Vec<u8>)]) -> std::io::Result<Vec<u8>> {
     Ok(buffer)
 }
 
-/// Enforce an `If-Match` precondition against the current etag, when present.
-fn check_if_match(headers: &HeaderMap, current_hash: Option<&str>) -> Result<(), ApiError> {
-    let Some(if_match) = headers.get(header::IF_MATCH) else {
-        return Ok(());
-    };
-    let requested = if_match
-        .to_str()
-        .map_err(|_| ApiError::unprocessable("If-Match header is not valid text"))?
-        .trim()
-        .trim_matches('"');
-    if current_hash == Some(requested) {
-        Ok(())
-    } else {
-        Err(ApiError::new(
-            ErrorCode::PreconditionFailed,
-            "If-Match etag does not match the current entry",
-        ))
-    }
+/// The etag an `If-Match` header names, without its quotes, when present.
+fn if_match(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    headers
+        .get(header::IF_MATCH)
+        .map(|value| {
+            value
+                .to_str()
+                .map(|text| text.trim().trim_matches('"').to_owned())
+                .map_err(|_| ApiError::unprocessable("If-Match header is not valid text"))
+        })
+        .transpose()
 }

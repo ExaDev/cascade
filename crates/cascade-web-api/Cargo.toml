@@ -23,9 +23,14 @@ async-trait.workspace = true
 tar = "0.4"
 flate2 = "1"
 ring = "0.17"
+anyhow.workspace = true
 
 [dev-dependencies]
+cascade-backend-local = { path = "../backend-local" }
+cascade-backend-p2p = { path = "../backend-p2p" }
 tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+toml.workspace = true
 tower = "0.5"
 
 [lints]
