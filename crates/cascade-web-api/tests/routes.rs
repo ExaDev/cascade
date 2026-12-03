@@ -1534,3 +1534,45 @@ async fn exec_ticket_route_is_registered() {
     // Not 404: the route is wired. (401 or 422 is fine.)
     assert_ne!(status, StatusCode::NOT_FOUND, "route should be registered");
 }
+
+#[tokio::test]
+async fn holdings_requires_status_read() {
+    let h = Harness::new();
+    let node = h.node_id();
+    let token = h.issue(
+        "dr",
+        &node,
+        Capability::DataRead,
+        Scope::folder("p2p-shared"),
+    );
+    let (status, _, body) = h
+        .send(authed_get(
+            "/v1/folders/p2p-shared/holdings/a.bin",
+            &token,
+            &node,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_error_code(&body, "unauthorised");
+}
+
+#[tokio::test]
+async fn holdings_of_an_absent_path_is_not_found() {
+    let h = Harness::new();
+    let node = h.node_id();
+    let token = h.issue(
+        "sr",
+        &node,
+        Capability::StatusRead,
+        Scope::folder("p2p-shared"),
+    );
+    let (status, _, body) = h
+        .send(authed_get(
+            "/v1/folders/p2p-shared/holdings/absent.bin",
+            &token,
+            &node,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    assert_error_code(&body, "not_found");
+}

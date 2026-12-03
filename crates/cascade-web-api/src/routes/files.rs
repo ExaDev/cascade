@@ -30,6 +30,7 @@ use crate::error::{ApiError, ErrorCode};
 use crate::routes::{decode_cursor, encode_cursor, require_data_plane_ready, require_known_folder};
 use crate::schemas::common::{DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, MIN_PAGE_LIMIT};
 use crate::schemas::files::{EntryKind, FileEntry, FolderChildren, SearchResponse};
+use crate::schemas::holdings::HoldingsResponse;
 use crate::state::AppState;
 
 /// The default content type for a file whose backend reports no MIME type.
@@ -40,6 +41,10 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/folders/{folder}/children", get(children))
         .route("/v1/folders/{folder}/entries/{*path}", get(folder_entry))
+        .route(
+            "/v1/folders/{folder}/holdings/{*path}",
+            get(folder_holdings),
+        )
         .route("/v1/folders/{folder}/search", get(search))
         .route("/v1/folders/{folder}/archive", get(archive))
         .route(
@@ -253,6 +258,36 @@ async fn folder_entry(
         file_etag(backend.as_ref(), &backend_rel, &entry).await?
     };
     Ok(Json(engine_entry_to_schema(&path, &entry, etag)))
+}
+
+/// `GET /v1/folders/{folder}/holdings/{path}` — capability: `status:read`.
+/// Which blocks of the file each holder has and whether it meets its
+/// replication policy, answered from indexes without reading the file.
+async fn folder_holdings(
+    State(state): State<AppState>,
+    session: Session,
+    Path((folder, path)): Path<(String, String)>,
+) -> Result<Json<HoldingsResponse>, ApiError> {
+    session.require(
+        &state,
+        Capability::StatusRead,
+        &Scope::folder(folder.clone()),
+    )?;
+    require_known_folder(&state, &folder)?;
+    let rel = folder_base(&folder).join(path.trim_start_matches('/'));
+    let vfs = state.engine.vfs();
+    let (backend, backend_rel) = {
+        let tree = vfs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (backend, backend_rel) = tree.resolve(&rel);
+        (backend.clone(), backend_rel)
+    };
+    let holdings = backend
+        .path_holdings(&backend_rel)
+        .await
+        .map_err(|_| ApiError::not_found(format!("no entry at {path}")))?;
+    Ok(Json(holdings.into()))
 }
 
 /// `GET /v1/folders/{folder}/search` — capability: `status:read`. Substring
