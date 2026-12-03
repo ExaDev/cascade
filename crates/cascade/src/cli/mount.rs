@@ -3,13 +3,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use cascade_engine::commit::scoped::ScopedBackend;
 use cascade_engine::engine::{EngineConfig, NativeEngine};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use cascade_engine::presenter::VfsPresenter;
 use cascade_presenter_nfs::nfs::server::{NfsCacheMode, NfsServer, NfsServerConfig};
 use cascade_presenter_webdav::WebDavPresenter;
 
+use super::backends::{cli_backend_factory, create_backend};
 use super::init::{BackendConfig, CascadeConfig, P2pConfig, WebConfig};
 use super::{CliContext, is_process_alive};
 
@@ -1719,86 +1719,6 @@ pub fn stop(_ctx: &CliContext) -> anyhow::Result<()> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// The daemon's [`BackendFactory`](cascade_engine::backend::BackendFactory)
-/// implementation — the composition-edge adapter that lets the engine build a
-/// backend at runtime (the management-plane `BackendAdd` path) without depending
-/// on any concrete backend crate. It parses the supplied TOML fragment and
-/// routes to the same per-type [`create_backend`] factories the daemon uses at
-/// startup.
-struct CliBackendFactory;
-
-impl cascade_engine::backend::BackendFactory for CliBackendFactory {
-    fn create(
-        &self,
-        name: &str,
-        backend_type: &str,
-        config_toml: &str,
-    ) -> Result<Arc<dyn cascade_engine::backend::Backend>> {
-        let config: toml::Value = toml::from_str(config_toml)
-            .with_context(|| format!("parsing config for backend `{name}`"))?;
-        // The management-plane hot-reload path does not carry the daemon's
-        // shared HTTP client; pass None so the gdrive backend builds its own
-        // default pooled client (still on the daemon's runtime, so no stranding).
-        let backend = create_backend(name, backend_type, &config, None)?;
-        Ok(Arc::from(backend))
-    }
-}
-
-/// A shared [`CliBackendFactory`] for injection into an [`EngineConfig`].
-fn cli_backend_factory() -> Arc<dyn cascade_engine::backend::BackendFactory> {
-    Arc::new(CliBackendFactory)
-}
-
-/// Instantiate a backend by type, using its per-backend TOML config.
-///
-/// When `shared_http` is `Some`, the gdrive backend uses the daemon's shared
-/// pooled client; when `None` (the management-plane hot-reload path), it builds
-/// its own default pooled client. All other backend types ignore it.
-///
-/// Every backend is wrapped in a [`ScopedBackend`] reading the `.cascade`
-/// files it stores, so every presenter's reads and writes follow each path's
-/// scope policy (lease scopes, block size, volume class, latest reads).
-fn create_backend(
-    name: &str,
-    backend_type: &str,
-    config: &toml::Value,
-    shared_http: Option<Arc<dyn cascade_engine::portable::HttpClient>>,
-) -> Result<Box<dyn cascade_engine::backend::Backend>> {
-    let inner = create_unscoped_backend(name, backend_type, config, shared_http)?;
-    Ok(Box::new(ScopedBackend::reading_own_policy(
-        Arc::from(inner),
-        name,
-    )))
-}
-
-/// Instantiate the backend `create_backend` wraps.
-fn create_unscoped_backend(
-    name: &str,
-    backend_type: &str,
-    config: &toml::Value,
-    shared_http: Option<Arc<dyn cascade_engine::portable::HttpClient>>,
-) -> Result<Box<dyn cascade_engine::backend::Backend>> {
-    match backend_type {
-        "gdrive" => {
-            let store = Arc::new(cascade_backend_gdrive::token_store::PlatformTokenStore);
-            match shared_http {
-                Some(http) => {
-                    cascade_backend_gdrive::create_backend_with_store_and_http(config, store, http)
-                }
-                None => cascade_backend_gdrive::create_backend_with_store(config, store),
-            }
-            .with_context(|| format!("failed to create gdrive backend `{name}`"))
-        }
-        "s3" => cascade_backend_s3::create_backend(config)
-            .with_context(|| format!("failed to create s3 backend `{name}`")),
-        "local" => cascade_backend_local::create_backend(config)
-            .with_context(|| format!("failed to create local backend `{name}`")),
-        "p2p" => cascade_backend_p2p::create_backend(config)
-            .with_context(|| format!("failed to create p2p backend `{name}`")),
-        other => anyhow::bail!("unsupported backend type: {other}"),
-    }
-}
 
 /// Rebuild backends from the main config in deterministic alphabetical order.
 /// Fails loudly on an empty or duplicate mount path.
