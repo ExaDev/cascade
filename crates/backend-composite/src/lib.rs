@@ -23,7 +23,13 @@
 //!   names before the write returns. Every other target the placement names
 //!   receives the file eventually, from [`CompositeBackend::reconcile`].
 //! - **Reads** go to the fastest child that has the file, and through the mesh
-//!   child its peers are asked for blocks fastest target first.
+//!   child its peers are asked for blocks fastest target first. Under
+//!   `reads = latest` only the authority serves the read, so the bytes are
+//!   those of the version [`Backend::committed_version`] reports.
+//! - **Policy** comes from one [`PolicySource`]; [`CompositeBackend::scope_source`]
+//!   hands its scope keys to the `ScopedBackend` that wraps the composite, so
+//!   the wrapper's lease and class checks and the composite's placement and
+//!   `durability` read the same tree. The children are not wrapped.
 //! - **Placement** ([`CompositeBackend::reconcile`]) runs the same
 //!   [`cascade_engine::replication::place`] on every node: a node whose own
 //!   machine target is named fetches every block it lacks (this is how merged
@@ -49,8 +55,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use cascade_config::{TargetClass, TargetRole};
-use cascade_engine::backend::{Backend, BackendFactory};
+use cascade_config::{Reads, TargetClass, TargetRole};
+use cascade_engine::backend::{Backend, BackendError, BackendFactory};
 use cascade_engine::commit::{Commit, CommitError, Committed, ContentVersion, Fence, Precondition};
 use cascade_engine::holdings::PathHoldings;
 use cascade_engine::replication::{ReplicationError, Target, read_order};
@@ -58,7 +64,7 @@ use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use tokio::sync::Mutex;
 
 pub use placement::ReconcileReport;
-pub use policy::{FixedPolicy, PolicySource, ResolvedScope, TreePolicy};
+pub use policy::{FixedPolicy, PolicySource, ResolvedScope, ScopeSource, TreePolicy};
 
 /// One child backend and the target it is, if it is one.
 struct Child {
@@ -148,11 +154,15 @@ struct Inner {
     reads: AtomicU64,
 }
 
+/// The running placement loop: the signal that stops it and its task.
+type PlacementLoop = (tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>);
+
 /// A backend over several children; see the [crate documentation](crate).
 pub struct CompositeBackend {
     inner: Arc<Inner>,
-    /// Stops the placement loop when the backend is dropped.
-    stop: Option<tokio::sync::watch::Sender<bool>>,
+    /// The placement loop, stopped by [`Backend::close`] or, failing that,
+    /// when the backend is dropped.
+    placement: std::sync::Mutex<Option<PlacementLoop>>,
 }
 
 impl std::fmt::Debug for CompositeBackend {
@@ -166,7 +176,7 @@ impl std::fmt::Debug for CompositeBackend {
 
 impl Drop for CompositeBackend {
     fn drop(&mut self) {
-        if let Some(stop) = &self.stop {
+        if let Some((stop, _)) = self.placement_loop().take() {
             // No receiver left means the loop already ended.
             let _ = stop.send(true);
         }
@@ -234,8 +244,22 @@ impl CompositeBackend {
         inner.authority()?;
         Ok(Self {
             inner: Arc::new(inner),
-            stop: None,
+            placement: std::sync::Mutex::new(None),
         })
+    }
+
+    fn placement_loop(&self) -> std::sync::MutexGuard<'_, Option<PlacementLoop>> {
+        self.placement
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The scope keys of this composite's policy, for the
+    /// [`ScopedBackend`](cascade_engine::commit::scoped::ScopedBackend) that
+    /// wraps it, so the wrapper and the composite read one policy.
+    #[must_use]
+    pub fn scope_source(&self) -> Arc<dyn cascade_engine::commit::scoped::PolicySource> {
+        Arc::new(ScopeSource(Arc::clone(&self.inner.policy)))
     }
 
     /// Run [`Self::reconcile`] every `interval` until the backend is dropped.
@@ -243,12 +267,12 @@ impl CompositeBackend {
     /// # Errors
     ///
     /// Called outside a Tokio runtime.
-    pub fn start_placement(&mut self, interval: Duration) -> Result<()> {
+    pub fn start_placement(&self, interval: Duration) -> Result<()> {
         let runtime = tokio::runtime::Handle::try_current()
             .context("the composite backend's placement loop needs a Tokio runtime")?;
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         let inner = Arc::clone(&self.inner);
-        runtime.spawn(async move {
+        let task = runtime.spawn(async move {
             loop {
                 match placement::reconcile(&inner).await {
                     Ok(report) => tracing::debug!(target: "cascade::backend::composite", ?report, "placement pass"),
@@ -260,7 +284,7 @@ impl CompositeBackend {
                 }
             }
         });
-        self.stop = Some(stop);
+        *self.placement_loop() = Some((stop, task));
         Ok(())
     }
 
@@ -330,16 +354,47 @@ impl Inner {
         }
     }
 
-    /// Children that have `path`, fastest first, with their entries.
-    async fn sources(&self, path: &Path) -> Vec<(&Child, FileEntry)> {
+    /// Children that have `path`, fastest first, with their entries. Under
+    /// `reads = latest` only the authority is asked, so the bytes read are
+    /// those of the version [`Backend::committed_version`] reports.
+    ///
+    /// # Errors
+    ///
+    /// No child has the path: [`BackendError::NotFound`] when every child
+    /// said so, otherwise the first other error, since a child that could not
+    /// answer may hold it.
+    async fn sources(&self, path: &Path, reads: Reads) -> Result<Vec<(&Child, FileEntry)>> {
+        let asked: Vec<&Child> = match reads {
+            Reads::Latest => vec![self.authority()?],
+            Reads::Local => self.children.iter().collect(),
+        };
         let mut found = Vec::new();
-        for child in &self.children {
-            if let Ok(entry) = child.backend.metadata(path).await {
-                found.push((child, entry));
+        let mut failure = None;
+        for child in asked {
+            match child.backend.metadata(path).await {
+                Ok(entry) => found.push((child, entry)),
+                Err(error) if is_not_found(&error) => {}
+                Err(error) => {
+                    failure.get_or_insert(
+                        error.context(format!("{} on {}", path.display(), child.name)),
+                    );
+                }
             }
         }
+        if found.is_empty() {
+            return Err(failure.unwrap_or_else(|| {
+                BackendError::NotFound(path.to_string_lossy().into_owned()).into()
+            }));
+        }
         found.sort_by_key(|(child, _)| child.class());
-        found
+        Ok(found)
+    }
+
+    /// The children a read of `path` may be served from, per its scope's
+    /// `reads`.
+    async fn read_sources(&self, path: &Path) -> Result<Vec<(&Child, FileEntry)>> {
+        let reads = self.policy.resolve(path)?.scope.reads;
+        self.sources(path, reads).await
     }
 
     /// Point the mesh child's block fetches at the machine targets fastest
@@ -430,6 +485,14 @@ fn path_of(file: &FileEntry) -> &str {
     file.id.native_id().trim_start_matches('/')
 }
 
+/// Whether `error` says the path does not exist.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<BackendError>(),
+        Some(BackendError::NotFound(_))
+    )
+}
+
 fn split_version<'a>(authority: &str, version: &'a ContentVersion) -> Option<&'a str> {
     version
         .as_str()
@@ -459,11 +522,11 @@ impl Backend for CompositeBackend {
         let key = path.to_string_lossy().trim_start_matches('/').to_owned();
         let (_, entry) = self
             .inner
-            .sources(path)
-            .await
+            .sources(path, Reads::Local)
+            .await?
             .into_iter()
             .next()
-            .ok_or_else(|| anyhow::anyhow!("not found: {key}"))?;
+            .ok_or_else(|| BackendError::NotFound(key.clone()))?;
         Ok(self.inner.entry(&key, &entry))
     }
 
@@ -471,7 +534,7 @@ impl Backend for CompositeBackend {
         let path = path_of(file).to_owned();
         self.inner.prefer_fast_machines().await;
         let mut failures = Vec::new();
-        for (child, entry) in self.inner.sources(Path::new(&path)).await {
+        for (child, entry) in self.inner.read_sources(Path::new(&path)).await? {
             match child.backend.download(&entry).await {
                 Ok(data) => {
                     child
@@ -490,7 +553,7 @@ impl Backend for CompositeBackend {
         let path = path_of(file).to_owned();
         self.inner.prefer_fast_machines().await;
         let mut failures = Vec::new();
-        for (child, entry) in self.inner.sources(Path::new(&path)).await {
+        for (child, entry) in self.inner.read_sources(Path::new(&path)).await? {
             match child.backend.read_range(&entry, offset, length).await {
                 Ok(data) => {
                     child
@@ -506,9 +569,16 @@ impl Backend for CompositeBackend {
     }
 
     async fn upload(&self, path: &Path, data: &[u8], parent_id: &FileId) -> Result<FileEntry> {
-        let full = match parent_id.native_id() {
-            "root" | "" | "/" => path.file_name().map(PathBuf::from).unwrap_or_default(),
-            parent => Path::new(parent).join(path.file_name().unwrap_or_default()),
+        // Under the root the path is the whole backend-relative path, as a
+        // wrapping `ScopedBackend` admitted it; under a directory it is the
+        // file's name in that directory.
+        let full = match self.path_of_native_id(parent_id.native_id()) {
+            Some(parent) if parent.as_os_str().is_empty() => {
+                PathBuf::from(path.to_string_lossy().trim_start_matches('/'))
+            }
+            parent => parent
+                .unwrap_or_default()
+                .join(path.file_name().unwrap_or_default()),
         };
         self.inner.check_durability(&full)?;
         let authority = self.inner.authority()?;
@@ -541,24 +611,19 @@ impl Backend for CompositeBackend {
 
     async fn delete(&self, file: &FileEntry) -> Result<()> {
         let path = path_of(file).to_owned();
-        let mut deleted = false;
-        for (child, entry) in self.inner.sources(Path::new(&path)).await {
+        for (child, entry) in self.inner.sources(Path::new(&path), Reads::Local).await? {
             child
                 .backend
                 .delete(&entry)
                 .await
                 .with_context(|| format!("deleting {path} from {}", child.name))?;
-            deleted = true;
-        }
-        if !deleted {
-            anyhow::bail!("not found: {path}");
         }
         Ok(())
     }
 
     async fn move_entry(&self, src: &Path, dst: &Path) -> Result<FileEntry> {
         let mut moved = None;
-        for (child, _) in self.inner.sources(src).await {
+        for (child, _) in self.inner.sources(src, Reads::Local).await? {
             let entry = child
                 .backend
                 .move_entry(src, dst)
@@ -566,7 +631,8 @@ impl Backend for CompositeBackend {
                 .with_context(|| format!("moving {} on {}", src.display(), child.name))?;
             moved.get_or_insert(entry);
         }
-        let entry = moved.ok_or_else(|| anyhow::anyhow!("not found: {}", src.display()))?;
+        let entry =
+            moved.ok_or_else(|| BackendError::NotFound(src.to_string_lossy().into_owned()))?;
         Ok(self.inner.entry(&dst.to_string_lossy(), &entry))
     }
 
@@ -643,9 +709,38 @@ impl Backend for CompositeBackend {
         Ok(())
     }
 
-    /// Composite ids are backend-relative paths.
+    /// Composite ids are backend-relative paths; the root's id names the
+    /// empty path.
     fn path_of_native_id(&self, native_id: &str) -> Option<PathBuf> {
+        if self.is_root_native_id(native_id) || native_id.is_empty() {
+            return Some(PathBuf::new());
+        }
         Some(PathBuf::from(native_id.trim_start_matches('/')))
+    }
+
+    /// Stop the placement loop and wait for it to end, then close every
+    /// child. Every child is closed even when one fails; the errors are
+    /// reported together.
+    async fn close(&self) -> Result<()> {
+        let running = self.placement_loop().take();
+        let mut failures = Vec::new();
+        if let Some((stop, task)) = running {
+            // No receiver left means the loop already ended.
+            let _ = stop.send(true);
+            if let Err(error) = task.await {
+                failures.push(format!("placement loop: {error}"));
+            }
+        }
+        for child in &self.inner.children {
+            if let Err(error) = child.backend.close().await {
+                failures.push(format!("{}: {error:#}", child.name));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!("closing composite {}: {}", self.inner.id, failures.join("; "))
+        }
     }
 
     fn acknowledges(&self, target: &str) -> bool {
@@ -725,7 +820,7 @@ pub fn create_backend(
     name: &str,
     config: &toml::Value,
     factory: &dyn BackendFactory,
-) -> Result<Box<dyn Backend>> {
+) -> Result<CompositeBackend> {
     let root = config
         .get("config_root")
         .and_then(toml::Value::as_str)
@@ -761,7 +856,7 @@ pub fn create_backend(
             factory.create(child_name, child_type, &body)?,
         ));
     }
-    let mut backend = CompositeBackend::new(CompositeConfig {
+    let backend = CompositeBackend::new(CompositeConfig {
         id: name.to_owned(),
         display_name: name.to_owned(),
         children,
@@ -769,7 +864,7 @@ pub fn create_backend(
         policy: Arc::new(tree),
     })?;
     backend.start_placement(Duration::from_secs(interval))?;
-    Ok(Box::new(backend))
+    Ok(backend)
 }
 
 #[cfg(test)]
