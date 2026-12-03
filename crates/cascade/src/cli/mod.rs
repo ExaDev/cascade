@@ -1,4 +1,5 @@
 pub mod auth;
+mod backends;
 pub mod cache;
 pub mod config;
 pub mod files;
