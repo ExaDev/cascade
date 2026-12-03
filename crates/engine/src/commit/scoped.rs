@@ -22,11 +22,13 @@
 //!   times), and [`Backend::reads_latest`] tells a presenter not to serve that
 //!   file from its own cache.
 //!
-//! What this single-backend layer cannot give: "latest" is the newest version
-//! the serving target holds. A P2P node may not yet hold a newer commit made
-//! through another peer, and the lease holder may be elsewhere. Asking the
-//! lease holder or every durability target for its version, and reading from
-//! the newest, is the composite backend's part.
+//! What this layer cannot give: "latest" is the newest version the serving
+//! backend holds. A P2P node may not yet hold a newer commit made through
+//! another peer, and the lease holder may be elsewhere. A composite backend
+//! serves a latest read from its authority child alone, the child whose
+//! version it reports, so its store children's older copies are never read;
+//! a commit another machine made that the authority has not yet received is
+//! still not seen.
 //!
 //! The policy for a path comes from a [`PolicySource`]; the daemon uses
 //! [`BackendPolicySource`], which reads the `.cascade` files stored in the
@@ -72,16 +74,18 @@ pub trait PolicySource: Send + Sync {
 }
 
 /// The `.cascade` file names of one directory, in the order their settings
-/// merge, with the parser for each.
-const CASCADE_FILES: [(&str, fn(&str) -> anyhow::Result<CascadeConfig>); 4] = [
+/// merge, with the parser for each. Every policy reader uses this list, so a
+/// file one reader applies is never one another ignores.
+pub const CASCADE_FILES: [(&str, fn(&str) -> anyhow::Result<CascadeConfig>); 4] = [
     (".cascade", cascade_config::parse::gitignore::parse),
     (".cascade.toml", cascade_config::parse::toml::parse),
     (".cascade.yaml", cascade_config::parse::yaml::parse),
     (".cascade.json", cascade_config::parse::json::parse),
 ];
 
-/// Whether `name` is one of the `.cascade` file names.
-fn is_cascade_file(path: &Path) -> bool {
+/// Whether `path` names one of the `.cascade` files.
+#[must_use]
+pub fn is_cascade_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| CASCADE_FILES.iter().any(|(file, _)| *file == name))

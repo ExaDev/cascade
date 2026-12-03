@@ -232,12 +232,187 @@ fn a_store_child_must_be_a_declared_target() {
     assert!(error.to_string().contains("no [[target]]"), "{error}");
 }
 
-#[test]
-fn native_ids_name_paths() {
+#[tokio::test]
+async fn native_ids_name_paths() {
     let dir = tempfile::tempdir().unwrap();
     let all = composite(vec![("mesh".into(), p2p(&dir))], &[]);
     assert_eq!(
         all.path_of_native_id("a/b.txt"),
         Some(PathBuf::from("a/b.txt"))
     );
+}
+
+#[tokio::test]
+async fn the_root_id_names_the_empty_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let all = composite(vec![("mesh".into(), p2p(&dir))], &[]);
+    for root in ["root", "/", ""] {
+        assert_eq!(all.path_of_native_id(root), Some(PathBuf::new()), "{root}");
+    }
+}
+
+/// A path no child holds is `BackendError::NotFound`, which a policy reader
+/// takes as "no file here"; a child that could not answer is not absent, so
+/// its error is returned instead.
+#[tokio::test]
+async fn a_path_no_child_holds_is_not_found_and_an_unanswered_one_is_an_error() {
+    let (mesh_dir, vault_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let all = composite(
+        vec![
+            ("mesh".into(), p2p(&mesh_dir)),
+            ("vault".into(), local(&vault_dir, "vault")),
+        ],
+        &[],
+    );
+    let error = all.metadata(Path::new(".cascade")).await.unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<BackendError>(),
+            Some(BackendError::NotFound(_))
+        ),
+        "{error:#}"
+    );
+
+    let unanswered = composite(
+        vec![
+            ("mesh".into(), p2p(&tempfile::tempdir().unwrap())),
+            ("vault".into(), unreachable("vault")),
+        ],
+        &[],
+    );
+    let error = unanswered.metadata(Path::new(".cascade")).await.unwrap_err();
+    assert!(
+        !matches!(
+            error.downcast_ref::<BackendError>(),
+            Some(BackendError::NotFound(_))
+        ),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains("unreachable"), "{error:#}");
+}
+
+/// Under `reads = latest` a read is served by the authority, whose version is
+/// the one `committed_version` reports, even when a faster-looking store
+/// child holds an older copy.
+#[tokio::test]
+async fn a_latest_read_comes_from_the_authority() {
+    let (mesh_dir, vault_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mesh, vault) = (p2p(&mesh_dir), local(&vault_dir, "vault"));
+    let mut fast_vault = store("vault");
+    fast_vault.class = TargetClass::Fast;
+    let build = |reads| {
+        CompositeBackend::new(CompositeConfig {
+            id: "all".into(),
+            display_name: "All".into(),
+            children: vec![
+                ("vault".into(), vault.clone()),
+                ("mesh".into(), mesh.clone()),
+            ],
+            targets: vec![fast_vault.clone()],
+            policy: Arc::new(FixedPolicy(ResolvedScope {
+                scope: ScopePolicy {
+                    reads,
+                    ..ScopePolicy::default()
+                },
+                ..ResolvedScope::default()
+            })),
+        })
+        .unwrap()
+    };
+    mesh.upload(Path::new("s.jsonl"), b"new", &FileId("mesh:root".into()))
+        .await
+        .unwrap();
+    std::fs::write(vault_dir.path().join("s.jsonl"), b"old").unwrap();
+    let local_reads = build(Reads::Local);
+    let entry = local_reads.metadata(Path::new("s.jsonl")).await.unwrap();
+    assert_eq!(local_reads.download(&entry).await.unwrap(), b"old");
+    let latest = build(Reads::Latest);
+    assert_eq!(latest.download(&entry).await.unwrap(), b"new");
+    assert_eq!(latest.read_range(&entry, 0, 3).await.unwrap(), b"new");
+}
+
+/// `close` stops the placement loop and closes every child, even after one
+/// fails, and reports the failure.
+#[tokio::test]
+async fn close_reaches_every_child() {
+    let first = unreachable("vault");
+    let second = unreachable("archive");
+    let mut archive = store("archive");
+    archive.class = TargetClass::Fast;
+    let all = CompositeBackend::new(CompositeConfig {
+        id: "all".into(),
+        display_name: "All".into(),
+        children: vec![
+            ("vault".into(), first.clone()),
+            ("archive".into(), second.clone()),
+        ],
+        targets: vec![store("vault"), archive],
+        policy: Arc::new(FixedPolicy::default()),
+    })
+    .unwrap();
+    all.start_placement(std::time::Duration::from_secs(3600))
+        .unwrap();
+    let error = all.close().await.unwrap_err();
+    assert!(format!("{error:#}").contains("vault"), "{error:#}");
+    assert_eq!(first.closed.load(Ordering::Relaxed), 1);
+    assert_eq!(second.closed.load(Ordering::Relaxed), 1);
+    assert!(all.placement_loop().is_none());
+}
+
+/// A child that answers nothing: every call fails as an unreachable store
+/// would, and `close` counts its calls.
+struct Unreachable {
+    id: String,
+    closed: AtomicU64,
+}
+
+fn unreachable(id: &str) -> Arc<Unreachable> {
+    Arc::new(Unreachable {
+        id: id.to_owned(),
+        closed: AtomicU64::new(0),
+    })
+}
+
+#[async_trait]
+impl Backend for Unreachable {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn display_name(&self) -> &str {
+        &self.id
+    }
+    async fn quota(&self) -> Result<Option<Quota>> {
+        anyhow::bail!("{} unreachable", self.id)
+    }
+    async fn changes(&self, _: Option<&Cursor>) -> Result<(Vec<Change>, Cursor)> {
+        anyhow::bail!("{} unreachable", self.id)
+    }
+    async fn metadata(&self, _: &Path) -> Result<FileEntry> {
+        anyhow::bail!("{} unreachable", self.id)
+    }
+    async fn download(&self, _: &FileEntry) -> Result<Vec<u8>> {
+        anyhow::bail!("{} unreachable", self.id)
+    }
+    async fn upload(&self, _: &Path, _: &[u8], _: &FileId) -> Result<FileEntry> {
+        anyhow::bail!("{} unreachable", self.id)
+    }
+    async fn update(&self, _: &FileId, _: &[u8]) -> Result<FileEntry> {
+        anyhow::bail!("{} unreachable", self.id)
+    }
+    async fn create_dir(&self, _: &Path) -> Result<FileEntry> {
+        anyhow::bail!("{} unreachable", self.id)
+    }
+    async fn delete(&self, _: &FileEntry) -> Result<()> {
+        anyhow::bail!("{} unreachable", self.id)
+    }
+    async fn move_entry(&self, _: &Path, _: &Path) -> Result<FileEntry> {
+        anyhow::bail!("{} unreachable", self.id)
+    }
+    async fn poll_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+    async fn close(&self) -> Result<()> {
+        self.closed.fetch_add(1, Ordering::Relaxed);
+        anyhow::bail!("{} unreachable", self.id)
+    }
 }

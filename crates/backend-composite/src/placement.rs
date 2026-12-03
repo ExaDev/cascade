@@ -230,7 +230,7 @@ pub async fn holdings(inner: &Inner, path: &Path) -> Result<PathHoldings> {
         }
     }
     if holders.is_empty() {
-        anyhow::bail!("not found: {key}");
+        return Err(cascade_engine::backend::BackendError::NotFound(key).into());
     }
     let policy = inner.policy.resolve(path)?.replication;
     Ok(PathHoldings {
