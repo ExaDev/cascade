@@ -92,7 +92,7 @@ type Layer = Option<CascadeConfig>;
 /// A [`PolicySource`] reading the `.cascade` files a backend stores.
 pub struct BackendPolicySource {
     backend: Arc<dyn Backend>,
-    layers: std::sync::Mutex<HashMap<PathBuf, (Instant, Layer)>>,
+    layers: std::sync::Mutex<HashMap<String, (Instant, Layer)>>,
 }
 
 impl std::fmt::Debug for BackendPolicySource {
@@ -114,7 +114,11 @@ impl BackendPolicySource {
     }
 
     /// The merged `.cascade` files of directory `dir`, `None` when it has none.
-    async fn layer(&self, dir: &Path) -> anyhow::Result<Layer> {
+    ///
+    /// `dir` is backend-relative with `/` between components (empty for the
+    /// root): backends name paths with `/` on every platform, so a path built
+    /// with the platform separator would miss the file on Windows.
+    async fn layer(&self, dir: &str) -> anyhow::Result<Layer> {
         if let Some((read_at, layer)) = self.cached_layers().get(dir)
             && read_at.elapsed() < POLICY_CACHE_TTL
         {
@@ -122,7 +126,11 @@ impl BackendPolicySource {
         }
         let mut merged: Layer = None;
         for (name, parse) in CASCADE_FILES {
-            let path = dir.join(name);
+            let path = if dir.is_empty() {
+                PathBuf::from(name)
+            } else {
+                PathBuf::from(format!("{dir}/{name}"))
+            };
             let entry = match self.backend.metadata(&path).await {
                 Ok(entry) => entry,
                 Err(error)
@@ -144,11 +152,11 @@ impl BackendPolicySource {
             }
         }
         self.cached_layers()
-            .insert(dir.to_path_buf(), (Instant::now(), merged.clone()));
+            .insert(dir.to_owned(), (Instant::now(), merged.clone()));
         Ok(merged)
     }
 
-    fn cached_layers(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, (Instant, Layer)>> {
+    fn cached_layers(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Instant, Layer)>> {
         self.layers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -159,15 +167,20 @@ impl BackendPolicySource {
 impl PolicySource for BackendPolicySource {
     async fn policy_for(&self, path: &Path) -> anyhow::Result<ScopePolicy> {
         let mut layers = Vec::new();
-        let mut dir = PathBuf::new();
+        let mut dir = String::new();
         if let Some(layer) = self.layer(&dir).await? {
             layers.push(layer);
         }
         let parent = path.parent().unwrap_or_else(|| Path::new(""));
-        for component in parent.strip_prefix("/").unwrap_or(parent).components() {
-            dir.push(component);
-            if let Some(layer) = self.layer(&dir).await? {
-                layers.push(layer);
+        for component in parent.components() {
+            if let std::path::Component::Normal(name) = component {
+                if !dir.is_empty() {
+                    dir.push('/');
+                }
+                dir.push_str(&name.to_string_lossy());
+                if let Some(layer) = self.layer(&dir).await? {
+                    layers.push(layer);
+                }
             }
         }
         let resolved = cascade_config::merge::resolve_from_configs(layers);
