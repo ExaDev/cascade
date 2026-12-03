@@ -84,6 +84,7 @@ async fn changes_cursor_misses_no_row_written_during_a_poll() {
         for n in 0..ROWS {
             writer_index
                 .upsert(&IndexEntry {
+                    block_size: None,
                     path: format!("f{n}"),
                     is_dir: false,
                     size: 0,
@@ -162,6 +163,7 @@ fn write_row(dir: &std::path::Path, path: &str) {
     FolderIndex::open(&dir.join("index.db"))
         .unwrap()
         .upsert(&IndexEntry {
+            block_size: None,
             path: path.into(),
             is_dir: false,
             size: 0,

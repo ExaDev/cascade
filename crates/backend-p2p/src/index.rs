@@ -37,11 +37,25 @@ pub struct IndexEntry {
     /// vector schema migration; new writes always carry at least one
     /// entry (the local device's counter).
     pub version: Vec<(u64, u64)>,
+    /// The block size the content was split into, when a scope policy chose
+    /// it. `None` means the block store's size-adaptive choice for `size`
+    /// ([`cascade_p2p::block::block_size_for_file`]), which every row written
+    /// before per-scope block sizes existed used.
+    pub block_size: Option<u32>,
+}
+
+impl IndexEntry {
+    /// The block size the row's content is split into.
+    #[must_use]
+    pub fn effective_block_size(&self) -> u32 {
+        self.block_size
+            .unwrap_or_else(|| cascade_p2p::block::block_size_for_file(self.size))
+    }
 }
 
 /// The `PRAGMA user_version` the newest migration in [`FolderIndex::open`]
 /// leaves a database at.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// What one index holds of a peer's index; see [`FolderIndex::peer_index`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -100,6 +114,17 @@ impl AtomicWrite<'_> {
     /// held so its conflict copy can be written with content behind it.
     pub fn defer_copy(&mut self, loser: IndexEntry) {
         self.deferred.push(loser);
+    }
+
+    /// The highest fencing token recorded for `scope`, if any.
+    pub fn fence(&self, scope: &str) -> Result<Option<u64>> {
+        FolderIndex::fence_with(self.conn, scope)
+    }
+
+    /// Record `token` as the highest fencing token seen for `scope`. Kept
+    /// only if the decision's rows are written.
+    pub fn set_fence(&self, scope: &str, token: u64) -> Result<()> {
+        FolderIndex::set_fence_with(self.conn, scope, token)
     }
 }
 
@@ -260,7 +285,7 @@ impl FolderIndex {
             // whose blocks are not held here waits in this table, keyed by
             // the path it lost at and its content, until they are fetched
             // and its copy can be written with content behind it.
-            tx.execute_batch(&format!(
+            tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS pending_copies (
                     path TEXT NOT NULL,
                     size INTEGER NOT NULL,
@@ -271,9 +296,28 @@ impl FolderIndex {
                     next_attempt INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (path, modified, block_hashes)
                  );
+                 PRAGMA user_version = 5;",
+            )
+            .context("migrate to pending conflicts")?;
+        }
+
+        if current_version < 6 {
+            // Migration 6: the commit primitive. Each row (and each waiting
+            // conflict copy) records the block size its content was split
+            // into when a scope policy chose one, NULL for the size-adaptive
+            // default every earlier row used. `fences` holds the highest
+            // fencing token seen per fence scope, so a commit under an older
+            // lease is refused.
+            tx.execute_batch(&format!(
+                "ALTER TABLE files ADD COLUMN block_size INTEGER;
+                 ALTER TABLE pending_copies ADD COLUMN block_size INTEGER;
+                 CREATE TABLE IF NOT EXISTS fences (
+                    scope TEXT PRIMARY KEY NOT NULL,
+                    token INTEGER NOT NULL
+                 );
                  PRAGMA user_version = {SCHEMA_VERSION};",
             ))
-            .context("migrate to pending conflicts")?;
+            .context("migrate to commit preconditions")?;
         }
 
         tx.commit().context("commit schema transaction")?;
@@ -317,7 +361,11 @@ impl FolderIndex {
         F: FnOnce(&mut AtomicWrite<'_>) -> Result<Vec<IndexEntry>>,
     {
         let mut conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let tx = conn.transaction()?;
+        // IMMEDIATE takes the write lock before the decision reads, so a
+        // second process writing the same file waits on the busy timeout
+        // instead of failing to upgrade a read lock mid-decision: a decision
+        // that checks a precondition sees the row it then replaces.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut write = AtomicWrite {
             conn: &tx,
             deferred: Vec::new(),
@@ -334,8 +382,8 @@ impl FolderIndex {
             // as it is: its copy is the same whatever vector it arrived with,
             // since a copy takes a vector of its own.
             tx.execute(
-                "INSERT INTO pending_copies (path, size, modified, block_hashes, version_blob)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO pending_copies (path, size, modified, block_hashes, version_blob, block_size)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (path, modified, block_hashes) DO NOTHING",
                 params![
                     copy.path,
@@ -343,6 +391,7 @@ impl FolderIndex {
                     copy.modified,
                     copy.block_hashes,
                     encode_version_blob(&copy.version),
+                    copy.block_size,
                 ],
             )?;
         }
@@ -358,7 +407,7 @@ impl FolderIndex {
     pub fn pending_copies(&self) -> Result<Vec<PendingCopy>> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         let mut stmt = conn.prepare(
-            "SELECT path, 0, size, modified, block_hashes, 0, 0, version_blob,
+            "SELECT path, 0, size, modified, block_hashes, 0, 0, version_blob, block_size,
                     attempts, next_attempt
              FROM pending_copies ORDER BY path, modified",
         )?;
@@ -366,8 +415,8 @@ impl FolderIndex {
             .query_map([], |r| {
                 Ok(PendingCopy {
                     loser: Self::map_row(r)?,
-                    attempts: r.get::<_, i64>(8)?.cast_unsigned(),
-                    next_attempt: r.get(9)?,
+                    attempts: r.get::<_, i64>(9)?.cast_unsigned(),
+                    next_attempt: r.get(10)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -404,10 +453,44 @@ impl FolderIndex {
         Ok(())
     }
 
+    /// Raise the fencing token recorded for `scope` to `token`, as a new
+    /// lease holder does before its first commit. Returns the highest token
+    /// recorded before, if any; a higher one is left in place.
+    pub fn advance_fence(&self, scope: &str, token: u64) -> Result<Option<u64>> {
+        let mut conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let highest = Self::fence_with(&tx, scope)?;
+        if highest.is_none_or(|highest| token > highest) {
+            Self::set_fence_with(&tx, scope, token)?;
+        }
+        tx.commit()?;
+        Ok(highest)
+    }
+
+    fn fence_with(conn: &Connection, scope: &str) -> Result<Option<u64>> {
+        Ok(conn
+            .query_row(
+                "SELECT token FROM fences WHERE scope = ?1",
+                params![scope],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(i64::cast_unsigned))
+    }
+
+    fn set_fence_with(conn: &Connection, scope: &str, token: u64) -> Result<()> {
+        conn.execute(
+            "INSERT INTO fences (scope, token) VALUES (?1, ?2)
+             ON CONFLICT(scope) DO UPDATE SET token = excluded.token",
+            params![scope, token.cast_signed()],
+        )?;
+        Ok(())
+    }
+
     fn get_with(conn: &Connection, path: &str) -> Result<Option<IndexEntry>> {
         Ok(conn
             .query_row(
-                "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob
+                "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
                  FROM files WHERE path = ?1",
                 params![path],
                 Self::map_row,
@@ -418,8 +501,8 @@ impl FolderIndex {
     fn upsert_with(conn: &Connection, entry: &IndexEntry) -> Result<i64> {
         let version_blob = encode_version_blob(&entry.version);
         let row_version = conn.query_row(
-            "INSERT INTO files (path, is_dir, size, modified, block_hashes, deleted, version, version_blob)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COALESCE(MAX(version), 0) + 1 FROM files), ?7)
+            "INSERT INTO files (path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, (SELECT COALESCE(MAX(version), 0) + 1 FROM files), ?7, ?8)
              ON CONFLICT(path) DO UPDATE SET
                is_dir = excluded.is_dir,
                size = excluded.size,
@@ -427,7 +510,8 @@ impl FolderIndex {
                block_hashes = excluded.block_hashes,
                deleted = excluded.deleted,
                version = excluded.version,
-               version_blob = excluded.version_blob
+               version_blob = excluded.version_blob,
+               block_size = excluded.block_size
              RETURNING version",
             params![
                 entry.path,
@@ -437,6 +521,7 @@ impl FolderIndex {
                 entry.block_hashes,
                 i64::from(entry.deleted),
                 version_blob,
+                entry.block_size,
             ],
             |r| r.get(0),
         )?;
@@ -486,7 +571,7 @@ impl FolderIndex {
         };
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         let mut stmt = conn.prepare(
-            "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob
+            "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
              FROM files
              WHERE substr(path, 1, length(?1)) = ?1
                AND deleted = 0
@@ -504,7 +589,7 @@ impl FolderIndex {
     pub fn entries_since(&self, since: i64) -> Result<Vec<IndexEntry>> {
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         let mut stmt = conn.prepare(
-            "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob
+            "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
              FROM files WHERE version > ?1 ORDER BY version ASC",
         )?;
         let rows = stmt
@@ -524,7 +609,7 @@ impl FolderIndex {
         let limit = i64::try_from(limit).context("row limit exceeds i64::MAX")?;
         let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         let mut stmt = conn.prepare(
-            "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob
+            "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
              FROM files WHERE version > ?1 ORDER BY version ASC LIMIT ?2",
         )?;
         let rows = stmt
@@ -668,6 +753,7 @@ impl FolderIndex {
             deleted: row.get::<_, i64>(5)? != 0,
             row_version: row.get(6)?,
             version,
+            block_size: row.get(8)?,
         })
     }
 }
@@ -712,6 +798,7 @@ mod tests {
 
     fn entry(path: &str, is_dir: bool, size: u64) -> IndexEntry {
         IndexEntry {
+            block_size: None,
             path: path.to_string(),
             is_dir,
             size,
@@ -720,6 +807,47 @@ mod tests {
             deleted: false,
             row_version: 0,
             version: Vec::new(),
+        }
+    }
+
+    /// Two handles on one index file, as two processes on a host hold it,
+    /// race a read-check-write decision over the same row. The write lock is
+    /// taken before the decision reads, so every race ends with exactly one
+    /// write and the other decision seeing it, never a busy error from a
+    /// read lock that could not be upgraded.
+    #[test]
+    fn racing_decisions_on_two_handles_serialise() {
+        const RACES: u64 = 100;
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let first = std::sync::Arc::new(FolderIndex::open(&db).unwrap());
+        let second = std::sync::Arc::new(FolderIndex::open(&db).unwrap());
+        for race in 0..RACES {
+            let path = format!("race-{race}");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let spawn = |index: &std::sync::Arc<FolderIndex>| {
+                let (index, barrier, path) = (
+                    std::sync::Arc::clone(index),
+                    std::sync::Arc::clone(&barrier),
+                    path.clone(),
+                );
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    index.write_atomically(|write| {
+                        if write.get(&path)?.is_some() {
+                            anyhow::bail!("already written");
+                        }
+                        Ok(vec![entry(&path, false, 1)])
+                    })
+                })
+            };
+            let (one, two) = (spawn(&first), spawn(&second));
+            let outcomes = [one.join().unwrap(), two.join().unwrap()];
+            let wrote = outcomes.iter().filter(|o| o.is_ok()).count();
+            assert_eq!(wrote, 1, "race {race}: {outcomes:?}");
+            for outcome in outcomes.iter().filter_map(|o| o.as_ref().err()) {
+                assert_eq!(outcome.to_string(), "already written", "race {race}");
+            }
         }
     }
 

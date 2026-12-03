@@ -147,7 +147,7 @@ impl SyncEngine {
     /// one at a time, spending one unit of `budget` per attempt and stopping
     /// at the first that fails. Returns how many were stored.
     async fn fetch_missing_blocks(&self, entry: &IndexEntry, budget: &mut usize) -> usize {
-        let block_size = cascade_p2p::block::block_size_for_file(entry.size);
+        let block_size = entry.effective_block_size();
         let mut stored = 0;
         for (index, chunk) in entry.block_hashes.chunks_exact(32).enumerate() {
             let Ok(hash) = <[u8; 32]>::try_from(chunk).map(BlockHash) else {
