@@ -189,17 +189,23 @@ async fn names_after(backend: &P2pBackend, cursor: &Cursor) -> Vec<String> {
 /// An engine keeps its cursor across a daemon restart. When the index file
 /// was replaced meanwhile (deleted and created again), its sequences start
 /// over, and a cursor from the old index must not hide the new index's rows.
+///
+/// The replacement is a second directory rather than deleting the first
+/// index in place: a backend's background tasks hold the index file open
+/// for a moment after it is dropped, and Windows refuses to delete an open
+/// file. The backend sees the same thing either way, a cursor from another
+/// index.
 #[tokio::test]
 async fn cursor_from_a_replaced_index_misses_no_row() {
-    let dir = tempfile::tempdir().unwrap();
+    let old = tempfile::tempdir().unwrap();
     for n in 0..5 {
-        write_row(dir.path(), &format!("old{n}"));
+        write_row(old.path(), &format!("old{n}"));
     }
-    let (_, cursor) = open_backend(dir.path()).changes(None).await.unwrap();
+    let (_, cursor) = open_backend(old.path()).changes(None).await.unwrap();
 
-    std::fs::remove_file(dir.path().join("index.db")).unwrap();
-    write_row(dir.path(), "new.txt");
-    let backend = open_backend(dir.path());
+    let replaced = tempfile::tempdir().unwrap();
+    write_row(replaced.path(), "new.txt");
+    let backend = open_backend(replaced.path());
     assert_eq!(
         names_after(&backend, &cursor).await,
         vec!["new.txt".to_string()]
@@ -208,21 +214,25 @@ async fn cursor_from_a_replaced_index_misses_no_row() {
 
 /// An index restored from a backup keeps its id but goes back to a lower
 /// sequence. A cursor taken before the restore must not hide the rows written
-/// after it.
+/// after it. The restored copy goes into a directory of its own for the same
+/// reason as above.
 #[tokio::test]
 async fn cursor_from_before_an_index_restore_misses_no_row() {
-    let dir = tempfile::tempdir().unwrap();
-    write_row(dir.path(), "kept.txt");
-    let backup = dir.path().join("index.db.backup");
-    std::fs::copy(dir.path().join("index.db"), &backup).unwrap();
+    let live = tempfile::tempdir().unwrap();
+    write_row(live.path(), "kept.txt");
+    let restored = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        live.path().join("index.db"),
+        restored.path().join("index.db"),
+    )
+    .unwrap();
     for n in 0..5 {
-        write_row(dir.path(), &format!("lost{n}"));
+        write_row(live.path(), &format!("lost{n}"));
     }
-    let (_, cursor) = open_backend(dir.path()).changes(None).await.unwrap();
+    let (_, cursor) = open_backend(live.path()).changes(None).await.unwrap();
 
-    std::fs::copy(&backup, dir.path().join("index.db")).unwrap();
-    write_row(dir.path(), "after-restore.txt");
-    let backend = open_backend(dir.path());
+    write_row(restored.path(), "after-restore.txt");
+    let backend = open_backend(restored.path());
     let names = names_after(&backend, &cursor).await;
     assert!(
         names.contains(&"after-restore.txt".to_string()),
