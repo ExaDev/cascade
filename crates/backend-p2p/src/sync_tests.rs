@@ -4037,3 +4037,57 @@ async fn inbound_relay_terminal_leaves_a_live_verified_session_in_place() {
         .unwrap();
     assert_eq!(fetched, block);
 }
+
+/// A peer that completes the handshake and then sends nothing (gone without
+/// closing its end) has its session ended within [`SESSION_READ_DEADLINE`]
+/// of the last frame, measured on tokio's paused clock, and meanwhile this
+/// side sends keepalives every [`KEEPALIVE_INTERVAL`]. Once the session has
+/// ended the device no longer counts as connected.
+#[tokio::test(start_paused = true)]
+async fn a_silent_peer_session_ends_within_the_read_deadline() {
+    let (_dir, engine) = make_engine("f");
+    let (carry_tx, mut carry_rx) = mpsc::unbounded_channel::<BepMessage>();
+    let (inner_tx, inner_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let transport = crate::peer_relay::PeerRelayTransport::new(carry_tx, inner_rx);
+    inner_tx
+        .send(
+            encode_message(&BepMessage::Handshake {
+                protocol_version: PROTOCOL_VERSION,
+                domains: vec![CapabilityDomain::Content],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let session = tokio::spawn(engine.run_transport_session("silent".into(), transport));
+    // Count what this side sends while the peer stays silent.
+    let sent = Arc::new(AtomicU64::new(0));
+    let counter = sent.clone();
+    tokio::spawn(async move {
+        while carry_rx.recv().await.is_some() {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    // The opening frames go out at once; anything sent later is a keepalive.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let opening = sent.load(Ordering::Relaxed);
+
+    let bound = SESSION_READ_DEADLINE + KEEPALIVE_INTERVAL;
+    let ended = tokio::time::timeout(bound, session).await;
+    assert!(
+        ended.is_ok(),
+        "the session to a silent peer was still open after {bound:?} of virtual time",
+    );
+    assert!(started.elapsed() >= SESSION_READ_DEADLINE);
+    assert!(!engine.has_peer("silent").await);
+    // One keepalive per interval until the deadline, less the interval the
+    // deadline cuts short.
+    let keepalives = SESSION_READ_DEADLINE.as_secs() / KEEPALIVE_INTERVAL.as_secs() - 1;
+    let after_opening = sent.load(Ordering::Relaxed) - opening;
+    assert!(
+        after_opening >= keepalives,
+        "expected at least {keepalives} keepalives to a silent peer, saw {after_opening}",
+    );
+    drop(inner_tx);
+}

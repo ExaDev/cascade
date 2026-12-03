@@ -6,11 +6,11 @@
 use super::{
     Arc, AtomicU64, BepMessage, BlockHash, ByteMeter, CallerAuthentication, CapabilityDomain,
     ConnectionManager, Context, DeviceId, DiscoveredPeer, Folder, FramedHalfReader,
-    FramedHalfWriter, FramedPeer, FramedSession, HashMap, IndexSession, IndexState, ManageCommand,
-    ManageErrorKind, ManageResult, ManageScope, Mutex, PROTOCOL_VERSION, Peer, PeerHandle,
-    RelayTransport, Result, SessionReaderBoxed, SessionWriterBoxed, SocketAddr, SyncEngine,
-    SyncPunchAgreement, Transport, debug, gather_local_candidates, info, mpsc, oneshot, peer_relay,
-    unix_timestamp_seconds,
+    FramedHalfWriter, FramedPeer, FramedSession, HashMap, IndexSession, IndexState,
+    KEEPALIVE_INTERVAL, ManageCommand, ManageErrorKind, ManageResult, ManageScope, Mutex,
+    PROTOCOL_VERSION, Peer, PeerHandle, RelayTransport, Result, SESSION_READ_DEADLINE,
+    SessionReaderBoxed, SessionWriterBoxed, SocketAddr, SyncEngine, SyncPunchAgreement, Transport,
+    debug, gather_local_candidates, info, mpsc, oneshot, peer_relay, unix_timestamp_seconds,
 };
 
 impl SyncEngine {
@@ -547,6 +547,10 @@ impl SyncEngine {
             // side only. A device id on an unverified session is also only
             // asserted, so it must not be able to displace the session that
             // proved it. The verified session stays; this one is closed.
+            // "Live" is bounded: a session that receives no frame within
+            // SESSION_READ_DEADLINE ends and releases its handle, so a
+            // half-open verified session stops blocking others within that
+            // time.
             if !caller_auth.permits_data_write()
                 && peers.get(&device_id).is_some_and(|current| {
                     current.caller_auth.permits_data_write() && !current.outbound.is_closed()
@@ -598,6 +602,13 @@ impl SyncEngine {
         // which drops the index queue and so stops the index sender.
         let writer_task = self.spawn_tracked(async move {
             let mut index_open = true;
+            // A frame goes out at least every KEEPALIVE_INTERVAL, so the peer's
+            // read deadline only expires when this side is really gone.
+            let mut keepalive = tokio::time::interval_at(
+                tokio::time::Instant::now() + KEEPALIVE_INTERVAL,
+                KEEPALIVE_INTERVAL,
+            );
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let msg = tokio::select! {
                     biased;
@@ -612,7 +623,9 @@ impl SyncEngine {
                         };
                         msg
                     }
+                    _ = keepalive.tick() => BepMessage::Ping,
                 };
+                keepalive.reset();
                 if let Err(e) = writer.send(&msg).await {
                     debug!("writer to {device_for_writer} failed: {e:#}");
                     return;
@@ -635,7 +648,7 @@ impl SyncEngine {
         // is logged and tolerated: the peer still gets the domains it
         // advertised, and the session continues. A future major version bump
         // could close the session here instead.
-        let peer_domains = match reader.recv().await {
+        let peer_domains = match read_within_deadline(&mut reader, &device_id).await {
             Ok(Some(BepMessage::Handshake {
                 protocol_version,
                 domains,
@@ -790,7 +803,7 @@ impl SyncEngine {
 
         // Read loop.
         let result = loop {
-            let msg = match reader.recv().await {
+            let msg = match read_within_deadline(&mut reader, &device_id).await {
                 Ok(Some(m)) => m,
                 Ok(None) => break Ok(()),
                 Err(e) => break Err(e),
@@ -1628,4 +1641,25 @@ impl SyncEngine {
     pub(crate) async fn remove_relay_terminal(&self, carry_device: &str) {
         self.relay_terminals.lock().await.remove(carry_device);
     }
+}
+
+/// Read the next frame of a session, or `Ok(None)` (the session ends) when
+/// none arrives within [`SESSION_READ_DEADLINE`]. The peer's writer sends a
+/// keepalive at least every [`KEEPALIVE_INTERVAL`], so silence for that long
+/// means the peer is gone, even if the transport has not noticed.
+async fn read_within_deadline(
+    reader: &mut FramedHalfReader,
+    device_id: &str,
+) -> Result<Option<BepMessage>> {
+    tokio::time::timeout(SESSION_READ_DEADLINE, reader.recv())
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(
+                target: "cascade::backend::p2p",
+                peer = %device_id,
+                deadline = ?SESSION_READ_DEADLINE,
+                "no frame from the peer within the read deadline, ending the session",
+            );
+            Ok(None)
+        })
 }
