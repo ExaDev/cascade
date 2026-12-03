@@ -3941,10 +3941,15 @@ async fn block_fetch_over_an_unverified_session_names_the_cause() {
     });
 
     let outcome = engine.fetch_block("x.bin", 0, 4, [7u8; 32]).await;
-    let rendered = format!("{outcome:?}");
     assert!(
-        rendered.contains("unverified"),
-        "the failure must name the unverified session, got {rendered}",
+        matches!(
+            outcome,
+            Err(BlockFetchError::NotSupplied(ref failures)) if !failures.is_empty()
+                && failures.iter().all(|(_, failure)| *failure == PeerFetchFailure::Empty {
+                    unverified_session: true,
+                })
+        ),
+        "the failure must name the unverified session, got {outcome:?}",
     );
 }
 
