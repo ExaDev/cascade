@@ -11,11 +11,12 @@
 
 mod p2p_harness;
 
-use cascade_engine::backend::Backend;
 use p2p_harness::{Node, assert_eventually, link, trust_all};
 
-/// A backend with a live peer session is closed, and its data directory is
-/// deleted straight afterwards.
+/// A backend with a live peer session is closed and dropped, as the daemon
+/// does when it removes the backend, and its data directory is deleted
+/// straight afterwards. Without the close, the dropped backend's tasks would
+/// still hold its files.
 #[tokio::test]
 async fn data_dir_of_a_closed_backend_with_a_live_session_can_be_deleted() {
     let a = Node::new("a");
@@ -28,9 +29,9 @@ async fn data_dir_of_a_closed_backend_with_a_live_session_can_be_deleted() {
     })
     .await;
 
-    b.backend.close().await.unwrap();
-    std::fs::remove_dir_all(b.data_dir()).unwrap();
-    assert!(!b.data_dir().exists());
+    let dir = b.shut_down().await;
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    assert!(!dir.path().exists());
 }
 
 /// A backend is closed and reopened on the same index straight away, and the
