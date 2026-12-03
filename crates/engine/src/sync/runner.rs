@@ -491,16 +491,10 @@ impl<R: RuntimeHandle> SyncRunner<R> {
         Ok(entry.clone().with_path(vfs_path))
     }
 
-    /// Check if a file entry matches any pin rule.
+    /// Pin `entry` when it matches a pin rule (see [`Self::is_pinned_entry`]).
     ///
-    /// Pin globs are matched against the entry's full, mount-prefixed VFS path,
-    /// the same path the entry is stored under. For a backend mounted at `/`
-    /// the prefix is empty, so the matched string is byte-identical to the
-    /// pre-refactor mount-relative path and existing pin rules behave
-    /// unchanged.
-    /// Pin `entry` when it matches a pin rule. Storing an entry resets its
-    /// cache state to online, so this runs after every store of a created or
-    /// updated entry.
+    /// Storing an entry resets its cache state to online, so this runs after
+    /// every store of a created, updated or moved entry.
     async fn apply_pin_rules(&self, entry: &crate::types::FileEntry) -> anyhow::Result<()> {
         if self.is_pinned_entry(entry).await {
             self.storage
@@ -511,6 +505,13 @@ impl<R: RuntimeHandle> SyncRunner<R> {
         Ok(())
     }
 
+    /// Check if a file entry matches any pin rule.
+    ///
+    /// Pin globs are matched against the entry's full, mount-prefixed VFS path,
+    /// the same path the entry is stored under. For a backend mounted at `/`
+    /// the prefix is empty, so the matched string is byte-identical to the
+    /// pre-refactor mount-relative path and existing pin rules behave
+    /// unchanged.
     async fn is_pinned_entry(&self, entry: &crate::types::FileEntry) -> bool {
         let path = Path::new(&entry.path);
         PinMatcher::load(&*self.storage)
