@@ -58,7 +58,9 @@ impl TargetConfig {
 }
 
 /// How fast a target serves reads; reads go to the fastest holder.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum TargetClass {
     /// A nearby machine's disk.

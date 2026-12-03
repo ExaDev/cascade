@@ -86,13 +86,9 @@ impl ReplicationPolicy {
     /// than when each file is parsed because a child may set one key and
     /// inherit the other.
     pub fn resolve(config: Option<&PolicyConfig>) -> Result<Self, ReplicationError> {
-        let min_copies = config
-            .and_then(|c| c.min_copies)
-            .map_or(1, NonZeroU32::get);
+        let min_copies = config.and_then(|c| c.min_copies).map_or(1, NonZeroU32::get);
         let max_copies = config.and_then(|c| c.max_copies).map(NonZeroU32::get);
-        let must_hold = config
-            .and_then(|c| c.must_hold.clone())
-            .unwrap_or_default();
+        let must_hold = config.and_then(|c| c.must_hold.clone()).unwrap_or_default();
         if let Some(max) = max_copies {
             if min_copies > max {
                 return Err(ReplicationError::MinAboveMax {
@@ -122,13 +118,12 @@ impl ReplicationPolicy {
     /// [`ReplicationError::UnknownTarget`] or [`ReplicationError::MustHoldCache`].
     pub fn check_against(&self, targets: &[Target]) -> Result<(), ReplicationError> {
         for name in &self.must_hold {
-            let target = targets
-                .iter()
-                .find(|t| &t.name == name)
-                .ok_or_else(|| ReplicationError::UnknownTarget {
+            let target = targets.iter().find(|t| &t.name == name).ok_or_else(|| {
+                ReplicationError::UnknownTarget {
                     key: "must_hold",
                     name: name.clone(),
-                })?;
+                }
+            })?;
             if target.role == TargetRole::Cache {
                 return Err(ReplicationError::MustHoldCache(name.clone()));
             }
@@ -143,8 +138,9 @@ impl ReplicationPolicy {
         let wanted = usize::try_from(self.min_copies)
             .unwrap_or(usize::MAX)
             .max(self.must_hold.len());
-        self.max_copies
-            .map_or(wanted, |max| wanted.min(usize::try_from(max).unwrap_or(usize::MAX)))
+        self.max_copies.map_or(wanted, |max| {
+            wanted.min(usize::try_from(max).unwrap_or(usize::MAX))
+        })
     }
 }
 

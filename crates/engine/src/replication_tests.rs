@@ -100,7 +100,10 @@ fn must_hold_must_name_a_declared_store() {
         policy("must_hold=c").unwrap().check_against(&declared),
         Err(ReplicationError::MustHoldCache("c".into()))
     );
-    assert_eq!(policy("must_hold=a").unwrap().check_against(&declared), Ok(()));
+    assert_eq!(
+        policy("must_hold=a").unwrap().check_against(&declared),
+        Ok(())
+    );
 }
 
 #[test]
@@ -194,7 +197,10 @@ fn caches_are_never_named() {
 fn max_copies_caps_the_holders() {
     let stores = targets(STORES);
     let capped = policy("min_copies=1 max_copies=1 must_hold=a").unwrap();
-    assert_eq!(place("f", 1, &capped, &stores, all_live).holders, vec!["a".to_owned()]);
+    assert_eq!(
+        place("f", 1, &capped, &stores, all_live).holders,
+        vec!["a".to_owned()]
+    );
 }
 
 /// Copies spread across zones before a second lands in any one zone.
@@ -206,7 +212,10 @@ fn copies_spread_across_zones_first() {
     let two = policy("min_copies=2").unwrap();
     for i in 0..50 {
         let placement = place(&format!("f{i}"), 1, &two, &zoned, all_live);
-        assert!(placement.holders.contains(&"far".to_owned()), "f{i}: {placement:?}");
+        assert!(
+            placement.holders.contains(&"far".to_owned()),
+            "f{i}: {placement:?}"
+        );
     }
 }
 
@@ -223,7 +232,9 @@ fn a_full_target_is_passed_over() {
 
 #[test]
 fn reads_go_to_the_fastest_class_first() {
-    let mixed = targets(":target name=z class=fast\n:target name=a class=archive\n:target name=s class=slow\n");
+    let mixed = targets(
+        ":target name=z class=fast\n:target name=a class=archive\n:target name=s class=slow\n",
+    );
     let refs: Vec<&Target> = mixed.iter().collect();
     let order: Vec<&str> = read_order(&refs).iter().map(|t| t.name.as_str()).collect();
     assert_eq!(order, ["z", "s", "a"]);

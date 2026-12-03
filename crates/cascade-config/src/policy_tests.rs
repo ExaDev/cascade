@@ -1,9 +1,9 @@
 use super::*;
-use crate::targets::{TargetClass, TargetConfig, TargetRole};
-use crate::types::MaxSize;
 use crate::merge::resolve_from_configs;
 use crate::parse::{gitignore, json, toml, yaml};
+use crate::targets::{TargetClass, TargetConfig, TargetRole};
 use crate::types::CascadeConfig;
+use crate::types::MaxSize;
 
 /// The policy every format below spells: one value for every key.
 fn full_policy() -> PolicyConfig {
@@ -214,7 +214,9 @@ fn every_format_rejects_zero_and_non_numeric_copy_counts() {
                 gitignore::parse(&format!(":policy {key}={bad}\n")).is_err(),
                 "gitignore accepted {key}={bad}"
             );
-            let quoted = bad.parse::<i64>().map_or_else(|_| format!("\"{bad}\""), |n| n.to_string());
+            let quoted = bad
+                .parse::<i64>()
+                .map_or_else(|_| format!("\"{bad}\""), |n| n.to_string());
             assert!(
                 toml::parse(&format!("[policy]\n{key} = {quoted}\n")).is_err(),
                 "toml accepted {key}={bad}"
@@ -309,15 +311,28 @@ role = "cache"
             {"name": "archive", "class": "archive"}, {"name": "i5", "class": "slow", "role": "cache"}]}"#,
     )
     .unwrap();
-    for (format, config) in [("gitignore", gitignore), ("toml", toml), ("yaml", yaml), ("json", json)] {
+    for (format, config) in [
+        ("gitignore", gitignore),
+        ("toml", toml),
+        ("yaml", yaml),
+        ("json", json),
+    ] {
         assert_eq!(config.target, full_targets(), "{format}");
     }
 }
 
 #[test]
 fn every_format_rejects_a_bad_target_class_role_or_key() {
-    for body in ["name=a class=quick", "name=a role=mirror", "name=a speed=fast", "class=fast"] {
-        assert!(gitignore::parse(&format!(":target {body}\n")).is_err(), "gitignore accepted {body}");
+    for body in [
+        "name=a class=quick",
+        "name=a role=mirror",
+        "name=a speed=fast",
+        "class=fast",
+    ] {
+        assert!(
+            gitignore::parse(&format!(":target {body}\n")).is_err(),
+            "gitignore accepted {body}"
+        );
     }
     assert!(toml::parse("[[target]]\nname = \"a\"\nclass = \"quick\"\n").is_err());
     assert!(yaml::parse("target:\n  - {name: a, role: mirror}\n").is_err());
