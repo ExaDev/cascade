@@ -220,3 +220,10 @@ fn a_store_child_must_be_a_declared_target() {
     .unwrap_err();
     assert!(error.to_string().contains("no [[target]]"), "{error}");
 }
+
+#[test]
+fn native_ids_name_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let all = composite(vec![("mesh".into(), p2p(&dir))], &[]);
+    assert_eq!(all.path_of_native_id("a/b.txt"), Some(PathBuf::from("a/b.txt")));
+}
