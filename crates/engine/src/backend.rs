@@ -245,6 +245,18 @@ pub trait Backend: Send + Sync {
         let _ = dispatch;
     }
 
+    /// Stop every background task this backend started and wait until all of
+    /// them have ended, releasing the files and connections they hold.
+    ///
+    /// The engine calls this when it removes the backend and when the daemon
+    /// shuts down, so a backend reopened on the same files at once, or a data
+    /// directory deleted afterwards, finds nothing still open. The backend is
+    /// not used after it returns. A backend with no background tasks keeps
+    /// this default, which does nothing.
+    async fn close(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Inject the data-plane authority port the daemon's engine implements.
     ///
     /// A backend that runs its own peer-to-peer transport (the P2P backend)

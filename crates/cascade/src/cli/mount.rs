@@ -352,14 +352,21 @@ struct PresenterResources {
 
 impl PresenterResources {
     /// Shut down all components in reverse start order: abort the sync runner,
-    /// then signal the engine to cancel, which quiesces the cache-manager task.
-    fn shutdown(self) {
+    /// signal the engine to cancel, which quiesces the cache-manager task, then
+    /// close every backend and wait for its tasks to end.
+    async fn shutdown(self) {
         self.sync_handle.abort();
         self.engine.shutdown();
         // Abort the cache-manager task immediately rather than waiting up to a
         // full sweep interval for it to observe the cancel flag `shutdown` set.
         self.engine_handle.abort();
         drop(self.engine_handle);
+        // Close every backend so its background tasks have released its
+        // files before the next presenter attempt or the process exit reopens
+        // or removes them.
+        if let Err(e) = self.engine.close_backends().await {
+            tracing::warn!(error = %e, "a backend failed to close cleanly");
+        }
         // `engine` is dropped here, releasing the VFS tree and cancel token.
     }
 }
@@ -775,7 +782,7 @@ async fn try_fskit(
     };
 
     if let Err(e) = presenter.start(mount_path).await {
-        resources.shutdown();
+        resources.shutdown().await;
         return Err(e).with_context(|| {
             format!(
                 "failed to start FSKit presenter at {}",
@@ -788,7 +795,7 @@ async fn try_fskit(
     // extension; no separate OS mount command is needed.
 
     if let Err(e) = write_pid_file(&ctx.pid_path) {
-        resources.shutdown();
+        resources.shutdown().await;
         return Err(e);
     }
 
@@ -814,7 +821,7 @@ async fn try_fskit(
         if let Err(e) = presenter.stop().await {
             tracing::warn!(error = %e, "FSKit presenter stop returned an error");
         }
-        resources.shutdown();
+        resources.shutdown().await;
     })
     .await
 }
@@ -972,7 +979,7 @@ async fn try_fileprovider(
     if let Err(e) = write_pid_file(&ctx.pid_path) {
         let _ = server_cancel_tx.send(true);
         server_handle.abort();
-        resources.shutdown();
+        resources.shutdown().await;
         return Err(e);
     }
 
@@ -1009,7 +1016,7 @@ async fn try_fileprovider(
         tracing::warn!("File Provider server did not stop within 2s");
     }
     let _ = std::fs::remove_file(&socket_path);
-    resources.shutdown();
+    resources.shutdown().await;
 
     let _ = std::fs::remove_file(&ctx.pid_path);
 
@@ -1127,7 +1134,7 @@ async fn try_projfs(
     };
 
     if let Err(e) = presenter.start(mount_path).await {
-        resources.shutdown();
+        resources.shutdown().await;
         return Err(e).with_context(|| {
             format!(
                 "failed to start ProjFS presenter at {}",
@@ -1140,7 +1147,7 @@ async fn try_projfs(
     // command is needed.
 
     if let Err(e) = write_pid_file(&ctx.pid_path) {
-        resources.shutdown();
+        resources.shutdown().await;
         return Err(e);
     }
 
@@ -1166,7 +1173,7 @@ async fn try_projfs(
         if let Err(e) = presenter.stop().await {
             tracing::warn!(error = %e, "ProjFS presenter stop returned an error");
         }
-        resources.shutdown();
+        resources.shutdown().await;
     })
     .await
 }
@@ -1251,7 +1258,7 @@ async fn try_webdav(
     };
 
     if let Err(e) = presenter.start(mount_path).await {
-        resources.shutdown();
+        resources.shutdown().await;
         return Err(e).with_context(|| {
             format!(
                 "failed to start WebDAV presenter at {}",
@@ -1273,7 +1280,7 @@ async fn try_webdav(
         println!("  WebDAV URL: http://localhost:{webdav_port}");
     } else {
         if let Err(e) = mount_webdav(mount_path, webdav_port) {
-            resources.shutdown();
+            resources.shutdown().await;
             return Err(e);
         }
         println!("Cascade started (WebDAV).");
@@ -1283,7 +1290,7 @@ async fn try_webdav(
     println!("  PID: {}", std::process::id());
 
     if let Err(e) = write_pid_file(&ctx.pid_path) {
-        resources.shutdown();
+        resources.shutdown().await;
         return Err(e);
     }
 
@@ -1308,7 +1315,7 @@ async fn try_webdav(
             tracing::warn!(error = %e, "WebDAV presenter stop returned an error");
         }
         drop(items);
-        resources.shutdown();
+        resources.shutdown().await;
     })
     .await
 }
@@ -1381,14 +1388,14 @@ async fn try_fuse(
     };
 
     if let Err(e) = presenter.start(mount_path).await {
-        resources.shutdown();
+        resources.shutdown().await;
         return Err(e).with_context(|| {
             format!("failed to start FUSE presenter at {}", mount_path.display())
         });
     }
 
     if let Err(e) = write_pid_file(&ctx.pid_path) {
-        resources.shutdown();
+        resources.shutdown().await;
         return Err(e);
     }
 
@@ -1414,7 +1421,7 @@ async fn try_fuse(
         if let Err(e) = presenter.stop().await {
             tracing::warn!(error = %e, "FUSE presenter stop returned an error");
         }
-        resources.shutdown();
+        resources.shutdown().await;
     })
     .await
 }
@@ -1487,7 +1494,7 @@ async fn try_nfs(
     let server = match NfsServer::start(server_config, nfs_ctx).await {
         Ok(s) => s,
         Err(e) => {
-            resources.shutdown();
+            resources.shutdown().await;
             return Err(e).context("failed to start NFS server");
         }
     };
@@ -1496,12 +1503,12 @@ async fn try_nfs(
     tracing::info!(port = nfs_port, "NFS server started");
 
     if !no_mount && let Err(e) = mount_nfs(mount_path, nfs_port) {
-        resources.shutdown();
+        resources.shutdown().await;
         return Err(e);
     }
 
     if let Err(e) = write_pid_file(&ctx.pid_path) {
-        resources.shutdown();
+        resources.shutdown().await;
         return Err(e);
     }
 
@@ -1534,7 +1541,7 @@ async fn try_nfs(
         if let Err(e) = server.stop() {
             tracing::warn!(error = %e, "NFS server stop returned an error");
         }
-        resources.shutdown();
+        resources.shutdown().await;
     })
     .await
 }
