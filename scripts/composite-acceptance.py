@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Fleet acceptance for the composite backend: placement, read-back and the kill-the-writer matrix on real hosts.
+
+Every host runs a daemon mounting the same composite folder (a P2P child per machine plus any store children) over one `config_root` policy tree declaring each host as a `[[target]]` with its `device`. The script talks to each daemon's HTTP API (`/v1/files/{folder}/entries/{path}` and `/v1/folders/{folder}/holdings/{path}`) and to each host over ssh for disk use and the fault commands. It never starts, stops or provisions anything not named in the hosts file.
+
+Hosts file (JSON; it holds bearer tokens, so keep it out of the repository):
+
+    {
+      "folder": "all",                 # the composite folder id the daemons serve
+      "min_copies": 2,                 # the scope's min_copies for the files written
+      "must_hold": "vault",            # optional: a slow target that must hold every file
+      "placement_interval_secs": 30,   # the composite's placement_interval_secs
+      "writer": "m3-macbook",
+      "hosts": {
+        "m3-macbook": {
+          "url": "http://m3-macbook:7420", "bearer": "<base64 token json>", "device": "<device id>",
+          "role": "store",             # store or cache; a cache is read from but never counted
+          "ssh": "m3", "data_dir": "~/.local/share/cascade",
+          "kill": "...", "start": "...", "cut": "...", "heal": "..."   # shell run over ssh for the matrix
+        }
+      }
+    }
+
+`[web].max_body_bytes` on the writer must exceed `--size-mib`, or every PUT is refused with 413.
+
+Subcommands, each exiting 1 on any failed check:
+
+    write   --files N --size-mib S   PUT N files of deterministic content through the writer; acknowledged files go to the manifest
+    verify                           every file: holdings complete on at least min_copies stores (and on must_hold), read back with a matching SHA-256 from every host, disk per store near its share
+    matrix  SCENARIO                 one fault scenario, then verify; SCENARIO is one of daemon-kill, writer-kill, cut-heal, holder-kill-during-read, partition-slow
+
+The manifest (`--manifest`, default `composite-acceptance-manifest.json`) records each acknowledged path and its SHA-256: an acknowledged write is one whose PUT returned 2xx, and it must never be lost.
+"""
+import argparse
+import hashlib
+import http.client
+import json
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+CHUNK = 1 << 20
+
+
+def chunks(index, size_mib):
+    """The deterministic content of file `index`, one MiB at a time."""
+    for block in range(size_mib):
+        yield hashlib.shake_256(f"{index}:{block}".encode()).digest(CHUNK)
+
+
+def expected_sha(index, size_mib):
+    digest = hashlib.sha256()
+    for chunk in chunks(index, size_mib):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def path_of(index):
+    return f"acceptance/file-{index:04d}.bin"
+
+
+class Host:
+    def __init__(self, name, spec, folder):
+        self.name, self.spec, self.folder = name, spec, folder
+        parsed = urllib.parse.urlsplit(spec["url"])
+        self.netloc, self.https = parsed.netloc, parsed.scheme == "https"
+
+    def connection(self):
+        cls = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
+        return cls(self.netloc, timeout=600)
+
+    def headers(self):
+        return {"Authorization": f"Bearer {self.spec['bearer']}", "X-Cascade-Bearer-Device": self.spec["device"]}
+
+    def put(self, path, body_chunks, length, progress=None):
+        conn = self.connection()
+        headers = {**self.headers(), "Content-Length": str(length), "Content-Type": "application/octet-stream"}
+
+        def counted():
+            for chunk in body_chunks:
+                yield chunk
+                if progress is not None:
+                    progress(len(chunk))
+
+        conn.request("PUT", f"/v1/files/{self.folder}/entries/{urllib.parse.quote(path)}", body=counted(), headers=headers)
+        response = conn.getresponse()
+        response.read()
+        return response.status
+
+    def sha256(self, path, on_chunk=None):
+        """The SHA-256 of the file as this host serves it, or None when it is not served."""
+        conn = self.connection()
+        conn.request("GET", f"/v1/files/{self.folder}/entries/{urllib.parse.quote(path)}", headers=self.headers())
+        response = conn.getresponse()
+        if response.status != 200:
+            response.read()
+            return None
+        digest = hashlib.sha256()
+        while chunk := response.read(CHUNK):
+            digest.update(chunk)
+            if on_chunk is not None:
+                on_chunk(len(chunk))
+        return digest.hexdigest()
+
+    def holdings(self, path):
+        conn = self.connection()
+        conn.request("GET", f"/v1/folders/{self.folder}/holdings/{urllib.parse.quote(path)}", headers=self.headers())
+        response = conn.getresponse()
+        body = response.read()
+        return json.loads(body) if response.status == 200 else None
+
+    def ssh(self, key):
+        command = self.spec[key]
+        return subprocess.run(["ssh", self.spec["ssh"], command], capture_output=True, text=True, check=False)
+
+    def disk_bytes(self):
+        run = subprocess.run(["ssh", self.spec["ssh"], f"du -sk {self.spec['data_dir']}"], capture_output=True, text=True, check=False)
+        return int(run.stdout.split()[0]) * 1024 if run.returncode == 0 and run.stdout else None
+
+
+class Run:
+    def __init__(self, args):
+        self.config = json.loads(Path(args.hosts).read_text())
+        self.manifest_path = Path(args.manifest)
+        self.manifest = json.loads(self.manifest_path.read_text()) if self.manifest_path.exists() else {"size_mib": None, "files": {}}
+        folder = self.config["folder"]
+        self.hosts = {name: Host(name, spec, folder) for name, spec in self.config["hosts"].items()}
+        self.writer = self.hosts[self.config["writer"]]
+        self.failures = []
+
+    def stores(self, exclude=()):
+        return [h for h in self.hosts.values() if h.spec.get("role", "store") == "store" and h.name not in exclude]
+
+    def check(self, ok, message):
+        print(("ok    " if ok else "FAIL  ") + message, flush=True)
+        if not ok:
+            self.failures.append(message)
+
+    def save(self):
+        self.manifest_path.write_text(json.dumps(self.manifest, indent=1, sort_keys=True))
+
+    def write_file(self, index, size_mib, progress=None):
+        path = path_of(index)
+        status = self.writer.put(path, chunks(index, size_mib), size_mib * CHUNK, progress)
+        if 200 <= status < 300:
+            self.manifest["files"][path] = expected_sha(index, size_mib)
+            self.save()
+        return status
+
+    def write(self, files, size_mib, start=0):
+        self.manifest["size_mib"] = size_mib
+        for index in range(start, start + files):
+            status = self.write_file(index, size_mib)
+            self.check(200 <= status < 300, f"PUT {path_of(index)} through {self.writer.name}: {status}")
+
+    def wait_for_copies(self, readers, passes):
+        """Poll until every manifest file has min_copies complete holders as each reader sees them, for up to `passes` placement intervals."""
+        deadline = time.monotonic() + passes * self.config["placement_interval_secs"]
+        while True:
+            short = [p for p in self.manifest["files"] if any(self.complete(r, p) < self.config["min_copies"] for r in readers)]
+            if not short or time.monotonic() > deadline:
+                return short
+            time.sleep(self.config["placement_interval_secs"])
+
+    @staticmethod
+    def complete(host, path):
+        holdings = host.holdings(path)
+        return 0 if holdings is None else holdings["complete_holders"]
+
+    def verify(self, readers=None, passes=4):
+        readers = readers or list(self.hosts.values())
+        stores = [h for h in readers if h.spec.get("role", "store") == "store"]
+        short = self.wait_for_copies(stores, passes)
+        self.check(not short, f"every file has >= {self.config['min_copies']} complete copies as each store sees it ({len(short)} short: {short[:5]})")
+        must_hold = self.config.get("must_hold")
+        for path, sha in sorted(self.manifest["files"].items()):
+            if must_hold:
+                holdings = self.writer.holdings(path) or {"holders": []}
+                held = any(h["holder"] == must_hold and h["state"] == "complete" for h in holdings["holders"])
+                self.check(held, f"{path} complete on must_hold target {must_hold}")
+            for host in readers:
+                self.check(host.sha256(path) == sha, f"{path} reads back with its SHA-256 from {host.name}")
+        total = len(self.manifest["files"]) * (self.manifest["size_mib"] or 0) * CHUNK
+        share = total * self.config["min_copies"] / max(len(stores), 1)
+        for host in stores:
+            used = host.disk_bytes()
+            ok = used is not None and 0.75 * share <= used <= 1.25 * total
+            self.check(ok, f"{host.name} disk {used} bytes against its share {int(share)} (at most every file, {total})")
+
+    def mid_write(self, index, size_mib, fault):
+        """Write file `index`, running `fault` once half its bytes are sent."""
+        sent, fired = [0], threading.Event()
+
+        def progress(n):
+            sent[0] += n
+            if sent[0] >= size_mib * CHUNK // 2 and not fired.is_set():
+                fired.set()
+                fault()
+
+        try:
+            status = self.write_file(index, size_mib, progress)
+        except OSError as error:
+            status = f"connection lost ({error})"
+        print(f"      mid-fault PUT {path_of(index)}: {status}")
+
+    def no_partial_visible(self, index):
+        """An unacknowledged file is either absent or whole on every host: never complete with wrong bytes."""
+        path, sha = path_of(index), expected_sha(index, self.manifest["size_mib"])
+        for host in self.hosts.values():
+            got = host.sha256(path)
+            self.check(got in (None, sha), f"unacknowledged {path} on {host.name} is absent or whole")
+
+    def matrix(self, scenario, passes):
+        size = self.manifest["size_mib"]
+        self.check(size is not None and self.manifest["files"], "the manifest holds acknowledged files (run write first)")
+        if self.failures:
+            return
+        next_index = max(int(p.split("-")[1].split(".")[0]) for p in self.manifest["files"]) + 1
+        others = [h for h in self.stores(exclude=(self.writer.name,))]
+        if scenario == "daemon-kill":
+            self.mid_write(next_index, size, lambda: self.writer.ssh("kill"))
+            self.check(self.writer.ssh("start").returncode == 0, f"restart {self.writer.name}")
+            self.no_partial_visible(next_index)
+            self.verify(passes=passes)
+        elif scenario == "writer-kill":
+            self.write(1, size, start=next_index)
+            self.check(self.writer.ssh("kill").returncode == 0, f"kill {self.writer.name} straight after the acknowledgement")
+            survivors = [h for h in self.hosts.values() if h is not self.writer]
+            self.verify(readers=survivors, passes=passes)
+            self.check(self.writer.ssh("start").returncode == 0, f"restart {self.writer.name}")
+        elif scenario == "cut-heal":
+            reader, source = others[0], self.writer
+            path = sorted(self.manifest["files"])[-1]
+            done = threading.Event()
+
+            def fault(n, state={"seen": 0}):
+                state["seen"] += n
+                if state["seen"] >= size * CHUNK // 2 and not done.is_set():
+                    done.set()
+                    source.ssh("cut")
+                    time.sleep(self.config["placement_interval_secs"])
+                    source.ssh("heal")
+
+            got = reader.sha256(path, fault)
+            self.check(got in (None, self.manifest["files"][path]), f"a read across a cut and heal of {source.name} is whole or refused, never wrong bytes")
+            self.verify(passes=passes)
+        elif scenario == "holder-kill-during-read":
+            reader = next((h for h in self.hosts.values() if h.spec.get("role") == "cache"), others[0])
+            victim = next(h for h in self.stores() if h is not reader)
+            path = sorted(self.manifest["files"])[0]
+            fired = threading.Event()
+
+            def fault(n, state={"seen": 0}):
+                state["seen"] += n
+                if state["seen"] >= size * CHUNK // 2 and not fired.is_set():
+                    fired.set()
+                    victim.ssh("kill")
+
+            got = reader.sha256(path, fault)
+            self.check(got in (None, self.manifest["files"][path]), f"a read on {reader.name} while {victim.name} dies is whole or refused")
+            self.check(reader.sha256(path) == self.manifest["files"][path], f"{path} reads back whole on {reader.name} with {victim.name} down")
+            self.check(victim.ssh("start").returncode == 0, f"restart {victim.name}")
+            self.verify(passes=passes)
+        elif scenario == "partition-slow":
+            self.check(bool(self.config.get("must_hold")), "must_hold names the slow target")
+            self.writer.ssh("cut")
+            self.write(2, size, start=next_index)
+            self.writer.ssh("heal")
+            self.verify(passes=passes)
+        else:
+            self.check(False, f"unknown scenario {scenario}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--hosts", required=True, help="the hosts file described above")
+    parser.add_argument("--manifest", default="composite-acceptance-manifest.json")
+    parser.add_argument("--passes", type=int, default=4, help="placement intervals to wait for copies to converge")
+    sub = parser.add_subparsers(dest="command", required=True)
+    write = sub.add_parser("write")
+    write.add_argument("--files", type=int, default=100)
+    write.add_argument("--size-mib", type=int, default=1024)
+    sub.add_parser("verify")
+    matrix = sub.add_parser("matrix")
+    matrix.add_argument("scenario", choices=["daemon-kill", "writer-kill", "cut-heal", "holder-kill-during-read", "partition-slow"])
+    args = parser.parse_args()
+    run = Run(args)
+    if args.command == "write":
+        run.write(args.files, args.size_mib)
+    elif args.command == "verify":
+        run.verify(passes=args.passes)
+    else:
+        run.matrix(args.scenario, args.passes)
+    print(f"--- {len(run.failures)} failed check(s)")
+    sys.exit(1 if run.failures else 0)
+
+
+if __name__ == "__main__":
+    main()
