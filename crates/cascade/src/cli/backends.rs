@@ -31,6 +31,28 @@ impl cascade_engine::backend::BackendFactory for CliBackendFactory {
     }
 }
 
+/// The factory a composite builds its children through: the same backends as
+/// [`CliBackendFactory`] but not wrapped, since the [`ScopedBackend`] around
+/// the composite is the one place its policy is applied. A wrapper around a
+/// child would hold none of the leases taken on the composite's wrapper, so
+/// it would refuse the composite's own deletes, moves and placement copies
+/// in a lease scope.
+struct UnscopedChildFactory;
+
+impl cascade_engine::backend::BackendFactory for UnscopedChildFactory {
+    fn create(
+        &self,
+        name: &str,
+        backend_type: &str,
+        config_toml: &str,
+    ) -> Result<Arc<dyn cascade_engine::backend::Backend>> {
+        let config: toml::Value = toml::from_str(config_toml)
+            .with_context(|| format!("parsing config for composite child `{name}`"))?;
+        let backend = create_unscoped_backend(name, backend_type, &config, None)?;
+        Ok(Arc::from(backend))
+    }
+}
+
 /// A shared [`CliBackendFactory`] for injection into an [`EngineConfig`](cascade_engine::engine::EngineConfig).
 pub(super) fn cli_backend_factory() -> Arc<dyn cascade_engine::backend::BackendFactory> {
     Arc::new(CliBackendFactory)
@@ -42,15 +64,28 @@ pub(super) fn cli_backend_factory() -> Arc<dyn cascade_engine::backend::BackendF
 /// pooled client; when `None` (the management-plane hot-reload path), it builds
 /// its own default pooled client. All other backend types ignore it.
 ///
-/// Every backend is wrapped in a [`ScopedBackend`] reading the `.cascade`
-/// files it stores, so every presenter's reads and writes follow each path's
-/// scope policy (lease scopes, block size, volume class, latest reads).
+/// Every backend is wrapped in a [`ScopedBackend`], so every presenter's
+/// reads and writes follow each path's scope policy (lease scopes, block
+/// size, volume class, latest reads). A composite's wrapper reads the policy
+/// tree at its `config_root`, the one the composite places and acknowledges
+/// by; every other backend's reads the `.cascade` files it stores.
 pub(super) fn create_backend(
     name: &str,
     backend_type: &str,
     config: &toml::Value,
     shared_http: Option<Arc<dyn cascade_engine::portable::HttpClient>>,
 ) -> Result<Box<dyn cascade_engine::backend::Backend>> {
+    if backend_type == "composite" {
+        let composite =
+            cascade_backend_composite::create_backend(name, config, &UnscopedChildFactory)
+                .with_context(|| format!("failed to create composite backend `{name}`"))?;
+        let policy = composite.scope_source();
+        return Ok(Box::new(ScopedBackend::new(
+            Arc::new(composite),
+            policy,
+            name,
+        )));
+    }
     let inner = create_unscoped_backend(name, backend_type, config, shared_http)?;
     Ok(Box::new(ScopedBackend::reading_own_policy(
         Arc::from(inner),
@@ -82,8 +117,12 @@ fn create_unscoped_backend(
             .with_context(|| format!("failed to create local backend `{name}`")),
         "p2p" => cascade_backend_p2p::create_backend(config)
             .with_context(|| format!("failed to create p2p backend `{name}`")),
-        "composite" => cascade_backend_composite::create_backend(name, config, &CliBackendFactory)
-            .with_context(|| format!("failed to create composite backend `{name}`")),
+        "composite" => {
+            let composite =
+                cascade_backend_composite::create_backend(name, config, &UnscopedChildFactory)
+                    .with_context(|| format!("failed to create composite backend `{name}`"))?;
+            Ok(Box::new(composite))
+        }
         other => anyhow::bail!("unsupported backend type: {other}"),
     }
 }
