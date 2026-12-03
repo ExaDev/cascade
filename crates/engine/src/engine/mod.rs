@@ -461,13 +461,42 @@ impl<R: RuntimeHandle, C: Clock> Engine<R, C> {
         tree.mount(prefix, backend);
     }
 
-    /// Unmount a backend from a VFS prefix.
-    pub fn unmount_backend(&self, prefix: &Path) {
+    /// Unmount a backend from a VFS prefix, returning it when one was
+    /// mounted there. The caller closes it ([`Backend::close`]) once nothing
+    /// else uses it.
+    pub fn unmount_backend(&self, prefix: &Path) -> Option<Arc<dyn Backend>> {
         let mut tree = self
             .vfs
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tree.unmount(prefix);
+        tree.unmount(prefix)
+    }
+
+    /// Close every mounted backend ([`Backend::close`]), waiting until each
+    /// has stopped its background tasks and released its files. Every
+    /// backend is closed even when one fails; the first failure is returned.
+    ///
+    /// # Errors
+    ///
+    /// The first error a backend's `close` returned.
+    pub async fn close_backends(&self) -> Result<()> {
+        let backends: Vec<Arc<dyn Backend>> = {
+            let tree = self
+                .vfs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tree.children()
+                .iter()
+                .map(|(_, backend)| backend.clone())
+                .collect()
+        };
+        let mut first_error = None;
+        for backend in backends {
+            if let Err(e) = backend.close().await {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Wire the management-plane dispatch port and the data-plane authority port

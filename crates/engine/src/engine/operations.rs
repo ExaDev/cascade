@@ -122,7 +122,13 @@ pub(super) async fn backend_remove<R: RuntimeHandle, C: Clock>(
 ) -> Result<String> {
     // Resolve through the shared mapping so a backend mounted at `"/"` (the
     // empty prefix) is unmounted by the same prefix it was mounted under.
-    engine.unmount_backend(&crate::backend::mount_prefix_from_str(mount_path));
+    // The unmounted backend is closed before its registration goes, so its
+    // background tasks have released its files by the time this returns.
+    if let Some(backend) =
+        engine.unmount_backend(&crate::backend::mount_prefix_from_str(mount_path))
+    {
+        backend.close().await?;
+    }
     let removed = engine.storage.remove_backend(name).await?;
     Ok(if removed {
         format!("backend {name} removed from {mount_path}")
