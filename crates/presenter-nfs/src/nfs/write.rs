@@ -169,7 +169,7 @@ where
 /// in at `offset` (extending with zero bytes if `offset` is past the current
 /// end), and the whole content is written back. On a backend that commits,
 /// the write back names the version the content was read at and is retried on
-/// fresh content when another write landed in between (see [`rewrite`]). The
+/// fresh content when another write landed in between (see the private `rewrite`). The
 /// download is required because the engine's write contract replaces
 /// whole-file content;
 /// `Minimal` cache mode keeps nothing on local disk beyond this in-flight
