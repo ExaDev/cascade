@@ -273,6 +273,7 @@ impl SyncEngine {
             "preserving losing version as conflict copy",
         );
         Ok(Some(IndexEntry {
+            block_size: loser.block_size,
             path: conflict_path,
             is_dir: false,
             size: loser.size,
@@ -303,6 +304,10 @@ pub(super) fn entry_from_file_info(file: &FileInfo, version: Vec<(u64, u64)>) ->
         (file.size, file.block_hashes.concat())
     };
     IndexEntry {
+        // A peer sends the block size its content is split into; the
+        // size-adaptive one is stored as `None`, the same as a local row.
+        block_size: (file.block_size != cascade_p2p::block::block_size_for_file(file.size))
+            .then_some(file.block_size),
         path: file.name.clone(),
         is_dir: false,
         size,

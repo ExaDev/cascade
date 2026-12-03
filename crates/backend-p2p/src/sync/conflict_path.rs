@@ -62,7 +62,7 @@ pub(super) fn split_filename(filename: &str) -> (&str, &str) {
 }
 
 pub(super) fn entry_to_file_info(entry: &IndexEntry) -> Result<FileInfo> {
-    let block_size = cascade_p2p::block::block_size_for_file(entry.size);
+    let block_size = entry.effective_block_size();
     let mut hashes = Vec::with_capacity(entry.block_hashes.len() / 32);
     for chunk in entry.block_hashes.chunks(32) {
         let mut h = [0u8; 32];

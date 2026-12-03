@@ -86,9 +86,25 @@ pub const fn block_size_for_file(file_size: u64) -> u32 {
 ///
 /// Returns a [`FileBlocks`] describing the file's block structure.
 /// The final block may be shorter than `block_size`.
+#[must_use]
 pub fn split_data(data: &[u8]) -> FileBlocks {
+    split_data_into(data, block_size_for_file(data.len() as u64))
+}
+
+/// The largest block size a scope may choose: half the frame body limit, so a
+/// block and the header of the response carrying it always fit one frame.
+pub const MAX_BLOCK_SIZE: u32 = 8 * 1024 * 1024;
+const _: () = assert!(MAX_BLOCK_SIZE as usize * 2 <= crate::framed::MAX_FRAME_BODY);
+
+/// Split file data into blocks of `block_size` bytes (the final block may be
+/// shorter) and hash each one.
+///
+/// # Panics
+///
+/// When `block_size` is zero.
+#[must_use]
+pub fn split_data_into(data: &[u8], block_size: u32) -> FileBlocks {
     let file_size = data.len() as u64;
-    let block_size = block_size_for_file(file_size);
     let blocks: Vec<BlockHash> = data
         .chunks(block_size as usize)
         .map(BlockHash::from_data)
@@ -134,6 +150,15 @@ pub async fn reassemble_to_file(block_data: &[Vec<u8>], output: &Path) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_data_into_uses_the_given_block_size() {
+        let data = vec![7u8; 10];
+        let fb = split_data_into(&data, 4);
+        assert_eq!(fb.block_size, 4);
+        assert_eq!(fb.blocks.len(), 3);
+        assert_eq!(fb.blocks[2], BlockHash::from_data(&data[8..]));
+    }
 
     #[test]
     fn block_size_adaptive() {

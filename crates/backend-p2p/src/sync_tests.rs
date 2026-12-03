@@ -48,6 +48,7 @@ async fn upload_propagates_via_index_update() {
     // Upload on A by inserting directly into A's index; A's index sender for
     // the session to B sends it.
     let entry = IndexEntry {
+        block_size: None,
         path: "hello.txt".to_string(),
         is_dir: false,
         size: 11,
@@ -189,6 +190,7 @@ async fn merge_files_skips_when_local_dominates() {
     engine
         .index
         .upsert(&IndexEntry {
+            block_size: None,
             path: "doc.txt".into(),
             is_dir: false,
             size: 10,
@@ -233,6 +235,7 @@ async fn merge_files_takes_dominating_peer() {
     engine
         .index
         .upsert(&IndexEntry {
+            block_size: None,
             path: "doc.txt".into(),
             is_dir: false,
             size: 10,
@@ -278,6 +281,7 @@ async fn merge_files_noop_on_equal_vector() {
     engine
         .index
         .upsert(&IndexEntry {
+            block_size: None,
             path: "doc.txt".into(),
             is_dir: false,
             size: 10,
@@ -379,6 +383,7 @@ async fn persist_conflict_copy_names_the_copy_after_the_loser() {
 async fn persist_conflict_copy_leaves_an_existing_or_deleted_copy_alone() {
     let (_dir, engine) = make_engine("f");
     let loser = IndexEntry {
+        block_size: None,
         path: "doc.txt".into(),
         is_dir: false,
         size: 10,
@@ -434,6 +439,7 @@ async fn merge_files_concurrent_edit_accepts_incoming() {
     engine
         .index
         .upsert(&IndexEntry {
+            block_size: None,
             path: "doc.txt".into(),
             is_dir: false,
             size: 10,
@@ -535,6 +541,7 @@ async fn seed_doc(engine: &SyncEngine, modified: i64, version: Vec<(u64, u64)>, 
     engine
         .index
         .upsert(&IndexEntry {
+            block_size: None,
             path: "doc.txt".into(),
             is_dir: false,
             size: 10,
@@ -629,6 +636,7 @@ async fn merge_files_local_winner_keeps_the_incoming_loser_as_a_copy() {
 async fn conflict_copy_is_kept_when_its_path_holds_other_content() {
     let (_dir, engine) = make_engine("f");
     let loser = IndexEntry {
+        block_size: None,
         path: "doc.txt".into(),
         is_dir: false,
         size: 10,
@@ -668,6 +676,7 @@ async fn merge_files_same_content_conflict_makes_no_copy() {
     engine
         .index
         .upsert(&IndexEntry {
+            block_size: None,
             path: "doc.txt".into(),
             is_dir: false,
             size: 99,
@@ -720,6 +729,7 @@ async fn conflict_copy_path_depends_only_on_the_loser() {
     let (_dir_b, b) = make_engine("f");
     assert_ne!(a.device_id(), b.device_id());
     let loser = IndexEntry {
+        block_size: None,
         path: "doc.txt".into(),
         is_dir: false,
         size: 10,
@@ -817,6 +827,7 @@ async fn a_losers_copy_waits_for_its_blocks_but_the_winner_does_not() {
     engine
         .index
         .upsert(&IndexEntry {
+            block_size: None,
             path: "doc.txt".into(),
             is_dir: false,
             size: 10,
@@ -883,6 +894,7 @@ async fn a_losers_copy_waits_for_its_blocks_but_the_winner_does_not() {
 async fn unfetchable_copies_back_off_and_held_ones_are_written_for_free() {
     let (_dir, engine) = make_engine("f");
     let loser = |marker: u8| IndexEntry {
+        block_size: None,
         path: format!("doc-{marker}.txt"),
         is_dir: false,
         size: 10,
@@ -926,6 +938,7 @@ async fn a_write_waits_for_an_atomic_decision_in_progress() {
         started_rx.recv().unwrap();
         index
             .upsert(&IndexEntry {
+                block_size: None,
                 path: "doc.txt".into(),
                 is_dir: false,
                 size: 1,
@@ -944,6 +957,7 @@ async fn a_write_waits_for_an_atomic_decision_in_progress() {
             std::thread::sleep(std::time::Duration::from_millis(200));
             assert!(write.get("doc.txt")?.is_none(), "the other write waited");
             Ok(vec![IndexEntry {
+                block_size: None,
                 path: "doc.txt".into(),
                 is_dir: false,
                 size: 1,
@@ -995,6 +1009,7 @@ fn incoming_wins_conflict_is_antisymmetric() {
     ];
     for (a_modified, a_version, b_modified, b_version) in cases {
         let as_entry = |modified, version: &Vec<(u64, u64)>, marker: u8| IndexEntry {
+            block_size: None,
             path: "doc.txt".into(),
             is_dir: false,
             size: 1,
@@ -1051,6 +1066,7 @@ async fn merge_files_applies_dominating_tombstone() {
     engine
         .index
         .upsert(&IndexEntry {
+            block_size: None,
             path: "doc.txt".into(),
             is_dir: false,
             size: 10,
@@ -1154,6 +1170,7 @@ async fn merge_files_skips_unknown_file_type() {
 async fn index_sender_skips_directory_rows() {
     let (_dir, engine) = make_engine("f");
     let dir = IndexEntry {
+        block_size: None,
         path: "subdir".into(),
         is_dir: true,
         size: 0,
@@ -1469,6 +1486,7 @@ async fn set_observed_external_addr_rejects_non_routable_sources() {
 #[tokio::test]
 async fn entry_to_file_info_rejects_partial_hash() {
     let entry = IndexEntry {
+        block_size: None,
         path: "bad.txt".into(),
         is_dir: false,
         size: 1,
@@ -1577,6 +1595,7 @@ fn write_row(engine: &SyncEngine, path: &str) {
     engine
         .index
         .upsert(&IndexEntry {
+            block_size: None,
             path: path.to_string(),
             is_dir: false,
             size: 1,
@@ -1809,6 +1828,7 @@ async fn index_rows_reach_a_peer_in_sequence_order_under_concurrent_writers() {
                 engine
                     .index
                     .upsert(&IndexEntry {
+                        block_size: None,
                         path: format!("w{w}-{i}.txt"),
                         is_dir: false,
                         size: 1,
@@ -1958,6 +1978,7 @@ async fn opening_index_of_large_rows_fits_the_frame_limit() {
         engine
             .index
             .upsert(&IndexEntry {
+                block_size: None,
                 path: format!("big-{i}.bin"),
                 is_dir: false,
                 size: 1,
@@ -1988,6 +2009,7 @@ async fn a_row_too_large_for_any_frame_stops_sending_before_it() {
     engine
         .index
         .upsert(&IndexEntry {
+            block_size: None,
             path: "huge.bin".into(),
             is_dir: false,
             size: 1,
@@ -2009,6 +2031,7 @@ async fn a_row_too_large_for_any_frame_stops_sending_before_it() {
 async fn a_row_too_large_for_any_frame_is_refused() {
     let (_dir, engine) = make_engine("f");
     let mut entry = IndexEntry {
+        block_size: None,
         path: "fits.bin".into(),
         is_dir: false,
         size: 1,
@@ -2714,6 +2737,7 @@ async fn two_hop_relay_carries_bep_session_both_ways() {
 
     // Forward direction: an IndexUpdate from A must reach B's index.
     let entry = IndexEntry {
+        block_size: None,
         path: "relayed.txt".to_string(),
         is_dir: false,
         size: 11,
@@ -3619,6 +3643,7 @@ async fn read_only_peer_cannot_push_an_accepted_change() {
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let entry = IndexEntry {
+        block_size: None,
         path: "from-b.txt".to_string(),
         is_dir: false,
         size: 11,
@@ -3672,6 +3697,7 @@ async fn default_trusted_peer_still_syncs_both_ways() {
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let entry = IndexEntry {
+        block_size: None,
         path: "hello.txt".to_string(),
         is_dir: false,
         size: 11,

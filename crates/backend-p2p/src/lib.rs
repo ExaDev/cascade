@@ -40,6 +40,7 @@
 //! configuration say *where to point* a source — the posture decides
 //! *whether* the source runs.
 
+mod commit;
 pub mod index;
 pub mod peer_relay;
 pub mod sync;
@@ -52,8 +53,9 @@ use crate::sync::SyncEngine;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use cascade_engine::backend::Backend;
+use cascade_engine::commit::{Commit, Committed, ContentVersion, Fence};
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
-use cascade_p2p::block::{BlockHash, split_data};
+use cascade_p2p::block::BlockHash;
 use cascade_p2p::candidate::{Candidate, CandidateKind};
 use cascade_p2p::discovery::{Discovery, DiscoveryService, GossipDiscovery, LanDiscovery};
 use cascade_p2p::identity::DeviceIdentity;
@@ -1095,7 +1097,7 @@ impl Backend for P2pBackend {
             .index
             .get(native)?
             .ok_or_else(|| anyhow::anyhow!("not in index: {native}"))?;
-        let block_size = cascade_p2p::block::block_size_for_file(entry.size);
+        let block_size = entry.effective_block_size();
         let mut buf = Vec::new();
         // Block hashes are stored as concatenated 32-byte values.
         for (idx, chunk) in entry.block_hashes.chunks(32).enumerate() {
@@ -1151,7 +1153,7 @@ impl Backend for P2pBackend {
             return Ok(Vec::new());
         }
 
-        let block_size = cascade_p2p::block::block_size_for_file(entry.size);
+        let block_size = entry.effective_block_size();
         let block_size_u64 = u64::from(block_size);
         // A zero block size would make the index arithmetic below
         // undefined; treat it as a malformed entry rather than dividing
@@ -1242,54 +1244,24 @@ impl Backend for P2pBackend {
             format!("{parent_native}/{name}")
         };
 
-        let size = data.len() as u64;
-
-        let blocks_info = split_data(data);
-        let block_size = blocks_info.block_size as usize;
-        let mut hash_blob = Vec::with_capacity(blocks_info.blocks.len() * 32);
-        for (idx, hash) in blocks_info.blocks.iter().enumerate() {
-            let start = idx * block_size;
-            let end = (start + block_size).min(data.len());
-            #[allow(clippy::indexing_slicing)] // bounds derived from split_data
-            let slice = &data[start..end];
-            self.blocks.store_block(hash, slice).await?;
-            hash_blob.extend_from_slice(&hash.0);
-        }
-
-        let short_id = self.sync.device_short_id();
-        let modified = chrono::Utc::now().timestamp();
-        // The prior row is read and the new one written in one step, so a
-        // peer row merged in between is extended rather than overwritten.
-        // Each peer session's index sender picks the row up from the index.
-        let written = self.index.write_atomically(|write| {
-            // Bump the local device's version-vector counter so peers can
-            // tell this write apart from any concurrent edit. The existing
-            // counter (if any) is taken from the prior row.
-            let mut version = Version {
-                counters: write.get(&path_str)?.map(|e| e.version).unwrap_or_default(),
-            };
-            version.bump(short_id);
-            ensure_version_fits(&version, &path_str)?;
-            let entry = IndexEntry {
-                path: path_str.clone(),
-                is_dir: false,
-                size,
-                modified,
-                block_hashes: hash_blob,
-                deleted: false,
-                row_version: 0,
-                version: version.counters,
-            };
-            // A row no index frame can carry would never reach a peer, so
-            // the write is refused rather than kept here alone.
-            self.sync.check_row_fits_frame(&entry)?;
-            Ok(vec![entry])
-        })?;
-        let entry = written
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("upload of {path_str} wrote no row"))?;
+        // An upload overwrites whatever is at the path; a commit is the
+        // write that checks first.
+        let entry = self
+            .write_content(&path_str, data, None, |_, _| Ok(()))
+            .await?;
         Ok(self.entry_to_file(&entry))
+    }
+
+    async fn commit(&self, commit: &Commit<'_>) -> Result<Committed> {
+        self.commit_content(commit).await
+    }
+
+    async fn committed_version(&self, path: &Path) -> Result<Option<ContentVersion>> {
+        self.committed_version_of(path)
+    }
+
+    async fn advance_fence(&self, fence: &Fence) -> Result<()> {
+        self.advance_fence_to(fence)
     }
 
     async fn update(&self, file_id: &FileId, data: &[u8]) -> Result<FileEntry> {
@@ -1325,6 +1297,7 @@ impl Backend for P2pBackend {
         };
         version.bump(self.sync.device_short_id());
         let entry = IndexEntry {
+            block_size: None,
             path: path_str,
             is_dir: true,
             size: 0,
@@ -1359,6 +1332,7 @@ impl Backend for P2pBackend {
             version.bump(short_id);
             ensure_version_fits(&version, native)?;
             Ok(vec![IndexEntry {
+                block_size: None,
                 path: existing.path,
                 is_dir: existing.is_dir,
                 size: 0,
@@ -1405,6 +1379,7 @@ impl Backend for P2pBackend {
             dst_version.bump(short_id);
             ensure_version_fits(&dst_version, dst_str)?;
             let new_entry = IndexEntry {
+                block_size: existing.block_size,
                 path: dst_str.to_string(),
                 is_dir: existing.is_dir,
                 size: existing.size,
@@ -1424,6 +1399,7 @@ impl Backend for P2pBackend {
             src_version.bump(short_id);
             ensure_version_fits(&src_version, src_str)?;
             let tombstone = IndexEntry {
+                block_size: None,
                 path: src_str.to_string(),
                 is_dir: false,
                 size: 0,

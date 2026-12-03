@@ -183,6 +183,17 @@ impl Node {
             .unwrap()
             .map(|e| e.version)
     }
+
+    /// The block size recorded on `path`'s row (`None` for the size-adaptive
+    /// default), read from the index file. Panics when the path has no row.
+    pub fn block_size(&self, path: &str) -> Option<u32> {
+        FolderIndex::open(&self.dir.path().join("index.db"))
+            .unwrap()
+            .get(path)
+            .unwrap()
+            .unwrap()
+            .block_size
+    }
 }
 
 fn open_in(dir: &TempDir, name: &str) -> P2pBackend {
