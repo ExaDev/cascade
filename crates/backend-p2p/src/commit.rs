@@ -3,7 +3,7 @@
 //! highest fencing token this index has recorded for the fence scope.
 //!
 //! The precondition, the fence and the new row are read and written in one
-//! `IMMEDIATE` index transaction ([`FolderIndex::write_atomically`]), so two
+//! `IMMEDIATE` index transaction ([`crate::index::FolderIndex::write_atomically`]), so two
 //! commits racing on the same path through this index (from this process or
 //! another holding the same index file) cannot both see the version they
 //! expect: exactly one lands and the other is refused.

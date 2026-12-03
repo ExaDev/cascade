@@ -1112,7 +1112,6 @@ impl Cli {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use cascade_p2p::protocol::{ManageCommand, ManageConfigFormat, ManageGrant, ManageScope};
-    use clap::Parser as _;
 
     use super::*;
 
