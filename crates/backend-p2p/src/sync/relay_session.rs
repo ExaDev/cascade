@@ -57,7 +57,7 @@ impl SyncEngine {
                 let relay_transport = RelayTransport::new(conn);
                 let engine = self.clone();
                 let device_id = peer.device_id.clone();
-                tokio::spawn(async move {
+                self.spawn_tracked(async move {
                     if let Err(e) = engine
                         .run_transport_session(device_id.clone(), relay_transport)
                         .await
@@ -174,7 +174,7 @@ impl SyncEngine {
         let engine = self.clone();
         let relay_device_owned = relay_device.to_owned();
         let target_device = peer.device_id.clone();
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
             if let Err(e) = engine
                 .run_relay_carry_loop(
                     relay_device_owned.clone(),
@@ -241,7 +241,7 @@ impl SyncEngine {
         // Carry writer task: drain RelayData envelopes onto the volunteer
         // connection.
         let carry_device_for_writer = carry_device.clone();
-        let writer_task = tokio::spawn(async move {
+        let writer_task = self.spawn_tracked(async move {
             while let Some(msg) = carry_rx.recv().await {
                 if let Err(e) = carry_writer.send(&msg).await {
                     debug!(
@@ -260,7 +260,7 @@ impl SyncEngine {
         let transport = peer_relay::PeerRelayTransport::new(carry_tx, inner_rx);
         let engine = self.clone();
         let inner_device_for_session = inner_device.clone();
-        let inner_task = tokio::spawn(async move {
+        let inner_task = self.spawn_tracked(async move {
             if let Err(e) = engine
                 .run_transport_session(inner_device_for_session.clone(), transport)
                 .await
@@ -596,7 +596,7 @@ impl SyncEngine {
         // Control frames (block responses among them) go first; index frames
         // fill the gaps. The writer stops when the control channel closes,
         // which drops the index queue and so stops the index sender.
-        let writer_task = tokio::spawn(async move {
+        let writer_task = self.spawn_tracked(async move {
             let mut index_open = true;
             loop {
                 let msg = tokio::select! {
@@ -1607,7 +1607,7 @@ impl SyncEngine {
         let engine = self.clone();
         let carry_device_owned = carry_device.to_owned();
         let source_for_log = source_device.clone();
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
             if let Err(e) = engine.run_transport_session(source_device, transport).await {
                 debug!(
                     target: "cascade::backend::p2p",

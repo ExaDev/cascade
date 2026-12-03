@@ -49,21 +49,26 @@ pub struct Node {
 impl Node {
     pub fn new(name: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let backend = P2pBackend::open(P2pBackendConfig {
-            instance_id: format!("p2p-{name}"),
-            folder_id: FOLDER.into(),
-            display_name: name.into(),
-            index_path: dir.path().join("index.db"),
-            block_store_root: dir.path().join("blocks"),
-            identity_dir: dir.path().join("identity"),
-            ..Default::default()
-        })
-        .unwrap();
+        let backend = Arc::new(open_in(&dir, name));
         Self {
             dir,
-            backend: Arc::new(backend),
+            backend,
             listener: None,
         }
+    }
+
+    /// Close this node's backend, waiting until its tasks have released its
+    /// files, then open a new backend on the same files with the same
+    /// identity, as a daemon restart does.
+    pub async fn restart(&mut self, name: &str) {
+        self.backend.close().await.unwrap();
+        self.listener = None;
+        self.backend = Arc::new(open_in(&self.dir, name));
+    }
+
+    /// The directory holding this node's index, blocks and identity.
+    pub fn data_dir(&self) -> &Path {
+        self.dir.path()
     }
 
     pub fn id(&self) -> String {
@@ -169,6 +174,19 @@ impl Node {
             .unwrap()
             .map(|e| e.version)
     }
+}
+
+fn open_in(dir: &TempDir, name: &str) -> P2pBackend {
+    P2pBackend::open(P2pBackendConfig {
+        instance_id: format!("p2p-{name}"),
+        folder_id: FOLDER.into(),
+        display_name: name.into(),
+        index_path: dir.path().join("index.db"),
+        block_store_root: dir.path().join("blocks"),
+        identity_dir: dir.path().join("identity"),
+        ..Default::default()
+    })
+    .unwrap()
 }
 
 /// Trust every pair among `nodes` in both directions.

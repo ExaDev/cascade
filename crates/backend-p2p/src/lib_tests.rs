@@ -950,3 +950,45 @@ fn a_write_whose_vector_would_be_too_long_is_refused() {
     over.bump(limit);
     assert!(super::ensure_version_fits(&over, "doc.txt").is_err());
 }
+
+/// Closing a backend waits until every task it started has ended, so none
+/// still holds its index: afterwards the only handles left are the
+/// backend's own and its sync engine's. Two backends are linked first, so a
+/// listener, both session loops, their writers and index senders are live.
+#[tokio::test]
+async fn close_waits_for_every_task_to_release_the_index() {
+    let (_dir_a, a) = make_backend();
+    let (_dir_b, b) = make_backend();
+    a.sync().trust(b.sync().device_id().to_string()).await;
+    b.sync().trust(a.sync().device_id().to_string()).await;
+    let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
+    let (addr, _) = b
+        .sync()
+        .start_listener("127.0.0.1:0".parse().unwrap(), cancel_rx)
+        .await
+        .unwrap();
+    a.sync()
+        .connect_to(crate::sync::Peer {
+            device_id: b.sync().device_id().to_string(),
+            address: addr,
+        })
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if a.sync().has_peer(b.sync().device_id()).await
+            && b.sync().has_peer(a.sync().device_id()).await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(b.sync().has_peer(a.sync().device_id()).await);
+    // The backend's own handle and its sync engine's, plus the tasks'.
+    let own_handles = 2;
+    assert!(Arc::strong_count(&b.index) > own_handles);
+
+    b.close().await.unwrap();
+
+    assert_eq!(Arc::strong_count(&b.index), own_handles);
+    assert!(!b.sync().has_peer(a.sync().device_id()).await);
+}

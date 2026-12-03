@@ -329,9 +329,9 @@ pub struct P2pBackend {
     index: Arc<FolderIndex>,
     blocks: Arc<BlockStore>,
     sync: SyncEngine,
-    /// Signals all spawned background tasks to exit. Set to `true` on
-    /// drop. Tasks select on `cancel.changed()` and break their loops
-    /// when they observe the flag flip.
+    /// Signals the loops started in `open` to exit. Set to `true` by
+    /// [`Backend::close`] and on drop. Drop only signals: to wait until every
+    /// task has ended and released the index, call [`Backend::close`].
     cancel: tokio::sync::watch::Sender<bool>,
 }
 
@@ -431,7 +431,7 @@ impl P2pBackend {
         let cfg_dht = cfg.dht.clone();
         let bootstrap_cancel = cancel.subscribe();
         let cancel_for_children = cancel.clone();
-        tokio::spawn(async move {
+        sync.spawn_tracked(async move {
             for peer in &cfg_peers {
                 sync_for_listener.trust(peer.device_id.clone()).await;
             }
@@ -469,7 +469,7 @@ impl P2pBackend {
                 );
                 let gossip_sync = sync_for_listener.clone();
                 let mut gossip_cancel = cancel_for_children.subscribe();
-                tokio::spawn(async move {
+                sync_for_listener.spawn_tracked(async move {
                     loop {
                         tokio::select! {
                             () = tokio::time::sleep(std::time::Duration::from_mins(1)) => {
@@ -498,7 +498,7 @@ impl P2pBackend {
                 let nat_sync = sync_for_listener.clone();
                 let nat_instance = cfg_instance_id.clone();
                 let nat_servers = cfg_stun_servers.clone();
-                tokio::spawn(async move {
+                sync_for_listener.spawn_tracked(async move {
                     detect_nat_and_publish(&nat_instance, &nat_servers, &nat_sync).await;
                 });
             }
@@ -545,7 +545,7 @@ impl P2pBackend {
             for peer in cfg_peers {
                 let sync_clone = sync_for_listener.clone();
                 let peer_cancel = cancel_for_children.subscribe();
-                tokio::spawn(async move {
+                sync_for_listener.spawn_tracked(async move {
                     keep_peer_connected(sync_clone, peer, peer_cancel).await;
                 });
             }
@@ -657,7 +657,7 @@ impl P2pBackend {
             if let Some(dht) = dht_source {
                 let dht_sync = sync_for_listener.clone();
                 let dht_cancel = cancel_for_children.subscribe();
-                tokio::spawn(async move {
+                sync_for_listener.spawn_tracked(async move {
                     dht_publish_loop(dht, dht_sync, dht_cancel).await;
                 });
             }
@@ -672,7 +672,7 @@ impl P2pBackend {
                 let announce_servers = cfg_announce_servers.clone();
                 let announce_cancel = cancel_for_children.subscribe();
                 let announce_instance = cfg_instance_id.clone();
-                tokio::spawn(async move {
+                sync_for_listener.spawn_tracked(async move {
                     announce_server_publish_loop(
                         &announce_instance,
                         announce_servers,
@@ -686,12 +686,12 @@ impl P2pBackend {
             if let (Some(lan), Some(listen_port)) = (lan_source, bound_port) {
                 let announce_sync = sync_for_listener.clone();
                 let announce_cancel = cancel_for_children.subscribe();
-                tokio::spawn(async move {
+                sync_for_listener.spawn_tracked(async move {
                     discovery_announce_loop(lan, announce_sync, listen_port, announce_cancel).await;
                 });
                 let listen_sync = sync_for_listener.clone();
                 let listen_cancel = cancel_for_children.subscribe();
-                tokio::spawn(async move {
+                sync_for_listener.spawn_tracked(async move {
                     discovery_listen_loop(lan, listen_sync, listen_cancel).await;
                 });
             }
@@ -1468,6 +1468,14 @@ impl Backend for P2pBackend {
         // executed through the dispatcher rather than refused as "not accepting
         // remote management".
         self.sync.set_manage_dispatch(dispatch).await;
+    }
+
+    async fn close(&self) -> Result<()> {
+        // The loops started in `open` also watch this flag; the tracked
+        // tasks end through the sync engine's own cancellation either way.
+        let _ = self.cancel.send(true);
+        self.sync.close().await;
+        Ok(())
     }
 
     async fn set_data_authority(&self, authority: Arc<dyn cascade_engine::manage::DataAuthority>) {

@@ -763,6 +763,13 @@ pub struct SyncEngine {
     presented_data_tokens: Arc<Mutex<HashMap<String, String>>>,
     /// Whether the conflict worker (see `conflict_worker`) has been started.
     conflict_worker_started: Arc<AtomicBool>,
+    /// Every task this engine starts (listener, sessions and their writers,
+    /// index senders, the conflict worker, connection attempts), so
+    /// [`Self::close`] can wait for all of them to finish.
+    tasks: tokio_util::task::TaskTracker,
+    /// Cancelled by [`Self::close`]; every tracked task ends at its next
+    /// await point once it is.
+    shutdown: tokio_util::sync::CancellationToken,
     /// Wakes the conflict worker: a conflict was deferred, or a peer session
     /// started and may hold the blocks one needs.
     conflict_wake: Arc<tokio::sync::Notify>,
@@ -858,6 +865,8 @@ impl SyncEngine {
             data_authority: Arc::new(RwLock::new(None)),
             presented_data_tokens: Arc::new(Mutex::new(HashMap::new())),
             conflict_worker_started: Arc::new(AtomicBool::new(false)),
+            tasks: tokio_util::task::TaskTracker::new(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             conflict_wake: Arc::new(tokio::sync::Notify::new()),
             // F3: the bit starts `true` (the pre-feature default — the BEP
             // listener serves peers as soon as a stream is accepted). A
@@ -1458,7 +1467,7 @@ impl SyncEngine {
         // engine in production.
         *self.local_listen_addr.write().await = Some(bound);
         let engine = self.clone();
-        let handle = tokio::spawn(async move {
+        let handle = self.spawn_tracked(async move {
             loop {
                 tokio::select! {
                     res = cancel.changed() => {
@@ -1496,9 +1505,9 @@ impl SyncEngine {
                                     );
                                     continue;
                                 }
-                                let engine = engine.clone();
-                                tokio::spawn(async move {
-                                    if let Err(e) = engine.handle_inbound(stream, peer_addr).await {
+                                let session_engine = engine.clone();
+                                engine.spawn_tracked(async move {
+                                    if let Err(e) = session_engine.handle_inbound(stream, peer_addr).await {
                                         debug!(
                                             "inbound peer {peer_addr} disconnected: {e:#}",
                                         );
@@ -1564,7 +1573,7 @@ impl SyncEngine {
         // socket `peer_addr()` is just the address we dialled, never a
         // reflexive observation, so we must not echo it back as one. The
         // peer-as-STUN frame flows only from the accepting side below.
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
             if let Err(e) = engine
                 .run_framed_session(device_id.clone(), None, framed)
                 .await
@@ -1795,7 +1804,7 @@ impl SyncEngine {
                 self.record_peer(&peer.device_id, flow.remote).await;
                 let engine = self.clone();
                 let device_id = peer.device_id.clone();
-                tokio::spawn(async move {
+                self.spawn_tracked(async move {
                     if let Err(e) = engine
                         .run_transport_session(device_id.clone(), udp_transport)
                         .await
@@ -2084,6 +2093,36 @@ impl SyncEngine {
                 "recorded rejected local additions from write-denied peer",
             );
         }
+    }
+
+    /// Start `task` as one of this engine's tasks: tracked, so [`Self::close`]
+    /// waits for it, and ended at its next await point once the engine is
+    /// closed. Every task the engine or its backend starts goes through here,
+    /// so none outlives [`Self::close`] holding the index or a session.
+    pub fn spawn_tracked<F>(&self, task: F) -> tokio::task::JoinHandle<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let shutdown = self.shutdown.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                () = shutdown.cancelled() => {}
+                () = task => {}
+            }
+        })
+    }
+
+    /// Stop every task this engine started and wait until all of them have
+    /// ended, so the index and block store are no longer held by any of them
+    /// and every peer session is closed. A task started after this returns
+    /// ends at once. Calling it again returns at once.
+    pub async fn close(&self) {
+        self.shutdown.cancel();
+        self.tasks.close();
+        self.tasks.wait().await;
+        // Sessions ended by cancellation did not reach their own clean-up.
+        self.peers.lock().await.clear();
+        self.relay_terminals.lock().await.clear();
     }
 
     /// Try every connected peer for `hash`, returning the first block whose

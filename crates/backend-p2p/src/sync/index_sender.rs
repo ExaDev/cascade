@@ -182,7 +182,7 @@ impl SyncEngine {
         let engine = self.clone();
         let peer = peer_device_id.to_string();
         let session = session.clone();
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
             if let Err(e) = engine
                 .run_index_sender(&peer, caller_auth, since, &session)
                 .await
