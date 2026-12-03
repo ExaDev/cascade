@@ -184,6 +184,27 @@ async fn a_stale_fencing_token_is_refused_across_instances() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn a_fence_for_another_scope_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = backend(dir.path());
+    let error = local
+        .commit(&Commit {
+            fence: Some(Fence {
+                scope: "elsewhere".into(),
+                token: FencingToken(1),
+            }),
+            ..commit("doc.txt", b"one", Precondition::CreateIfAbsent)
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        commit_error(&error),
+        CommitError::FenceOutOfScope { .. }
+    ));
+    assert!(!dir.path().join("doc.txt").exists());
+}
+
 /// Two backend instances on one root race to replace the same version,
 /// released together by a barrier on a multi-threaded runtime. Exactly one
 /// lands every time.

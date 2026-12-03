@@ -131,6 +131,9 @@ impl P2pBackend {
 
     pub(super) async fn commit_content(&self, commit: &Commit<'_>) -> Result<Committed> {
         let path_str = index_path(commit.path)?;
+        if let Some(fence) = &commit.fence {
+            fence.check_covers(commit.path)?;
+        }
         let entry = self
             .write_content(&path_str, commit.data, commit.block_size, |write, prior| {
                 let actual = prior.and_then(content_version);
