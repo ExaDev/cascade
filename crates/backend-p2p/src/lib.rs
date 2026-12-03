@@ -1019,7 +1019,23 @@ impl Backend for P2pBackend {
     }
 
     async fn changes(&self, cursor: Option<&Cursor>) -> Result<(Vec<Change>, Cursor)> {
-        let since: i64 = cursor.and_then(|c| c.0.parse().ok()).unwrap_or(0);
+        // A cursor is `<index id>:<row sequence>`. The engine keeps it across
+        // restarts, but the index file can be replaced (a new id, sequences
+        // starting over) or restored from a backup (the same id, a lower
+        // highest sequence) meanwhile; either way rows after the cursor's
+        // sequence would be passed over, so such a cursor, or one that does
+        // not parse, starts again from the beginning.
+        let index_id = self.index.index_id()?;
+        let highest = self.index.max_version()?;
+        let since = cursor
+            .and_then(|c| c.0.split_once(':'))
+            .and_then(|(id, sequence)| {
+                Some((id.parse::<u64>().ok()?, sequence.parse::<i64>().ok()?))
+            })
+            .filter(|(id, _)| *id == index_id)
+            .map(|(_, sequence)| sequence)
+            .filter(|sequence| *sequence <= highest)
+            .unwrap_or(0);
         // The rows and the cursor come from one read: the cursor is the
         // highest sequence among the rows returned, so a row written after
         // the read is never passed over by the cursor this poll reports.
@@ -1051,7 +1067,7 @@ impl Backend for P2pBackend {
                 }
             })
             .collect();
-        Ok((changes, Cursor(new_cursor.to_string())))
+        Ok((changes, Cursor(format!("{index_id}:{new_cursor}"))))
     }
 
     async fn metadata(&self, path: &Path) -> Result<FileEntry> {
