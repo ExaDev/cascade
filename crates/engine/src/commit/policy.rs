@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use cascade_config::{Conflicts, PolicyConfig, Reads, ScopeClass, Writers};
 
+use super::scoped::is_cascade_file;
 use super::{Commit, CommitError, CommitOutcome, Precondition};
 use crate::backend::Backend;
 use crate::sync::conflict::conflict_vfs_path;
@@ -66,6 +67,24 @@ impl ScopePolicy {
     }
 }
 
+/// The error every read and write in a `class = volume` scope gets, other
+/// than of the scope's own `.cascade` files, which stay readable and writable
+/// so the setting can be changed or removed.
+///
+/// The volume class is disabled: it stays so until positional block writes,
+/// a flush acknowledged by the scope's `durability` targets, and a stale
+/// writer's refusal by every target pass the volume acceptance gate (cascade
+/// issue 152). There is no switch to enable it, since nothing could serve an
+/// enabled volume scope.
+#[must_use]
+pub fn volume_class_disabled() -> CommitError {
+    CommitError::PolicyUnavailable {
+        key: "class",
+        value: "volume".to_owned(),
+        reason: "the volume class is disabled until positional writes, durable flush and fencing on every target pass its acceptance gate; a volume scope can be neither read nor written, so remove `class = volume` from its .cascade file",
+    }
+}
+
 /// Commit `commit` to `backend` under `policy`.
 ///
 /// The policy's block size, when set, replaces the commit's. A `writers =
@@ -76,7 +95,8 @@ impl ScopePolicy {
 ///
 /// # Errors
 ///
-/// [`CommitError::PolicyUnavailable`] for `class = volume` and for a
+/// [`CommitError::PolicyUnavailable`] for `class = volume` (see
+/// [`volume_class_disabled`]; a `.cascade` file is exempt) and for a
 /// `durability` naming a target `backend` cannot collect an acknowledgement
 /// from ([`Backend::acknowledges`]: only itself, unless it is a composite), [`CommitError::FenceRequired`],
 /// [`CommitError::Rejected`], and any error the backend's commit returns other
@@ -87,13 +107,8 @@ pub async fn commit_with_policy(
     commit: &Commit<'_>,
     device_name: &str,
 ) -> anyhow::Result<CommitOutcome> {
-    if policy.class == ScopeClass::Volume {
-        return Err(CommitError::PolicyUnavailable {
-            key: "class",
-            value: "volume".to_owned(),
-            reason: "positional block writes are not built; a volume scope cannot be committed to",
-        }
-        .into());
+    if policy.class == ScopeClass::Volume && !is_cascade_file(commit.path) {
+        return Err(volume_class_disabled().into());
     }
     if policy
         .durability

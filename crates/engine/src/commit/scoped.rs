@@ -16,7 +16,9 @@
 //!   (the block stores all do) goes through [`commit_with_policy`] so the size
 //!   is applied; a backend without commits stores whole objects and has no
 //!   blocks to size.
-//! - A `class = volume` scope refuses every write.
+//! - A `class = volume` scope refuses every read and write other than of its
+//!   own `.cascade` files, since the volume class is disabled
+//!   ([`volume_class_disabled`]).
 //! - Under `reads = latest` a read returns content whose committed version did
 //!   not change while it was read (retried up to [`LATEST_READ_ATTEMPTS`]
 //!   times), and [`Backend::reads_latest`] tells a presenter not to serve that
@@ -42,7 +44,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use cascade_config::{CascadeConfig, Reads, ScopeClass, Writers};
 
-use super::policy::{ScopePolicy, commit_with_policy};
+use super::policy::{ScopePolicy, commit_with_policy, volume_class_disabled};
 use super::{Commit, CommitError, CommitOutcome, Committed, ContentVersion, Fence, Precondition};
 use crate::backend::{Backend, BackendError};
 use crate::types::{Change, Cursor, FileEntry, FileId, Quota};
@@ -273,18 +275,14 @@ impl ScopedBackend {
     }
 
     /// Refuse a change at `path` that the policy does not let a mount make:
-    /// any change in a volume scope, and in a lease scope any change while
+    /// any change in a volume scope other than to its `.cascade` files, and
+    /// in a lease scope any change while
     /// this node holds no lease covering it. Returns the policy and the held
     /// fence, if any.
     async fn admit(&self, path: &Path) -> anyhow::Result<(ScopePolicy, Option<Fence>)> {
         let policy = self.policy.policy_for(path).await?;
-        if policy.class == ScopeClass::Volume {
-            return Err(CommitError::PolicyUnavailable {
-                key: "class",
-                value: "volume".to_owned(),
-                reason: "positional block writes are not built; a volume scope cannot be written",
-            }
-            .into());
+        if policy.class == ScopeClass::Volume && !is_cascade_file(path) {
+            return Err(volume_class_disabled().into());
         }
         let fence = self.held_fence(path);
         if policy.writers == Writers::Lease && fence.is_none() {
@@ -350,7 +348,11 @@ impl ScopedBackend {
         Fut: Future<Output = anyhow::Result<Vec<u8>>> + Send,
     {
         let path = self.path_of(file.id.native_id());
-        if self.policy.policy_for(&path).await?.reads == Reads::Local {
+        let policy = self.policy.policy_for(&path).await?;
+        if policy.class == ScopeClass::Volume && !is_cascade_file(&path) {
+            return Err(volume_class_disabled().into());
+        }
+        if policy.reads == Reads::Local {
             return read().await;
         }
         for _ in 0..LATEST_READ_ATTEMPTS {
@@ -503,7 +505,8 @@ impl Backend for ScopedBackend {
     }
 
     /// A direct commit (the HTTP API's conditional `PUT`, a session store)
-    /// is held to the scope policy too: refused in a volume scope, and in a
+    /// is held to the scope policy too: refused in a volume scope (but for
+    /// its `.cascade` files), and in a
     /// lease scope given this node's covering lease when it carries none
     /// (refused when the node holds none); the scope's block size applies
     /// when the commit names none. Its precondition outcome is the caller's.
@@ -515,13 +518,8 @@ impl Backend for ScopedBackend {
             commit.block_size = commit.block_size.or(policy.block_size);
         } else {
             let policy = self.policy.policy_for(commit.path).await?;
-            if policy.class == ScopeClass::Volume {
-                return Err(CommitError::PolicyUnavailable {
-                    key: "class",
-                    value: "volume".to_owned(),
-                    reason: "positional block writes are not built; a volume scope cannot be written",
-                }
-                .into());
+            if policy.class == ScopeClass::Volume && !is_cascade_file(commit.path) {
+                return Err(volume_class_disabled().into());
             }
             commit.block_size = commit.block_size.or(policy.block_size);
         }
