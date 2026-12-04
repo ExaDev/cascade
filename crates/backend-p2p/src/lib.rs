@@ -2031,7 +2031,7 @@ pub fn open_from_config(config: &toml::Value) -> Result<P2pBackend> {
         .transpose()?
         .unwrap_or(DEFAULT_MAX_RELAY_BANDWIDTH_BYTES_PER_SEC);
 
-    let instance_id = format!("p2p-{name}");
+    let instance_id = cascade_p2p::folder_id::folder_id_for(&name);
     let cfg = P2pBackendConfig {
         folder_id: instance_id.clone(),
         instance_id,

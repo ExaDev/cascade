@@ -42,8 +42,7 @@ struct Aggregate {
 
 /// Recover the operator-facing folder name from a canonical BEP folder id.
 fn folder_name_of(folder_id: &str) -> String {
-    folder_id
-        .strip_prefix("p2p-")
+    cascade_p2p::folder_id::name_of_folder_id(folder_id)
         .unwrap_or(folder_id)
         .to_owned()
 }

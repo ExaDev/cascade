@@ -254,8 +254,8 @@ async fn p2p_ids_stay_canonical_and_a_p2p_prefixed_name_is_its_own_folder() {
                     Arc::new(
                         cascade_backend_p2p::P2pBackend::open(
                             cascade_backend_p2p::P2pBackendConfig {
-                                instance_id: "shared".into(),
-                                folder_id: "shared".into(),
+                                instance_id: cascade_p2p::folder_id::folder_id_for("shared"),
+                                folder_id: cascade_p2p::folder_id::folder_id_for("shared"),
                                 display_name: "shared".into(),
                                 index_path: dir.join("index.db"),
                                 block_store_root: dir.join("blocks"),

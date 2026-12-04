@@ -44,24 +44,28 @@ pub(super) fn resolve_p2p_folder_id(ctx: &CliContext, name: &str) -> Result<Stri
         anyhow::bail!("a P2P backend name is required");
     }
     let db = StateDb::open(&ctx.db_path).context("opening the state database")?;
+    // A P2P backend is registered under its folder id (`p2p-<name>`), so the operator-facing name is that id with the prefix stripped once.
     let known: Vec<String> = db
         .list_backends()?
         .into_iter()
         .filter(|record| record.backend_type == "p2p")
         .map(|record| record.id)
         .collect();
-    let resolved = known
+    known
         .iter()
-        .find(|id| id.as_str() == name)
+        .find(|id| cascade_p2p::folder_id::name_of_folder_id(id) == Some(name))
         .cloned()
         .ok_or_else(|| {
+            let names: Vec<&str> = known
+                .iter()
+                .filter_map(|id| cascade_p2p::folder_id::name_of_folder_id(id))
+                .collect();
             anyhow::anyhow!(
                 "no P2P backend named `{name}` is registered; directional sharing only \
                  applies to P2P folders. Registered P2P backends: [{}]",
-                known.join(", "),
+                names.join(", "),
             )
-        })?;
-    Ok(format!("p2p-{resolved}"))
+        })
 }
 
 /// The wildcard scope token a user passes on the command line to mean
