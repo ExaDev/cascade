@@ -12,7 +12,7 @@ pub struct HoldingsResponse {
     pub path: String,
     /// One entry per holder the serving node can see.
     pub holders: Vec<HolderBlocks>,
-    /// How many holders have every block.
+    /// How many holders that are not caches have every block.
     pub complete_holders: usize,
     /// The complete copies the replication policy requires, when one applies.
     pub required_copies: Option<u32>,

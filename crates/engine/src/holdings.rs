@@ -47,6 +47,14 @@ pub struct HolderBlocks {
     /// or the backend's own version string), so holders of different versions
     /// are not counted as copies of one.
     pub version: Option<String>,
+    /// Why the holder's last fetch of the missing blocks failed (a full disk,
+    /// a block no peer supplied), until a fetch succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Whether the holder is a cache: it is listed, but its blocks are never
+    /// a copy the replication policy counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache: bool,
 }
 
 impl HolderBlocks {
@@ -60,8 +68,88 @@ impl HolderBlocks {
             missing_blocks: Vec::new(),
             state: HoldState::Complete,
             version,
+            error: None,
+            cache: false,
         }
     }
+}
+
+/// A file with fewer verified copies than its policy requires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnderReplicated {
+    /// The backend-relative path.
+    pub path: String,
+    /// The complete copies the policy requires (`min_copies`).
+    pub required_copies: u32,
+    /// The store targets holding every block of the current version.
+    pub verified: Vec<String>,
+    /// Each store target placement names that has not confirmed a copy:
+    /// its blocks so far, when it answered, and why it is behind.
+    pub pending: Vec<HolderBlocks>,
+}
+
+/// A target that stopped confirming copies, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StalledTarget {
+    /// The target's name.
+    pub target: String,
+    /// Why: no block progress over the placement passes that bound
+    /// promotion, an error the target reported, or a peer that cannot answer.
+    pub cause: String,
+}
+
+/// A placement pass's verified replication counts: what a composite backend
+/// reports through [`Backend::replication_status`](crate::backend::Backend::replication_status).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReplicationStatus {
+    /// Placement passes run since the backend started.
+    pub pass: u64,
+    /// Live files the pass placed.
+    pub files: usize,
+    /// Files with at least `min_copies` verified copies.
+    pub met_min_copies: usize,
+    /// Files below `min_copies` verified copies, or missing a copy on a
+    /// `must_hold` target.
+    pub under_replicated: Vec<UnderReplicated>,
+    /// Targets placement moved files away from because they stopped
+    /// confirming copies.
+    pub stalled_targets: Vec<StalledTarget>,
+    /// Files placed on a lower-ranked target because a named one stalled.
+    pub promoted_files: usize,
+}
+
+/// What a peer told this node about its blocks of some files.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PeerHoldings {
+    /// One entry per path the peer accounted for, with the path, named after
+    /// the peer's device id. Block indexes are not exchanged, so
+    /// `missing_blocks` is empty. [`HoldState::Complete`] only when the peer holds every block
+    /// of the version this node holds; a copy confirmed earlier at that
+    /// version is answered from this node's own record without asking again.
+    pub holdings: Vec<(String, HolderBlocks)>,
+    /// The peer's count of blocks it has stored from its peers since it
+    /// started, when this call asked it anything: it moves while the peer is
+    /// fetching and stands still while it is stuck.
+    pub progress: Option<u64>,
+    /// Why paths that needed asking went unanswered; those paths are missing
+    /// from `holdings`.
+    pub failure: Option<PeerQueryError>,
+}
+
+/// Why a peer could not be asked what it holds.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PeerQueryError {
+    /// No session to the peer is open.
+    #[error("not connected")]
+    NotConnected,
+    /// The peer did not advertise the holdings exchange (it predates it), so
+    /// its copies cannot be verified.
+    #[error("the peer does not answer holdings requests (it predates them)")]
+    Unsupported,
+    /// The request was sent and no answer came (the session closed or the
+    /// answer timed out).
+    #[error("no answer: {0}")]
+    Unanswered(String),
 }
 
 /// Every known holder's blocks of one path.
@@ -77,12 +165,12 @@ pub struct PathHoldings {
 }
 
 impl PathHoldings {
-    /// How many holders have every block.
+    /// How many holders that are not caches have every block.
     #[must_use]
     pub fn complete_holders(&self) -> usize {
         self.holders
             .iter()
-            .filter(|h| h.state == HoldState::Complete)
+            .filter(|h| h.state == HoldState::Complete && !h.cache)
             .count()
     }
 
@@ -133,6 +221,15 @@ pub trait BlockHolder: Send + Sync {
     ///
     /// The index or block store cannot be read or written.
     async fn evict(&self, path: &Path) -> anyhow::Result<u64>;
+
+    /// What the peer `peer` (a device id) holds of each of `paths`, verified
+    /// against this node's current version of each file.
+    ///
+    /// # Errors
+    ///
+    /// This node's own index cannot be read or written; a peer that cannot
+    /// be asked is reported in [`PeerHoldings::failure`] instead.
+    async fn peer_holdings(&self, peer: &str, paths: &[String]) -> anyhow::Result<PeerHoldings>;
 
     /// Device ids of the peers connected now.
     async fn connected_holders(&self) -> Vec<String>;
