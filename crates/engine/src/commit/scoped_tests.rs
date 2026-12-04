@@ -378,16 +378,60 @@ async fn a_volume_scope_keeps_its_cascade_file_editable() {
         .await
         .unwrap();
     assert_eq!(inner.body("vol/disk.img").as_deref(), Some("new"));
-    backend
-        .upload(
-            Path::new("vol/.cascade"),
-            b":policy class=volume\n",
-            &root(),
-        )
-        .await
-        .unwrap();
     backend.delete(&config).await.unwrap();
     assert_eq!(inner.body("vol/.cascade"), None);
+}
+
+/// Configuring a volume scope through the wrapper is the loud error: a
+/// `.cascade` file of any format that sets `class = volume` is refused, in
+/// whichever way it is written, and nothing is stored.
+#[tokio::test]
+async fn writing_a_volume_class_setting_is_refused() {
+    let inner = PathBackend::with(&[("vol/.cascade", ":policy class=sync\n")]);
+    let backend = scoped(&inner);
+    for error in [
+        backend
+            .upload(
+                Path::new("vol/.cascade.toml"),
+                b"[policy]\nclass = \"volume\"\n",
+                &root(),
+            )
+            .await
+            .unwrap_err(),
+        backend
+            .update(&FileId("mem:vol/.cascade".into()), b":policy class=volume\n")
+            .await
+            .unwrap_err(),
+        backend
+            .commit(&Commit {
+                path: Path::new("vol/.cascade.json"),
+                data: br#"{"policy": {"class": "volume"}}"#,
+                precondition: Precondition::CreateIfAbsent,
+                fence: None,
+                block_size: None,
+            })
+            .await
+            .unwrap_err(),
+        backend
+            .commit_edit(&Commit {
+                path: Path::new("vol/.cascade.yaml"),
+                data: b"policy:\n  class: volume\n",
+                precondition: Precondition::CreateIfAbsent,
+                fence: None,
+                block_size: None,
+            })
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("volume class is disabled"),
+            "{error:#}"
+        );
+    }
+    assert_eq!(inner.body("vol/.cascade").as_deref(), Some(":policy class=sync\n"));
+    assert_eq!(inner.body("vol/.cascade.toml"), None);
+    assert_eq!(inner.body("vol/.cascade.json"), None);
+    assert_eq!(inner.body("vol/.cascade.yaml"), None);
 }
 
 /// A `.cascade` file that does not parse fails the write rather than letting

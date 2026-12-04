@@ -82,3 +82,7 @@ fn walk_and_validate(dir: &Path) -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "config_tests.rs"]
+mod tests;
