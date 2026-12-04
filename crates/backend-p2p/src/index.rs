@@ -27,9 +27,10 @@ use tokio::sync::watch;
 ///
 /// Under write-ahead logging only a writer waits, and only on another
 /// writer's transaction. A peer's index is merged inside its session's read
-/// loop, so a wait longer than one [`KEEPALIVE_INTERVAL`](crate::sync::KEEPALIVE_INTERVAL)
-/// leaves that session reading no frames for longer than a live session is
-/// allowed to stay quiet; past that bound the write fails loudly instead.
+/// loop, so a wait longer than one session keepalive interval
+/// (`sync::KEEPALIVE_INTERVAL`, which this is) leaves that session reading
+/// no frames for longer than a live session is allowed to stay quiet; past
+/// that bound the write fails loudly instead.
 pub const BUSY_DEADLINE: Duration = crate::sync::KEEPALIVE_INTERVAL;
 
 /// The sleeps, in milliseconds, between attempts to take a lock another
