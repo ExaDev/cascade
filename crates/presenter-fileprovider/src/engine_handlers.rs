@@ -12,6 +12,8 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use cascade_engine::backend::Backend;
 use cascade_engine::changefeed::{ChangeFeed, ChangeQueryResult};
+use cascade_engine::commit::CommitOutcome;
+use cascade_engine::commit::served::ServedVersions;
 use cascade_engine::db::StateDb;
 use cascade_engine::types::{CacheState, Change, FileEntry, FileId, ItemId, SyncCursor, VfsItem};
 use cascade_engine::vfs::{VfsTree, derive_sync_cursor};
@@ -273,6 +275,9 @@ pub struct EngineHandlers {
     /// one per visible Finder window — and rebuilt on demand whenever
     /// the caller's cursor goes stale.
     snapshots: Arc<Mutex<HashMap<String, ParentSnapshot>>>,
+    /// The version of each path last fetched or written through the
+    /// extension, the base of the next write it imports there.
+    served: Arc<ServedVersions>,
 }
 
 impl std::fmt::Debug for EngineHandlers {
@@ -303,6 +308,7 @@ impl EngineHandlers {
             cache_dir,
             change_feed,
             snapshots: Arc::new(Mutex::new(HashMap::new())),
+            served: Arc::new(ServedVersions::new()),
         }
     }
 
@@ -888,6 +894,11 @@ impl FileProviderHandlers for EngineHandlers {
             )
         ));
 
+        if let Some(path) = backend.path_of_native_id(entry.id.native_id()) {
+            self.served
+                .record_before_serving(backend.as_ref(), &path)
+                .await?;
+        }
         let data = backend.download(&entry).await?;
         tokio::fs::write(&temp_path, &data)
             .await
@@ -931,7 +942,16 @@ impl FileProviderHandlers for EngineHandlers {
         let entry = if let Some(existing) = existing_id {
             let existing_item = ItemId(existing.to_string());
             let file_id = FileId(existing_item.0.clone());
-            backend.update(&file_id, &data).await?
+            match backend.path_of_native_id(file_id.native_id()) {
+                // An edit of the version last fetched here: a version another
+                // node wrote since is kept by the scope's `conflicts` policy.
+                Some(path) => match self.served.write(backend.as_ref(), &path, &data, true).await? {
+                    Some(CommitOutcome::Landed(committed)) => committed.entry,
+                    Some(CommitOutcome::Forked { copy, .. }) => copy.entry,
+                    None => backend.update(&file_id, &data).await?,
+                },
+                None => backend.update(&file_id, &data).await?,
+            }
         } else {
             let filename = match name {
                 Some(value) => value.to_string(),
@@ -946,9 +966,25 @@ impl FileProviderHandlers for EngineHandlers {
                     })?,
             };
             let parent_file_id = FileId(parent.0.clone());
-            backend
-                .upload(Path::new(&filename), &data, &parent_file_id)
-                .await?
+            // A create: a file another node created at the name meanwhile is
+            // kept by the scope's `conflicts` policy rather than replaced.
+            let created = match backend.path_of_native_id(parent.native_id()) {
+                Some(dir) => {
+                    self.served
+                        .write(backend.as_ref(), &dir.join(&filename), &data, false)
+                        .await?
+                }
+                None => None,
+            };
+            match created {
+                Some(CommitOutcome::Landed(committed)) => committed.entry,
+                Some(CommitOutcome::Forked { copy, .. }) => copy.entry,
+                None => {
+                    backend
+                        .upload(Path::new(&filename), &data, &parent_file_id)
+                        .await?
+                }
+            }
         };
 
         self.db.upsert_file(&entry)?;

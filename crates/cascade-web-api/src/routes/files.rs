@@ -20,7 +20,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use cascade_engine::backend::Backend;
-use cascade_engine::commit::{Commit, CommitError, ContentVersion, Precondition};
+use cascade_engine::commit::{Commit, CommitError, CommitOutcome, ContentVersion, Precondition};
 use cascade_engine::manage::{Capability, Scope};
 use cascade_engine::types::{Change, DirEntry, FileEntry as EngineFileEntry, FileId};
 use serde::Deserialize;
@@ -165,14 +165,15 @@ fn resolve(state: &AppState, base: &FsPath, path: &str) -> (Arc<dyn Backend>, Pa
 /// precondition atomically. Any other failure is internal.
 fn write_error(error: &anyhow::Error, what: &str) -> ApiError {
     match error.downcast_ref::<CommitError>() {
-        Some(CommitError::PreconditionFailed { .. } | CommitError::Rejected { .. }) => {
-            ApiError::new(
-                ErrorCode::PreconditionFailed,
-                "If-Match etag does not match the current entry",
-            )
-        }
+        Some(CommitError::PreconditionFailed { .. }) => ApiError::new(
+            ErrorCode::PreconditionFailed,
+            "If-Match etag does not match the current entry",
+        ),
+        // A write without `If-Match` over a version its caller did not read,
+        // in a scope that rejects conflicts.
         Some(
-            refused @ (CommitError::FenceRequired { .. }
+            refused @ (CommitError::Rejected { .. }
+            | CommitError::FenceRequired { .. }
             | CommitError::StaleFence { .. }
             | CommitError::FenceOutOfScope { .. }),
         ) => ApiError::new(ErrorCode::Conflict, refused.to_string()),
@@ -408,6 +409,14 @@ async fn fetch_file(
     }
 
     let body = if include_body {
+        // The version read before the download is the base of this caller's
+        // next write without `If-Match`.
+        state
+            .served
+            .of(session.caller())
+            .record_before_serving(backend.as_ref(), &backend_rel)
+            .await
+            .map_err(|e| ApiError::internal(format!("could not read the file version: {e}")))?;
         let bytes = download(state, &base, &entry).await?;
         Body::from(bytes)
     } else {
@@ -461,6 +470,11 @@ async fn put_file(
             })
             .await
             .map_err(|e| write_error(&e, "write file"))?;
+        state.served.of(session.caller()).record(
+            backend.id(),
+            &backend_rel,
+            committed.version.clone(),
+        );
         let etag = committed.version.as_str().trim_matches('"').to_owned();
         return Ok((
             StatusCode::OK,
@@ -469,15 +483,41 @@ async fn put_file(
             .into_response());
     }
 
-    let written = match backend.metadata(&backend_rel).await {
+    let existing = match backend.metadata(&backend_rel).await {
         Ok(existing) if existing.is_dir => {
             return Err(ApiError::unprocessable("path is a directory, not a file"));
         }
-        Ok(existing) => backend
+        Ok(existing) => Some(existing),
+        Err(_) => None,
+    };
+    // A write without `If-Match` is an edit of the version this caller last
+    // read or wrote here (cascade issue 169): a version another node wrote
+    // since is kept by the scope's `conflicts` policy, and the response names
+    // the conflict copy the write landed as.
+    let edit = state
+        .served
+        .of(session.caller())
+        .write(backend.as_ref(), &backend_rel, &body, existing.is_some())
+        .await
+        .map_err(|e| write_error(&e, "write file"))?;
+    let (path, backend_rel) = match &edit {
+        Some(CommitOutcome::Forked { copy_path, .. }) => {
+            let name = copy_path.file_name().unwrap_or_default();
+            (
+                FsPath::new(&path).with_file_name(name).to_string_lossy().into_owned(),
+                copy_path.clone(),
+            )
+        }
+        _ => (path, backend_rel),
+    };
+    let written = match (edit, existing) {
+        (Some(CommitOutcome::Landed(committed)), _) => committed.entry,
+        (Some(CommitOutcome::Forked { copy, .. }), _) => copy.entry,
+        (None, Some(existing)) => backend
             .update(&FileId(existing.id.0.clone()), &body)
             .await
             .map_err(|e| write_error(&e, "write file"))?,
-        Err(_) => {
+        (None, None) => {
             // New file: address it under its parent directory.
             let parent_rel = backend_rel
                 .parent()

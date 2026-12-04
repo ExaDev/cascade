@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cascade_engine::backend::{Backend, MountedBackend};
+use cascade_engine::commit::served::ServedVersions;
 use cascade_engine::{EngineConfig, EngineHandle, NativeEngine};
 
 uniffi::setup_scaffolding!();
@@ -97,6 +98,9 @@ pub struct CascadeNode {
     /// Held so a subsequent [`CascadeNode::stop`] (via the engine's cancellation
     /// flag) quiesces the worker that this handle joins. `None` until `start` runs.
     handle: tokio::sync::Mutex<Option<EngineHandle>>,
+    /// The version of each path last read or written through this node, the
+    /// base of the next [`CascadeNode::upload`] there.
+    served: ServedVersions,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -142,6 +146,7 @@ impl CascadeNode {
         Ok(Arc::new(Self {
             engine: Arc::new(engine),
             handle: tokio::sync::Mutex::new(None),
+            served: ServedVersions::new(),
         }))
     }
 
@@ -230,6 +235,12 @@ impl CascadeNode {
             .map_err(|e| CascadeError::Read {
                 detail: format!("metadata {path}: {e}"),
             })?;
+        self.served
+            .record_before_serving(backend.as_ref(), &rel)
+            .await
+            .map_err(|e| CascadeError::Read {
+                detail: format!("version of {path}: {e}"),
+            })?;
         backend
             .download(&entry)
             .await
@@ -261,8 +272,12 @@ impl CascadeNode {
 
     /// Upload a new file at `path` (a VFS-absolute path) with the given bytes.
     ///
-    /// If a file already exists at `path` it is overwritten via the backend's
-    /// `update` verb; otherwise the `upload` verb creates it. The parent
+    /// The write is an edit of the version last read or written at `path`
+    /// through this node, so a version another node wrote since is kept by the
+    /// scope's `conflicts` policy (a conflict copy, or a refusal under
+    /// `reject`). On a backend without committed versions a file already at
+    /// `path` is overwritten via the backend's `update` verb; otherwise the
+    /// `upload` verb creates it. The parent
     /// directory's `FileId` is resolved by walking the backend for the parent
     /// path, mirroring the `WebDAV` presenter's upload flow. Backends that ignore
     /// the parent id (the local backend) accept a best-effort id harmlessly.
@@ -285,21 +300,31 @@ impl CascadeNode {
         let rel_str = rel.to_string_lossy();
         let existing = backend.metadata(&rel).await;
 
-        if let Ok(entry) = existing {
-            let file_id = cascade_engine::types::FileId(entry.id.0.clone());
-            backend
-                .update(&file_id, &bytes)
-                .await
-                .map_err(|e| CascadeError::Write {
-                    detail: format!("update {path}: {e}"),
-                })?;
-        } else {
-            backend
-                .upload(&rel, &bytes, &parent_id)
-                .await
-                .map_err(|e| CascadeError::Write {
-                    detail: format!("upload {path}: {e}"),
-                })?;
+        let edit = self
+            .served
+            .write(backend.as_ref(), &rel, &bytes, existing.is_ok())
+            .await
+            .map_err(|e| CascadeError::Write {
+                detail: format!("write {path}: {e}"),
+            })?;
+        // A backend without committed versions is written unconditionally.
+        if edit.is_none() {
+            if let Ok(entry) = existing {
+                let file_id = cascade_engine::types::FileId(entry.id.0.clone());
+                backend
+                    .update(&file_id, &bytes)
+                    .await
+                    .map_err(|e| CascadeError::Write {
+                        detail: format!("update {path}: {e}"),
+                    })?;
+            } else {
+                backend
+                    .upload(&rel, &bytes, &parent_id)
+                    .await
+                    .map_err(|e| CascadeError::Write {
+                        detail: format!("upload {path}: {e}"),
+                    })?;
+            }
         }
         let _ = rel_str;
         Ok(())
