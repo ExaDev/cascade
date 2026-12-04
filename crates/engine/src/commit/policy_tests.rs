@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use cascade_config::{BlockSize, PolicyConfig};
 
 use super::*;
-use crate::commit::{Fence, FencingToken};
+use crate::commit::{Committed, ContentVersion, Fence, FencingToken};
 use crate::types::{Change, Cursor, FileId, ItemId, Quota};
 
 /// A backend that commits into a map, checking preconditions the way a real

@@ -504,7 +504,10 @@ async fn put_file(
         Some(CommitOutcome::Forked { copy_path, .. }) => {
             let name = copy_path.file_name().unwrap_or_default();
             (
-                FsPath::new(&path).with_file_name(name).to_string_lossy().into_owned(),
+                FsPath::new(&path)
+                    .with_file_name(name)
+                    .to_string_lossy()
+                    .into_owned(),
                 copy_path.clone(),
             )
         }
