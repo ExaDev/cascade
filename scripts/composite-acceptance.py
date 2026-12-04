@@ -3,7 +3,7 @@
 
 Every host runs a daemon mounting the same composite folder (a P2P child per machine plus any store children) over one `config_root` policy tree declaring each host as a `[[target]]` with its `device`. The script talks to each daemon's HTTP API (`/v1/files/{folder}/entries/{path}` and `/v1/folders/{folder}/holdings/{path}`) and to each host over ssh for disk use and the fault commands. It never starts, stops or provisions anything not named in the hosts file.
 
-Hosts file (JSON; it holds bearer tokens, so keep it out of the repository):
+Hosts file (JSON; it holds bearer tokens, so keep it out of the repository). Each host's bearer needs `data:read`, `data:write` and `status:read` over the folder; a token carries one capability, so the others are on-node grants to the bearer device (`cascade grant add`):
 
     {
       "folder": "all",                 # the composite folder id the daemons serve
@@ -179,11 +179,16 @@ class Run:
             self.check(200 <= status < 300, f"PUT {path_of(index)} through {self.writer.name}: {status}")
 
     def wait_for_copies(self, readers, passes):
-        """Poll until every manifest file has min_copies complete store copies across `readers`, for up to `passes` placement intervals."""
+        """Poll until every manifest file has min_copies complete store copies across `readers` and every reader's replication status lists no file under min_copies, for up to `passes` placement intervals.
+
+        The status is the reader's last placement pass, so it can trail the holdings by up to one pass: waiting on the holdings alone would read a status taken before the last copy landed.
+        """
         deadline = time.monotonic() + passes * self.config["placement_interval_secs"]
         while True:
             short = [p for p in self.manifest["files"] if len(self.complete_stores(readers, p)) < self.config["min_copies"]]
-            if not short or time.monotonic() > deadline:
+            statuses = [host.replication() for host in readers]
+            settled = all(status is not None and not status["under_replicated"] for status in statuses)
+            if (not short and settled) or time.monotonic() > deadline:
                 return short
             time.sleep(self.config["placement_interval_secs"])
 
