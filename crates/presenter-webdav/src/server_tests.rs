@@ -1962,3 +1962,28 @@ async fn a_get_straight_after_a_put_returns_the_new_content() {
         }
     }
 }
+
+/// A file written below a directory of the mount is read back at once at its full path: the backend names the entry only by its file name, so the item's path comes from the request, not from the entry.
+#[tokio::test]
+async fn a_get_straight_after_a_nested_put_returns_the_new_content() {
+    let (state, _cache) = put_state(
+        Arc::new(RecordingBackend::new("drive")),
+        false,
+        DEFAULT_MAX_PUT_BODY_BYTES,
+    )
+    .await;
+    let put = handle_put(
+        &state,
+        "/drive/docs/new.bin",
+        put_request(Body::from("nested")),
+    )
+    .await
+    .status();
+    assert_eq!(put, StatusCode::CREATED);
+    let get = handle_get(&state, "/drive/docs/new.bin", &HeaderMap::new()).await;
+    assert_eq!(get.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(get.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"nested");
+}
