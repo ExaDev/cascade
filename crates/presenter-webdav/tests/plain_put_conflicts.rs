@@ -19,7 +19,7 @@ mod p2p_harness;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use cascade_engine::backend::Backend;
 use cascade_engine::commit::scoped::ScopedBackend;
@@ -42,7 +42,7 @@ impl Dav {
         let cache = tempfile::tempdir().unwrap();
         let server = WebDavServer::start(
             "127.0.0.1:0",
-            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             cache.path().to_path_buf(),
             Arc::new(tokio::sync::RwLock::new(vec![Arc::clone(&backend)])),
             Arc::new(tokio::sync::RwLock::new(vec![(
