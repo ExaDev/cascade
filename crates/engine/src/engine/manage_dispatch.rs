@@ -93,7 +93,7 @@ impl<R: RuntimeHandle, C: Clock> crate::manage::ManageGrantStore for Engine<R, C
 impl<R: RuntimeHandle, C: Clock> crate::manage::ManageCommandExecutor for Engine<R, C> {
     async fn manage_status(&self) -> Result<String> {
         let status = self.status().await;
-        let parked: String = status
+        let parked = status
             .parked_changes
             .iter()
             .map(|(backend, parked)| {
@@ -104,7 +104,8 @@ impl<R: RuntimeHandle, C: Clock> crate::manage::ManageCommandExecutor for Engine
                     parked.attempts,
                 )
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .concat();
         Ok(format!(
             "running={} backends={} online={} cached={} pinned={} p2p_enabled={} parked={}{parked}",
             status.running,
