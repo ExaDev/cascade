@@ -447,27 +447,55 @@ impl Inner {
         self.last_read.lock().await.insert(path.to_owned(), tick);
     }
 
+    /// The store children the scope's `durability` at `path` names, besides
+    /// the authority and this node's own machine target.
+    fn durability_children(&self, path: &Path) -> Result<Vec<&Child>> {
+        let scope = self.policy.resolve(path)?.scope;
+        let authority = self.authority()?;
+        let own = self.own_target().map(|t| t.name.as_str());
+        scope
+            .durability
+            .iter()
+            .filter(|name| *name != &self.id && *name != &authority.name && own != Some(name.as_str()))
+            .map(|name| {
+                self.child(name).ok_or_else(|| {
+                    CommitError::PolicyUnavailable {
+                        key: "durability",
+                        value: name.clone(),
+                        reason: "only this node and the composite's store children can acknowledge a write before it returns",
+                    }
+                    .into()
+                })
+            })
+            .collect()
+    }
+
+    /// Raise `fence` on every durability child of `path` before anything is
+    /// written, so a child that has seen a newer lease ([`CommitError::StaleFence`])
+    /// or cannot fence ([`CommitError::Unsupported`]) refuses the commit
+    /// before the authority takes it. Raising a lower mark to the presented
+    /// token is what the commit itself would do.
+    async fn admit_fence(&self, path: &Path, fence: &Fence) -> Result<()> {
+        for child in self.durability_children(path)? {
+            child.backend.advance_fence(fence).await.with_context(|| {
+                format!(
+                    "durability target {} did not accept the fence for {}",
+                    child.name,
+                    path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     /// Write `data` at `path` to every target the scope's `durability` names,
     /// besides the authority, before the write returns. A store child is
     /// written with a conditional commit against the version it holds now,
     /// under the same `fence` as the authority's write, so a durability target
-    /// that has seen a newer lease refuses a stale holder's copy (a child that
-    /// cannot fence refuses a fenced write as unsupported).
+    /// that has seen a newer lease since [`Self::admit_fence`] refuses a stale
+    /// holder's copy.
     async fn acknowledge(&self, path: &Path, data: &[u8], fence: Option<&Fence>) -> Result<()> {
-        let scope = self.policy.resolve(path)?.scope;
-        let authority = self.authority()?;
-        for name in &scope.durability {
-            if name == &self.id || name == &authority.name {
-                continue;
-            }
-            if self.own_target().is_some_and(|t| &t.name == name) {
-                continue;
-            }
-            let child = self.child(name).ok_or_else(|| CommitError::PolicyUnavailable {
-                key: "durability",
-                value: name.clone(),
-                reason: "only this node and the composite's store children can acknowledge a write before it returns",
-            })?;
+        for child in self.durability_children(path)? {
             let precondition = child
                 .backend
                 .committed_version(path)
@@ -485,7 +513,8 @@ impl Inner {
                 .await
                 .with_context(|| {
                     format!(
-                        "durability target {name} did not acknowledge {}",
+                        "durability target {} did not acknowledge {}",
+                        child.name,
                         path.display()
                     )
                 })?;
@@ -676,9 +705,14 @@ impl Backend for CompositeBackend {
     }
 
     /// Commit to the authority child, then to every `durability` target.
+    /// A fenced commit first raises its fence on every durability target, so
+    /// one that refuses the fence refuses before anything is written.
     /// Versions are the authority's, prefixed with its name.
     async fn commit(&self, commit: &Commit<'_>) -> Result<Committed> {
         self.inner.check_durability(commit.path)?;
+        if let Some(fence) = &commit.fence {
+            self.inner.admit_fence(commit.path, fence).await?;
+        }
         let authority = self.inner.authority()?;
         let precondition = match &commit.precondition {
             Precondition::CreateIfAbsent => Precondition::CreateIfAbsent,
