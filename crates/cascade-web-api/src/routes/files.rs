@@ -45,6 +45,7 @@ pub fn routes() -> Router<AppState> {
             "/v1/folders/{folder}/holdings/{*path}",
             get(folder_holdings),
         )
+        .route("/v1/folders/{folder}/replication", get(folder_replication))
         .route("/v1/folders/{folder}/search", get(search))
         .route("/v1/folders/{folder}/archive", get(archive))
         .route(
@@ -282,6 +283,37 @@ async fn folder_holdings(
         .await
         .map_err(|_| ApiError::not_found(format!("no entry at {path}")))?;
     Ok(Json(holdings.into()))
+}
+
+/// `GET /v1/folders/{folder}/replication` — capability: `status:read`.
+/// The verified replication counts of the folder's last placement pass:
+/// files meeting `min_copies`, each under-replicated file with its verified
+/// and pending holders, and the targets placement passed over. `404` when the
+/// folder's backend places no copies (it is not a composite) or has not run a
+/// pass yet.
+async fn folder_replication(
+    State(state): State<AppState>,
+    session: Session,
+    Path(folder): Path<String>,
+) -> Result<Json<cascade_engine::holdings::ReplicationStatus>, ApiError> {
+    session.require(
+        &state,
+        Capability::StatusRead,
+        &Scope::folder(folder.clone()),
+    )?;
+    let base = require_known_folder(&state, &folder)?;
+    let vfs = state.engine.vfs();
+    let backend = {
+        let tree = vfs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tree.resolve(&base).0.clone()
+    };
+    backend.replication_status().map(Json).ok_or_else(|| {
+        ApiError::not_found(format!(
+            "{folder} has no replication status: its backend places no copies or has not run a placement pass"
+        ))
+    })
 }
 
 /// `GET /v1/folders/{folder}/search` — capability: `status:read`. Substring
