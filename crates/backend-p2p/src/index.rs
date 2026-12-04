@@ -53,9 +53,9 @@ fn wait_for_lock(count: i32) -> bool {
         BUSY_SINCE.set(Some(Instant::now()));
     }
     let limit = BUSY_LIMIT.get();
-    if !BUSY_SINCE
+    if BUSY_SINCE
         .get()
-        .is_some_and(|since| since.elapsed() < limit)
+        .is_none_or(|since| since.elapsed() >= limit)
     {
         return false;
     }
