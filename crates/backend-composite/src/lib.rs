@@ -36,8 +36,12 @@
 //!   rows are prefetched, by policy and not for every row), the first live
 //!   named machine holding the file copies it to each named store child that
 //!   lacks it, and a cache target evicts what it read once it is over its
-//!   capacity, never a file whose other confirmed copies are below
-//!   `min_copies`.
+//!   capacity, never a file whose other verified copies are below
+//!   `min_copies`. A copy on another machine is verified only once that
+//!   machine has answered the holdings exchange with every block of the
+//!   current version; a named machine that stops confirming is passed over for
+//!   the next-ranked target, and each pass's counts are kept for
+//!   [`Backend::replication_status`].
 //! - **Changes** merge every child's feed under one cursor (a JSON map of child
 //!   name to child cursor), one change per path: a path the authority knows is
 //!   reported from the authority alone, so a replica arriving on a store child
@@ -46,6 +50,7 @@
 mod cursor;
 mod placement;
 mod policy;
+mod verify;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -58,13 +63,14 @@ use async_trait::async_trait;
 use cascade_config::{Reads, TargetClass, TargetRole};
 use cascade_engine::backend::{Backend, BackendError, BackendFactory};
 use cascade_engine::commit::{Commit, CommitError, Committed, ContentVersion, Fence, Precondition};
-use cascade_engine::holdings::PathHoldings;
+use cascade_engine::holdings::{PathHoldings, ReplicationStatus};
 use cascade_engine::replication::{ReplicationError, Target, read_order};
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use tokio::sync::Mutex;
 
 pub use placement::ReconcileReport;
 pub use policy::{FixedPolicy, PolicySource, ResolvedScope, ScopeSource, TreePolicy};
+pub use verify::{IDLE_PASSES_BEFORE_PROMOTION, MAX_BACKOFF_PASSES};
 
 /// One child backend and the target it is, if it is one.
 struct Child {
@@ -167,6 +173,10 @@ struct Inner {
     /// eviction (least recently read first). A counter, not a clock.
     last_read: Mutex<HashMap<String, u64>>,
     reads: AtomicU64,
+    /// What placement has verified of other machines' copies, across passes.
+    ledger: std::sync::Mutex<verify::Ledger>,
+    /// The last placement pass's verified replication counts.
+    replication: std::sync::Mutex<Option<ReplicationStatus>>,
 }
 
 /// The running placement loop: the signal that stops it and its task.
@@ -259,6 +269,8 @@ impl CompositeBackend {
             policy,
             last_read: Mutex::new(HashMap::new()),
             reads: AtomicU64::new(0),
+            ledger: std::sync::Mutex::new(verify::Ledger::default()),
+            replication: std::sync::Mutex::new(None),
         };
         inner.authority()?;
         Ok(Self {
@@ -777,6 +789,14 @@ impl Backend for CompositeBackend {
 
     async fn path_holdings(&self, path: &Path) -> Result<PathHoldings> {
         placement::holdings(&self.inner, path).await
+    }
+
+    fn replication_status(&self) -> Option<ReplicationStatus> {
+        self.inner
+            .replication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     async fn list_children(&self, parent_native_id: &str) -> Result<Vec<FileEntry>> {

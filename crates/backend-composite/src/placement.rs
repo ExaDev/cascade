@@ -1,20 +1,27 @@
 //! The placement pass: bring this node's share of every file in line with the
-//! replication policy.
+//! replication policy, and count the copies that are verified.
 //!
 //! Every node runs the same [`place`] over the same targets, so the pass needs
-//! no coordinator. What a node knows of its peers is which are connected; it
-//! does not read their block stores. So a copy on another machine is counted
-//! as present when placement names that machine and it is connected, while a
-//! copy on one of this node's store children is checked by reading the child.
+//! no coordinator. A copy counts only when it is verified: this node's own
+//! blocks read from its store, a store child's copy read from the child, and a
+//! machine target's copy once that machine has answered the holdings exchange
+//! with every block of the version this node holds (see [`crate::verify`]).
+//! A named machine that stops confirming copies is treated as down for the
+//! files it owes, so placement names the next-ranked target instead.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
 use cascade_config::TargetRole;
-use cascade_engine::holdings::{HoldState, HolderBlocks, PathHoldings};
-use cascade_engine::replication::{Target, TargetState, place};
+use cascade_engine::holdings::{
+    BlockHolder, HoldState, HolderBlocks, PathHoldings, PeerHoldings, ReplicationStatus,
+    UnderReplicated,
+};
+use cascade_engine::replication::{Placement, ReplicationPolicy, Target, TargetState, place};
 use cascade_engine::types::{Change, FileEntry};
 
+use crate::verify::Ledger;
 use crate::{Child, Inner};
 
 /// What one placement pass did.
@@ -33,8 +40,10 @@ pub struct ReconcileReport {
     pub evicted_files: usize,
     /// Bytes the cache freed.
     pub evicted_bytes: u64,
-    /// Files with fewer live named holders than their policy wants.
-    pub under_replicated: Vec<String>,
+    /// The verified copy counts the pass found before it fetched or copied
+    /// anything: files under `min_copies` with each one's verified and
+    /// pending holders, and the targets that stopped confirming copies.
+    pub replication: ReplicationStatus,
 }
 
 /// Every live file the authority child knows, with its entry.
@@ -61,6 +70,259 @@ async fn child_holds(child: &Child, path: &str, entry: &FileEntry) -> bool {
         .is_ok_and(|held| held.size == entry.size)
 }
 
+/// [`place`] with every target `stalled` names for the file treated as down,
+/// so the next-ranked live target is named in its place. A stalled
+/// `must_hold` target stays named (it still owes its copy) and counts towards
+/// the shortfall, and the copies the policy wants are filled from the ranking
+/// without it.
+fn place_verified(
+    path: &str,
+    size: u64,
+    policy: &ReplicationPolicy,
+    targets: &[Target],
+    live: &impl Fn(&Target) -> bool,
+    stalled: &impl Fn(&str) -> bool,
+) -> Placement {
+    let state = |t: &Target| TargetState {
+        live: live(t) && !stalled(&t.name),
+        used_bytes: 0,
+    };
+    let owed: Vec<String> = policy
+        .must_hold
+        .iter()
+        .filter(|name| stalled(name))
+        .cloned()
+        .collect();
+    if owed.is_empty() {
+        return place(path, size, policy, targets, state);
+    }
+    let mut relaxed = policy.clone();
+    relaxed.must_hold.retain(|name| !owed.contains(name));
+    let mut placement = place(path, size, &relaxed, targets, state);
+    placement.shortfall += owed.len();
+    placement.holders.splice(0..0, owed);
+    placement
+}
+
+/// One file's plan for this pass.
+struct Plan<'a> {
+    path: &'a str,
+    entry: &'a FileEntry,
+    placement: Placement,
+    /// Machine targets other than this node with a verified copy.
+    verified_peers: Vec<String>,
+}
+
+/// The verification half of a pass: ask every machine target that placement
+/// names (or named before it stalled) about the files it owes, then plan each
+/// file and count its verified copies.
+async fn plan<'a>(
+    inner: &Inner,
+    holder: Option<&dyn BlockHolder>,
+    me: Option<&str>,
+    connected: &[String],
+    files: &'a [(String, FileEntry)],
+) -> Result<(Vec<Plan<'a>>, ReplicationStatus)> {
+    let live = |target: &Target| -> bool {
+        target.device.as_ref().map_or_else(
+            || inner.child(&target.name).is_some(),
+            |device| me == Some(device.as_str()) || connected.contains(device),
+        )
+    };
+    let peer = |name: &str| -> Option<&Target> {
+        inner.targets.iter().find(|t| {
+            t.name == name
+                && t.role == TargetRole::Store
+                && t.device
+                    .as_deref()
+                    .is_some_and(|d| me != Some(d) && connected.iter().any(|c| c == d))
+        })
+    };
+    let mut policies = Vec::with_capacity(files.len());
+    for (path, _) in files {
+        policies.push(inner.policy.resolve(Path::new(path))?.replication);
+    }
+    // Who to ask about what, decided under the ledger as it stood.
+    let asks: HashMap<String, Vec<String>> = {
+        let mut ledger = lock(&inner.ledger);
+        ledger.begin_pass();
+        let live_paths: HashSet<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        ledger.retain_paths(|p| live_paths.contains(p));
+        for target in &inner.targets {
+            if target
+                .device
+                .as_deref()
+                .is_some_and(|d| me != Some(d) && !connected.iter().any(|c| c == d))
+            {
+                ledger.disconnected(&target.name);
+            }
+        }
+        let mut asks: HashMap<String, Vec<String>> = HashMap::new();
+        for ((path, entry), policy) in files.iter().zip(&policies) {
+            let size = entry.size.unwrap_or(0);
+            let base = place_verified(path, size, policy, &inner.targets, &live, &|_| false);
+            let now = place_verified(path, size, policy, &inner.targets, &live, &|t| {
+                ledger.stalled(t, path)
+            });
+            let named: HashSet<&String> = base.holders.iter().chain(&now.holders).collect();
+            for name in named {
+                if peer(name).is_some() && ledger.due(name) {
+                    asks.entry(name.clone()).or_default().push(path.clone());
+                }
+            }
+        }
+        asks
+    };
+    let mut answers: Vec<(String, Vec<String>, PeerHoldings)> = Vec::new();
+    if let Some(holder) = holder {
+        for (name, paths) in asks {
+            let Some(device) = peer(&name).and_then(|t| t.device.clone()) else {
+                continue;
+            };
+            let answer = holder.peer_holdings(&device, &paths).await?;
+            answers.push((name, paths, answer));
+        }
+    }
+    // What the ledger says of each file, taken under its lock, which is never
+    // held across an await.
+    let mut status = ReplicationStatus {
+        files: files.len(),
+        ..ReplicationStatus::default()
+    };
+    let mut seen: Vec<(Placement, Placement, Vec<HolderBlocks>)> = Vec::with_capacity(files.len());
+    let mut causes: HashMap<String, String> = HashMap::new();
+    {
+        let mut ledger = lock(&inner.ledger);
+        for (name, paths, answer) in answers {
+            ledger.observe(&name, &paths, answer);
+        }
+        status.pass = ledger.pass;
+        status.stalled_targets = ledger.stalled_targets();
+        for target in &inner.targets {
+            if let Some(cause) = ledger.cause(&target.name) {
+                causes.insert(target.name.clone(), cause.to_owned());
+            }
+        }
+        for ((path, entry), policy) in files.iter().zip(&policies) {
+            let size = entry.size.unwrap_or(0);
+            let base = place_verified(path, size, policy, &inner.targets, &live, &|_| false);
+            let placement = place_verified(path, size, policy, &inner.targets, &live, &|t| {
+                ledger.stalled(t, path)
+            });
+            if placement.holders != base.holders {
+                status.promoted_files += 1;
+            }
+            seen.push((base, placement, ledger.copies(path).to_vec()));
+        }
+    }
+    let mut plans = Vec::with_capacity(files.len());
+    let own = inner.own_target();
+    for (((path, entry), policy), (base, placement, copies)) in
+        files.iter().zip(&policies).zip(seen)
+    {
+        let verified_peers: Vec<String> = copies
+            .iter()
+            .filter(|h| h.state == HoldState::Complete && peer(&h.holder).is_some())
+            .map(|h| h.holder.clone())
+            .collect();
+        let mut verified = verified_peers.clone();
+        let own_blocks = if let (Some(holder), Some(own)) = (holder, own) {
+            let mut blocks = holder.holdings(Path::new(path)).await?;
+            blocks.holder.clone_from(&own.name);
+            if own.role == TargetRole::Store && blocks.state == HoldState::Complete {
+                verified.push(own.name.clone());
+            }
+            Some(blocks)
+        } else {
+            None
+        };
+        for child in inner.children.iter().filter(|c| {
+            c.target
+                .as_ref()
+                .is_some_and(|t| t.role == TargetRole::Store)
+        }) {
+            if child_holds(child, path, entry).await {
+                verified.push(child.name.clone());
+            }
+        }
+        let required = usize::try_from(policy.min_copies).unwrap_or(usize::MAX);
+        let missing_required = policy.must_hold.iter().any(|n| !verified.contains(n));
+        if verified.len() >= required {
+            status.met_min_copies += 1;
+        }
+        if verified.len() < required || missing_required {
+            // Every target named now or before a stall, so a passed-over
+            // target stays listed with its cause.
+            let pending = placement
+                .holders
+                .iter()
+                .chain(
+                    base.holders
+                        .iter()
+                        .filter(|n| !placement.holders.contains(n)),
+                )
+                .filter(|name| !verified.contains(name))
+                .map(|name| pending_copy(name, &copies, &causes, own_blocks.as_ref(), &live, inner))
+                .collect();
+            status.under_replicated.push(UnderReplicated {
+                path: path.clone(),
+                required_copies: policy.min_copies,
+                verified,
+                pending,
+            });
+        }
+        plans.push(Plan {
+            path,
+            entry,
+            placement,
+            verified_peers,
+        });
+    }
+    Ok((plans, status))
+}
+
+/// What a named target that has not confirmed its copy has so far, and why.
+fn pending_copy(
+    name: &str,
+    copies: &[HolderBlocks],
+    causes: &HashMap<String, String>,
+    own: Option<&HolderBlocks>,
+    live: &impl Fn(&Target) -> bool,
+    inner: &Inner,
+) -> HolderBlocks {
+    if let Some(own) = own.filter(|o| o.holder == name) {
+        return own.clone();
+    }
+    if let Some(held) = copies.iter().find(|h| h.holder == name) {
+        return held.clone();
+    }
+    let target = inner.targets.iter().find(|t| t.name == name);
+    let cause = match target {
+        Some(t) if !live(t) => "not reachable".to_owned(),
+        Some(t) if t.device.is_none() => "not copied yet".to_owned(),
+        _ => causes
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| "not answered yet".to_owned()),
+    };
+    HolderBlocks {
+        holder: name.to_owned(),
+        total_blocks: 0,
+        held_blocks: 0,
+        missing_blocks: Vec::new(),
+        state: HoldState::Streaming,
+        version: None,
+        error: Some(cause),
+        cache: false,
+    }
+}
+
+fn lock(ledger: &std::sync::Mutex<Ledger>) -> std::sync::MutexGuard<'_, Ledger> {
+    ledger
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
     let mut report = ReconcileReport::default();
     let mesh = inner
@@ -78,21 +340,22 @@ pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
             |device| me.as_deref() == Some(device.as_str()) || connected.contains(device),
         )
     };
-    let state = |target: &Target| TargetState {
-        live: live(target),
-        used_bytes: 0,
-    };
     let files = files(inner).await?;
-    for (path, entry) in &files {
+    let (plans, status) = plan(
+        inner,
+        mesh.map(|(_, h)| h),
+        me.as_deref(),
+        &connected,
+        &files,
+    )
+    .await?;
+    publish(inner, &status);
+    report.replication = status;
+    for plan in &plans {
+        let (path, entry) = (plan.path, plan.entry);
         // One file that cannot be fetched or copied must not stop the rest.
         let placed: Result<()> = async {
-            let policy = inner.policy.resolve(Path::new(path))?.replication;
-            let size = entry.size.unwrap_or(0);
-            let placement = place(path, size, &policy, &inner.targets, state);
-            if placement.shortfall > 0 {
-                report.under_replicated.push(path.clone());
-            }
-            let named = |name: &str| placement.holders.iter().any(|h| h == name);
+            let named = |name: &str| plan.placement.holders.iter().any(|h| h == name);
             let Some((mesh_child, holder)) = mesh else {
                 return Ok(());
             };
@@ -109,7 +372,7 @@ pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
             // store children; with no live machine named, the connected node with
             // the lowest device id that holds it does.
             let complete = holder.holdings(Path::new(path)).await?.state == HoldState::Complete;
-            let first_machine = placement.holders.iter().find_map(|name| {
+            let first_machine = plan.placement.holders.iter().find_map(|name| {
                 inner
                     .targets
                     .iter()
@@ -143,78 +406,90 @@ pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
         .await;
         if let Err(error) = placed {
             tracing::warn!(target: "cascade::backend::composite", path = %path, error = %format!("{error:#}"), "placement of a file failed");
-            report.failed_files.push(path.clone());
+            report.failed_files.push(path.to_owned());
         }
     }
     if let (Some(own), Some((_, holder))) = (&own, mesh)
         && own.role == TargetRole::Cache
     {
-        evict_cache(inner, own, holder, &files, &state, &mut report).await?;
+        evict_cache(inner, own, holder, &plans, &mut report).await?;
     }
     Ok(report)
 }
 
+/// Keep `status` as the backend's last replication status, logging when the
+/// set of under-replicated files changes size.
+fn publish(inner: &Inner, status: &ReplicationStatus) {
+    let mut last = inner
+        .replication
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = last.as_ref().map(|s| s.under_replicated.len());
+    if before != Some(status.under_replicated.len()) {
+        tracing::info!(
+            target: "cascade::backend::composite",
+            files = status.files,
+            met_min_copies = status.met_min_copies,
+            under_replicated = status.under_replicated.len(),
+            stalled_targets = status.stalled_targets.len(),
+            promoted_files = status.promoted_files,
+            "verified replication changed"
+        );
+    }
+    *last = Some(status.clone());
+}
+
 /// Drop a cache's least recently read files until it is within its capacity,
-/// skipping any file whose confirmed copies elsewhere are below `min_copies`.
+/// skipping any file whose verified copies elsewhere are below `min_copies`.
 async fn evict_cache(
     inner: &Inner,
     own: &Target,
-    holder: &dyn cascade_engine::holdings::BlockHolder,
-    files: &[(String, FileEntry)],
-    state: &(impl Fn(&Target) -> TargetState + Sync),
+    holder: &dyn BlockHolder,
+    plans: &[Plan<'_>],
     report: &mut ReconcileReport,
 ) -> Result<()> {
     let Some(capacity) = own.capacity else {
         return Ok(());
     };
-    let mut held: Vec<(u64, &str, &FileEntry, u64)> = Vec::new();
+    let mut held: Vec<(u64, &Plan<'_>, u64)> = Vec::new();
     let mut total = 0u64;
     let last_read = inner.last_read.lock().await.clone();
-    for (path, entry) in files {
-        let blocks = holder.holdings(Path::new(path)).await?;
+    for plan in plans {
+        let blocks = holder.holdings(Path::new(plan.path)).await?;
         if blocks.held_blocks == 0 || blocks.total_blocks == 0 {
             continue;
         }
-        let bytes =
-            entry.size.unwrap_or(0).saturating_mul(blocks.held_blocks) / blocks.total_blocks;
+        let bytes = plan
+            .entry
+            .size
+            .unwrap_or(0)
+            .saturating_mul(blocks.held_blocks)
+            / blocks.total_blocks;
         total = total.saturating_add(bytes);
-        held.push((
-            last_read.get(path).copied().unwrap_or(0),
-            path,
-            entry,
-            bytes,
-        ));
+        held.push((last_read.get(plan.path).copied().unwrap_or(0), plan, bytes));
     }
-    held.sort_by_key(|(tick, path, _, _)| (*tick, *path));
-    for (_, path, entry, _) in held {
+    held.sort_by_key(|(tick, plan, _)| (*tick, plan.path));
+    for (_, plan, _) in held {
         if total <= capacity {
             break;
         }
-        let policy = inner.policy.resolve(Path::new(path))?.replication;
-        let placement = place(
-            path,
-            entry.size.unwrap_or(0),
-            &policy,
-            &inner.targets,
-            state,
-        );
-        let mut confirmed = 0usize;
-        for name in &placement.holders {
-            let Some(target) = inner.targets.iter().find(|t| &t.name == name) else {
-                continue;
-            };
-            let present = match inner.child(name) {
-                Some(child) => child_holds(child, path, entry).await,
-                None => target.device.is_some() && name != &own.name && state(target).live,
-            };
-            if present {
-                confirmed += 1;
+        let policy = inner.policy.resolve(Path::new(plan.path))?.replication;
+        // Copies on store children are read again: this pass may have just
+        // written them.
+        let mut verified = plan.verified_peers.len();
+        for child in inner.children.iter().filter(|c| {
+            c.target
+                .as_ref()
+                .is_some_and(|t| t.role == TargetRole::Store)
+        }) {
+            if child_holds(child, plan.path, plan.entry).await {
+                verified += 1;
             }
         }
-        if confirmed < usize::try_from(policy.min_copies).unwrap_or(usize::MAX) {
+        if verified < usize::try_from(policy.min_copies).unwrap_or(usize::MAX) {
             continue;
         }
-        let freed = holder.evict(Path::new(path)).await?;
+        let freed = holder.evict(Path::new(plan.path)).await?;
         total = total.saturating_sub(freed);
         report.evicted_files += 1;
         report.evicted_bytes = report.evicted_bytes.saturating_add(freed);
@@ -223,8 +498,9 @@ async fn evict_cache(
 }
 
 /// The composite's answer to the verification query: this node's blocks of
-/// `path` (named after its machine target when it has one) and each store
-/// child holding it, with the copies the policy requires.
+/// `path` (named after its machine target when it has one), what each
+/// connected machine target last confirmed of it, and each store child
+/// holding it, with the copies the policy requires.
 pub async fn holdings(inner: &Inner, path: &Path) -> Result<PathHoldings> {
     let key = path.to_string_lossy().trim_start_matches('/').to_owned();
     let mut holders: Vec<HolderBlocks> = Vec::new();
@@ -233,8 +509,16 @@ pub async fn holdings(inner: &Inner, path: &Path) -> Result<PathHoldings> {
     {
         if let Some(target) = inner.own_target() {
             own.holder.clone_from(&target.name);
+            own.cache = target.role == TargetRole::Cache;
         }
         holders.push(own);
+        let connected = holder.connected_holders().await;
+        let peers = lock(&inner.ledger).copies(&key).to_vec();
+        holders.extend(peers.into_iter().filter(|held| {
+            inner.targets.iter().any(|t| {
+                t.name == held.holder && t.device.as_ref().is_some_and(|d| connected.contains(d))
+            })
+        }));
     }
     for child in inner.children.iter().filter(|c| c.target.is_some()) {
         if let Ok(entry) = child.backend.metadata(path).await {
