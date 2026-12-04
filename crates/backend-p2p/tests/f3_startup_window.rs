@@ -141,7 +141,7 @@ async fn f3_inbound_after_wire_manage_dispatch_is_served() {
     // Build the engine around the backend so `wire_manage_dispatch` has
     // something to wire.
     let engine_db = node_data.path().join("state.db");
-    let backends: Vec<MountedBackend> = vec![MountedBackend::at_default(node_backend_dyn)];
+    let backends: Vec<MountedBackend> = vec![MountedBackend::at_default("p2p", node_backend_dyn)];
     let engine = Arc::new(
         Engine::new(EngineConfig {
             db_path: engine_db,
@@ -210,7 +210,7 @@ async fn f3_data_plane_ready_bit_transitions_on_wire_manage_dispatch() {
     let node_backend_arc: Arc<P2pBackend> = Arc::new(node_backend_concrete);
     let node_backend_dyn: Arc<dyn Backend> = node_backend_arc.clone();
     let engine_db = data.path().join("state.db");
-    let backends: Vec<MountedBackend> = vec![MountedBackend::at_default(node_backend_dyn)];
+    let backends: Vec<MountedBackend> = vec![MountedBackend::at_default("p2p", node_backend_dyn)];
     let engine = Arc::new(
         Engine::new(EngineConfig {
             db_path: engine_db,

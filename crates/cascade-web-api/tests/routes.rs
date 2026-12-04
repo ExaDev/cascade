@@ -46,6 +46,7 @@ impl Harness {
             db_path: dir.path().join("state.db"),
             mount_point: dir.path().join("mount"),
             backends: vec![cascade_engine::backend::MountedBackend::at_default(
+                "null",
                 Arc::new(cascade_engine::backend::NullBackend::new("root")),
             )],
             cache_dir: None,

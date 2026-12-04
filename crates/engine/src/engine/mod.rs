@@ -222,12 +222,16 @@ impl Engine<TokioRuntimeHandle, NativeClock> {
             let effective_mount = db
                 .get_backend_mount(mounted.backend.id())?
                 .unwrap_or_else(|| mounted.mount.clone());
-            let resolved = MountedBackend::new(effective_mount, mounted.backend.clone());
+            let resolved = MountedBackend::new(
+                effective_mount,
+                mounted.backend_type.clone(),
+                mounted.backend.clone(),
+            );
             let prefix = resolved.resolve_prefix();
             Self::claim_prefix(&mut claimed, &prefix, mounted)?;
             db.register_backend(
                 mounted.backend.id(),
-                "unknown",
+                &mounted.backend_type,
                 mounted.backend.display_name(),
                 resolved.mount.as_deref(),
                 None,
@@ -372,13 +376,17 @@ impl<R: RuntimeHandle, C: Clock> Engine<R, C> {
                 .get_backend_mount(mounted.backend.id())
                 .await?
                 .unwrap_or_else(|| mounted.mount.clone());
-            let resolved = MountedBackend::new(effective_mount, mounted.backend.clone());
+            let resolved = MountedBackend::new(
+                effective_mount,
+                mounted.backend_type.clone(),
+                mounted.backend.clone(),
+            );
             let prefix = resolved.resolve_prefix();
             Self::claim_prefix(&mut claimed, &prefix, mounted)?;
             storage
                 .register_backend(
                     mounted.backend.id(),
-                    "unknown",
+                    &mounted.backend_type,
                     mounted.backend.display_name(),
                     resolved.mount.as_deref(),
                     None,

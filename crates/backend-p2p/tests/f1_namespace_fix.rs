@@ -54,9 +54,10 @@ fn make_engine_with_p2p_data_authority(
         Engine::new(EngineConfig {
             db_path,
             mount_point: PathBuf::from("/tmp/f1-mount"),
-            backends: vec![MountedBackend::at_default(Arc::new(NullBackend::new(
-                "p2p-only",
-            )))],
+            backends: vec![MountedBackend::at_default(
+                "null",
+                Arc::new(NullBackend::new("p2p-only")),
+            )],
             cache_dir: None,
             enable_p2p: false,
             p2p_data_dir: None,

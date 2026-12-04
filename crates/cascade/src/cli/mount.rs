@@ -1777,6 +1777,7 @@ pub(super) fn rebuild_backends(
         )?;
         mounted.push(cascade_engine::backend::MountedBackend::new(
             Some(mount_str),
+            cfg.backend_type,
             Arc::from(backend),
         ));
     }

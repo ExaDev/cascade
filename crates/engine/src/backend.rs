@@ -403,34 +403,34 @@ pub struct MountedBackend {
     /// The literal `"/"` is interpreted as "mount at the neutral root" (the
     /// empty prefix), not as a child directory named `/`.
     pub mount: Option<String>,
+    /// The backend type the configuration names (`p2p`, `composite`, `local`,
+    /// ...), recorded in the `backends` table so the HTTP API can tell which
+    /// folder id serves the mount.
+    pub backend_type: String,
     /// The backend to mount.
     pub backend: Arc<dyn Backend>,
 }
 
 impl MountedBackend {
-    /// Pair a backend with its configured mount path.
+    /// Pair a backend of type `backend_type` with its configured mount path.
     #[must_use]
-    pub fn new(mount: Option<String>, backend: Arc<dyn Backend>) -> Self {
-        Self { mount, backend }
-    }
-
-    /// Pair a backend with no explicit mount, defaulting to the backend id.
-    #[must_use]
-    pub fn at_default(backend: Arc<dyn Backend>) -> Self {
+    pub fn new(
+        mount: Option<String>,
+        backend_type: impl Into<String>,
+        backend: Arc<dyn Backend>,
+    ) -> Self {
         Self {
-            mount: None,
+            mount,
+            backend_type: backend_type.into(),
             backend,
         }
     }
 
-    /// Pair every backend with no explicit mount, each defaulting to its id.
-    ///
-    /// A convenience for callers that hold a plain backend list and want the
-    /// default placement; the engine still prefers each backend's persisted
-    /// `backends.mount_path` over the default on restart.
+    /// Pair a backend of type `backend_type` with no explicit mount,
+    /// defaulting to the backend id.
     #[must_use]
-    pub fn all_at_default(backends: Vec<Arc<dyn Backend>>) -> Vec<Self> {
-        backends.into_iter().map(Self::at_default).collect()
+    pub fn at_default(backend_type: impl Into<String>, backend: Arc<dyn Backend>) -> Self {
+        Self::new(None, backend_type, backend)
     }
 
     /// Resolve the configured mount to a concrete VFS prefix.
@@ -478,6 +478,7 @@ impl std::fmt::Debug for MountedBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MountedBackend")
             .field("mount", &self.mount)
+            .field("backend_type", &self.backend_type)
             .field("backend_id", &self.backend.id())
             .finish()
     }

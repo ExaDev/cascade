@@ -87,9 +87,10 @@ fn make_engine_with_real_device_id(
         Engine::new(EngineConfig {
             db_path: db_path.clone(),
             mount_point: PathBuf::from("/tmp/f2-mount"),
-            backends: vec![MountedBackend::at_default(Arc::new(NullBackend::new(
-                "p2p-only",
-            )))],
+            backends: vec![MountedBackend::at_default(
+                "null",
+                Arc::new(NullBackend::new("p2p-only")),
+            )],
             cache_dir: None,
             enable_p2p: true,
             p2p_data_dir: Some(p2p_dir),

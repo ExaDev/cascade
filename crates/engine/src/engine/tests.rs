@@ -17,9 +17,10 @@ fn make_test_engine() -> NativeEngine {
     let config = EngineConfig {
         db_path,
         mount_point: PathBuf::from("/tmp/test-mount"),
-        backends: vec![MountedBackend::at_default(Arc::new(NullBackend::new(
-            "test",
-        )))],
+        backends: vec![MountedBackend::at_default(
+            "null",
+            Arc::new(NullBackend::new("test")),
+        )],
         cache_dir: None,
         backend_factory: None,
         #[cfg(feature = "p2p")]
@@ -154,6 +155,7 @@ async fn engine_at_root_mount_uses_empty_prefix() {
         mount_point: PathBuf::from("/tmp/test-mount"),
         backends: vec![MountedBackend::new(
             Some("/".to_owned()),
+            "null",
             Arc::new(NullBackend::new("solo")),
         )],
         cache_dir: None,
@@ -194,6 +196,7 @@ async fn engine_named_mount_binds_at_configured_prefix() {
         mount_point: PathBuf::from("/tmp/test-mount"),
         backends: vec![MountedBackend::new(
             Some("personal".to_owned()),
+            "null",
             Arc::new(NullBackend::new("gdrive-personal")),
         )],
         cache_dir: None,
@@ -224,9 +227,10 @@ async fn engine_defaults_mount_to_backend_id_when_unset() {
     let engine = Engine::new(EngineConfig {
         db_path: dir.path().join("state.db"),
         mount_point: PathBuf::from("/tmp/test-mount"),
-        backends: vec![MountedBackend::at_default(Arc::new(NullBackend::new(
-            "work",
-        )))],
+        backends: vec![MountedBackend::at_default(
+            "null",
+            Arc::new(NullBackend::new("work")),
+        )],
         cache_dir: None,
         backend_factory: None,
         #[cfg(feature = "p2p")]
@@ -257,8 +261,16 @@ async fn engine_rejects_duplicate_mount_paths() {
         db_path: dir.path().join("state.db"),
         mount_point: PathBuf::from("/tmp/test-mount"),
         backends: vec![
-            MountedBackend::new(Some("shared".to_owned()), Arc::new(NullBackend::new("a"))),
-            MountedBackend::new(Some("shared".to_owned()), Arc::new(NullBackend::new("b"))),
+            MountedBackend::new(
+                Some("shared".to_owned()),
+                "null",
+                Arc::new(NullBackend::new("a")),
+            ),
+            MountedBackend::new(
+                Some("shared".to_owned()),
+                "null",
+                Arc::new(NullBackend::new("b")),
+            ),
         ],
         cache_dir: None,
         backend_factory: None,
@@ -297,6 +309,7 @@ async fn engine_hydrates_mount_from_db_on_restart() {
             mount_point: PathBuf::from("/tmp/test-mount"),
             backends: vec![MountedBackend::new(
                 Some("personal".to_owned()),
+                "null",
                 Arc::new(NullBackend::new("gdrive")),
             )],
             cache_dir: None,
@@ -324,9 +337,10 @@ async fn engine_hydrates_mount_from_db_on_restart() {
     let engine = Engine::new(EngineConfig {
         db_path,
         mount_point: PathBuf::from("/tmp/test-mount"),
-        backends: vec![MountedBackend::at_default(Arc::new(NullBackend::new(
-            "gdrive",
-        )))],
+        backends: vec![MountedBackend::at_default(
+            "null",
+            Arc::new(NullBackend::new("gdrive")),
+        )],
         cache_dir: None,
         backend_factory: None,
         #[cfg(feature = "p2p")]
@@ -359,8 +373,8 @@ async fn engine_with_multiple_backends() {
         db_path: dir.path().join("state.db"),
         mount_point: PathBuf::from("/tmp/test-mount"),
         backends: vec![
-            MountedBackend::at_default(Arc::new(NullBackend::new("root"))),
-            MountedBackend::at_default(Arc::new(NullBackend::new("work"))),
+            MountedBackend::at_default("null", Arc::new(NullBackend::new("root"))),
+            MountedBackend::at_default("null", Arc::new(NullBackend::new("work"))),
         ],
         cache_dir: None,
         backend_factory: None,
