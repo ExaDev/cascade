@@ -11,8 +11,10 @@ use cascade_engine::commit::scoped::ScopedBackend;
 /// backend at runtime (the management-plane `BackendAdd` path) without depending
 /// on any concrete backend crate. It parses the supplied TOML fragment and
 /// routes to the same per-type [`create_backend`] factories the daemon uses at
-/// startup.
-pub(super) struct CliBackendFactory;
+/// startup, labelling conflict copies with `device`, as those do.
+pub(super) struct CliBackendFactory {
+    device: String,
+}
 
 impl cascade_engine::backend::BackendFactory for CliBackendFactory {
     fn create(
@@ -26,7 +28,7 @@ impl cascade_engine::backend::BackendFactory for CliBackendFactory {
         // The management-plane hot-reload path does not carry the daemon's
         // shared HTTP client; pass None so the gdrive backend builds its own
         // default pooled client (still on the daemon's runtime, so no stranding).
-        let backend = create_backend(name, backend_type, &config, None)?;
+        let backend = create_backend(name, backend_type, &config, &self.device, None)?;
         Ok(Arc::from(backend))
     }
 }
@@ -53,9 +55,20 @@ impl cascade_engine::backend::BackendFactory for UnscopedChildFactory {
     }
 }
 
-/// A shared [`CliBackendFactory`] for injection into an [`EngineConfig`](cascade_engine::engine::EngineConfig).
-pub(super) fn cli_backend_factory() -> Arc<dyn cascade_engine::backend::BackendFactory> {
-    Arc::new(CliBackendFactory)
+/// A shared [`CliBackendFactory`] for injection into an [`EngineConfig`](cascade_engine::engine::EngineConfig),
+/// labelling the conflict copies of the backends it builds with `device`.
+pub(super) fn cli_backend_factory(
+    device: &str,
+) -> Arc<dyn cascade_engine::backend::BackendFactory> {
+    Arc::new(CliBackendFactory {
+        device: device.to_owned(),
+    })
+}
+
+/// This device's name, which every backend the daemon mounts labels its
+/// conflict copies with: the name `DEVICE.name` evaluates to.
+pub(super) fn this_device() -> String {
+    cascade_expr::providers::DeviceProvider::name()
 }
 
 /// Instantiate a backend by type, using its per-backend TOML config.
@@ -68,11 +81,15 @@ pub(super) fn cli_backend_factory() -> Arc<dyn cascade_engine::backend::BackendF
 /// reads and writes follow each path's scope policy (lease scopes, block
 /// size, volume class, latest reads). A composite's wrapper reads the policy
 /// tree at its `config_root`, the one the composite places and acknowledges
-/// by; every other backend's reads the `.cascade` files it stores.
+/// by; every other backend's reads the `.cascade` files it stores. A write
+/// the wrapper forks is kept as a conflict copy named for `device`, the
+/// device the write was made on, so two devices' copies of one file never
+/// share a name.
 pub(super) fn create_backend(
     name: &str,
     backend_type: &str,
     config: &toml::Value,
+    device: &str,
     shared_http: Option<Arc<dyn cascade_engine::portable::HttpClient>>,
 ) -> Result<Box<dyn cascade_engine::backend::Backend>> {
     if backend_type == "composite" {
@@ -83,13 +100,13 @@ pub(super) fn create_backend(
         return Ok(Box::new(ScopedBackend::new(
             Arc::new(composite),
             policy,
-            name,
+            device,
         )));
     }
     let inner = create_unscoped_backend(name, backend_type, config, shared_http)?;
     Ok(Box::new(ScopedBackend::reading_own_policy(
         Arc::from(inner),
-        name,
+        device,
     )))
 }
 
@@ -126,3 +143,7 @@ fn create_unscoped_backend(
         other => anyhow::bail!("unsupported backend type: {other}"),
     }
 }
+
+#[cfg(test)]
+#[path = "backends_tests.rs"]
+mod tests;

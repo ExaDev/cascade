@@ -579,7 +579,7 @@ async fn mounted_backends_refuse_writes_into_a_lease_scope() {
     .unwrap();
     let config: toml::Value =
         toml::from_str(&format!("root_path = {:?}", root.path().to_str().unwrap())).unwrap();
-    let backend = create_backend("local", "local", &config, None).unwrap();
+    let backend = create_backend("local", "local", &config, "laptop", None).unwrap();
     let parent = cascade_engine::types::FileId("/".into());
     let error = backend
         .upload(Path::new("sessions/a.jsonl"), b"x", &parent)
@@ -617,7 +617,8 @@ async fn composite_backend_builds_children_through_the_factory() {
         vault = vault.path().to_str().unwrap(),
     ))
     .unwrap();
-    let backend = crate::cli::backends::create_backend("all", "composite", &config, None).unwrap();
+    let backend =
+        crate::cli::backends::create_backend("all", "composite", &config, "laptop", None).unwrap();
     assert_eq!(backend.id(), "all");
     let parent = cascade_engine::types::FileId("all:root".into());
     backend
@@ -638,7 +639,9 @@ async fn composite_backend_builds_children_through_the_factory() {
         vault = vault.path().to_str().unwrap(),
     ))
     .unwrap();
-    assert!(crate::cli::backends::create_backend("all", "composite", &unknown, None).is_err());
+    assert!(
+        crate::cli::backends::create_backend("all", "composite", &unknown, "laptop", None).is_err()
+    );
 }
 
 /// A composite mount applies one policy, the tree at its `config_root`: a
@@ -667,7 +670,8 @@ async fn composite_mount_applies_the_config_root_policy_once() {
         vault = vault.path().to_str().unwrap(),
     ))
     .unwrap();
-    let backend = crate::cli::backends::create_backend("all", "composite", &config, None).unwrap();
+    let backend =
+        crate::cli::backends::create_backend("all", "composite", &config, "laptop", None).unwrap();
     let parent = cascade_engine::types::FileId("all:root".into());
     let error = backend
         .upload(std::path::Path::new("sessions/a.jsonl"), b"x", &parent)
