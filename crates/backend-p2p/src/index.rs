@@ -851,6 +851,33 @@ mod tests {
         }
     }
 
+    /// Every read `changes()` makes (the index id, the highest sequence and
+    /// the rows after a cursor) succeeds while another connection to the
+    /// file, as another process on the host holds one, is in the middle of
+    /// a write transaction, and sees the rows committed before it.
+    #[test]
+    fn reads_succeed_while_another_connection_holds_the_write_lock() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let idx = FolderIndex::open(&db).unwrap();
+        idx.upsert(&entry("committed", false, 1)).unwrap();
+        let holder = Connection::open(&db).unwrap();
+        holder
+            .execute_batch(
+                "BEGIN EXCLUSIVE;
+                 UPDATE files SET size = 2 WHERE path = 'committed';",
+            )
+            .unwrap();
+
+        idx.index_id().unwrap();
+        assert_eq!(idx.max_version().unwrap(), 1);
+        let rows = idx.entries_since(0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].size, 1, "a read sees only committed rows");
+        assert!(!holder.is_autocommit(), "the write lock was held throughout");
+        holder.execute_batch("ROLLBACK").unwrap();
+    }
+
     #[test]
     fn upsert_and_get() {
         let dir = tempdir().unwrap();
