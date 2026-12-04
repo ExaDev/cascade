@@ -1937,3 +1937,28 @@ async fn a_get_sends_the_committed_version_as_etag() {
     .await;
     assert_eq!(late.status(), StatusCode::PRECONDITION_FAILED);
 }
+
+/// The writer's own `GET` straight after its `PUT` returns what it wrote, with no sync runner pass between them: the written item is found at its mount-prefixed path even though the backend names the entry by its backend-relative path.
+#[tokio::test]
+async fn a_get_straight_after_a_put_returns_the_new_content() {
+    for existing in [false, true] {
+        let (state, _cache) = put_state(
+            Arc::new(RecordingBackend::new("drive")),
+            existing,
+            DEFAULT_MAX_PUT_BODY_BYTES,
+        )
+        .await;
+        for content in [&b"v1-aaaa"[..], &b"v2-bbbb"[..]] {
+            let put = handle_put(&state, "/drive/big.bin", put_request(Body::from(content)))
+                .await
+                .status();
+            assert_eq!(put, StatusCode::CREATED, "existing: {existing}");
+            let get = handle_get(&state, "/drive/big.bin", &HeaderMap::new()).await;
+            assert_eq!(get.status(), StatusCode::OK, "existing: {existing}");
+            let body = axum::body::to_bytes(get.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], content, "existing: {existing}");
+        }
+    }
+}

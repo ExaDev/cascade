@@ -1435,6 +1435,8 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
             // store, so uploaded files appear in the correct PROPFIND listing
             // regardless of which parent ID the backend API returns.
             entry.parent_id = cascade_engine::types::ItemId(parent_id_str);
+            // A backend names the entry by its backend-relative path; the item is found by its VFS path, so it is stored under the request's mount-prefixed path, the one the sync runner gives it when the change comes back.
+            entry.path = vfs_item_path(&normalised);
             if let Some(db) = &state.db {
                 let _ = db.upsert_file(&entry);
             }
@@ -1663,6 +1665,7 @@ async fn handle_mkcol(state: &AppState, path: &str) -> Response {
             if let Some(ref parent_id) = parent_found_in_items {
                 entry.parent_id = cascade_engine::types::ItemId(parent_id.0.clone());
             }
+            entry.path = vfs_item_path(&normalised);
             if let Some(db) = &state.db {
                 let _ = db.upsert_file(&entry);
             }
@@ -1754,7 +1757,8 @@ async fn handle_move(state: &AppState, src_path: &str, headers: &HeaderMap) -> R
     };
 
     match result {
-        Ok(entry) => {
+        Ok(mut entry) => {
+            entry.path = vfs_item_path(&dest_normalised);
             // Persist to state DB: delete old, insert new.
             if let Some(db) = &state.db {
                 let _ = db.delete_file(&ItemId(src_key.clone()));
@@ -2049,6 +2053,11 @@ pub fn item_path(item: &VfsItem) -> String {
     } else {
         format!("/{}", item.path)
     }
+}
+
+/// The [`VfsItem::path`] of the item at the request path `normalised`: the mount-prefixed VFS path without its leading `/`, the inverse of [`item_path`].
+fn vfs_item_path(normalised: &str) -> String {
+    normalised.trim_start_matches('/').to_owned()
 }
 
 /// Resolve a VFS path to its owning backend using the mount table.
