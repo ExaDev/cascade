@@ -58,6 +58,10 @@ const MSG_EXEC_EXIT: u32 = 23;
 const MSG_HOLDINGS_REQUEST: u32 = 24;
 /// Answer a [`MSG_HOLDINGS_REQUEST`]. FROZEN at 25.
 const MSG_HOLDINGS_RESPONSE: u32 = 25;
+/// Raise a peer's fence high-water marks. FROZEN at 26.
+const MSG_FENCE_ADVANCE: u32 = 26;
+/// Answer a [`MSG_FENCE_ADVANCE`]. FROZEN at 27.
+const MSG_FENCE_ACK: u32 = 27;
 
 /// The protocol version this implementation speaks. FROZEN; a version bump is
 /// gated by the conformance vectors in `docs/conformance/`.
@@ -1078,6 +1082,28 @@ pub enum BepMessage {
         /// One report per path asked.
         reports: Vec<HoldingReport>,
     },
+    /// Raise the receiver's fence high-water marks to `marks`, each the
+    /// highest fencing token the sender has recorded for a scope. Sent only to
+    /// a peer that advertised [`CapabilityDomain::Fences`]; answered with a
+    /// [`BepMessage::FenceAck`] echoing `request_id`. Bounded by
+    /// [`MAX_FENCE_MARKS`].
+    FenceAdvance {
+        /// Correlation id chosen by the sender.
+        request_id: u64,
+        /// The folder the fence scopes belong to.
+        folder: String,
+        /// The sender's marks.
+        marks: Vec<FenceMark>,
+    },
+    /// The answer to a [`BepMessage::FenceAdvance`]: per scope advanced, in
+    /// the order sent, the highest token the answering node holds once it
+    /// has handled the advance.
+    FenceAck {
+        /// Echoes the advance's `request_id`.
+        request_id: u64,
+        /// The answering node's marks.
+        marks: Vec<FenceMark>,
+    },
 }
 
 impl BepMessage {
@@ -1109,6 +1135,8 @@ impl BepMessage {
             Self::OplogData { .. } => MSG_OPLOG_DATA,
             Self::HoldingsRequest { .. } => MSG_HOLDINGS_REQUEST,
             Self::HoldingsResponse { .. } => MSG_HOLDINGS_RESPONSE,
+            Self::FenceAdvance { .. } => MSG_FENCE_ADVANCE,
+            Self::FenceAck { .. } => MSG_FENCE_ACK,
         }
     }
 
@@ -1129,6 +1157,7 @@ impl BepMessage {
     ///   grant, not by this mapping.
     /// - `oplog` covers `OplogHave` / `OplogRequest` / `OplogData`.
     /// - `holdings` covers `HoldingsRequest` / `HoldingsResponse`.
+    /// - `fences` covers `FenceAdvance` / `FenceAck`.
     /// - Everything else is transport plumbing (the handshake itself, keepalive,
     ///   NAT-traversal and relay frames) that every peer speaks regardless of the
     ///   negotiated capability set, so it maps to `None`.
@@ -1152,6 +1181,7 @@ impl BepMessage {
             Self::HoldingsRequest { .. } | Self::HoldingsResponse { .. } => {
                 Some(CapabilityDomain::Holdings)
             }
+            Self::FenceAdvance { .. } | Self::FenceAck { .. } => Some(CapabilityDomain::Fences),
             Self::Ping
             | Self::Close { .. }
             | Self::Gossip { .. }
@@ -1386,6 +1416,14 @@ pub fn encode_message(msg: &BepMessage) -> Result<Vec<u8>> {
             fetched_blocks,
             reports,
         } => holdings::encode_response(&mut body, *request_id, *fetched_blocks, reports)?,
+        BepMessage::FenceAdvance {
+            request_id,
+            folder,
+            marks,
+        } => fences::encode_advance(&mut body, *request_id, folder, marks)?,
+        BepMessage::FenceAck { request_id, marks } => {
+            fences::encode_ack(&mut body, *request_id, marks)?;
+        }
     }
 
     let body_len = u32::try_from(body.len())
@@ -1785,6 +1823,8 @@ pub fn decode_message(frame: &[u8]) -> Result<BepMessage> {
         MSG_OPLOG_DATA => decode_oplog_data(rest),
         MSG_HOLDINGS_REQUEST => holdings::decode_request(rest),
         MSG_HOLDINGS_RESPONSE => holdings::decode_response(rest),
+        MSG_FENCE_ADVANCE => fences::decode_advance(rest),
+        MSG_FENCE_ACK => fences::decode_ack(rest),
         _ => anyhow::bail!("unknown message type: {msg_type}"),
     }
 }
@@ -2420,6 +2460,9 @@ pub use domain::{CapabilityDomain, negotiate_domains};
 
 mod holdings;
 pub use holdings::{HoldingReport, MAX_HOLDINGS_PATHS};
+
+mod fences;
+pub use fences::{FenceMark, MAX_FENCE_MARKS};
 
 use xdr::{
     decode_i32, decode_i64, decode_opaque, decode_opt_i32, decode_opt_i64, decode_opt_string,

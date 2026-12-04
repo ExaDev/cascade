@@ -24,6 +24,10 @@ pub enum CapabilityDomain {
     /// tell a peer how many blocks of each named file this node holds and at
     /// which version, so placement can count a verified copy.
     Holdings,
+    /// Fence high-water marks: `FenceAdvance` / `FenceAck`, which carry the
+    /// highest fencing token recorded per fence scope between peers, so a
+    /// stale lease holder is refused by every peer.
+    Fences,
 }
 
 /// Wire discriminant for [`CapabilityDomain::Content`]. FROZEN.
@@ -36,6 +40,8 @@ pub(super) const CAP_DOMAIN_EXEC: u32 = 2;
 const CAP_DOMAIN_OPLOG: u32 = 3;
 /// Wire discriminant for [`CapabilityDomain::Holdings`]. FROZEN.
 const CAP_DOMAIN_HOLDINGS: u32 = 4;
+/// Wire discriminant for [`CapabilityDomain::Fences`]. FROZEN.
+const CAP_DOMAIN_FENCES: u32 = 5;
 
 impl CapabilityDomain {
     /// The stable wire/storage identifier for this domain.
@@ -47,6 +53,7 @@ impl CapabilityDomain {
             Self::Exec => "exec",
             Self::Oplog => "oplog",
             Self::Holdings => "holdings",
+            Self::Fences => "fences",
         }
     }
 
@@ -60,6 +67,7 @@ impl CapabilityDomain {
             "exec" => Some(Self::Exec),
             "oplog" => Some(Self::Oplog),
             "holdings" => Some(Self::Holdings),
+            "fences" => Some(Self::Fences),
             _ => None,
         }
     }
@@ -73,6 +81,7 @@ impl CapabilityDomain {
             Self::Exec => CAP_DOMAIN_EXEC,
             Self::Oplog => CAP_DOMAIN_OPLOG,
             Self::Holdings => CAP_DOMAIN_HOLDINGS,
+            Self::Fences => CAP_DOMAIN_FENCES,
         }
     }
 
@@ -87,6 +96,7 @@ impl CapabilityDomain {
             CAP_DOMAIN_EXEC => Some(Self::Exec),
             CAP_DOMAIN_OPLOG => Some(Self::Oplog),
             CAP_DOMAIN_HOLDINGS => Some(Self::Holdings),
+            CAP_DOMAIN_FENCES => Some(Self::Fences),
             _ => None,
         }
     }
@@ -94,12 +104,13 @@ impl CapabilityDomain {
     /// Every domain this protocol version knows, in their frozen discriminant
     /// order. The canonical ordering for a negotiated set, so two implementations
     /// that intersect the same inputs produce the same ordered result.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Content,
         Self::Management,
         Self::Exec,
         Self::Oplog,
         Self::Holdings,
+        Self::Fences,
     ];
 }
 
