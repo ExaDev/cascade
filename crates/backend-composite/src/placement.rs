@@ -22,6 +22,9 @@ use crate::{Child, Inner};
 pub struct ReconcileReport {
     /// Files this node fetched blocks for because placement names it.
     pub prefetched_files: usize,
+    /// Files the pass could not place (a fetch or a copy failed), each logged
+    /// with its error; the pass carries on with the rest.
+    pub failed_files: Vec<String>,
     /// Bytes those fetches brought in.
     pub prefetched_bytes: u64,
     /// Copies written to store children.
@@ -81,57 +84,66 @@ pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
     };
     let files = files(inner).await?;
     for (path, entry) in &files {
-        let policy = inner.policy.resolve(Path::new(path))?.replication;
-        let size = entry.size.unwrap_or(0);
-        let placement = place(path, size, &policy, &inner.targets, state);
-        if placement.shortfall > 0 {
-            report.under_replicated.push(path.clone());
-        }
-        let named = |name: &str| placement.holders.iter().any(|h| h == name);
-        let Some((mesh_child, holder)) = mesh else {
-            continue;
-        };
-        let own_named = own
-            .as_ref()
-            .is_some_and(|t| t.role == TargetRole::Store && named(&t.name));
-        if own_named && holder.holdings(Path::new(path)).await?.state != HoldState::Complete {
-            report.prefetched_bytes = report
-                .prefetched_bytes
-                .saturating_add(holder.prefetch(Path::new(path)).await?);
-            report.prefetched_files += 1;
-        }
-        // The first live machine placement names copies the file to named
-        // store children; with no live machine named, the connected node with
-        // the lowest device id that holds it does.
-        let complete = holder.holdings(Path::new(path)).await?.state == HoldState::Complete;
-        let first_machine = placement.holders.iter().find_map(|name| {
-            inner
-                .targets
-                .iter()
-                .find(|t| &t.name == name && t.device.is_some() && live(t))
-        });
-        let uploader = first_machine.map_or_else(
-            || {
-                me.as_deref()
-                    .is_some_and(|me| connected.iter().all(|peer| peer.as_str() > me))
-            },
-            |target| target.device.as_deref() == me.as_deref(),
-        );
-        if complete && uploader {
-            for child in inner
-                .children
-                .iter()
-                .filter(|c| c.target.is_some() && named(&c.name))
-            {
-                if !child_holds(child, path, entry).await {
-                    let data = mesh_child.backend.download(entry).await?;
-                    child
-                        .backend
-                        .upload(Path::new(path), &data, &child.parent_id(Path::new(path)))
-                        .await?;
-                    report.uploaded_files += 1;
+        // One file that cannot be fetched or copied must not stop the rest.
+        let placed: Result<()> = async {
+            let policy = inner.policy.resolve(Path::new(path))?.replication;
+            let size = entry.size.unwrap_or(0);
+            let placement = place(path, size, &policy, &inner.targets, state);
+            if placement.shortfall > 0 {
+                report.under_replicated.push(path.clone());
+            }
+            let named = |name: &str| placement.holders.iter().any(|h| h == name);
+            let Some((mesh_child, holder)) = mesh else {
+                return Ok(());
+            };
+            let own_named = own
+                .as_ref()
+                .is_some_and(|t| t.role == TargetRole::Store && named(&t.name));
+            if own_named && holder.holdings(Path::new(path)).await?.state != HoldState::Complete {
+                report.prefetched_bytes = report
+                    .prefetched_bytes
+                    .saturating_add(holder.prefetch(Path::new(path)).await?);
+                report.prefetched_files += 1;
+            }
+            // The first live machine placement names copies the file to named
+            // store children; with no live machine named, the connected node with
+            // the lowest device id that holds it does.
+            let complete = holder.holdings(Path::new(path)).await?.state == HoldState::Complete;
+            let first_machine = placement.holders.iter().find_map(|name| {
+                inner
+                    .targets
+                    .iter()
+                    .find(|t| &t.name == name && t.device.is_some() && live(t))
+            });
+            let uploader = first_machine.map_or_else(
+                || {
+                    me.as_deref()
+                        .is_some_and(|me| connected.iter().all(|peer| peer.as_str() > me))
+                },
+                |target| target.device.as_deref() == me.as_deref(),
+            );
+            if complete && uploader {
+                for child in inner
+                    .children
+                    .iter()
+                    .filter(|c| c.target.is_some() && named(&c.name))
+                {
+                    if !child_holds(child, path, entry).await {
+                        let data = mesh_child.backend.download(entry).await?;
+                        child
+                            .backend
+                            .upload(Path::new(path), &data, &child.parent_id(Path::new(path)))
+                            .await?;
+                        report.uploaded_files += 1;
+                    }
                 }
             }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = placed {
+            tracing::warn!(target: "cascade::backend::composite", path = %path, error = %format!("{error:#}"), "placement of a file failed");
+            report.failed_files.push(path.clone());
         }
     }
     if let (Some(own), Some((_, holder))) = (&own, mesh)

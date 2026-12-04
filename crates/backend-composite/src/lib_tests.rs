@@ -461,3 +461,24 @@ async fn an_upload_under_a_directory_keeps_its_path_on_a_p2p_authority() {
         "the file must not land at the root under its bare name"
     );
 }
+
+/// A file placement cannot complete is recorded and skipped: the pass still
+/// tries every other file instead of stopping at the first failure.
+#[tokio::test]
+async fn a_file_that_cannot_be_placed_does_not_stop_the_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let all = composite(
+        vec![
+            ("mesh".into(), p2p(&dir)),
+            ("vault".into(), unreachable("vault")),
+        ],
+        &[],
+    );
+    for name in ["a.txt", "b.txt"] {
+        all.upload(Path::new(name), name.as_bytes(), &FileId("all:root".into()))
+            .await
+            .unwrap();
+    }
+    let report = all.reconcile().await.unwrap();
+    assert_eq!(report.failed_files, ["a.txt", "b.txt"]);
+}
