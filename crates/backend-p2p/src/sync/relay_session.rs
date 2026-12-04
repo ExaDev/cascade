@@ -523,6 +523,7 @@ impl SyncEngine {
         if self.advertise_holdings() {
             local_domains.push(CapabilityDomain::Holdings);
         }
+        local_domains.push(CapabilityDomain::Fences);
 
         // Register handle with the pre-version-peer baseline domains. These
         // are overwritten below once the peer's own Handshake is received.
@@ -736,6 +737,18 @@ impl SyncEngine {
             if let Some(handle) = peers.get_mut(&device_id) {
                 handle.peer_domains.clone_from(&peer_domains);
             }
+        }
+
+        // Fence marks go before the index, so the peer holds them before it
+        // applies any row written under them.
+        if peer_domains.contains(&CapabilityDomain::Fences)
+            && let Err(e) = self.send_fence_marks(&next_request_id, &tx)
+        {
+            self.release_session_handle(&device_id, &tx).await;
+            fail_waiting_requests(&pending, &manage_pending).await;
+            drop(tx);
+            let _ = writer_task.await;
+            return Err(e);
         }
 
         // Post-handshake exchange: ClusterConfig now, Index once the peer's
@@ -1465,6 +1478,39 @@ impl SyncEngine {
                 reports,
             } => {
                 self.deliver_holdings(peer_device_id, request_id, fetched_blocks, reports)
+                    .await;
+                Ok(())
+            }
+            BepMessage::FenceAdvance { .. } | BepMessage::FenceAck { .. }
+                if !peer_domains.contains(&CapabilityDomain::Fences) =>
+            {
+                // A fences frame on a session where the domain was not
+                // negotiated is dropped, never answered or applied.
+                debug!(
+                    target: "cascade::backend::p2p",
+                    peer = %peer_device_id,
+                    "dropping fences frame: the fences domain was not negotiated",
+                );
+                Ok(())
+            }
+            BepMessage::FenceAdvance {
+                request_id,
+                folder,
+                marks,
+            } => {
+                self.answer_fence_advance(
+                    peer_device_id,
+                    caller_auth,
+                    request_id,
+                    &folder,
+                    marks,
+                    outbound,
+                )
+                .await;
+                Ok(())
+            }
+            BepMessage::FenceAck { request_id, marks } => {
+                self.deliver_fence_ack(peer_device_id, caller_auth, request_id, marks)
                     .await;
                 Ok(())
             }

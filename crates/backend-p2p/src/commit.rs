@@ -156,6 +156,11 @@ impl P2pBackend {
                 Ok(())
             })
             .await?;
+        // A fenced commit may raise the mark past any advance; peers learn
+        // the new mark now rather than at their next session.
+        if let Some(fence) = &commit.fence {
+            self.sync.broadcast_fence(fence).await;
+        }
         let version = content_version(&entry)
             .ok_or_else(|| anyhow::anyhow!("commit of {path_str} wrote a tombstone"))?;
         Ok(Committed {
@@ -172,9 +177,13 @@ impl P2pBackend {
             .and_then(content_version))
     }
 
-    pub(super) fn advance_fence_to(&self, fence: &Fence) -> Result<()> {
+    /// Raise `fence` here, then on every connected peer (see
+    /// [`crate::sync::SyncEngine::advance_fence_on_peers`]), so a stale
+    /// holder's token is refused by each of them and not only by this node.
+    pub(super) async fn advance_fence_to(&self, fence: &Fence) -> Result<()> {
         let highest = self.index.advance_fence(&fence.scope, fence.token.0)?;
-        check_fence(highest, fence)
+        check_fence(highest, fence)?;
+        self.sync.advance_fence_on_peers(fence).await
     }
 }
 

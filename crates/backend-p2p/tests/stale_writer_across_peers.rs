@@ -38,7 +38,12 @@ async fn a_stale_writer_is_refused_by_a_peer_that_has_not_seen_the_raised_fence(
     trust_all(&[&a, &b]).await;
     let _link = link(&b, &mut a).await;
     a.backend
-        .commit(&fenced("db", b"holder one", Precondition::CreateIfAbsent, 1))
+        .commit(&fenced(
+            "db",
+            b"holder one",
+            Precondition::CreateIfAbsent,
+            1,
+        ))
         .await
         .unwrap();
     assert_eventually("b to read holder one", || async {
@@ -68,7 +73,10 @@ async fn a_stale_writer_is_refused_by_a_peer_that_has_not_seen_the_raised_fence(
             1,
         ))
         .await;
-    let refused = late.as_ref().err().and_then(|e| e.downcast_ref::<CommitError>());
+    let refused = late
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<CommitError>());
     assert!(
         matches!(refused, Some(CommitError::StaleFence { .. })),
         "b accepted the stale writer's token 1 after a raised the fence to 2: {late:?}"
@@ -83,7 +91,12 @@ async fn a_peer_that_connects_after_the_fence_was_raised_refuses_the_stale_write
     let b = Node::new("b");
     trust_all(&[&a, &b]).await;
     a.backend
-        .commit(&fenced("db", b"holder one", Precondition::CreateIfAbsent, 1))
+        .commit(&fenced(
+            "db",
+            b"holder one",
+            Precondition::CreateIfAbsent,
+            1,
+        ))
         .await
         .unwrap();
     a.backend
@@ -116,7 +129,10 @@ async fn a_peer_that_connects_after_the_fence_was_raised_refuses_the_stale_write
             1,
         ))
         .await;
-    let refused = late.as_ref().err().and_then(|e| e.downcast_ref::<CommitError>());
+    let refused = late
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<CommitError>());
     assert!(
         matches!(refused, Some(CommitError::StaleFence { .. })),
         "b, connected after a raised the fence to 2, accepted token 1: {late:?}"

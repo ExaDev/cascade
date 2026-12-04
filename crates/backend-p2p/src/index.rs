@@ -650,6 +650,23 @@ impl FolderIndex {
         })
     }
 
+    /// The highest fencing token recorded for `scope`, if any.
+    pub fn fence(&self, scope: &str) -> Result<Option<u64>> {
+        self.with_conn(|conn| Self::fence_with(conn, scope))
+    }
+
+    /// Every fence scope with the highest fencing token recorded for it, in
+    /// scope order.
+    pub fn fences(&self) -> Result<Vec<(String, u64)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT scope, token FROM fences ORDER BY scope")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.cast_unsigned()))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
     fn fence_with(conn: &Connection, scope: &str) -> Result<Option<u64>> {
         Ok(conn
             .query_row(
