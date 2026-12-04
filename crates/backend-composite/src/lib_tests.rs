@@ -234,7 +234,10 @@ async fn a_stale_writer_is_refused_by_every_fencing_target() {
     let (mesh_dir, vault_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (mesh, vault) = (p2p(&mesh_dir), local(&vault_dir, "vault"));
     let all = composite(
-        vec![("mesh".into(), mesh.clone()), ("vault".into(), vault.clone())],
+        vec![
+            ("mesh".into(), mesh.clone()),
+            ("vault".into(), vault.clone()),
+        ],
         &["vault"],
     );
     let fence = |token| Fence {
