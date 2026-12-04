@@ -113,3 +113,47 @@ async fn received_files_bring_their_directories_three_nodes() {
         assert_feed_orders_parents_first(node, FILE).await;
     }
 }
+
+/// A directory a node holds only because files were under it goes when the
+/// last of them does, on the writer and on every peer, whether the files were
+/// deleted or moved elsewhere: a directory deletion reaches a peer only as the
+/// tombstones of the files under it.
+#[tokio::test]
+async fn implied_directories_go_with_their_last_file() {
+    let a = Node::new("a");
+    let mut b = Node::new("b");
+    trust_all(&[&a, &b]).await;
+    let _link = link(&a, &mut b).await;
+
+    put_nested(&a, "gone/sub/f.txt", "one").await;
+    put_nested(&a, "moved/g.txt", "two").await;
+    assert_eventually("b to read both files", || async {
+        b.read("gone/sub/f.txt").await.is_some() && b.read("moved/g.txt").await.is_some()
+    })
+    .await;
+
+    a.remove("gone/sub/f.txt").await;
+    a.rename("moved/g.txt", "g.txt").await;
+    for node in [&a, &b] {
+        assert_eventually("the emptied directories to go", || async {
+            !node.has("gone/sub").await && !node.has("gone").await && !node.has("moved").await
+        })
+        .await;
+        assert_eventually("the moved file to arrive", || async {
+            node.read("g.txt").await.as_deref() == Some("two")
+        })
+        .await;
+    }
+}
+
+/// A directory made with `create_dir` stays when it is emptied, as a mounted
+/// directory does after its last file is removed.
+#[tokio::test]
+async fn a_created_directory_stays_when_emptied() {
+    let a = Node::new("a");
+    a.backend.create_dir(Path::new("kept")).await.unwrap();
+    put_nested(&a, "kept/f.txt", "one").await;
+    a.remove("kept/f.txt").await;
+    let entry = a.backend.metadata(Path::new("kept")).await.unwrap();
+    assert!(entry.is_dir);
+}
