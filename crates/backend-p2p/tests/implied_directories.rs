@@ -11,7 +11,7 @@ mod p2p_harness;
 use std::path::Path;
 
 use cascade_engine::backend::Backend;
-use cascade_engine::types::{Change, FileEntry};
+use cascade_engine::types::{Change, FileEntry, FileId};
 use p2p_harness::{Mesh, Node, assert_eventually, link, trust_all};
 
 /// The surviving entry of `change`.
@@ -22,6 +22,20 @@ fn entry_of(change: &Change) -> &FileEntry {
         }
         Change::Moved { to, .. } => to,
     }
+}
+
+/// Write `body` at `path` on `node`, under the directory `path` names, the
+/// way a mount writes a file into a directory.
+async fn put_nested(node: &Node, path: &str, body: &str) {
+    let (parent, name) = path.rsplit_once('/').unwrap();
+    node.backend
+        .upload(
+            Path::new(name),
+            body.as_bytes(),
+            &FileId(format!("{}:{parent}", node.backend.id())),
+        )
+        .await
+        .unwrap();
 }
 
 /// Assert that `node`'s full change feed lists a live directory for every
@@ -79,7 +93,7 @@ async fn received_files_bring_their_directories_two_nodes() {
     let _link = link(&a, &mut b).await;
 
     a.backend.create_dir(Path::new("acceptance")).await.unwrap();
-    a.put(FILE, "body").await;
+    put_nested(&a, FILE, "body").await;
     assert_eventually("b to read the file", || async {
         b.read(FILE).await.as_deref() == Some("body")
     })
@@ -97,7 +111,7 @@ async fn received_files_bring_their_directories_two_nodes() {
 async fn received_files_bring_their_directories_three_nodes() {
     const FILE: &str = "acceptance/doc.txt";
     let mesh = Mesh::new(&["a", "b", "c"]).await;
-    mesh.nodes[0].put(FILE, "body").await;
+    put_nested(&mesh.nodes[0], FILE, "body").await;
     for node in &mesh.nodes[1..] {
         assert_eventually("every node to read the file", || async {
             node.read(FILE).await.as_deref() == Some("body")
