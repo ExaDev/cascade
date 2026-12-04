@@ -1653,3 +1653,40 @@ fn version_file(version: Version) -> FileInfo {
         block_hashes: Vec::new(),
     }
 }
+
+#[test]
+fn fence_frames_round_trip_and_bound_their_marks() {
+    let marks = |count: u32| -> Vec<FenceMark> {
+        (0..count)
+            .map(|i| FenceMark {
+                scope: format!("s{i}"),
+                token: (i % 2 == 0).then_some(u64::from(i)),
+            })
+            .collect()
+    };
+    round_trip(BepMessage::FenceAdvance {
+        request_id: 1,
+        folder: "f".into(),
+        marks: marks(MAX_FENCE_MARKS),
+    });
+    round_trip(BepMessage::FenceAck {
+        request_id: 1,
+        marks: marks(3),
+    });
+    let over = BepMessage::FenceAck {
+        request_id: 1,
+        marks: marks(MAX_FENCE_MARKS + 1),
+    };
+    assert!(encode_message(&over).is_err());
+
+    // A frame whose count claims more marks than the bound is refused before
+    // anything is allocated for them.
+    let mut frame = encode_message(&BepMessage::FenceAck {
+        request_id: 1,
+        marks: Vec::new(),
+    })
+    .unwrap();
+    let count_at = frame.len() - 4;
+    frame.splice(count_at.., (MAX_FENCE_MARKS + 1).to_be_bytes());
+    assert!(decode_message(&frame).is_err());
+}

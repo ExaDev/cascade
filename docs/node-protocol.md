@@ -62,7 +62,7 @@ single **Handshake** frame (message type 17) carrying:
 
 The usable capability set for the connection is the **intersection** of what the
 local node advertises and what the peer advertised, taken in the frozen domain
-discriminant order `content < management < exec < oplog < holdings`, so the negotiated set
+discriminant order `content < management < exec < oplog < holdings < fences`, so the negotiated set
 is independent of the order either side listed its domains. A peer must not send
 frames for a capability domain that is not in the negotiated set (one the other
 did not advertise), and must reject (or quarantine) frames it does not understand
@@ -90,6 +90,7 @@ design.
 | `exec`          | PTY/process control (as `management`) + `ExecStream` stdio      | 2        | frozen (v1)                  |
 | `oplog`         | `OplogHave` / `OplogRequest` / `OplogData` per-peer log sync    | 3        | envelope frozen (v1)         |
 | `holdings`      | `HoldingsRequest` / `HoldingsResponse` block holdings exchange  | 4        | frozen (v1)                  |
+| `fences`        | `FenceAdvance` / `FenceAck` fence high-water marks              | 5        | frozen (v1)                  |
 
 The `oplog` envelope is frozen; the *entry payload* it carries is opaque, so a
 node may advertise `oplog` only once it has agreed the entry schema with its
@@ -153,6 +154,19 @@ capability-agnostic delegation path as every other token. See
   node holds, and passes over a peer whose counter stops moving. Answers are
   read-gated like block requests: a peer that may not read the folder gets the
   same answer as for a path with no live row. (Implemented.)
+- **`fences` — fence high-water marks.** `FenceAdvance` tells a peer the
+  highest fencing token the sender has recorded for each named fence scope;
+  the peer raises its own marks to match (a mark only rises) and answers with
+  `FenceAck`, the token it then holds per scope. A node sends one when a new
+  lease holder raises a fence, and waits for every connected peer's answer
+  before the raise returns, so no connected peer accepts the old holder's
+  token afterwards; it sends all its marks when a session opens, before its
+  index, so a peer that was away learns them before it applies rows written
+  under them; and it sends the mark a fenced commit raised. A node also raises
+  its marks to any higher token a `FenceAck` reports. Marks are write-gated: a
+  node raises its marks only from a peer that may write to the folder, and
+  answers any other peer with no token for each scope, which the sender takes
+  as "not a target of this scope". (Implemented.)
 - **`exec` — process/PTY control and streams.** Control verbs travel as
   `management` frames: the seven verbs `pty.spawn`, `pty.write`, `pty.resize`,
   `pty.kill`, `proc.spawn`, `proc.signal`, `proc.kill` are `ManageCommand`
@@ -206,6 +220,8 @@ some) followed, when present, by the value.
 | 23   | `ExecExit`         | exec          | yes    |
 | 24   | `HoldingsRequest`  | holdings      | yes    |
 | 25   | `HoldingsResponse` | holdings      | yes    |
+| 26   | `FenceAdvance`     | fences        | yes    |
+| 27   | `FenceAck`         | fences        | yes    |
 
 Transport frames (the handshake itself, keepalive, NAT-traversal, and relay
 frames) are domain-independent: every peer speaks them regardless of the
@@ -270,7 +286,8 @@ sent the whole index.
 ### Handshake (type 17)
 
 Body: `u32 protocol_version`, `u32 domain_count`, then `domain_count` × `u32`
-domain discriminant (`0` content, `1` management, `2` exec, `3` oplog). An
+domain discriminant (`0` content, `1` management, `2` exec, `3` oplog, `4`
+holdings, `5` fences). An
 unknown discriminant is dropped, never assumed. `domain_count` is bounded.
 
 ### Exec control verbs (within `ManageRequest`, type 15)
@@ -355,13 +372,33 @@ that predates the domain never receives them; such a peer still exchanges
 content, but its copies cannot be verified and a replication policy does not
 count them.
 
+### Fence marks (types 26–27)
+
+- `FenceAdvance` (26): `u64 request_id`, string `folder`, `u32 mark_count`,
+  then per mark: string `scope` and an optional `u64 token` (sentinel, then the
+  token). `mark_count` is at most 1024; a sender with more scopes sends several
+  frames. A sender always sets the token.
+- `FenceAck` (27): `u64 request_id` (echoing the advance's), `u32 mark_count`,
+  then per scope advanced, in the order sent: string `scope` and an optional
+  `u64 token`, the highest token the answering node holds for the scope once
+  it has handled the advance. No token means the answering node recorded none:
+  the sender may not write to the folder, or named another folder.
+  `mark_count` is at most 1024.
+
+A node sends these frames only to a peer that advertised `fences`, so a peer
+that predates the domain never receives them; such a peer keeps its own marks
+only, and a stale writer can still commit through it.
+
 ## Versioning and compatibility
 
 Every connection negotiates a protocol version and capability set at handshake.
 The current version is **1**. A version bump that changes a frame's meaning is
 gated by the conformance vectors: an implementation claiming a version must pass
 that version's vectors. Unknown capabilities and unknown frame types are ignored
-or quarantined per posture, never assumed.
+or quarantined per posture, never assumed. A new capability domain with its
+own new frame types (as `holdings` and `fences` were added) changes no
+existing frame's meaning, so it does not bump the version: a peer that predates
+it drops the unknown domain discriminant and never receives its frames.
 
 ## Conformance vectors
 
@@ -372,7 +409,7 @@ consumed by every implementation's CI:
 - `frames.v1.json` — for each frozen frame, the canonical message described for a
   human and the lowercase hex of its full `[len][type][body]` frame. A conformant
   codec must decode the hex to the message and re-encode the message to exactly
-  the same hex. Covers the handshake, the holdings exchange, the exec `ManageCommand` verbs, the
+  the same hex. Covers the handshake, the holdings and fences exchanges, the exec `ManageCommand` verbs, the
   `ExecStream`/`ExecStreamAck`/`ExecExit` stdio frames, and the oplog frames
   (with arbitrary opaque entry bytes, since the entry payload is not frozen).
 - `handshake.v1.json` — for each `(local domains, peer domains)` pair, the
@@ -396,8 +433,9 @@ discovered in production.
 ## Status
 
 Implemented today: identity, TLS transport, discovery/relay, capability tokens
-and delegation, `content`, `management`, the version/capability handshake, and
-the `exec` control verbs and stdio stream frames, all frozen at version 1 and
+and delegation, `content`, `management`, the version/capability handshake, the
+`holdings` and `fences` exchanges, and the `exec` control verbs and stdio stream
+frames, all frozen at version 1 and
 pinned by the conformance vectors. The `oplog` frame envelope is frozen; its
 entry payload, signature, and deterministic reduce/merge remain co-designed with
 the first external peer implementation, and the frames carry the entry as opaque
