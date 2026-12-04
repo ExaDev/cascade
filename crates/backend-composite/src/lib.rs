@@ -449,8 +449,11 @@ impl Inner {
 
     /// Write `data` at `path` to every target the scope's `durability` names,
     /// besides the authority, before the write returns. A store child is
-    /// written with a conditional commit against the version it holds now.
-    async fn acknowledge(&self, path: &Path, data: &[u8]) -> Result<()> {
+    /// written with a conditional commit against the version it holds now,
+    /// under the same `fence` as the authority's write, so a durability target
+    /// that has seen a newer lease refuses a stale holder's copy (a child that
+    /// cannot fence refuses a fenced write as unsupported).
+    async fn acknowledge(&self, path: &Path, data: &[u8], fence: Option<&Fence>) -> Result<()> {
         let scope = self.policy.resolve(path)?.scope;
         let authority = self.authority()?;
         for name in &scope.durability {
@@ -476,7 +479,7 @@ impl Inner {
                     path,
                     data,
                     precondition,
-                    fence: None,
+                    fence: fence.cloned(),
                     block_size: None,
                 })
                 .await
@@ -620,7 +623,9 @@ impl Backend for CompositeBackend {
             .backend
             .upload(&full, data, &authority.parent_id(&full))
             .await?;
-        self.inner.acknowledge(&full, data).await?;
+        // An unconditional write carries no fence: a `writers = lease` scope
+        // admits only fenced commits (`ScopedBackend`).
+        self.inner.acknowledge(&full, data, None).await?;
         Ok(self.inner.entry(&full.to_string_lossy(), &written))
     }
 
@@ -633,7 +638,7 @@ impl Backend for CompositeBackend {
             .backend
             .update(&FileId(current.id.0.clone()), data)
             .await?;
-        self.inner.acknowledge(Path::new(&path), data).await?;
+        self.inner.acknowledge(Path::new(&path), data, None).await?;
         Ok(self.inner.entry(&path, &written))
     }
 
@@ -699,7 +704,9 @@ impl Backend for CompositeBackend {
             })
             .await
             .map_err(|error| prefix_versions(error, &authority.name))?;
-        self.inner.acknowledge(commit.path, commit.data).await?;
+        self.inner
+            .acknowledge(commit.path, commit.data, commit.fence.as_ref())
+            .await?;
         Ok(Committed {
             entry: self
                 .inner

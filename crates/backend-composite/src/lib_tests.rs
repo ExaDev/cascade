@@ -227,8 +227,8 @@ async fn durability_targets_hold_the_commit_before_it_returns() {
 /// holder's late write, made with the current version and its old token, is
 /// refused by the composite and by every child that keeps fences when
 /// written to directly, and no copy changes. This is the same-node half of
-/// the volume gate's stale-writer check; a peer that has not seen the raised
-/// mark is cascade issue 132.
+/// the volume gate's stale-writer check; the cross-peer half is
+/// `crates/backend-p2p/tests/stale_writer_across_peers.rs`.
 #[tokio::test]
 async fn a_stale_writer_is_refused_by_every_fencing_target() {
     let (mesh_dir, vault_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -313,6 +313,58 @@ async fn a_stale_writer_is_refused_by_every_fencing_target() {
     .unwrap();
     let held = vault.metadata(path).await.unwrap();
     assert_eq!(vault.download(&held).await.unwrap(), b"holder two");
+}
+
+/// A durability copy is written under the commit's fence, so a durability
+/// target that holds a higher mark than the authority refuses the write and
+/// keeps its copy.
+#[tokio::test]
+async fn a_durability_target_refuses_a_write_under_a_stale_fence() {
+    let (mesh_dir, vault_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let vault = local(&vault_dir, "vault");
+    let all = composite(
+        vec![
+            ("mesh".into(), p2p(&mesh_dir)),
+            ("vault".into(), vault.clone()),
+        ],
+        &["vault"],
+    );
+    let fence = |token| Fence {
+        scope: "db".into(),
+        token: FencingToken(token),
+    };
+    let path = Path::new("db/rows");
+    let first = all
+        .commit(&Commit {
+            path,
+            data: b"holder one",
+            precondition: Precondition::CreateIfAbsent,
+            fence: Some(fence(1)),
+            block_size: None,
+        })
+        .await
+        .unwrap();
+    vault.advance_fence(&fence(3)).await.unwrap();
+
+    let error = all
+        .commit(&Commit {
+            path,
+            data: b"late",
+            precondition: Precondition::ReplaceIfVersion(first.version),
+            fence: Some(fence(2)),
+            block_size: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<CommitError>(),
+            Some(CommitError::StaleFence { highest, .. }) if *highest == FencingToken(3)
+        ),
+        "{error:#}"
+    );
+    let held = vault.metadata(path).await.unwrap();
+    assert_eq!(vault.download(&held).await.unwrap(), b"holder one");
 }
 
 /// A `durability` naming something that cannot acknowledge is refused before
