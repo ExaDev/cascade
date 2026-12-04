@@ -28,7 +28,7 @@ Hosts file (JSON; it holds bearer tokens, so keep it out of the repository):
 Subcommands, each exiting 1 on any failed check:
 
     write   --files N --size-mib S   PUT N files of deterministic content through the writer; acknowledged files go to the manifest
-    verify                           every file: holdings complete on at least min_copies stores (and on must_hold), read back with a matching SHA-256 from every host, disk per store near its share
+    verify                           every file: holdings complete on at least min_copies stores (and on must_hold), every host's /replication listing no file under min_copies verified copies, read back with a matching SHA-256 from every host, disk per store near its share
     matrix  SCENARIO                 one fault scenario, then verify; SCENARIO is one of daemon-kill, writer-kill, cut-heal, holder-kill-during-read, partition-slow
 
 The manifest (`--manifest`, default `composite-acceptance-manifest.json`) records each acknowledged path and its SHA-256: an acknowledged write is one whose PUT returned 2xx, and it must never be lost.
@@ -122,6 +122,14 @@ class Host:
         body = response.read()
         return json.loads(body) if response.status == 200 else None
 
+    def replication(self):
+        """The verified replication counts of this node's last placement pass, or None before its first."""
+        conn = self.connection()
+        conn.request("GET", f"/v1/folders/{self.folder}/replication", headers=self.headers())
+        response = conn.getresponse()
+        body = response.read()
+        return json.loads(body) if response.status == 200 else None
+
     def ssh(self, key):
         command = self.spec[key]
         return subprocess.run(["ssh", self.spec["ssh"], command], capture_output=True, text=True, check=False)
@@ -182,13 +190,13 @@ class Run:
     def complete_stores(self, readers, path):
         """The store targets holding every block of `path`, as the union of what each reader reports.
 
-        A node reports only its own blocks and its store children, never a peer's block store, so no single host's `complete_holders` can show copies on other machines.
+        A node reports its own blocks, its store children and the copies other machines have verified to it over the holdings exchange, so any one host can show every verified copy; the union also covers a host that has not yet asked.
         """
         caches = {h.spec.get("target") for h in self.hosts.values() if h.spec.get("role") == "cache"}
         names = set()
         for host in readers:
             holdings = host.holdings(path) or {"holders": []}
-            names |= {h["holder"] for h in holdings["holders"] if h["state"] == "complete"}
+            names |= {h["holder"] for h in holdings["holders"] if h["state"] == "complete" and not h.get("cache")}
         return names - caches
 
     def verify(self, readers=None, passes=4):
@@ -196,6 +204,14 @@ class Run:
         stores = [h for h in readers if h.spec.get("role", "store") == "store"]
         short = self.wait_for_copies(readers, passes)
         self.check(not short, f"every file has >= {self.config['min_copies']} complete store copies across the hosts ({len(short)} short: {short[:5]})")
+        for host in readers:
+            status = host.replication()
+            self.check(status is not None, f"{host.name} serves its replication status")
+            if status is None:
+                continue
+            under = status["under_replicated"]
+            print(f"      {host.name}: pass {status['pass']}, {status['met_min_copies']}/{status['files']} files at min_copies, {len(under)} under, {status['promoted_files']} promoted, stalled {[(s['target'], s['cause']) for s in status['stalled_targets']]}")
+            self.check(not under, f"{host.name} verifies min_copies for every file ({len(under)} under: {[(u['path'], u['verified'], [(p['holder'], p['held_blocks'], p['total_blocks'], p.get('error')) for p in u['pending']]) for u in under[:5]]})")
         must_hold = self.config.get("must_hold")
         for path, sha in sorted(self.manifest["files"].items()):
             if must_hold:
