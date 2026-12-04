@@ -1554,6 +1554,7 @@ async fn sync_backend_applies_children_listed_before_their_parent_in_one_cycle()
 /// arrives.
 #[tokio::test]
 async fn sync_backend_parks_an_orphan_retries_on_backoff_and_applies_it_with_its_parent() {
+    const QUIET_CYCLES: usize = 9;
     let db = Arc::new(StateDb::open_in_memory().unwrap());
     db.register_backend("scr", "scripted", "Scripted", None, None)
         .unwrap();
@@ -1569,7 +1570,6 @@ async fn sync_backend_parks_an_orphan_retries_on_backoff_and_applies_it_with_its
         ItemId::new("scr", "root"),
         "late".into(),
     ));
-    const QUIET_CYCLES: usize = 9;
     let mut backend =
         ScriptedBackend::new("scr").with_batch(vec![created("scr", "good", "good.txt"), orphan]);
     for _ in 0..QUIET_CYCLES {

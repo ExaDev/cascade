@@ -444,7 +444,7 @@ impl FolderIndex {
             // default every earlier row used. `fences` holds the highest
             // fencing token seen per fence scope, so a commit under an older
             // lease is refused.
-            tx.execute_batch(&format!(
+            tx.execute_batch(
                 "ALTER TABLE files ADD COLUMN block_size INTEGER;
                  ALTER TABLE pending_copies ADD COLUMN block_size INTEGER;
                  CREATE TABLE IF NOT EXISTS fences (
@@ -452,7 +452,7 @@ impl FolderIndex {
                     token INTEGER NOT NULL
                  );
                  PRAGMA user_version = 6;",
-            ))
+            )
             .context("migrate to commit preconditions")?;
         }
 
