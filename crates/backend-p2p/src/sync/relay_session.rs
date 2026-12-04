@@ -699,6 +699,7 @@ impl SyncEngine {
                     // Clean up the peer entry before returning so the map
                     // does not retain a stale handle for a dead session.
                     self.release_session_handle(&device_id, &tx).await;
+                    fail_waiting_requests(&pending, &manage_pending).await;
                     drop(tx);
                     let _ = writer_task.await;
                     return Err(e);
@@ -708,12 +709,14 @@ impl SyncEngine {
             Ok(None) => {
                 // Peer closed before sending any frame.
                 self.release_session_handle(&device_id, &tx).await;
+                fail_waiting_requests(&pending, &manage_pending).await;
                 drop(tx);
                 let _ = writer_task.await;
                 return Ok(());
             }
             Err(e) => {
                 self.release_session_handle(&device_id, &tx).await;
+                fail_waiting_requests(&pending, &manage_pending).await;
                 drop(tx);
                 let _ = writer_task.await;
                 return Err(e);
@@ -850,6 +853,7 @@ impl SyncEngine {
                 bridges.remove(&partner);
             }
         }
+        fail_waiting_requests(&pending, &manage_pending).await;
         drop(tx);
         let _ = writer_task.await;
         result
@@ -1662,4 +1666,18 @@ async fn read_within_deadline(
             );
             Ok(None)
         })
+}
+
+/// Fail every request still waiting for an answer on a session that has
+/// ended. Dropping a waiter's sender ends its wait at once with a dropped
+/// session, so a block request moves on to another holder instead of waiting
+/// out the block request timeout, and a management request reports the
+/// session gone. In-flight requests hold clones of the session's handle, so
+/// the maps outlive the session unless they are cleared here.
+async fn fail_waiting_requests(
+    pending: &Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>,
+    manage_pending: &Mutex<HashMap<u64, oneshot::Sender<ManageResult>>>,
+) {
+    pending.lock().await.clear();
+    manage_pending.lock().await.clear();
 }
