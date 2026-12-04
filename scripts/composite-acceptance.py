@@ -107,6 +107,14 @@ class Host:
                 on_chunk(len(chunk))
         return digest.hexdigest()
 
+    def mkdir(self, path):
+        """Create directory `path` in the folder (idempotent), returning the HTTP status."""
+        conn = self.connection()
+        conn.request("POST", f"/v1/folders/{self.folder}/dirs/{urllib.parse.quote(path)}", headers=self.headers())
+        response = conn.getresponse()
+        response.read()
+        return response.status
+
     def holdings(self, path):
         conn = self.connection()
         conn.request("GET", f"/v1/folders/{self.folder}/holdings/{urllib.parse.quote(path)}", headers=self.headers())
@@ -154,6 +162,10 @@ class Run:
 
     def write(self, files, size_mib, start=0):
         self.manifest["size_mib"] = size_mib
+        # A PUT into a missing directory is refused, so create the one every file goes in.
+        directory = path_of(start).rsplit("/", 1)[0]
+        status = self.writer.mkdir(directory)
+        self.check(200 <= status < 300, f"create {directory}/ through {self.writer.name}: {status}")
         for index in range(start, start + files):
             status = self.write_file(index, size_mib)
             self.check(200 <= status < 300, f"PUT {path_of(index)} through {self.writer.name}: {status}")
