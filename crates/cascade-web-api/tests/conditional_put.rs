@@ -44,7 +44,7 @@ impl Api {
         let engine = Engine::new(EngineConfig {
             db_path: dir.path().join("state.db"),
             mount_point: dir.path().join("mount"),
-            backends: vec![MountedBackend::new(Some("shared".into()), backend)],
+            backends: vec![MountedBackend::new(Some("shared".into()), "p2p", backend)],
             cache_dir: None,
             enable_p2p: true,
             p2p_data_dir: Some(dir.path().join("p2p")),

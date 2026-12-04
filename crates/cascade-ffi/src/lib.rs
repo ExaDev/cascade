@@ -123,7 +123,11 @@ impl CascadeNode {
         let config = EngineConfig {
             db_path: config_root.join("state.db"),
             mount_point: config_root.clone(),
-            backends: vec![MountedBackend::new(Some(NODE_MOUNT.to_owned()), backend)],
+            backends: vec![MountedBackend::new(
+                Some(NODE_MOUNT.to_owned()),
+                "local",
+                backend,
+            )],
             cache_dir: Some(config_root.join("cache")),
             enable_p2p: false,
             p2p_data_dir: None,

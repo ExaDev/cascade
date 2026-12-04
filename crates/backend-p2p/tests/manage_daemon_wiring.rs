@@ -122,7 +122,8 @@ async fn daemon_wired_node_accepts_authorised_management_over_the_wire() {
 
     // ── Engine around the node backend, with a grant for the manager ──
     let engine_db = node_data.path().join("state.db");
-    let backends: Vec<MountedBackend> = vec![MountedBackend::at_default(Arc::new(node_backend))];
+    let backends: Vec<MountedBackend> =
+        vec![MountedBackend::at_default("p2p", Arc::new(node_backend))];
     let engine = Arc::new(
         Engine::new(EngineConfig {
             db_path: engine_db,

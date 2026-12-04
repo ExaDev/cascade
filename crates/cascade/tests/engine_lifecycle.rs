@@ -21,7 +21,7 @@ fn make_engine_with_backends(
         mount_point: PathBuf::from("/tmp/test-mount"),
         backends: backends
             .into_iter()
-            .map(MountedBackend::at_default)
+            .map(|backend| MountedBackend::at_default("null", backend))
             .collect(),
         cache_dir: None,
         enable_p2p: false,
