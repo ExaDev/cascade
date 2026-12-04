@@ -315,16 +315,16 @@ async fn a_stale_writer_is_refused_by_every_fencing_target() {
     assert_eq!(vault.download(&held).await.unwrap(), b"holder two");
 }
 
-/// A durability copy is written under the commit's fence, so a durability
-/// target that holds a higher mark than the authority refuses the write and
-/// keeps its copy.
+/// A fenced commit is admitted by every durability target before anything is
+/// written, so a durability target that holds a higher mark than the
+/// authority refuses the write and neither copy changes.
 #[tokio::test]
 async fn a_durability_target_refuses_a_write_under_a_stale_fence() {
     let (mesh_dir, vault_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let vault = local(&vault_dir, "vault");
+    let (mesh, vault) = (p2p(&mesh_dir), local(&vault_dir, "vault"));
     let all = composite(
         vec![
-            ("mesh".into(), p2p(&mesh_dir)),
+            ("mesh".into(), mesh.clone()),
             ("vault".into(), vault.clone()),
         ],
         &["vault"],
@@ -363,8 +363,10 @@ async fn a_durability_target_refuses_a_write_under_a_stale_fence() {
         ),
         "{error:#}"
     );
-    let held = vault.metadata(path).await.unwrap();
-    assert_eq!(vault.download(&held).await.unwrap(), b"holder one");
+    for child in [&mesh, &vault] {
+        let held = child.metadata(path).await.unwrap();
+        assert_eq!(child.download(&held).await.unwrap(), b"holder one");
+    }
 }
 
 /// A `durability` naming something that cannot acknowledge is refused before
