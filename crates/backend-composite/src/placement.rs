@@ -127,7 +127,7 @@ pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
                     let data = mesh_child.backend.download(entry).await?;
                     child
                         .backend
-                        .upload(Path::new(path), &data, &child.root())
+                        .upload(Path::new(path), &data, &child.parent_id(Path::new(path)))
                         .await?;
                     report.uploaded_files += 1;
                 }

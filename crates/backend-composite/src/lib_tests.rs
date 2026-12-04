@@ -437,3 +437,27 @@ fn a_malformed_cascade_file_fails_the_tree_policy() {
     std::fs::write(root.path().join(".cascade"), ":target name\n").unwrap();
     assert!(TreePolicy::new(root.path().to_path_buf()).is_err());
 }
+
+/// A file uploaded under a directory lands at its full path on a P2P
+/// authority, which names a new file by its parent id and file name: the
+/// composite hands the child the directory's id in the child's namespace,
+/// never the child's root.
+#[tokio::test]
+async fn an_upload_under_a_directory_keeps_its_path_on_a_p2p_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let all = composite(vec![("mesh".into(), p2p(&dir))], &[]);
+    all.create_dir(Path::new("docs/deep")).await.unwrap();
+    all.upload(
+        Path::new("docs/deep/a.txt"),
+        b"nested",
+        &FileId("all:docs/deep".into()),
+    )
+    .await
+    .unwrap();
+    let entry = all.metadata(Path::new("docs/deep/a.txt")).await.unwrap();
+    assert_eq!(all.download(&entry).await.unwrap(), b"nested");
+    assert!(
+        all.metadata(Path::new("a.txt")).await.is_err(),
+        "the file must not land at the root under its bare name"
+    );
+}

@@ -105,6 +105,21 @@ impl Child {
         ))
     }
 
+    /// The id, in this child's namespace, of the directory `path` sits in: the
+    /// child's root for a top-level path. A child that names a new file by its
+    /// parent id and file name (P2P) needs it to write at `path`; a child that
+    /// names it by the path ignores it.
+    fn parent_id(&self, path: &Path) -> FileId {
+        match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => FileId(format!(
+                "{}:{}",
+                self.backend.id(),
+                parent.to_string_lossy()
+            )),
+            _ => self.root(),
+        }
+    }
+
     fn is_mesh(&self) -> bool {
         self.backend.block_holder().is_some()
     }
@@ -591,7 +606,7 @@ impl Backend for CompositeBackend {
         let authority = self.inner.authority()?;
         let written = authority
             .backend
-            .upload(&full, data, &authority.root())
+            .upload(&full, data, &authority.parent_id(&full))
             .await?;
         self.inner.acknowledge(&full, data).await?;
         Ok(self.inner.entry(&full.to_string_lossy(), &written))
