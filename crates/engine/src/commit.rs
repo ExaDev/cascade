@@ -36,6 +36,7 @@ pub mod policy;
     all(feature = "portable", not(target_arch = "wasm32"))
 ))]
 pub mod scoped;
+pub mod served;
 
 /// An opaque identifier of one committed version of a file, as the backend
 /// that holds it reports it. Only equality is meaningful, and only between
@@ -146,6 +147,23 @@ pub struct Committed {
     /// The version the commit created, to pass as the precondition of the
     /// next commit on the same path.
     pub version: ContentVersion,
+}
+
+/// How a commit under a scope policy ended, short of an error.
+#[derive(Debug, Clone)]
+pub enum CommitOutcome {
+    /// The commit landed at its path.
+    Landed(Committed),
+    /// The path had moved on and the scope forks conflicts: the commit was
+    /// kept as a conflict copy beside the current version, which is unchanged.
+    Forked {
+        /// The version the path holds (`None` for nothing).
+        current: Option<ContentVersion>,
+        /// Where the conflict copy landed.
+        copy_path: PathBuf,
+        /// The conflict copy.
+        copy: Committed,
+    },
 }
 
 /// Why a commit did not land. Backends wrap it in `anyhow::Error`; callers
