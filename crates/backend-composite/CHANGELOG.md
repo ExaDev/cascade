@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.157](https://github.com/ExaDev/cascade/compare/cascade-backend-composite-v0.1.156...cascade-backend-composite-v0.1.157) - 2026-12-04
+
+### Added
+
+- *(backend-composite)* name paths by native id
+- *(backend-composite)* place files on several backends by policy
+
+### Fixed
+
+- *(composite)* report the other children's changes when a store child cannot answer
+- *(composite)* place every file when one of them fails
+- *(composite)* write a file under a directory at its full path
+- *(backend-composite)* join an upload's directory and name with a slash
+- *(backend-composite)* report absent paths as not found and close every child
+
+### Other
+
+- release v0.1.156 [skip ci]
+- release v0.1.155 [skip ci]
+- release v0.1.154 [skip ci]
+- run the scaled composite scenario once, in a release build
+- *(backend-composite)* format and satisfy clippy on the close and not-found paths
+- *(backend-composite)* a malformed policy tree fails the resolve
+- *(backend-composite)* a replica arriving in a later poll is not reported
+
 ## [0.1.156](https://github.com/ExaDev/cascade/compare/cascade-backend-composite-v0.1.155...cascade-backend-composite-v0.1.156) - 2026-12-04
 
 ### Added
