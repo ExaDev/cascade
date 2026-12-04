@@ -136,7 +136,7 @@ impl IndexEntry {
 
 /// The `PRAGMA user_version` the newest migration in [`FolderIndex::open`]
 /// leaves a database at.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// What one index holds of a peer's index; see [`FolderIndex::peer_index`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -451,9 +451,29 @@ impl FolderIndex {
                     scope TEXT PRIMARY KEY NOT NULL,
                     token INTEGER NOT NULL
                  );
-                 PRAGMA user_version = {SCHEMA_VERSION};",
+                 PRAGMA user_version = 6;",
             ))
             .context("migrate to commit preconditions")?;
+        }
+
+        if current_version < 7 {
+            // Migration 7: a directory row for every ancestor of a live row.
+            // Rows taken from peers before ancestors were kept have none, as
+            // BEP carries directories only through each file's parent path.
+            let live: Vec<(String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT path, modified FROM files
+                     WHERE deleted = 0 AND instr(path, '/') > 0
+                     ORDER BY version",
+                )?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            for (path, modified) in &live {
+                Self::write_ancestors_with(&tx, path, *modified)?;
+            }
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+                .context("migrate to ancestor directory rows")?;
         }
 
         tx.commit().context("commit schema transaction")?;
@@ -461,6 +481,8 @@ impl FolderIndex {
     }
 
     /// Insert or update an entry. Always bumps the row sequence number.
+    /// A live entry is written after a directory row for each ancestor that
+    /// has no live row (see [`Self::write_ancestors_with`]).
     ///
     /// The per-file `version` vector is persisted verbatim — callers
     /// are responsible for bumping the local device's counter before
@@ -634,7 +656,54 @@ impl FolderIndex {
             .optional()?)
     }
 
+    /// Write `entry`, after a directory row for each of its ancestors that has
+    /// none when the entry is live; see [`Self::write_ancestors_with`].
     fn upsert_with(conn: &Connection, entry: &IndexEntry) -> Result<i64> {
+        if !entry.deleted {
+            Self::write_ancestors_with(conn, &entry.path, entry.modified)?;
+        }
+        Self::write_row_with(conn, entry)
+    }
+
+    /// Write a live directory row for each ancestor of `path` that has no
+    /// live row, outermost first, so in sequence order every directory comes
+    /// before the entries under it and the `changes()` feed lists a parent
+    /// before its children. Peers never send directory rows (BEP carries a
+    /// directory only through the parent path of each file), so this is what
+    /// gives a receiving node the directories of the files it takes. An
+    /// ancestor held as a live file is left as it is. A new directory row
+    /// carries an empty version vector and `modified`.
+    fn write_ancestors_with(conn: &Connection, path: &str, modified: i64) -> Result<()> {
+        let mut parts = path.split('/');
+        parts.next_back();
+        let mut ancestor = String::new();
+        for part in parts {
+            if !ancestor.is_empty() {
+                ancestor.push('/');
+            }
+            ancestor.push_str(part);
+            if Self::get_with(conn, &ancestor)?.is_some_and(|row| !row.deleted) {
+                continue;
+            }
+            Self::write_row_with(
+                conn,
+                &IndexEntry {
+                    block_size: None,
+                    path: ancestor.clone(),
+                    is_dir: true,
+                    size: 0,
+                    modified,
+                    block_hashes: Vec::new(),
+                    deleted: false,
+                    row_version: 0,
+                    version: Vec::new(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write_row_with(conn: &Connection, entry: &IndexEntry) -> Result<i64> {
         let version_blob = encode_version_blob(&entry.version);
         let row_version = conn.query_row(
             "INSERT INTO files (path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size)

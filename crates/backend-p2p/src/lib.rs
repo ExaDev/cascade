@@ -1267,8 +1267,9 @@ impl Backend for P2pBackend {
             .trim_start_matches('/')
             .to_string();
         // Directory rows carry a version vector for symmetry with file
-        // rows even though BEP never propagates directories — peers
-        // infer them from the parent path of each file.
+        // rows even though BEP never propagates directories: each peer's
+        // index writes a directory row for every ancestor of a file it
+        // takes (see `FolderIndex::upsert`).
         let mut version = Version {
             counters: self
                 .index
