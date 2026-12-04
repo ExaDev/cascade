@@ -1441,12 +1441,7 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
                 let _ = db.upsert_file(&entry);
             }
             let key = entry.id.0.clone();
-            let mut vfs_item = VfsItem::from(entry);
-            // The backend names the file by its backend-relative path; the
-            // listing and URL lookups use the mount-prefixed one, as the
-            // directory expansion stamps it.
-            let prefix = mount_prefix_for_backend(state, &backend_id).await;
-            vfs_item.path = apply_mount_prefix(&prefix, vfs_item.path.trim_start_matches('/'));
+            let vfs_item = VfsItem::from(entry);
             let cache_path = state.cache_dir.join(safe_filename(&key));
             if let Some(parent) = cache_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
@@ -1769,9 +1764,7 @@ async fn handle_move(state: &AppState, src_path: &str, headers: &HeaderMap) -> R
                 backend.as_ref(),
                 &[src_key.clone(), entry.id.0.clone()],
             );
-            let prefix = mount_prefix_for_backend(state, backend.id()).await;
-            let mut moved = VfsItem::from(entry);
-            moved.path = apply_mount_prefix(&prefix, moved.path.trim_start_matches('/'));
+            let moved = VfsItem::from(entry);
             let mut items = state.items.write().await;
             items.remove(&src_key);
             items.insert(moved.id.0.clone(), moved);
