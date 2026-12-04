@@ -27,6 +27,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tempfile = "3"
 cascade-config = { path = "../cascade-config" }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

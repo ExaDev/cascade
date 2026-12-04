@@ -43,6 +43,7 @@
 mod commit;
 mod holdings;
 pub mod index;
+mod lan_listen;
 pub mod peer_relay;
 pub mod sync;
 
@@ -1845,74 +1846,50 @@ async fn dht_publish_loop(
     }
 }
 
-/// Window each [`LanDiscovery::listen_all`] call listens for before
-/// returning the peers seen. Matches the timeout the loop used before
-/// discovery moved behind the trait.
-const LAN_LISTEN_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Listen for peer announcements on the LAN via the [`LanDiscovery`]
-/// source and, for any trusted device we don't already have a session
-/// to, kick off an outbound connect.
+/// Listen for peer announcements on the LAN via the [`LanDiscovery`] source and, for any trusted device we don't already have a session to, kick off an outbound connect.
 ///
-/// Each listen runs on `spawn_blocking` inside [`LanDiscovery::listen_all`]
-/// with a 15 s window. Listen errors are logged and swallowed there,
-/// surfacing as an empty peer set so the loop simply continues.
-///
-/// Exits as soon as `cancel` flips to `true`. The outer task races
-/// `cancel.changed()` against the in-flight listen future, so shutdown
-/// is observed immediately rather than waiting up to the 15 s blocking
-/// timeout. The detached `spawn_blocking` thread will finish on its own
-/// when the std-net call times out, but the async task no longer blocks
-/// on it.
+/// Each listen runs on `spawn_blocking` inside [`LanDiscovery::listen_all`] for [`lan_listen::LAN_LISTEN_WINDOW`]; [`lan_listen::listen_with_backoff`] paces the listens that fail and logs them, and exits as soon as `cancel` flips to `true`, without waiting for an in-flight blocking listen (the detached `spawn_blocking` thread finishes on its own when the std-net call times out).
 async fn discovery_listen_loop(
     lan: LanDiscovery,
     sync: SyncEngine,
-    mut cancel: tokio::sync::watch::Receiver<bool>,
+    cancel: tokio::sync::watch::Receiver<bool>,
 ) {
-    loop {
-        if *cancel.borrow() {
-            return;
+    lan_listen::listen_with_backoff(
+        || lan.listen_all(lan_listen::LAN_LISTEN_WINDOW),
+        |peers| connect_to_lan_peers(&sync, peers),
+        cancel,
+    )
+    .await;
+}
+
+/// Connect to every peer in `peers` that is trusted, is not this device (multicast loopback delivers our own announcement back) and has no session yet.
+async fn connect_to_lan_peers(
+    sync: &SyncEngine,
+    peers: Vec<cascade_p2p::discovery::DiscoveredPeer>,
+) {
+    for peer in peers {
+        if peer.device_id == sync.device_id() {
+            continue;
         }
-        let listen_fut = lan.listen_all(LAN_LISTEN_WINDOW);
-        let peers = tokio::select! {
-            res = cancel.changed() => {
-                if res.is_err() || *cancel.borrow() {
-                    tracing::debug!(
-                        target: "cascade::backend::p2p",
-                        "discovery listen loop cancelled",
-                    );
-                    return;
-                }
-                continue;
-            }
-            peers = listen_fut => peers,
-        };
-        for peer in peers {
-            // Skip ourselves — multicast loopback can deliver our own
-            // announcement back to us.
-            if peer.device_id == sync.device_id() {
-                continue;
-            }
-            if !sync.is_trusted(&peer.device_id).await {
-                continue;
-            }
-            if sync.has_peer(&peer.device_id).await {
-                continue;
-            }
-            if let Err(e) = sync
-                .connect_to(crate::sync::Peer {
-                    device_id: peer.device_id.clone(),
-                    address: peer.address,
-                })
-                .await
-            {
-                tracing::debug!(
-                    target: "cascade::backend::p2p",
-                    "LAN discovery connect to {} at {} failed: {e:#}",
-                    peer.device_id,
-                    peer.address,
-                );
-            }
+        if !sync.is_trusted(&peer.device_id).await {
+            continue;
+        }
+        if sync.has_peer(&peer.device_id).await {
+            continue;
+        }
+        if let Err(e) = sync
+            .connect_to(crate::sync::Peer {
+                device_id: peer.device_id.clone(),
+                address: peer.address,
+            })
+            .await
+        {
+            tracing::debug!(
+                target: "cascade::backend::p2p",
+                "LAN discovery connect to {} at {} failed: {e:#}",
+                peer.device_id,
+                peer.address,
+            );
         }
     }
 }
