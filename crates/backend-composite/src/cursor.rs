@@ -5,7 +5,9 @@
 //! issued) is read from the start; an entry for a child that is gone is
 //! dropped. Each change is reported once per path: the authority child's
 //! changes as they come, another child's only for a path the authority does
-//! not know, so a replica landing on a store child is not a new file.
+//! not know, so a replica landing on a store child is not a new file. A child
+//! other than the authority that cannot answer keeps its cursor and the rest
+//! are reported without it.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -68,11 +70,28 @@ pub async fn merged_changes(
         .chain(inner.children.iter().filter(|c| c.name != authority.name));
     for child in ordered {
         let since = previous.get(&child.name).map(|c| Cursor(c.clone()));
-        let (child_changes, child_cursor) = child
-            .backend
-            .changes(since.as_ref())
-            .await
-            .with_context(|| format!("changes from child {}", child.name))?;
+        let (child_changes, child_cursor) = match child.backend.changes(since.as_ref()).await {
+            Ok(polled) => polled,
+            // The authority's view decides every path, so the feed cannot go
+            // on without it. Any other child that cannot answer keeps its
+            // cursor and is read from there next poll, so one unreachable
+            // store does not hold back the changes of the rest.
+            Err(error) if child.name != authority.name => {
+                tracing::warn!(
+                    composite = %inner.id,
+                    child = %child.name,
+                    error = %format!("{error:#}"),
+                    "child changes unavailable; read again from its cursor next poll"
+                );
+                if let Some(kept) = previous.get(&child.name) {
+                    next.insert(child.name.clone(), kept.clone());
+                }
+                continue;
+            }
+            Err(error) => {
+                return Err(error.context(format!("changes from child {}", child.name)));
+            }
+        };
         next.insert(child.name.clone(), child_cursor.0);
         for change in child_changes {
             let path = path_of(&change).to_owned();
