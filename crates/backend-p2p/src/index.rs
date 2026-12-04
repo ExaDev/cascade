@@ -481,8 +481,9 @@ impl FolderIndex {
     }
 
     /// Insert or update an entry. Always bumps the row sequence number.
-    /// A live entry is written after a directory row for each ancestor that
-    /// has no live row (see [`Self::write_ancestors_with`]).
+    /// A live entry is written after a live directory row for each ancestor
+    /// that has none, outermost first, so in sequence order every directory
+    /// comes before the entries under it.
     ///
     /// The per-file `version` vector is persisted verbatim — callers
     /// are responsible for bumping the local device's counter before
