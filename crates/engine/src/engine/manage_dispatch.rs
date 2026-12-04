@@ -93,8 +93,20 @@ impl<R: RuntimeHandle, C: Clock> crate::manage::ManageGrantStore for Engine<R, C
 impl<R: RuntimeHandle, C: Clock> crate::manage::ManageCommandExecutor for Engine<R, C> {
     async fn manage_status(&self) -> Result<String> {
         let status = self.status().await;
-        let mut summary = format!(
-            "running={} backends={} online={} cached={} pinned={} p2p_enabled={} parked={}",
+        let parked: String = status
+            .parked_changes
+            .iter()
+            .map(|(backend, parked)| {
+                format!(
+                    "\nparked {backend} {:?}: {} (attempts {})",
+                    parked.change.entry().id,
+                    parked.cause,
+                    parked.attempts,
+                )
+            })
+            .collect();
+        Ok(format!(
+            "running={} backends={} online={} cached={} pinned={} p2p_enabled={} parked={}{parked}",
             status.running,
             status.backends.len(),
             status.cache_stats.online_count,
@@ -102,16 +114,7 @@ impl<R: RuntimeHandle, C: Clock> crate::manage::ManageCommandExecutor for Engine
             status.cache_stats.pinned_count,
             status.p2p_enabled,
             status.parked_changes.len(),
-        );
-        for (backend, parked) in &status.parked_changes {
-            summary.push_str(&format!(
-                "\nparked {backend} {:?}: {} (attempts {})",
-                parked.change.entry().id,
-                parked.cause,
-                parked.attempts,
-            ));
-        }
-        Ok(summary)
+        ))
     }
 
     async fn manage_pin(&self, path_glob: &str, recursive: bool) -> Result<String> {
