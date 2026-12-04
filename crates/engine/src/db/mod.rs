@@ -8,7 +8,7 @@ use crate::manage::token::CapabilityToken;
 use crate::manage::{Capability, DeviceId, Grant, Scope};
 use crate::types::ItemId;
 #[cfg(feature = "native")]
-use crate::types::{CacheState, Cursor, FileEntry};
+use crate::types::{CacheState, Cursor, FileEntry, ParkedChange};
 #[cfg(feature = "native")]
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -305,6 +305,46 @@ impl StateDb {
             (backend_id, &cursor.0),
         )?;
         Ok(())
+    }
+
+    /// Replace the changes parked for `backend_id` with `parked`; an empty
+    /// slice clears them.
+    pub fn set_parked(&self, backend_id: &str, parked: &[ParkedChange]) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+        if parked.is_empty() {
+            conn.execute(
+                "DELETE FROM parked_changes WHERE backend_id = ?1",
+                [backend_id],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT OR REPLACE INTO parked_changes (backend_id, changes) VALUES (?1, ?2)",
+                (backend_id, serde_json::to_string(parked)?),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The changes parked for `backend_id`, in the order they were parked.
+    pub fn get_parked(&self, backend_id: &str) -> Result<Vec<ParkedChange>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT changes FROM parked_changes WHERE backend_id = ?1",
+                [backend_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match stored {
+            Some(json) => serde_json::from_str(&json)?,
+            None => Vec::new(),
+        })
     }
 
     /// Get the sync cursor for a backend.

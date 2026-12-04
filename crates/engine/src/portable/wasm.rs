@@ -30,7 +30,7 @@ use crate::db::{
     LifecyclePolicyRecord, MaxFileLengthRecord, PeerRecord, PinRuleRecord, QuarantineRecord,
 };
 use crate::manage::{Grant, Scope};
-use crate::types::{CacheState, Cursor, FileEntry, ItemId};
+use crate::types::{CacheState, Cursor, FileEntry, ItemId, ParkedChange};
 
 // ─────────────────────────── Runtime ───────────────────────────
 
@@ -128,6 +128,7 @@ struct Inner {
     file_paths: HashMap<String, (String, String)>,
     backends: Vec<BackendRecord>,
     cursors: HashMap<String, Cursor>,
+    parked: HashMap<String, Vec<ParkedChange>>,
     pin_rules: Vec<PinRuleRecord>,
     next_pin_rule_id: i64,
     lifecycle_policies: Vec<LifecyclePolicyRecord>,
@@ -153,6 +154,7 @@ impl Inner {
             file_paths: HashMap::new(),
             backends: Vec::new(),
             cursors: HashMap::new(),
+            parked: HashMap::new(),
             pin_rules: Vec::new(),
             next_pin_rule_id: 1,
             lifecycle_policies: Vec::new(),
@@ -505,6 +507,31 @@ impl StateStorage for WasmStateStorage {
             .lock()
             .map_err(|e| StorageError::Unavailable(e.to_string()))?;
         Ok(inner.cursors.get(backend_id).cloned())
+    }
+
+    async fn set_parked(
+        &self,
+        backend_id: &str,
+        parked: &[ParkedChange],
+    ) -> Result<(), StorageError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|e| StorageError::Unavailable(e.to_string()))?;
+        if parked.is_empty() {
+            inner.parked.remove(backend_id);
+        } else {
+            inner.parked.insert(backend_id.to_owned(), parked.to_vec());
+        }
+        Ok(())
+    }
+
+    async fn get_parked(&self, backend_id: &str) -> Result<Vec<ParkedChange>, StorageError> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|e| StorageError::Unavailable(e.to_string()))?;
+        Ok(inner.parked.get(backend_id).cloned().unwrap_or_default())
     }
 
     // ── Backend registration ──

@@ -9,7 +9,7 @@ impl SchemaVersion {
     /// Current schema version.
     #[must_use]
     pub const fn current() -> Self {
-        Self(8)
+        Self(9)
     }
 }
 
@@ -38,6 +38,9 @@ pub fn migrate(conn: &Connection, from: SchemaVersion, _to: SchemaVersion) -> Re
     }
     if from < SchemaVersion(8) {
         v8_exec_sessions(conn)?;
+    }
+    if from < SchemaVersion(9) {
+        v9_parked_changes(conn)?;
     }
 
     Ok(())
@@ -383,6 +386,22 @@ fn v8_exec_sessions(conn: &Connection) -> Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_exec_sessions_owner ON exec_sessions(owner_device);
         CREATE INDEX IF NOT EXISTS idx_exec_sessions_live ON exec_sessions(ended_at);
+        ",
+    )?;
+
+    Ok(())
+}
+
+/// Changes the sync runner could not apply yet, held per backend as a JSON
+/// array of [`ParkedChange`](crate::types::ParkedChange) so the cursor
+/// can move past them without losing them across a restart.
+fn v9_parked_changes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS parked_changes (
+            backend_id    TEXT PRIMARY KEY,
+            changes       TEXT NOT NULL
+        );
         ",
     )?;
 

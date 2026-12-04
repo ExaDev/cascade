@@ -39,7 +39,7 @@ use crate::db::{
 #[cfg(feature = "p2p")]
 use crate::manage::token::CapabilityToken;
 use crate::manage::{Grant, Scope};
-use crate::types::{CacheState, Cursor, FileEntry, ItemId};
+use crate::types::{CacheState, Cursor, FileEntry, ItemId, ParkedChange};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -226,6 +226,22 @@ impl<R: RuntimeHandle> StateStorage for SqliteStorage<R> {
     async fn get_cursor(&self, backend_id: &str) -> Result<Option<Cursor>, StorageError> {
         let backend_id = backend_id.to_owned();
         self.run(move |db| db.get_cursor(&backend_id)).await
+    }
+
+    async fn set_parked(
+        &self,
+        backend_id: &str,
+        parked: &[ParkedChange],
+    ) -> Result<(), StorageError> {
+        let backend_id = backend_id.to_owned();
+        let parked = parked.to_vec();
+        self.run(move |db| db.set_parked(&backend_id, &parked))
+            .await
+    }
+
+    async fn get_parked(&self, backend_id: &str) -> Result<Vec<ParkedChange>, StorageError> {
+        let backend_id = backend_id.to_owned();
+        self.run(move |db| db.get_parked(&backend_id)).await
     }
 
     // ── Backend registration ──

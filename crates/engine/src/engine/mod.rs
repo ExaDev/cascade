@@ -805,17 +805,17 @@ impl<R: RuntimeHandle, C: Clock> Engine<R, C> {
     ///
     /// Reads through the asynchronous storage contract, so it is itself async.
     pub async fn status(&self) -> EngineStatus {
-        let backends = self
-            .storage
-            .list_backends()
-            .await
-            .map(|records| {
-                records
-                    .into_iter()
-                    .map(|r| format!("{} ({})", r.display_name, r.backend_type))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let records = self.storage.list_backends().await.unwrap_or_default();
+        let backends = records
+            .iter()
+            .map(|r| format!("{} ({})", r.display_name, r.backend_type))
+            .collect();
+        let mut parked_changes = Vec::new();
+        for record in &records {
+            if let Ok(parked) = self.storage.get_parked(&record.id).await {
+                parked_changes.extend(parked.into_iter().map(|p| (record.id.clone(), p)));
+            }
+        }
 
         let online = self
             .storage
@@ -850,6 +850,7 @@ impl<R: RuntimeHandle, C: Clock> Engine<R, C> {
         let (p2p_enabled, p2p_device_id) = (false, None);
 
         EngineStatus {
+            parked_changes,
             running: !self.cancel.load(Ordering::SeqCst),
             backends,
             cache_stats,
@@ -941,6 +942,9 @@ pub struct EngineStatus {
     pub running: bool,
     /// Display strings for all mounted backends.
     pub backends: Vec<String>,
+    /// The changes the sync runner could not apply yet, each with the id of
+    /// the backend that reported it, its cause and its attempts.
+    pub parked_changes: Vec<(String, crate::types::ParkedChange)>,
     /// Cache statistics snapshot.
     pub cache_stats: CacheStatsSnapshot,
     /// Whether P2P block sharing is enabled.

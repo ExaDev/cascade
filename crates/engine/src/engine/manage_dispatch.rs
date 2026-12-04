@@ -93,15 +93,25 @@ impl<R: RuntimeHandle, C: Clock> crate::manage::ManageGrantStore for Engine<R, C
 impl<R: RuntimeHandle, C: Clock> crate::manage::ManageCommandExecutor for Engine<R, C> {
     async fn manage_status(&self) -> Result<String> {
         let status = self.status().await;
-        Ok(format!(
-            "running={} backends={} online={} cached={} pinned={} p2p_enabled={}",
+        let mut summary = format!(
+            "running={} backends={} online={} cached={} pinned={} p2p_enabled={} parked={}",
             status.running,
             status.backends.len(),
             status.cache_stats.online_count,
             status.cache_stats.cached_count,
             status.cache_stats.pinned_count,
             status.p2p_enabled,
-        ))
+            status.parked_changes.len(),
+        );
+        for (backend, parked) in &status.parked_changes {
+            summary.push_str(&format!(
+                "\nparked {backend} {:?}: {} (attempts {})",
+                parked.change.entry().id,
+                parked.cause,
+                parked.attempts,
+            ));
+        }
+        Ok(summary)
     }
 
     async fn manage_pin(&self, path_glob: &str, recursive: bool) -> Result<String> {
