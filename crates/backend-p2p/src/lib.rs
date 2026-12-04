@@ -1235,7 +1235,7 @@ impl Backend for P2pBackend {
     }
 
     async fn advance_fence(&self, fence: &Fence) -> Result<()> {
-        self.advance_fence_to(fence)
+        self.advance_fence_to(fence).await
     }
 
     fn path_of_native_id(&self, native_id: &str) -> Option<PathBuf> {

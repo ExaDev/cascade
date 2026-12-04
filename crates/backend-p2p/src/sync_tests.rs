@@ -4117,3 +4117,112 @@ async fn a_silent_peer_session_ends_within_the_read_deadline() {
     );
     drop(inner_tx);
 }
+
+// ── Fence exchange ──
+
+fn mark(scope: &str, token: Option<u64>) -> cascade_p2p::protocol::FenceMark {
+    cascade_p2p::protocol::FenceMark {
+        scope: scope.into(),
+        token,
+    }
+}
+
+/// A peer that may write raises this node's marks, and is answered with the
+/// token this node then holds: its own when that is higher.
+#[tokio::test]
+async fn a_fence_advance_raises_marks_and_answers_with_the_highest() {
+    let (_dir, engine) = make_engine("f");
+    engine.index.advance_fence("held", 5).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    engine
+        .answer_fence_advance(
+            "peer-x",
+            CallerAuthentication::TlsVerified,
+            9,
+            "f",
+            vec![mark("new", Some(2)), mark("held", Some(3))],
+            &tx,
+        )
+        .await;
+    assert_eq!(engine.index.fence("new").unwrap(), Some(2));
+    assert_eq!(engine.index.fence("held").unwrap(), Some(5));
+    assert_eq!(
+        rx.recv().await,
+        Some(BepMessage::FenceAck {
+            request_id: 9,
+            marks: vec![mark("new", Some(2)), mark("held", Some(5))],
+        })
+    );
+}
+
+/// A peer that may not write to the folder, or names another folder, raises
+/// nothing and is answered with no token for any scope.
+#[tokio::test]
+async fn a_fence_advance_from_a_write_denied_peer_or_another_folder_raises_nothing() {
+    let (_dir, engine) = make_engine("f");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    engine
+        .answer_fence_advance(
+            "peer-x",
+            CallerAuthentication::TlsVerified,
+            1,
+            "other",
+            vec![mark("a", Some(2))],
+            &tx,
+        )
+        .await;
+    engine
+        .set_data_authority(FixedDataAuthority::new(true, false))
+        .await;
+    engine
+        .answer_fence_advance(
+            "peer-x",
+            CallerAuthentication::TlsVerified,
+            2,
+            "f",
+            vec![mark("a", Some(2))],
+            &tx,
+        )
+        .await;
+    assert_eq!(engine.index.fence("a").unwrap(), None);
+    for request_id in [1, 2] {
+        assert_eq!(
+            rx.recv().await,
+            Some(BepMessage::FenceAck {
+                request_id,
+                marks: vec![mark("a", None)],
+            })
+        );
+    }
+}
+
+/// An answer reporting a higher mark raises this node's mark, whether or not
+/// an advance waits for it; from a write-denied peer it raises nothing.
+#[tokio::test]
+async fn a_fence_ack_with_a_higher_mark_raises_this_nodes_mark() {
+    let (_dir, engine) = make_engine("f");
+    engine.index.advance_fence("db", 2).unwrap();
+    engine
+        .deliver_fence_ack(
+            "peer-x",
+            CallerAuthentication::TlsVerified,
+            4,
+            vec![mark("db", Some(7)), mark("unknown", None)],
+        )
+        .await;
+    assert_eq!(engine.index.fence("db").unwrap(), Some(7));
+    assert_eq!(engine.index.fence("unknown").unwrap(), None);
+
+    engine
+        .set_data_authority(FixedDataAuthority::new(true, false))
+        .await;
+    engine
+        .deliver_fence_ack(
+            "peer-x",
+            CallerAuthentication::TlsVerified,
+            5,
+            vec![mark("db", Some(9))],
+        )
+        .await;
+    assert_eq!(engine.index.fence("db").unwrap(), Some(7));
+}
