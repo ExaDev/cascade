@@ -240,8 +240,8 @@ class UpdateTest(unittest.TestCase):
         return float(match.group(1))
 
     def wait_for(self, condition, what: str, timeout: float = 30.0) -> None:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if condition():
                 return
             time.sleep(0.1)
@@ -272,11 +272,11 @@ class UpdateTest(unittest.TestCase):
         # is handed to the first peer's task.
         self.assertEqual(self.metric("blue", "cascade_relay_connections_open"), 1)
         self.assert_pair_relays(a, b)
-        # A connection made after the old slot stopped accepting reaches green.
-        before = self.metric("green", "cascade_relay_connections_open")
+        # A pair opened after the old slot stopped accepting pairs on green. Counted by green's paired-session total: the prober's connections never pair, whereas the open-connection gauge also counts the probes in flight, so it can read the same before and after the pair.
+        before = self.metric("green", "cascade_relay_sessions_paired_total")
         c, d = self.open_pair("opened-during-drain")
         self.assert_pair_relays(c, d)
-        self.assertGreater(self.metric("green", "cascade_relay_connections_open"), before)
+        self.assertEqual(self.metric("green", "cascade_relay_sessions_paired_total"), before + 1)
         self.assertIsNone(update.poll(), "update must wait for the old slot to drain")
         # Ending the old session lets the old slot exit and the update finish.
         a.close()
