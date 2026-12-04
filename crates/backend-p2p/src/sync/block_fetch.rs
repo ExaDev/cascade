@@ -61,6 +61,8 @@ pub struct BlockFetchStats {
     /// Requests a peer answered with no data: it did not hold the block or
     /// would not share it.
     pub empty_answers: u64,
+    /// Requests that went unanswered until the block request timeout.
+    pub timed_out: u64,
     /// The most requests that were sent and not yet answered at one time.
     pub peak_in_flight: u64,
 }
@@ -70,6 +72,7 @@ pub struct BlockFetchStats {
 pub(super) struct BlockFetchCounters {
     requests: AtomicU64,
     empty_answers: AtomicU64,
+    timed_out: AtomicU64,
     in_flight: AtomicU64,
     peak_in_flight: AtomicU64,
 }
@@ -84,14 +87,20 @@ impl BlockFetchCounters {
         InFlight(self)
     }
 
-    fn note_empty(&self) {
-        self.empty_answers.fetch_add(1, Ordering::Relaxed);
+    fn note_failure(&self, failure: PeerFetchFailure) {
+        let counter = match failure {
+            PeerFetchFailure::Empty { .. } => &self.empty_answers,
+            PeerFetchFailure::TimedOut => &self.timed_out,
+            _ => return,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn snapshot(&self) -> BlockFetchStats {
         BlockFetchStats {
             requests: self.requests.load(Ordering::Relaxed),
             empty_answers: self.empty_answers.load(Ordering::Relaxed),
+            timed_out: self.timed_out.load(Ordering::Relaxed),
             peak_in_flight: self.peak_in_flight.load(Ordering::Relaxed),
         }
     }
@@ -437,9 +446,7 @@ impl SyncEngine {
             match answer {
                 Ok(data) => return Ok((data, device_id)),
                 Err(failure) => {
-                    if matches!(failure, PeerFetchFailure::Empty { .. }) {
-                        self.fetch_counters.note_empty();
-                    }
+                    self.fetch_counters.note_failure(failure);
                     if let Some(file) = file {
                         file.failed_by(&device_id);
                     }

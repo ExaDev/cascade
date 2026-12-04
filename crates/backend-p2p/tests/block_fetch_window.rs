@@ -190,6 +190,11 @@ async fn a_holder_lost_mid_file_is_replaced_by_another_holder() {
         "the read must complete from the holder left after {cut} was cut",
     );
     assert!(mesh.nodes[0].holds_blocks(FILE));
+    assert_eq!(
+        stats(&mesh.nodes[0]).timed_out,
+        0,
+        "requests to the cut holder must fail when its session ends, not wait out the timeout",
+    );
 }
 
 /// When the only holder goes away mid-file, the read fails and the reader
@@ -214,6 +219,11 @@ async fn losing_the_only_holder_mid_file_fails_the_read() {
     cut_the_server_mid_file(&mut mesh, &[1], size).await;
 
     let error = read.await.unwrap().unwrap_err();
+    assert_eq!(
+        stats(&mesh.nodes[0]).timed_out,
+        0,
+        "requests to the cut holder must fail when its session ends, not wait out the timeout",
+    );
     assert!(
         format!("{error:#}").contains("is not held here"),
         "the error must say a block could not be fetched, got: {error:#}",
@@ -228,4 +238,36 @@ async fn losing_the_only_holder_mid_file_fails_the_read() {
         .await
         .unwrap();
     assert_ne!(holdings.state, HoldState::Complete, "{holdings:?}");
+}
+
+/// Two reads of one file at the same moment request each block once: the
+/// second waits for the first's request instead of sending its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_reads_of_one_file_request_each_block_once() {
+    let blocks = 32;
+    let mesh = Mesh::shaped(
+        &["reader", "holder"],
+        Shape {
+            latency: LATENCY,
+            ..Shape::default()
+        },
+    )
+    .await;
+    let data = body(blocks);
+    mesh.nodes[1].put_bytes(FILE, &data).await;
+    let reader = &mesh.nodes[0];
+    assert_eventually("the reader to receive the row", || async {
+        reader.has(FILE).await
+    })
+    .await;
+
+    let (first, second) = tokio::join!(download(reader), download(reader));
+    assert_eq!(first.unwrap(), data);
+    assert_eq!(second.unwrap(), data);
+    let fetched = stats(reader);
+    assert_eq!(
+        fetched.requests,
+        u64::try_from(blocks).unwrap(),
+        "each block must be requested once across both reads: {fetched:?}",
+    );
 }
