@@ -328,6 +328,64 @@ async fn a_volume_scope_refuses_writes() {
     assert!(inner.log().is_empty());
 }
 
+/// A volume scope is refused on every read too, so a disabled class is a loud
+/// error rather than its files being served as ordinary sync files, and the
+/// error says the class is disabled.
+#[tokio::test]
+async fn a_volume_scope_refuses_reads_while_the_class_is_disabled() {
+    let inner = PathBackend::with(&[
+        ("vol/.cascade", ":policy class=volume\n"),
+        ("vol/disk.img", "old"),
+    ]);
+    let backend = scoped(&inner);
+    let file = PathBackend::entry("vol/disk.img");
+    for error in [
+        backend.download(&file).await.unwrap_err(),
+        backend.read_range(&file, 0, 1).await.unwrap_err(),
+    ] {
+        assert!(matches!(
+            commit_error(&error),
+            CommitError::PolicyUnavailable { key: "class", .. }
+        ));
+        assert!(
+            error.to_string().contains("volume class is disabled"),
+            "{error:#}"
+        );
+    }
+}
+
+/// The scope's own `.cascade` file stays readable and writable in a volume
+/// scope, so the setting that disabled the scope can be read, changed and
+/// removed through the mount.
+#[tokio::test]
+async fn a_volume_scope_keeps_its_cascade_file_editable() {
+    let inner = PathBackend::with(&[
+        ("vol/.cascade", ":policy class=volume\n"),
+        ("vol/disk.img", "old"),
+    ]);
+    let backend = scoped(&inner);
+    let config = PathBackend::entry("vol/.cascade");
+    assert_eq!(
+        backend.download(&config).await.unwrap(),
+        b":policy class=volume\n"
+    );
+    backend
+        .update(&FileId("mem:vol/.cascade".into()), b":policy class=sync\n")
+        .await
+        .unwrap();
+    backend
+        .update(&FileId("mem:vol/disk.img".into()), b"new")
+        .await
+        .unwrap();
+    assert_eq!(inner.body("vol/disk.img").as_deref(), Some("new"));
+    backend
+        .upload(Path::new("vol/.cascade"), b":policy class=volume\n", &root())
+        .await
+        .unwrap();
+    backend.delete(&config).await.unwrap();
+    assert_eq!(inner.body("vol/.cascade"), None);
+}
+
 /// A `.cascade` file that does not parse fails the write rather than letting
 /// it through as if the scope had no policy.
 #[tokio::test]

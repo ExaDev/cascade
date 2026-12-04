@@ -285,6 +285,12 @@ async fn volume_class_and_foreign_durability_are_refused_before_writing() {
             matches!(commit_error(&error), CommitError::PolicyUnavailable { key: k, .. } if *k == key),
             "{directive}: {error}"
         );
+        if key == "class" {
+            assert!(
+                error.to_string().contains("volume class is disabled"),
+                "{error}"
+            );
+        }
     }
     assert!(
         backend.block_sizes.lock().unwrap().is_empty(),
