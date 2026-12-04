@@ -379,6 +379,7 @@ impl SyncEngine {
         self.holder_hints
             .note(&file.name, file.key, &supplier, true);
         self.blocks.store_block(&block, &data).await?;
+        self.note_fetched_block();
         lead.supply(&data);
         Ok(data)
     }

@@ -42,6 +42,7 @@ fn refused_domains(negotiated: &[CapabilityDomain]) -> Vec<&'static str> {
         CapabilityDomain::Management,
         CapabilityDomain::Exec,
         CapabilityDomain::Oplog,
+        CapabilityDomain::Holdings,
     ]
     .into_iter()
     .filter(|domain| !negotiated.contains(domain))

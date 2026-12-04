@@ -7,7 +7,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use cascade_engine::holdings::{BlockHolder, HoldState, HolderBlocks};
+use cascade_engine::holdings::{BlockHolder, HoldState, HolderBlocks, PeerHoldings};
 use cascade_p2p::block::BlockHash;
 use futures_util::StreamExt;
 
@@ -45,8 +45,13 @@ fn path_key(path: &Path) -> Result<String> {
 
 /// The row's version vector as `device:counter` pairs, comma separated.
 fn version_string(entry: &IndexEntry) -> String {
-    entry
-        .version
+    format_version(&entry.version)
+}
+
+/// A version vector as `device:counter` pairs, comma separated: the form
+/// [`HolderBlocks::version`] carries and peer copies are recorded under.
+fn format_version(version: &[(u64, u64)]) -> String {
+    version
         .iter()
         .map(|(device, counter)| format!("{device:x}:{counter}"))
         .collect::<Vec<_>>()
@@ -95,7 +100,79 @@ impl BlockHolder for P2pBackend {
             missing_blocks: missing,
             state,
             version: Some(version_string(&entry)),
+            error: self.fetch_error(&key),
+            cache: false,
         })
+    }
+
+    async fn peer_holdings(&self, peer: &str, paths: &[String]) -> Result<PeerHoldings> {
+        let mut answer = PeerHoldings::default();
+        // This node's version and block count of each path it has a live row
+        // for; a path it does not know cannot be verified against anything.
+        let mut ours: Vec<(String, String, u64)> = Vec::new();
+        let mut ask: Vec<String> = Vec::new();
+        for path in paths {
+            let Ok(entry) = self.live_entry(path) else {
+                continue;
+            };
+            let version = version_string(&entry);
+            let total = u64::try_from(entry.block_hashes.len() / HASH_LEN)?;
+            if self.index.peer_copy(peer, path)?.as_deref() == Some(version.as_str()) {
+                answer
+                    .holdings
+                    .push((path.clone(), complete(peer, total, version.clone())));
+            } else {
+                ask.push(path.clone());
+            }
+            ours.push((path.clone(), version, total));
+        }
+        if ask.is_empty() {
+            return Ok(answer);
+        }
+        let (progress, reports) = match self.sync.request_holdings(peer, &ask).await {
+            Ok(answered) => answered,
+            Err(failure) => {
+                answer.failure = Some(failure);
+                return Ok(answer);
+            }
+        };
+        answer.progress = Some(progress);
+        for report in reports {
+            let Some((path, version, _)) = ours.iter().find(|(p, _, _)| *p == report.path) else {
+                continue;
+            };
+            let theirs = report.version.map(|v| format_version(&v.counters));
+            if theirs.as_deref() == Some(version.as_str())
+                && report.held_blocks == report.total_blocks
+            {
+                self.index.record_peer_copy(peer, path, version)?;
+                answer.holdings.push((
+                    path.clone(),
+                    complete(peer, report.total_blocks, version.clone()),
+                ));
+                continue;
+            }
+            self.index.forget_peer_copy(peer, path)?;
+            let state = if report.error.is_none() && theirs.as_deref() == Some(version.as_str()) {
+                HoldState::Pending
+            } else {
+                HoldState::Streaming
+            };
+            answer.holdings.push((
+                path.clone(),
+                HolderBlocks {
+                    holder: peer.to_owned(),
+                    total_blocks: report.total_blocks,
+                    held_blocks: report.held_blocks,
+                    missing_blocks: Vec::new(),
+                    state,
+                    version: theirs,
+                    error: report.error,
+                    cache: false,
+                },
+            ));
+        }
+        Ok(answer)
     }
 
     async fn prefetch(&self, path: &Path) -> Result<u64> {
@@ -107,6 +184,8 @@ impl BlockHolder for P2pBackend {
         }
         let fetched = self.fetch_missing(&entry).await;
         self.prefetching.lock().await.remove(&key);
+        self.sync
+            .note_fetch_outcome(&key, fetched.as_ref().err().map(|e| format!("{e:#}")));
         fetched
     }
 
@@ -141,7 +220,25 @@ impl BlockHolder for P2pBackend {
     }
 }
 
+/// A peer's complete copy of a file of `total` blocks at `version`.
+fn complete(peer: &str, total: u64, version: String) -> HolderBlocks {
+    HolderBlocks {
+        holder: peer.to_owned(),
+        total_blocks: total,
+        held_blocks: total,
+        missing_blocks: Vec::new(),
+        state: HoldState::Complete,
+        version: Some(version),
+        error: None,
+        cache: false,
+    }
+}
+
 impl P2pBackend {
+    fn fetch_error(&self, path: &str) -> Option<String> {
+        self.sync.fetch_error(path)
+    }
+
     async fn fetch_missing(&self, entry: &IndexEntry) -> Result<u64> {
         let missing: Vec<usize> = (0usize..)
             .zip(block_hashes(entry))

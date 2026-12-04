@@ -520,6 +520,9 @@ impl SyncEngine {
         if self.advertise_exec() {
             local_domains.push(CapabilityDomain::Exec);
         }
+        if self.advertise_holdings() {
+            local_domains.push(CapabilityDomain::Holdings);
+        }
 
         // Register handle with the pre-version-peer baseline domains. These
         // are overwritten below once the peer's own Handshake is received.
@@ -1425,6 +1428,44 @@ impl SyncEngine {
                     peer = %peer_device_id,
                     "dropping oplog frame — node does not advertise the oplog capability",
                 );
+                Ok(())
+            }
+            BepMessage::HoldingsRequest { .. } | BepMessage::HoldingsResponse { .. }
+                if !self.advertise_holdings()
+                    || !peer_domains.contains(&CapabilityDomain::Holdings) =>
+            {
+                // A holdings frame on a session where the domain was not
+                // negotiated is dropped, never answered or guessed at.
+                debug!(
+                    target: "cascade::backend::p2p",
+                    peer = %peer_device_id,
+                    "dropping holdings frame: the holdings domain was not negotiated",
+                );
+                Ok(())
+            }
+            BepMessage::HoldingsRequest {
+                request_id,
+                folder,
+                paths,
+            } => {
+                self.answer_holdings(
+                    peer_device_id,
+                    caller_auth,
+                    request_id,
+                    &folder,
+                    paths,
+                    outbound,
+                )
+                .await;
+                Ok(())
+            }
+            BepMessage::HoldingsResponse {
+                request_id,
+                fetched_blocks,
+                reports,
+            } => {
+                self.deliver_holdings(peer_device_id, request_id, fetched_blocks, reports)
+                    .await;
                 Ok(())
             }
         }

@@ -54,6 +54,10 @@ const MSG_OPLOG_DATA: u32 = 22;
 /// process's code (a signal-killed process carries `signal`, which the CLI maps
 /// to `128 + signal` per shell convention).
 const MSG_EXEC_EXIT: u32 = 23;
+/// Ask a peer which blocks of named files it holds. FROZEN at 24.
+const MSG_HOLDINGS_REQUEST: u32 = 24;
+/// Answer a [`MSG_HOLDINGS_REQUEST`]. FROZEN at 25.
+const MSG_HOLDINGS_RESPONSE: u32 = 25;
 
 /// The protocol version this implementation speaks. FROZEN; a version bump is
 /// gated by the conformance vectors in `docs/conformance/`.
@@ -711,110 +715,6 @@ const MANAGE_ERR_UNAUTHORISED: u32 = 0;
 /// Wire discriminant for [`ManageErrorKind::Failed`].
 const MANAGE_ERR_FAILED: u32 = 1;
 
-/// A capability domain a node advertises in its [`BepMessage::Handshake`].
-///
-/// The mesh is heterogeneous by design: a node advertises only the domains it
-/// implements, and a peer must not send frames for a domain the other did not
-/// advertise (see `docs/node-protocol.md`). Kept wire-typed so the protocol
-/// crate stays free of the engine's notion of which subsystems are built.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum CapabilityDomain {
-    /// Content-addressed block exchange (BEP-derived).
-    Content,
-    /// `ManageRequest` / `ManageResponse` control plane.
-    Management,
-    /// Process / PTY control plus live stdio streams.
-    Exec,
-    /// Per-peer append-only operation-log sync.
-    Oplog,
-}
-
-/// Wire discriminant for [`CapabilityDomain::Content`]. FROZEN.
-const CAP_DOMAIN_CONTENT: u32 = 0;
-/// Wire discriminant for [`CapabilityDomain::Management`]. FROZEN.
-const CAP_DOMAIN_MANAGEMENT: u32 = 1;
-/// Wire discriminant for [`CapabilityDomain::Exec`]. FROZEN.
-const CAP_DOMAIN_EXEC: u32 = 2;
-/// Wire discriminant for [`CapabilityDomain::Oplog`]. FROZEN.
-const CAP_DOMAIN_OPLOG: u32 = 3;
-
-impl CapabilityDomain {
-    /// The stable wire/storage identifier for this domain.
-    #[must_use]
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Content => "content",
-            Self::Management => "management",
-            Self::Exec => "exec",
-            Self::Oplog => "oplog",
-        }
-    }
-
-    /// Parse a domain from its [wire form](Self::as_wire). Returns `None` for an
-    /// unrecognised identifier so an unknown domain is dropped, never assumed.
-    #[must_use]
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "content" => Some(Self::Content),
-            "management" => Some(Self::Management),
-            "exec" => Some(Self::Exec),
-            "oplog" => Some(Self::Oplog),
-            _ => None,
-        }
-    }
-
-    /// The frozen u32 wire discriminant for this domain.
-    #[must_use]
-    const fn wire_tag(self) -> u32 {
-        match self {
-            Self::Content => CAP_DOMAIN_CONTENT,
-            Self::Management => CAP_DOMAIN_MANAGEMENT,
-            Self::Exec => CAP_DOMAIN_EXEC,
-            Self::Oplog => CAP_DOMAIN_OPLOG,
-        }
-    }
-
-    /// Parse a domain from its frozen u32 wire discriminant. Returns `None` for
-    /// an unrecognised value so an unknown domain decode-fails rather than being
-    /// assumed.
-    #[must_use]
-    const fn from_wire_tag(tag: u32) -> Option<Self> {
-        match tag {
-            CAP_DOMAIN_CONTENT => Some(Self::Content),
-            CAP_DOMAIN_MANAGEMENT => Some(Self::Management),
-            CAP_DOMAIN_EXEC => Some(Self::Exec),
-            CAP_DOMAIN_OPLOG => Some(Self::Oplog),
-            _ => None,
-        }
-    }
-
-    /// Every domain this protocol version knows, in their frozen discriminant
-    /// order. The canonical ordering for a negotiated set, so two implementations
-    /// that intersect the same inputs produce the same ordered result.
-    const ALL: [Self; 4] = [Self::Content, Self::Management, Self::Exec, Self::Oplog];
-}
-
-/// Negotiate the usable capability set for a connection: the intersection of
-/// what the local node advertises and what the peer advertised, in canonical
-/// discriminant order.
-///
-/// A domain is usable only when *both* ends advertise it — the mesh is
-/// heterogeneous, and a frame for a domain only one side speaks must never be
-/// sent or honoured. The result is deduplicated and ordered by frozen
-/// discriminant so the outcome is independent of the order either side listed
-/// its domains, which is what lets the conformance vectors pin a single expected
-/// negotiated set.
-#[must_use]
-pub fn negotiate_domains(
-    local: &[CapabilityDomain],
-    peer: &[CapabilityDomain],
-) -> Vec<CapabilityDomain> {
-    CapabilityDomain::ALL
-        .into_iter()
-        .filter(|domain| local.contains(domain) && peer.contains(domain))
-        .collect()
-}
-
 /// BEP message types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BepMessage {
@@ -1153,6 +1053,31 @@ pub enum BepMessage {
         /// bytes.
         ops: Vec<Vec<u8>>,
     },
+    /// Ask a peer how many blocks of each of `paths` it holds, and at which
+    /// version. Sent only to a peer that advertised
+    /// [`CapabilityDomain::Holdings`]; answered with a
+    /// [`BepMessage::HoldingsResponse`] echoing `request_id`. Bounded by
+    /// [`MAX_HOLDINGS_PATHS`].
+    HoldingsRequest {
+        /// Correlation id chosen by the requester.
+        request_id: u64,
+        /// The folder the paths belong to.
+        folder: String,
+        /// Folder-relative file paths.
+        paths: Vec<String>,
+    },
+    /// The answer to a [`BepMessage::HoldingsRequest`]: one report per path
+    /// asked, in the order asked.
+    HoldingsResponse {
+        /// Echoes the request's `request_id`.
+        request_id: u64,
+        /// Blocks the answering node has stored from peers since it started:
+        /// a progress counter, so the requester can tell a target that is
+        /// fetching (the counter moves) from one that is stuck (it does not).
+        fetched_blocks: u64,
+        /// One report per path asked.
+        reports: Vec<HoldingReport>,
+    },
 }
 
 impl BepMessage {
@@ -1182,6 +1107,8 @@ impl BepMessage {
             Self::OplogHave { .. } => MSG_OPLOG_HAVE,
             Self::OplogRequest { .. } => MSG_OPLOG_REQUEST,
             Self::OplogData { .. } => MSG_OPLOG_DATA,
+            Self::HoldingsRequest { .. } => MSG_HOLDINGS_REQUEST,
+            Self::HoldingsResponse { .. } => MSG_HOLDINGS_RESPONSE,
         }
     }
 
@@ -1201,6 +1128,7 @@ impl BepMessage {
     ///   frames and is governed by the management domain plus the exec capability
     ///   grant, not by this mapping.
     /// - `oplog` covers `OplogHave` / `OplogRequest` / `OplogData`.
+    /// - `holdings` covers `HoldingsRequest` / `HoldingsResponse`.
     /// - Everything else is transport plumbing (the handshake itself, keepalive,
     ///   NAT-traversal and relay frames) that every peer speaks regardless of the
     ///   negotiated capability set, so it maps to `None`.
@@ -1220,6 +1148,9 @@ impl BepMessage {
             }
             Self::OplogHave { .. } | Self::OplogRequest { .. } | Self::OplogData { .. } => {
                 Some(CapabilityDomain::Oplog)
+            }
+            Self::HoldingsRequest { .. } | Self::HoldingsResponse { .. } => {
+                Some(CapabilityDomain::Holdings)
             }
             Self::Ping
             | Self::Close { .. }
@@ -1445,6 +1376,16 @@ pub fn encode_message(msg: &BepMessage) -> Result<Vec<u8>> {
                 encode_opaque(&mut body, op)?;
             }
         }
+        BepMessage::HoldingsRequest {
+            request_id,
+            folder,
+            paths,
+        } => holdings::encode_request(&mut body, *request_id, folder, paths)?,
+        BepMessage::HoldingsResponse {
+            request_id,
+            fetched_blocks,
+            reports,
+        } => holdings::encode_response(&mut body, *request_id, *fetched_blocks, reports)?,
     }
 
     let body_len = u32::try_from(body.len())
@@ -1842,6 +1783,8 @@ pub fn decode_message(frame: &[u8]) -> Result<BepMessage> {
         MSG_OPLOG_HAVE => decode_oplog_have(rest),
         MSG_OPLOG_REQUEST => decode_oplog_request(rest),
         MSG_OPLOG_DATA => decode_oplog_data(rest),
+        MSG_HOLDINGS_REQUEST => holdings::decode_request(rest),
+        MSG_HOLDINGS_RESPONSE => holdings::decode_response(rest),
         _ => anyhow::bail!("unknown message type: {msg_type}"),
     }
 }
@@ -2469,6 +2412,15 @@ fn decode_version(data: &[u8]) -> Result<(Option<Version>, &[u8])> {
 // XDR primitive codecs live in a child module to keep this file under the
 // source-length cap; imported here so every frame codec uses them unqualified.
 mod xdr;
+
+mod domain;
+#[cfg(test)]
+use domain::CAP_DOMAIN_EXEC;
+pub use domain::{CapabilityDomain, negotiate_domains};
+
+mod holdings;
+pub use holdings::{HoldingReport, MAX_HOLDINGS_PATHS};
+
 use xdr::{
     decode_i32, decode_i64, decode_opaque, decode_opt_i32, decode_opt_i64, decode_opt_string,
     decode_string, decode_string_list, decode_u16, decode_u32, decode_u64, encode_i32, encode_i64,

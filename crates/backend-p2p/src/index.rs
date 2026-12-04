@@ -136,7 +136,7 @@ impl IndexEntry {
 
 /// The `PRAGMA user_version` the newest migration in [`FolderIndex::open`]
 /// leaves a database at.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// What one index holds of a peer's index; see [`FolderIndex::peer_index`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -472,8 +472,25 @@ impl FolderIndex {
             for (path, modified) in &live {
                 Self::write_ancestors_with(&tx, path, *modified)?;
             }
-            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
+            tx.execute_batch("PRAGMA user_version = 7;")
                 .context("migrate to ancestor directory rows")?;
+        }
+
+        if current_version < 8 {
+            // Migration 8: peer copies. A peer that answered a holdings
+            // request with every block of a file at a version is recorded
+            // against that version, so the copy still counts after this node
+            // restarts without asking the peer again.
+            tx.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS peer_copies (
+                    peer_device_id TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    PRIMARY KEY (peer_device_id, path)
+                 );
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))
+            .context("migrate to peer copies")?;
         }
 
         tx.commit().context("commit schema transaction")?;
@@ -1094,6 +1111,9 @@ fn decode_version_blob(blob: &[u8]) -> Result<Vec<(u64, u64)>> {
     }
     Ok(out)
 }
+
+#[path = "index_peer_copies.rs"]
+mod peer_copies;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]

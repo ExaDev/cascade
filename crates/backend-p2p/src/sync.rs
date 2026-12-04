@@ -838,6 +838,9 @@ pub struct SyncEngine {
     /// the map on the next frame.
     exec_stream_consumers:
         Arc<Mutex<HashMap<(String, u64), mpsc::UnboundedSender<ExecStreamEvent>>>>,
+    /// The holdings exchange: whether it is advertised, the fetched-block
+    /// counter and fetch errors it reports, and requests awaiting answers.
+    holdings: Arc<holdings_exchange::HoldingsState>,
 }
 
 impl std::fmt::Debug for SyncEngine {
@@ -917,6 +920,7 @@ impl SyncEngine {
             // via `set_advertise_exec(true)` after the exec subsystem is ready.
             advertise_exec: Arc::new(AtomicBool::new(false)),
             exec_stream_consumers: Arc::new(Mutex::new(HashMap::new())),
+            holdings: Arc::new(holdings_exchange::HoldingsState::default()),
         }
     }
 
@@ -2364,6 +2368,10 @@ mod index_sender;
 // Fetching a file's blocks from peers lives in a child module for the same
 // reason.
 mod block_fetch;
+
+// Asking peers what they hold, and answering them, lives in a child module for
+// the same reason.
+mod holdings_exchange;
 pub use block_fetch::{BlockFetchStats, FETCH_WINDOW_BYTES, fetch_window};
 use index_sender::IndexSession;
 

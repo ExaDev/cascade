@@ -551,6 +551,10 @@ impl Backend for ScopedBackend {
         self.inner.acknowledges(target)
     }
 
+    fn replication_status(&self) -> Option<crate::holdings::ReplicationStatus> {
+        self.inner.replication_status()
+    }
+
     async fn path_holdings(&self, path: &Path) -> anyhow::Result<crate::holdings::PathHoldings> {
         self.inner.path_holdings(path).await
     }

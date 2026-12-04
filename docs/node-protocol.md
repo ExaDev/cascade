@@ -62,13 +62,14 @@ single **Handshake** frame (message type 17) carrying:
 
 The usable capability set for the connection is the **intersection** of what the
 local node advertises and what the peer advertised, taken in the frozen domain
-discriminant order `content < management < exec < oplog`, so the negotiated set
+discriminant order `content < management < exec < oplog < holdings`, so the negotiated set
 is independent of the order either side listed its domains. A peer must not send
 frames for a capability domain that is not in the negotiated set (one the other
 did not advertise), and must reject (or quarantine) frames it does not understand
 rather than guess. A node advertises `exec` only when it has an exec provider
 wired in, and `oplog` only when the oplog subsystem is built; the present
-implementation advertises `content`, `management`, and `exec`.
+implementation advertises `content`, `management`, `holdings`, and `exec` when an
+exec provider is wired in.
 
 A peer that sends `ClusterConfig` (the content domain's opening frame) without a
 preceding Handshake is treated as a **pre-version peer** advertising only
@@ -88,6 +89,7 @@ design.
 | `management`    | `ManageRequest` / `ManageResponse`                              | 1        | implemented                  |
 | `exec`          | PTY/process control (as `management`) + `ExecStream` stdio      | 2        | frozen (v1)                  |
 | `oplog`         | `OplogHave` / `OplogRequest` / `OplogData` per-peer log sync    | 3        | envelope frozen (v1)         |
+| `holdings`      | `HoldingsRequest` / `HoldingsResponse` block holdings exchange  | 4        | frozen (v1)                  |
 
 The `oplog` envelope is frozen; the *entry payload* it carries is opaque, so a
 node may advertise `oplog` only once it has agreed the entry schema with its
@@ -142,6 +144,15 @@ capability-agnostic delegation path as every other token. See
   1. The **internal byte shape of an entry, its signature, and the deterministic
   reduce/merge** are the remaining co-design items — the protocol crate treats each
   entry as opaque bytes and never interprets them.
+- **`holdings` — block holdings exchange.** `HoldingsRequest` asks a peer how
+  many blocks of each named file it holds and at which version;
+  `HoldingsResponse` answers per path, with the peer's count of blocks fetched
+  since it started (a progress counter) and the error that stopped its last
+  fetch of the file, if any. A replication policy counts a peer as a copy of a
+  file only once it has answered with every block of the version the asking
+  node holds, and passes over a peer whose counter stops moving. Answers are
+  read-gated like block requests: a peer that may not read the folder gets the
+  same answer as for a path with no live row. (Implemented.)
 - **`exec` — process/PTY control and streams.** Control verbs travel as
   `management` frames: the seven verbs `pty.spawn`, `pty.write`, `pty.resize`,
   `pty.kill`, `proc.spawn`, `proc.signal`, `proc.kill` are `ManageCommand`
@@ -193,6 +204,8 @@ some) followed, when present, by the value.
 | 21   | `OplogRequest`     | oplog         | yes    |
 | 22   | `OplogData`        | oplog (envelope) |  yes |
 | 23   | `ExecExit`         | exec          | yes    |
+| 24   | `HoldingsRequest`  | holdings      | yes    |
+| 25   | `HoldingsResponse` | holdings      | yes    |
 
 Transport frames (the handshake itself, keepalive, NAT-traversal, and relay
 frames) are domain-independent: every peer speaks them regardless of the
@@ -324,6 +337,24 @@ carries `signal`; the CLI maps it to `128 + signal` per the shell convention.
   reduce/merge consumers apply are the co-design items, not part of the frozen
   envelope.
 
+### Holdings exchange (types 24–25)
+
+- `HoldingsRequest` (24): `u64 request_id`, string `folder`, `u32 path_count`,
+  then `path_count` × string path. `path_count` is at most 1024; a requester
+  with more paths sends several requests.
+- `HoldingsResponse` (25): `u64 request_id` (echoing the request's),
+  `u64 fetched_blocks`, `u32 report_count`, then per report: string `path`, an
+  optional version vector (the `FileInfo` encoding: `u32 count`, then `count` ×
+  (`u64 device_short_id`, `u64 counter`)), `u64 total_blocks`,
+  `u64 held_blocks`, and an optional string `error`. A path with no live row, or
+  any path asked by a peer that may not read the folder, is reported with no
+  version and zero blocks. `report_count` is at most 1024.
+
+A node sends these frames only to a peer that advertised `holdings`, so a peer
+that predates the domain never receives them; such a peer still exchanges
+content, but its copies cannot be verified and a replication policy does not
+count them.
+
 ## Versioning and compatibility
 
 Every connection negotiates a protocol version and capability set at handshake.
@@ -341,7 +372,7 @@ consumed by every implementation's CI:
 - `frames.v1.json` — for each frozen frame, the canonical message described for a
   human and the lowercase hex of its full `[len][type][body]` frame. A conformant
   codec must decode the hex to the message and re-encode the message to exactly
-  the same hex. Covers the handshake, the exec `ManageCommand` verbs, the
+  the same hex. Covers the handshake, the holdings exchange, the exec `ManageCommand` verbs, the
   `ExecStream`/`ExecStreamAck`/`ExecExit` stdio frames, and the oplog frames
   (with arbitrary opaque entry bytes, since the entry payload is not frozen).
 - `handshake.v1.json` — for each `(local domains, peer domains)` pair, the

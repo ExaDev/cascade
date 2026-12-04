@@ -265,6 +265,14 @@ pub trait Backend: Send + Sync {
         })
     }
 
+    /// The verified replication counts of this backend's last placement
+    /// pass, for a backend that places copies by policy (a composite
+    /// backend); `None`, the default, for one that does not or has not run a
+    /// pass yet.
+    fn replication_status(&self) -> Option<crate::holdings::ReplicationStatus> {
+        None
+    }
+
     /// Whether a commit to this backend can count `target`'s acknowledgement
     /// towards a scope's `durability`. A plain backend acknowledges only for
     /// itself; a composite backend also for each of its targets.
