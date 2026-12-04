@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::commit::{Commit, CommitError, Committed, ContentVersion, Fence};
+use crate::commit::{Commit, CommitError, CommitOutcome, Committed, ContentVersion, Fence};
 use crate::holdings::{BlockHolder, HolderBlocks, PathHoldings};
 #[cfg(feature = "p2p")]
 use crate::manage::{DataAuthority, ManageDispatch};
@@ -187,6 +187,26 @@ pub trait Backend: Send + Sync {
     async fn commit(&self, commit: &Commit<'_>) -> anyhow::Result<Committed> {
         let _ = commit;
         Err(unsupported(self.id(), "conditional commit"))
+    }
+
+    /// Commit `commit` as an edit of the version its precondition names,
+    /// leaving a failed precondition to the scope's `conflicts` policy rather
+    /// than to the caller: under `fork` the content lands as a conflict copy
+    /// ([`CommitOutcome::Forked`]), under `reject` the commit is refused with
+    /// [`CommitError::Rejected`]. This is the write for a client that stated
+    /// no condition of its own, whose edit must not replace a version it never
+    /// saw.
+    ///
+    /// The default, for a backend that applies no scope policy, is
+    /// [`Backend::commit`] with a failed precondition returned as it is;
+    /// [`ScopedBackend`](crate::commit::scoped::ScopedBackend) applies the
+    /// path's policy.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::commit`], and [`CommitError::Rejected`] in a reject scope.
+    async fn commit_edit(&self, commit: &Commit<'_>) -> anyhow::Result<CommitOutcome> {
+        self.commit(commit).await.map(CommitOutcome::Landed)
     }
 
     /// The version currently committed at `path` (`None` when nothing is),

@@ -42,8 +42,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use cascade_config::{CascadeConfig, Reads, ScopeClass, Writers};
 
-use super::policy::{CommitOutcome, ScopePolicy, commit_with_policy};
-use super::{Commit, CommitError, Committed, ContentVersion, Fence, Precondition};
+use super::policy::{ScopePolicy, commit_with_policy};
+use super::{Commit, CommitError, CommitOutcome, Committed, ContentVersion, Fence, Precondition};
 use crate::backend::{Backend, BackendError};
 use crate::types::{Change, Cursor, FileEntry, FileId, Quota};
 
@@ -529,6 +529,21 @@ impl Backend for ScopedBackend {
             self.policy.invalidate();
         }
         self.inner.commit(&commit).await
+    }
+
+    /// An edit is admitted as any write to its path is, under this node's
+    /// covering lease when the commit carries none, and a failed precondition
+    /// is resolved by the path's `conflicts` policy.
+    async fn commit_edit(&self, commit: &Commit<'_>) -> anyhow::Result<CommitOutcome> {
+        let (policy, held) = self.admit(commit.path).await?;
+        if is_cascade_file(commit.path) {
+            self.policy.invalidate();
+        }
+        let commit = Commit {
+            fence: commit.fence.clone().or(held),
+            ..commit.clone()
+        };
+        commit_with_policy(self.inner.as_ref(), &policy, &commit, &self.copy_label).await
     }
 
     async fn committed_version(&self, path: &Path) -> anyhow::Result<Option<ContentVersion>> {

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use cascade_config::{Conflicts, PolicyConfig, Reads, ScopeClass, Writers};
 
-use super::{Commit, CommitError, Committed, ContentVersion, Precondition};
+use super::{Commit, CommitError, CommitOutcome, Precondition};
 use crate::backend::Backend;
 use crate::sync::conflict::conflict_vfs_path;
 
@@ -64,23 +64,6 @@ impl ScopePolicy {
             class: config.and_then(|c| c.class).unwrap_or(ScopeClass::Sync),
         }
     }
-}
-
-/// How a commit under a scope policy ended, short of an error.
-#[derive(Debug, Clone)]
-pub enum CommitOutcome {
-    /// The commit landed at its path.
-    Landed(Committed),
-    /// The path had moved on and the scope forks conflicts: the commit was
-    /// kept as a conflict copy beside the current version, which is unchanged.
-    Forked {
-        /// The version the path holds (`None` for nothing).
-        current: Option<ContentVersion>,
-        /// Where the conflict copy landed.
-        copy_path: PathBuf,
-        /// The conflict copy.
-        copy: Committed,
-    },
 }
 
 /// Commit `commit` to `backend` under `policy`.

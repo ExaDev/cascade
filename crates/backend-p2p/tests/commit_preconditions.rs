@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use cascade_config::PolicyConfig;
 use cascade_engine::backend::Backend;
-use cascade_engine::commit::policy::{CommitOutcome, ScopePolicy, commit_with_policy};
+use cascade_engine::commit::CommitOutcome;
+use cascade_engine::commit::policy::{ScopePolicy, commit_with_policy};
 use cascade_engine::commit::{
     Commit, CommitError, ContentVersion, Fence, FencingToken, Precondition,
 };
