@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.161](https://github.com/ExaDev/cascade/compare/cascade-v0.1.160...cascade-v0.1.161) - 2026-12-04
+
+### Fixed
+
+- *(cascade)* label conflict copies with this device's name
+- *(web-api)* take a P2P backend's folder id from its registered id
+
+### Other
+
+- *(cascade)* fold the TUI's go-up check into its match arm guard
+
 ## [0.1.160](https://github.com/ExaDev/cascade/compare/cascade-v0.1.159...cascade-v0.1.160) - 2026-12-04
 
 ### Other
