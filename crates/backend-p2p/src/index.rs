@@ -483,7 +483,10 @@ impl FolderIndex {
     /// Insert or update an entry. Always bumps the row sequence number.
     /// A live entry is written after a live directory row for each ancestor
     /// that has none, outermost first, so in sequence order every directory
-    /// comes before the entries under it.
+    /// comes before the entries under it. A tombstone is written before one
+    /// for each ancestor directory it leaves empty that was only implied by
+    /// the entries under it (one never made with `create_dir`), innermost
+    /// first. Returns the entry's own new sequence.
     ///
     /// The per-file `version` vector is persisted verbatim — callers
     /// are responsible for bumping the local device's counter before
@@ -494,8 +497,11 @@ impl FolderIndex {
     /// delta index exchange relies on every row having its own.
     pub fn upsert(&self, entry: &IndexEntry) -> Result<i64> {
         self.with_conn(|conn| {
-            let row_version = Self::upsert_with(conn, entry)?;
-            self.written.send_replace(row_version);
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row_version = Self::upsert_with(&tx, entry)?;
+            let highest = Self::max_version_with(&tx)?;
+            tx.commit()?;
+            self.written.send_replace(highest);
             Ok(row_version)
         })
     }
@@ -548,9 +554,10 @@ impl FolderIndex {
                     ],
                 )?;
             }
+            let highest = Self::max_version_with(&tx)?;
             tx.commit()?;
-            if let Some(last) = written.last() {
-                self.written.send_replace(last.row_version);
+            if !written.is_empty() {
+                self.written.send_replace(highest);
             }
             Ok(written)
         })
@@ -658,12 +665,72 @@ impl FolderIndex {
     }
 
     /// Write `entry`, after a directory row for each of its ancestors that has
-    /// none when the entry is live; see [`Self::write_ancestors_with`].
+    /// none when the entry is live (see [`Self::write_ancestors_with`]), or
+    /// before retiring the implied ancestors it empties when it is a
+    /// tombstone (see [`Self::retire_implied_ancestors_with`]). Returns the
+    /// entry's own new sequence.
     fn upsert_with(conn: &Connection, entry: &IndexEntry) -> Result<i64> {
-        if !entry.deleted {
-            Self::write_ancestors_with(conn, &entry.path, entry.modified)?;
+        if entry.deleted {
+            let sequence = Self::write_row_with(conn, entry)?;
+            Self::retire_implied_ancestors_with(conn, &entry.path, entry.modified)?;
+            return Ok(sequence);
         }
+        Self::write_ancestors_with(conn, &entry.path, entry.modified)?;
         Self::write_row_with(conn, entry)
+    }
+
+    /// Tombstone each ancestor directory of `path`, innermost first, that was
+    /// only implied by the entries under it and has no live entry left under
+    /// it. An implied directory is one [`Self::write_ancestors_with`] wrote:
+    /// its version vector is empty, where `create_dir` always bumps one, so a
+    /// directory made on purpose stays when emptied. A directory deletion
+    /// reaches a peer only as the tombstones of the files under it (BEP sends
+    /// no directory rows), so this is what removes it there; the writer
+    /// applies the same rule, so every node agrees.
+    fn retire_implied_ancestors_with(conn: &Connection, path: &str, modified: i64) -> Result<()> {
+        let mut child = path;
+        while let Some((ancestor, _)) = child.rsplit_once('/') {
+            child = ancestor;
+            let Some(row) = Self::get_with(conn, ancestor)? else {
+                continue;
+            };
+            if row.deleted {
+                continue;
+            }
+            if !row.is_dir
+                || !row.version.is_empty()
+                || Self::has_live_descendant_with(conn, ancestor)?
+            {
+                // Every directory further out holds this entry, so it stays too.
+                break;
+            }
+            Self::write_row_with(
+                conn,
+                &IndexEntry {
+                    deleted: true,
+                    modified,
+                    ..row
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether any live row lies under the directory `dir`. Paths under it
+    /// sort between `dir/` and `dir0` (`0` follows `/`), so the primary key
+    /// index answers it.
+    fn has_live_descendant_with(conn: &Connection, dir: &str) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM files WHERE path > ?1 AND path < ?2 AND deleted = 0)",
+            params![format!("{dir}/"), format!("{dir}0")],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn max_version_with(conn: &Connection) -> Result<i64> {
+        let highest: Option<i64> =
+            conn.query_row("SELECT MAX(version) FROM files", [], |r| r.get(0))?;
+        Ok(highest.unwrap_or(0))
     }
 
     /// Write a live directory row for each ancestor of `path` that has no
@@ -746,7 +813,8 @@ impl FolderIndex {
     pub fn mark_deleted(&self, path: &str) -> Result<i64> {
         let now = chrono::Utc::now().timestamp();
         self.with_conn(|conn| {
-            let row_version = conn.query_row(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row_version = tx.query_row(
                 "UPDATE files
                  SET deleted = 1, modified = ?2,
                      version = (SELECT COALESCE(MAX(version), 0) + 1 FROM files)
@@ -755,7 +823,10 @@ impl FolderIndex {
                 params![path, now],
                 |r| r.get(0),
             )?;
-            self.written.send_replace(row_version);
+            Self::retire_implied_ancestors_with(&tx, path, now)?;
+            let highest = Self::max_version_with(&tx)?;
+            tx.commit()?;
+            self.written.send_replace(highest);
             Ok(row_version)
         })
     }
