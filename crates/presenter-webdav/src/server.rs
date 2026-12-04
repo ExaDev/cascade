@@ -97,7 +97,7 @@ fn empty_response(status: StatusCode) -> Response {
 
 /// Largest `PUT` body the server accepts by default, in bytes (10 MiB).
 ///
-/// [`Backend::upload`](cascade_engine::backend::Backend::upload) and `update` take the whole content as one slice, so the server holds each body in memory until the backend and the cache have it; this limit bounds that. Larger files need uploads streamed to the backend.
+/// [`Backend::upload`] and `update` take the whole content as one slice, so the server holds each body in memory until the backend and the cache have it; this limit bounds that. Larger files need uploads streamed to the backend.
 pub const DEFAULT_MAX_PUT_BODY_BYTES: usize = 10 * 1024 * 1024;
 
 /// Shared state passed to all axum handlers.
