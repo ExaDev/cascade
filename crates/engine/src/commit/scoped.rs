@@ -16,9 +16,11 @@
 //!   (the block stores all do) goes through [`commit_with_policy`] so the size
 //!   is applied; a backend without commits stores whole objects and has no
 //!   blocks to size.
-//! - A `class = volume` scope refuses every read and write other than of its
-//!   own `.cascade` files, since the volume class is disabled
-//!   ([`volume_class_disabled`]).
+//! - The volume class is disabled ([`volume_class_disabled`]): a `class =
+//!   volume` scope refuses every read and write made through this wrapper
+//!   other than of its own `.cascade` files, and a `.cascade` file setting
+//!   `class = volume` is refused when written through it. Blocks a P2P peer
+//!   requests are served from the block store, below this layer.
 //! - Under `reads = latest` a read returns content whose committed version did
 //!   not change while it was read (retried up to [`LATEST_READ_ATTEMPTS`]
 //!   times), and [`Backend::reads_latest`] tells a presenter not to serve that
@@ -91,6 +93,26 @@ pub fn is_cascade_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| CASCADE_FILES.iter().any(|(file, _)| *file == name))
+}
+
+/// Refuse `data` written as the `.cascade` file at `path` when it sets
+/// `class = volume`: configuring a volume scope is the error while the class
+/// is disabled ([`volume_class_disabled`]). Content that does not parse is
+/// let through, since reading it then fails every operation in its scope.
+fn refuse_volume_setting(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str());
+    let Some((_, parse)) = CASCADE_FILES.iter().find(|(file, _)| Some(*file) == name) else {
+        return Ok(());
+    };
+    let class = std::str::from_utf8(data)
+        .ok()
+        .and_then(|text| parse(text).ok())
+        .and_then(|config| config.policy)
+        .and_then(|policy| policy.class);
+    if class == Some(ScopeClass::Volume) {
+        return Err(volume_class_disabled().into());
+    }
+    Ok(())
 }
 
 type Layer = Option<CascadeConfig>;
@@ -302,6 +324,7 @@ impl ScopedBackend {
     {
         let (policy, fence) = self.admit(path).await?;
         if is_cascade_file(path) {
+            refuse_volume_setting(path, data)?;
             self.policy.invalidate();
         }
         if policy.writers == Writers::Any && policy.block_size.is_none() {
@@ -524,6 +547,7 @@ impl Backend for ScopedBackend {
             commit.block_size = commit.block_size.or(policy.block_size);
         }
         if is_cascade_file(commit.path) {
+            refuse_volume_setting(commit.path, commit.data)?;
             self.policy.invalidate();
         }
         self.inner.commit(&commit).await
@@ -535,6 +559,7 @@ impl Backend for ScopedBackend {
     async fn commit_edit(&self, commit: &Commit<'_>) -> anyhow::Result<CommitOutcome> {
         let (policy, held) = self.admit(commit.path).await?;
         if is_cascade_file(commit.path) {
+            refuse_volume_setting(commit.path, commit.data)?;
             self.policy.invalidate();
         }
         let commit = Commit {

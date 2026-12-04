@@ -67,9 +67,11 @@ impl ScopePolicy {
     }
 }
 
-/// The error every read and write in a `class = volume` scope gets, other
-/// than of the scope's own `.cascade` files, which stay readable and writable
-/// so the setting can be changed or removed.
+/// The error a `class = volume` scope gives every read and write through
+/// [`super::scoped::ScopedBackend`] and [`commit_with_policy`], other than of
+/// the scope's own `.cascade` files, which stay readable and writable so the
+/// setting can be removed; writing a `.cascade` file that sets `class =
+/// volume` gets it too.
 ///
 /// The volume class is disabled: it stays so until positional block writes,
 /// a flush acknowledged by the scope's `durability` targets, and a stale
@@ -81,7 +83,7 @@ pub fn volume_class_disabled() -> CommitError {
     CommitError::PolicyUnavailable {
         key: "class",
         value: "volume".to_owned(),
-        reason: "the volume class is disabled until positional writes, durable flush and fencing on every target pass its acceptance gate; a volume scope can be neither read nor written, so remove `class = volume` from its .cascade file",
+        reason: "the volume class is disabled until positional writes, durable flush and fencing on every target pass its acceptance gate; a volume scope can be neither configured, read nor written, so remove `class = volume` from its .cascade file",
     }
 }
 

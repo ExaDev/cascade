@@ -1,5 +1,7 @@
 use anyhow::Result;
-use cascade_config::merge;
+use cascade_config::{ScopeClass, merge};
+use cascade_engine::commit::policy::volume_class_disabled;
+use cascade_engine::commit::scoped::CASCADE_FILES;
 use std::path::Path;
 
 /// Show the resolved .cascade config for a directory.
@@ -56,27 +58,46 @@ pub fn validate() -> Result<()> {
 
     println!("Validating .cascade files under: {}", current.display());
 
-    walk_and_validate(&current)?;
+    validate_tree(&current)?;
 
     println!("Validation complete.");
     Ok(())
 }
 
-fn walk_and_validate(dir: &Path) -> Result<()> {
-    if let Some(config) = cascade_config::parse::load_dir(dir) {
-        for rule in &config.ignore {
-            if rule.pattern.is_empty() {
-                anyhow::bail!("empty ignore pattern in {}", dir.join(".cascade").display());
-            }
+/// Validate every `.cascade` file under `dir`, in each format the daemon
+/// reads.
+///
+/// # Errors
+///
+/// A file that cannot be read or parsed (the daemon fails every operation in
+/// its scope), an empty ignore pattern, or a `class = volume` setting, which
+/// is refused while the volume class is disabled.
+fn validate_tree(dir: &Path) -> Result<()> {
+    let mut found = false;
+    for (name, parse) in CASCADE_FILES {
+        let path = dir.join(name);
+        if !path.exists() {
+            continue;
         }
+        found = true;
+        let config = parse(&std::fs::read_to_string(&path)?)
+            .map_err(|error| error.context(format!("parse {}", path.display())))?;
+        if config.ignore.iter().any(|rule| rule.pattern.is_empty()) {
+            anyhow::bail!("empty ignore pattern in {}", path.display());
+        }
+        if config.policy.and_then(|policy| policy.class) == Some(ScopeClass::Volume) {
+            return Err(anyhow::Error::from(volume_class_disabled())
+                .context(format!("{} sets class = volume", path.display())));
+        }
+    }
+    if found {
         println!("  OK: {}", dir.display());
     }
 
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.file_type()?.is_dir() {
-                walk_and_validate(&entry.path())?;
-            }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            validate_tree(&entry.path())?;
         }
     }
 
