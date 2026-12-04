@@ -399,7 +399,10 @@ async fn writing_a_volume_class_setting_is_refused() {
             .await
             .unwrap_err(),
         backend
-            .update(&FileId("mem:vol/.cascade".into()), b":policy class=volume\n")
+            .update(
+                &FileId("mem:vol/.cascade".into()),
+                b":policy class=volume\n",
+            )
             .await
             .unwrap_err(),
         backend
@@ -428,7 +431,10 @@ async fn writing_a_volume_class_setting_is_refused() {
             "{error:#}"
         );
     }
-    assert_eq!(inner.body("vol/.cascade").as_deref(), Some(":policy class=sync\n"));
+    assert_eq!(
+        inner.body("vol/.cascade").as_deref(),
+        Some(":policy class=sync\n")
+    );
     assert_eq!(inner.body("vol/.cascade.toml"), None);
     assert_eq!(inner.body("vol/.cascade.json"), None);
     assert_eq!(inner.body("vol/.cascade.yaml"), None);
