@@ -79,6 +79,31 @@ fn paths(changes: &[Change]) -> Vec<String> {
     paths
 }
 
+/// A store child that cannot answer does not hold back the feed: the
+/// authority's changes are reported and the store keeps its cursor, so it is
+/// read from there once it answers again.
+#[tokio::test]
+async fn changes_go_on_without_a_store_child_that_cannot_answer() {
+    let mesh_dir = tempfile::tempdir().unwrap();
+    let mesh = p2p(&mesh_dir);
+    mesh.upload(Path::new("doc.txt"), b"one", &FileId("mesh:root".into()))
+        .await
+        .unwrap();
+    let all = composite(
+        vec![
+            ("mesh".into(), mesh.clone()),
+            ("vault".into(), unreachable("vault")),
+        ],
+        &[],
+    );
+    let earlier = Cursor(r#"{"vault":"kept"}"#.into());
+    let (changes, cursor) = all.changes(Some(&earlier)).await.unwrap();
+    assert_eq!(paths(&changes), ["doc.txt"]);
+    let map: std::collections::BTreeMap<String, String> = serde_json::from_str(&cursor.0).unwrap();
+    assert_eq!(map.get("vault").map(String::as_str), Some("kept"));
+    assert!(map.contains_key("mesh"));
+}
+
 /// A path two children hold is reported once, a path only a store child
 /// holds is reported from it, every id is in the composite's namespace, and
 /// the cursor carries one entry per child.
