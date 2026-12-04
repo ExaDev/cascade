@@ -7,7 +7,7 @@ use std::time::Duration;
 use cascade_p2p::discovery::{DISCOVERY_PORT, DiscoveredPeer};
 
 /// Window each [`cascade_p2p::discovery::LanDiscovery::listen_all`] call listens for before returning the peers seen.
-pub(crate) const LAN_LISTEN_WINDOW: Duration = Duration::from_secs(15);
+pub const LAN_LISTEN_WINDOW: Duration = Duration::from_secs(15);
 
 /// Pause after the first failed listen. A failed bind returns at once rather than after the window, so the loop waits the window a working listen would have taken: a failing listen never retries faster than a working one.
 const LAN_LISTEN_RETRY_FIRST_PAUSE: Duration = LAN_LISTEN_WINDOW;
@@ -28,7 +28,7 @@ fn retry_pause(consecutive_failures: u32) -> Duration {
 /// Listen with `listen` in a loop and pass each window's peers to `on_peers`, until `cancel` flips to `true`.
 ///
 /// A failed listen is retried after [`retry_pause`], so a discovery port another process holds costs one attempt per pause rather than a busy loop. The first failure of a run is logged once at warn with the port and the error; the first listen that works again is logged once at info with the number of attempts that failed. Cancellation is observed while a listen or a pause is in flight.
-pub(crate) async fn listen_with_backoff<L, F, P, G>(
+pub async fn listen_with_backoff<L, F, P, G>(
     mut listen: L,
     mut on_peers: P,
     mut cancel: tokio::sync::watch::Receiver<bool>,
