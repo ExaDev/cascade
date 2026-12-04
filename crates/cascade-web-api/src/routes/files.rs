@@ -61,12 +61,6 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/folders/{folder}/move", post(move_entry_handler))
 }
 
-/// The VFS path base for a canonical folder id (`p2p-<name>` → `<name>`), the
-/// prefix the engine mounts the backend at.
-fn folder_base(folder_id: &str) -> PathBuf {
-    PathBuf::from(folder_id.strip_prefix("p2p-").unwrap_or(folder_id))
-}
-
 /// Query parameters for `children`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,8 +147,8 @@ async fn file_etag(
 }
 
 /// The backend serving `path` in `folder`, with the path relative to it.
-fn resolve(state: &AppState, folder: &str, path: &str) -> (Arc<dyn Backend>, PathBuf) {
-    let rel = folder_base(folder).join(path.trim_start_matches('/'));
+fn resolve(state: &AppState, base: &FsPath, path: &str) -> (Arc<dyn Backend>, PathBuf) {
+    let rel = base.join(path.trim_start_matches('/'));
     let vfs = state.engine.vfs();
     let tree = vfs
         .read()
@@ -203,10 +197,10 @@ async fn children(
         Capability::StatusRead,
         &Scope::folder(folder.clone()),
     )?;
-    require_known_folder(&state, &folder)?;
+    let base = require_known_folder(&state, &folder)?;
 
     let sub_path = query.path.clone().unwrap_or_default();
-    let listing = read_dir(&state, &folder, &sub_path).await?;
+    let listing = read_dir(&state, &base, &sub_path).await?;
 
     let limit = query
         .limit
@@ -249,9 +243,9 @@ async fn folder_entry(
         Capability::StatusRead,
         &Scope::folder(folder.clone()),
     )?;
-    require_known_folder(&state, &folder)?;
-    let entry = metadata(&state, &folder, &path).await?;
-    let (backend, backend_rel) = resolve(&state, &folder, &path);
+    let base = require_known_folder(&state, &folder)?;
+    let entry = metadata(&state, &base, &path).await?;
+    let (backend, backend_rel) = resolve(&state, &base, &path);
     let etag = if entry.is_dir {
         None
     } else {
@@ -273,8 +267,8 @@ async fn folder_holdings(
         Capability::StatusRead,
         &Scope::folder(folder.clone()),
     )?;
-    require_known_folder(&state, &folder)?;
-    let rel = folder_base(&folder).join(path.trim_start_matches('/'));
+    let base = require_known_folder(&state, &folder)?;
+    let rel = base.join(path.trim_start_matches('/'));
     let vfs = state.engine.vfs();
     let (backend, backend_rel) = {
         let tree = vfs
@@ -303,14 +297,14 @@ async fn search(
         Capability::StatusRead,
         &Scope::folder(folder.clone()),
     )?;
-    require_known_folder(&state, &folder)?;
+    let base = require_known_folder(&state, &folder)?;
 
     let limit = query
         .limit
         .unwrap_or(DEFAULT_PAGE_LIMIT)
         .clamp(MIN_PAGE_LIMIT, MAX_PAGE_LIMIT);
     let needle = query.q.to_lowercase();
-    let listing = read_dir(&state, &folder, "").await?;
+    let listing = read_dir(&state, &base, "").await?;
     let entries: Vec<FileEntry> = listing
         .iter()
         .filter(|entry| entry.name.to_lowercase().contains(&needle))
@@ -362,9 +356,9 @@ async fn fetch_file(
         Capability::DataRead,
         &Scope::folder(folder.to_owned()),
     )?;
-    require_known_folder(state, folder)?;
+    let base = require_known_folder(state, folder)?;
 
-    let entry = metadata(state, folder, path).await?;
+    let entry = metadata(state, &base, path).await?;
     if entry.is_dir {
         return Err(ApiError::unprocessable("path is a directory, not a file"));
     }
@@ -376,13 +370,13 @@ async fn fetch_file(
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type);
-    let (backend, backend_rel) = resolve(state, folder, path);
+    let (backend, backend_rel) = resolve(state, &base, path);
     if let Some(etag) = file_etag(backend.as_ref(), &backend_rel, &entry).await? {
         builder = builder.header(header::ETAG, format!("\"{etag}\""));
     }
 
     let body = if include_body {
-        let bytes = download(state, folder, &entry).await?;
+        let bytes = download(state, &base, &entry).await?;
         Body::from(bytes)
     } else {
         Body::empty()
@@ -406,7 +400,7 @@ async fn put_file(
         Capability::DataWrite,
         &Scope::folder(folder.clone()),
     )?;
-    require_known_folder(&state, &folder)?;
+    let base = require_known_folder(&state, &folder)?;
 
     if body.len() > state.bind.max_body_bytes {
         return Err(ApiError::new(
@@ -419,7 +413,7 @@ async fn put_file(
         ));
     }
 
-    let (backend, backend_rel) = resolve(&state, &folder, &path);
+    let (backend, backend_rel) = resolve(&state, &base, &path);
 
     // A conditional write names the version it read: the backend checks it
     // and writes in one step, so of two writers that read the same version
@@ -488,10 +482,10 @@ async fn delete_file(
         Capability::DataWrite,
         &Scope::folder(folder.clone()),
     )?;
-    require_known_folder(&state, &folder)?;
+    let base = require_known_folder(&state, &folder)?;
 
-    let entry = metadata(&state, &folder, &path).await?;
-    let base = folder_base(&folder);
+    let entry = metadata(&state, &base, &path).await?;
+
     let rel = base.join(path.trim_start_matches('/'));
     let vfs = state.engine.vfs();
     let backend = {
@@ -531,7 +525,7 @@ async fn create_dir_handler(
         Capability::DataWrite,
         &Scope::folder(folder.clone()),
     )?;
-    require_known_folder(&state, &folder)?;
+    let base = require_known_folder(&state, &folder)?;
 
     let dir_name = body.and_then(|Json(b)| b.name).unwrap_or_else(|| {
         FsPath::new(&path)
@@ -539,7 +533,6 @@ async fn create_dir_handler(
             .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned())
     });
 
-    let base = folder_base(&folder);
     let rel = base.join(path.trim_start_matches('/'));
     let vfs = state.engine.vfs();
     let (backend, backend_rel) = {
@@ -607,9 +600,8 @@ async fn move_entry_handler(
         Capability::DataWrite,
         &Scope::folder(folder.clone()),
     )?;
-    require_known_folder(&state, &folder)?;
+    let base = require_known_folder(&state, &folder)?;
 
-    let base = folder_base(&folder);
     let src_rel = base.join(body.from.trim_start_matches('/'));
     let dst_rel = base.join(body.to.trim_start_matches('/'));
     let vfs = state.engine.vfs();
@@ -653,11 +645,11 @@ async fn archive(
 ) -> Result<Response, ApiError> {
     require_data_plane_ready(&state)?;
     session.require(&state, Capability::DataRead, &Scope::folder(folder.clone()))?;
-    require_known_folder(&state, &folder)?;
+    let base = require_known_folder(&state, &folder)?;
 
     // Collect (path, bytes) for every file in the subtree, then build the tar.
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    collect_subtree(&state, &folder, "", &mut files).await?;
+    collect_subtree(&state, &base, "", &mut files).await?;
 
     let gz = build_targz(&files)
         .map_err(|e| ApiError::internal(format!("could not build archive: {e}")))?;
@@ -682,10 +674,10 @@ async fn archive(
 /// guard is `!Send`, so it can never be held across an `.await`.)
 async fn read_dir(
     state: &AppState,
-    folder: &str,
+    base: &FsPath,
     sub_path: &str,
 ) -> Result<Vec<DirEntry>, ApiError> {
-    let path = folder_base(folder).join(sub_path.trim_start_matches('/'));
+    let path = base.join(sub_path.trim_start_matches('/'));
     let vfs = state.engine.vfs();
     let (backend, child_dirs) = {
         let tree = vfs
@@ -729,8 +721,12 @@ async fn read_dir(
 }
 
 /// Fetch a single entry's metadata within a folder via the VFS.
-async fn metadata(state: &AppState, folder: &str, path: &str) -> Result<EngineFileEntry, ApiError> {
-    let rel = folder_base(folder).join(path.trim_start_matches('/'));
+async fn metadata(
+    state: &AppState,
+    base: &FsPath,
+    path: &str,
+) -> Result<EngineFileEntry, ApiError> {
+    let rel = base.join(path.trim_start_matches('/'));
     let vfs = state.engine.vfs();
     let (backend, backend_rel) = {
         let tree = vfs
@@ -748,10 +744,10 @@ async fn metadata(state: &AppState, folder: &str, path: &str) -> Result<EngineFi
 /// Download a file's content via the owning backend.
 async fn download(
     state: &AppState,
-    folder: &str,
+    base: &FsPath,
     entry: &EngineFileEntry,
 ) -> Result<Vec<u8>, ApiError> {
-    let rel = folder_base(folder);
+    let rel = base.to_path_buf();
     let vfs = state.engine.vfs();
     let backend = {
         let tree = vfs
@@ -770,11 +766,11 @@ async fn download(
 /// Recursively collect every file's content under a folder subtree.
 async fn collect_subtree(
     state: &AppState,
-    folder: &str,
+    base: &FsPath,
     sub_path: &str,
     out: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), ApiError> {
-    let entries = read_dir(state, folder, sub_path).await?;
+    let entries = read_dir(state, base, sub_path).await?;
     for entry in entries {
         let child_path = if sub_path.is_empty() {
             entry.name.clone()
@@ -782,10 +778,10 @@ async fn collect_subtree(
             format!("{}/{}", sub_path.trim_end_matches('/'), entry.name)
         };
         if entry.is_dir {
-            Box::pin(collect_subtree(state, folder, &child_path, out)).await?;
+            Box::pin(collect_subtree(state, base, &child_path, out)).await?;
         } else {
-            let meta = metadata(state, folder, &child_path).await?;
-            let bytes = download(state, folder, &meta).await?;
+            let meta = metadata(state, base, &child_path).await?;
+            let bytes = download(state, base, &meta).await?;
             out.push((child_path, bytes));
         }
     }

@@ -28,23 +28,38 @@ const WRITERS: usize = 8;
 /// Rounds per backend, each on a fresh file.
 const ROUNDS: usize = 20;
 
-const FOLDER: &str = "p2p-shared";
-
 struct Api {
     router: Router,
+    /// The folder id the file routes serve the backend under.
+    folder: &'static str,
     token: String,
     node: DeviceId,
     _dir: tempfile::TempDir,
 }
 
 impl Api {
-    fn new(make_backend: impl FnOnce(&std::path::Path) -> Arc<dyn Backend>) -> Self {
+    /// An API over one backend of `backend_type` mounted at `shared`, which the
+    /// engine registers under that type: a P2P backend is served as folder
+    /// `p2p-shared`, any other as `shared`.
+    fn new(
+        backend_type: &str,
+        make_backend: impl FnOnce(&std::path::Path) -> Arc<dyn Backend>,
+    ) -> Self {
+        let folder = if backend_type == "p2p" {
+            "p2p-shared"
+        } else {
+            "shared"
+        };
         let dir = tempfile::tempdir().unwrap();
         let backend = make_backend(dir.path());
         let engine = Engine::new(EngineConfig {
             db_path: dir.path().join("state.db"),
             mount_point: dir.path().join("mount"),
-            backends: vec![MountedBackend::new(Some("shared".into()), "p2p", backend)],
+            backends: vec![MountedBackend::new(
+                Some("shared".into()),
+                backend_type,
+                backend,
+            )],
             cache_dir: None,
             enable_p2p: true,
             p2p_data_dir: Some(dir.path().join("p2p")),
@@ -54,12 +69,6 @@ impl Api {
             backend_factory: None,
         })
         .unwrap();
-        // The file routes serve registered P2P folders: `p2p-shared` names
-        // the backend mounted at `shared`.
-        engine
-            .db()
-            .register_backend("shared", "p2p", "shared", Some("shared"), None)
-            .unwrap();
         let identity = engine.device_identity().unwrap().clone();
         let node = DeviceId::new(identity.device_id.clone());
         let token = CapabilityToken::issue(
@@ -67,7 +76,7 @@ impl Api {
             &identity,
             &node,
             Capability::DataWrite,
-            Scope::folder(FOLDER),
+            Scope::folder(folder),
             Utc::now() + Duration::days(1),
         )
         .unwrap();
@@ -90,6 +99,7 @@ impl Api {
         state.readiness.set_data_plane_ready(true);
         Self {
             router: cascade_web_api::build_router(state),
+            folder,
             token: format!(
                 "Bearer {}",
                 BASE64.encode(&serde_json::to_vec(&token).unwrap())
@@ -102,7 +112,7 @@ impl Api {
     fn put(&self, path: &str, body: &str, if_match: Option<&str>) -> Request<Body> {
         let mut req = Request::builder()
             .method("PUT")
-            .uri(format!("/v1/files/{FOLDER}/entries/{path}"))
+            .uri(format!("/v1/files/{}/entries/{path}", self.folder))
             .header(header::AUTHORIZATION, &self.token)
             .header(BEARER_DEVICE_HEADER, self.node.as_str());
         if let Some(etag) = if_match {
@@ -165,7 +175,7 @@ async fn exactly_one_conditional_put_wins(api: &Api) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn racing_conditional_puts_on_a_local_backend() {
-    let api = Api::new(|dir| {
+    let api = Api::new("local", |dir| {
         let root = dir.join("local");
         std::fs::create_dir_all(&root).unwrap();
         let config: toml::Value = toml::from_str(&format!(
@@ -180,7 +190,7 @@ async fn racing_conditional_puts_on_a_local_backend() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn racing_conditional_puts_on_a_p2p_backend() {
-    let api = Api::new(|dir| {
+    let api = Api::new("p2p", |dir| {
         Arc::new(
             cascade_backend_p2p::P2pBackend::open(cascade_backend_p2p::P2pBackendConfig {
                 instance_id: "shared".into(),
@@ -201,7 +211,7 @@ async fn racing_conditional_puts_on_a_p2p_backend() {
 /// not exist, is refused with 412 and writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_or_absent_if_match_is_412() {
-    let api = Api::new(|dir| {
+    let api = Api::new("local", |dir| {
         let root = dir.join("local");
         std::fs::create_dir_all(&root).unwrap();
         let config: toml::Value = toml::from_str(&format!(

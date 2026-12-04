@@ -255,8 +255,7 @@ capability, brief body and response, error codes.
 All routes under `/v1/files/{folder}/...` require `data:read` (read)
 or `data:write` (write) over the folder. All routes under
 `/v1/folders/{folder}/...` require `status:read` over the folder.
-`{folder}` is the canonical BEP folder id (`p2p-<name>`); unknown
-folders are `404 not_found`.
+`{folder}` is a P2P backend's canonical BEP folder id (`p2p-<name>`) or any other mounted backend's name (a composite, local, S3 or Drive mount), resolved to the prefix the backend is mounted at; unknown folders are `404 not_found`.
 
 - `GET /v1/folders/{folder}/children?path=&limit=&cursor=` — list
   directory entries. Response:
