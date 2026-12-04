@@ -655,6 +655,8 @@ pub struct SyncEngine {
     /// Device ids to ask for a missing block first, in order; see
     /// [`Self::prefer_peers`].
     preferred_peers: Arc<Mutex<Vec<String>>>,
+    /// The work block fetches have done; see [`Self::block_fetch_stats`].
+    fetch_counters: Arc<block_fetch::BlockFetchCounters>,
     /// Record of every peer we have successfully connected to (either
     /// direction), keyed by device ID. Populated as a local artefact for
     /// future gossip work; the transport itself is not wired yet.
@@ -861,6 +863,7 @@ impl SyncEngine {
             trusted: Arc::new(Mutex::new(Vec::new())),
             peers: Arc::new(Mutex::new(HashMap::new())),
             preferred_peers: Arc::new(Mutex::new(Vec::new())),
+            fetch_counters: Arc::new(block_fetch::BlockFetchCounters::default()),
             peer_book: Arc::new(RwLock::new(PeerBook::new())),
             local_nat_type: Arc::new(RwLock::new(NatType::Unknown)),
             local_external_addr: Arc::new(RwLock::new(None)),
@@ -1437,6 +1440,13 @@ impl SyncEngine {
     /// asked after them.
     pub async fn prefer_peers(&self, order: Vec<String>) {
         *self.preferred_peers.lock().await = order;
+    }
+
+    /// The block requests this engine has sent, the empty answers it has
+    /// had, and the most it has had in flight at once.
+    #[must_use]
+    pub fn block_fetch_stats(&self) -> BlockFetchStats {
+        self.fetch_counters.snapshot()
     }
 
     pub async fn has_peer(&self, device_id: &str) -> bool {
@@ -2212,7 +2222,8 @@ impl SyncEngine {
         let offset = (block_index as u64) * u64::from(block_size);
         let mut failures = Vec::with_capacity(peers.len());
         for (device_id, handle) in peers {
-            match handle
+            let in_flight = self.fetch_counters.start();
+            let answer = handle
                 .request_block(
                     self.folder_id.clone(),
                     name.to_string(),
@@ -2220,8 +2231,12 @@ impl SyncEngine {
                     block_size,
                     hash,
                 )
-                .await
-            {
+                .await;
+            drop(in_flight);
+            if matches!(answer, Err(PeerFetchFailure::Empty { .. })) {
+                self.fetch_counters.note_empty();
+            }
+            match answer {
                 Ok(data) => return Ok(data),
                 Err(failure) => {
                     warn!(
@@ -2426,6 +2441,11 @@ mod conflict_worker;
 
 // The per-session index sender lives in a child module for the same reason.
 mod index_sender;
+
+// Fetching a file's blocks from peers lives in a child module for the same
+// reason.
+mod block_fetch;
+pub use block_fetch::{BlockFetchStats, FETCH_WINDOW_BYTES, fetch_window};
 use index_sender::IndexSession;
 
 #[cfg(test)]

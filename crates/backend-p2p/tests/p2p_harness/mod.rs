@@ -118,6 +118,14 @@ impl Node {
             .unwrap();
     }
 
+    /// Write `body` at `path` as this node's own upload.
+    pub async fn put_bytes(&self, path: &str, body: &[u8]) {
+        self.backend
+            .upload(Path::new(path), body, &self.root())
+            .await
+            .unwrap();
+    }
+
     pub async fn remove(&self, path: &str) {
         let entry = self.backend.metadata(Path::new(path)).await.unwrap();
         self.backend.delete(&entry).await.unwrap();
@@ -235,41 +243,81 @@ impl Link {
     }
 }
 
-/// Copy `from` to `to`, adding every byte to `bytes`, and when `rate` is set
-/// sleeping after each chunk so the pipe carries at most `rate` bytes a second.
+/// How a [`link`] carries traffic: its rate and the one-way delay it adds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Shape {
+    /// The most bytes a second each direction carries (`None`: unlimited).
+    pub rate: Option<u64>,
+    /// How long each chunk takes to arrive after it was sent. Chunks are
+    /// delayed independently, so many requests can be on the wire at once,
+    /// as on a real link with this one-way latency.
+    pub latency: Duration,
+}
+
+/// Copy `from` to `to`, adding every byte to `bytes`, delaying each chunk by
+/// the shape's latency, and when a rate is set sleeping after each chunk so
+/// the pipe carries at most that many bytes a second.
 async fn pump(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
     bytes: Arc<AtomicU64>,
-    rate: Option<u64>,
+    shape: Shape,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = match from.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => n,
-        };
-        if to.write_all(&buf[..n]).await.is_err() {
-            return;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+    let reader = async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = match from.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            let due = tokio::time::Instant::now() + shape.latency;
+            if tx.send((due, buf[..n].to_vec())).is_err() {
+                return;
+            }
         }
-        let n = u64::try_from(n).unwrap();
-        bytes.fetch_add(n, Ordering::Relaxed);
-        if let Some(rate) = rate {
-            tokio::time::sleep(Duration::from_nanos(n * 1_000_000_000 / rate)).await;
+    };
+    let writer = async move {
+        while let Some((due, chunk)) = rx.recv().await {
+            tokio::time::sleep_until(due).await;
+            if to.write_all(&chunk).await.is_err() {
+                return;
+            }
+            let n = u64::try_from(chunk.len()).unwrap();
+            bytes.fetch_add(n, Ordering::Relaxed);
+            if let Some(rate) = shape.rate {
+                tokio::time::sleep(Duration::from_nanos(n * 1_000_000_000 / rate)).await;
+            }
         }
-    }
+    };
+    // The writer drains what the reader queued, then ends when the reader's
+    // end of the queue is dropped.
+    tokio::join!(reader, writer);
 }
 
 /// Connect `dialler` to `listener` through a forwarder and wait until both
 /// sides register the session.
 pub async fn link(dialler: &Node, listener: &mut Node) -> Link {
-    link_limited(dialler, listener, None).await
+    link_shaped(dialler, listener, Shape::default()).await
 }
 
 /// [`link`] with the forwarder carrying at most `rate` bytes a second each
 /// way (`None`: unlimited).
 pub async fn link_limited(dialler: &Node, listener: &mut Node, rate: Option<u64>) -> Link {
+    link_shaped(
+        dialler,
+        listener,
+        Shape {
+            rate,
+            ..Shape::default()
+        },
+    )
+    .await
+}
+
+/// [`link`] with the forwarder shaping both directions as `shape` says.
+pub async fn link_shaped(dialler: &Node, listener: &mut Node, shape: Shape) -> Link {
     let target = listener.listen().await;
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
@@ -284,8 +332,8 @@ pub async fn link_limited(dialler: &Node, listener: &mut Node, rate: Option<u64>
                 let outbound = TcpStream::connect(target).await.unwrap();
                 let (in_read, in_write) = inbound.into_split();
                 let (out_read, out_write) = outbound.into_split();
-                let up = pump(in_read, out_write, counted.clone(), rate);
-                let down = pump(out_read, in_write, counted, rate);
+                let up = pump(in_read, out_write, counted.clone(), shape);
+                let down = pump(out_read, in_write, counted, shape);
                 // Either direction closing ends the connection, as a cut does.
                 tokio::select! {
                     () = up => {}
@@ -322,13 +370,18 @@ pub struct Mesh {
 impl Mesh {
     /// `names.len()` trusted nodes, each linked to every other.
     pub async fn new(names: &[&str]) -> Self {
+        Self::shaped(names, Shape::default()).await
+    }
+
+    /// [`Self::new`] with every link shaped as `shape` says.
+    pub async fn shaped(names: &[&str], shape: Shape) -> Self {
         let mut nodes: Vec<Node> = names.iter().map(|name| Node::new(name)).collect();
         trust_all(&nodes.iter().collect::<Vec<_>>()).await;
         let mut links = Vec::new();
         for a in 0..nodes.len() {
             for b in (a + 1)..nodes.len() {
                 let (left, right) = nodes.split_at_mut(b);
-                links.push((a, b, link(&left[a], &mut right[0]).await));
+                links.push((a, b, link_shaped(&left[a], &mut right[0], shape).await));
             }
         }
         Self { nodes, links }
