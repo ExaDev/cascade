@@ -166,12 +166,10 @@ async fn handle_key(
                 app.refresh(engine).await;
             }
         }
-        KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => {
-            if app.current_path != "/" {
-                app.current_path = parent_vfs_path(&app.current_path);
-                app.selected = 0;
-                app.refresh(engine).await;
-            }
+        KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace if app.current_path != "/" => {
+            app.current_path = parent_vfs_path(&app.current_path);
+            app.selected = 0;
+            app.refresh(engine).await;
         }
         KeyCode::Char('p') => {
             if let Some(path) = app.selected_path() {
