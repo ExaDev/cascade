@@ -796,6 +796,25 @@ jobs:
           path: ${{ runner.temp }}/sccache
           key: sccache-test-${{ matrix.target }}-${{ github.sha }}
 
+  composite-scale:
+    # The scaled form of the three-host composite scenario (100 files of
+    # 16 MiB through three stores, every file hashed on every node) moves
+    # gigabytes through block stores and SHA-256; a debug build on every
+    # platform's test job would spend most of that job's time on it, so it
+    # runs here once, optimised, on Linux.
+    name: Composite scaled scenario
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: composite-scale
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run the scaled scenario
+        run: cargo test --release -p cascade-backend-composite --test placement -- --ignored --exact scaled_three_store_scenario
+
   nat-integration:
     name: NAT integration (Linux netns)
     needs: [check, test]
@@ -1179,7 +1198,7 @@ jobs:
 
   release:
     name: Release
-    needs: [check, test]
+    needs: [check, test, composite-scale]
     # Auto on push to main, or on demand via `workflow_dispatch` with the
     # `release` input ticked (a dispatch without it just runs CI).
     if: >

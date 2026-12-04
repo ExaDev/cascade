@@ -254,6 +254,7 @@ async fn two_copies_over_three_stores_and_repair_after_a_store_goes() {
 /// every node. The full form (100 files of 1 GB on three hosts) runs on the
 /// fleet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "runs in CI's composite-scale job, built with --release"]
 async fn scaled_three_store_scenario() {
     three_store_scenario(100, 16 * 1024 * 1024, true).await;
 }
