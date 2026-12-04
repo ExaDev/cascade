@@ -9,7 +9,7 @@ use cascade_engine::presenter::VfsPresenter;
 use cascade_presenter_nfs::nfs::server::{NfsCacheMode, NfsServer, NfsServerConfig};
 use cascade_presenter_webdav::WebDavPresenter;
 
-use super::backends::{cli_backend_factory, create_backend};
+use super::backends::{cli_backend_factory, create_backend, this_device};
 use super::init::{BackendConfig, CascadeConfig, P2pConfig, WebConfig};
 use super::{CliContext, is_process_alive};
 
@@ -714,7 +714,7 @@ async fn try_fskit(
         p2p_posture: p2p.posture,
         p2p_relay_endpoints: p2p.relay_endpoints.clone(),
         p2p_relay_shared_secret: p2p.relay_shared_secret,
-        backend_factory: Some(cli_backend_factory()),
+        backend_factory: Some(cli_backend_factory(&this_device())),
     };
     let engine = Arc::new(NativeEngine::new(engine_config)?);
     // Wire the management-plane dispatcher into every backend that serves
@@ -884,7 +884,7 @@ async fn try_fileprovider(
         p2p_posture: p2p.posture,
         p2p_relay_endpoints: p2p.relay_endpoints.clone(),
         p2p_relay_shared_secret: p2p.relay_shared_secret,
-        backend_factory: Some(cli_backend_factory()),
+        backend_factory: Some(cli_backend_factory(&this_device())),
     };
     let engine = Arc::new(NativeEngine::new(engine_config)?);
     // Wire the management-plane dispatcher into every backend that serves
@@ -1026,7 +1026,7 @@ async fn try_projfs(
         p2p_posture: p2p.posture,
         p2p_relay_endpoints: p2p.relay_endpoints.clone(),
         p2p_relay_shared_secret: p2p.relay_shared_secret,
-        backend_factory: Some(cli_backend_factory()),
+        backend_factory: Some(cli_backend_factory(&this_device())),
     };
     let engine = Arc::new(NativeEngine::new(engine_config)?);
     // Wire the management-plane dispatcher into every backend that serves
@@ -1172,7 +1172,7 @@ async fn try_webdav(
         p2p_posture: p2p.posture,
         p2p_relay_endpoints: p2p.relay_endpoints.clone(),
         p2p_relay_shared_secret: p2p.relay_shared_secret,
-        backend_factory: Some(cli_backend_factory()),
+        backend_factory: Some(cli_backend_factory(&this_device())),
     };
     let engine = Arc::new(NativeEngine::new(engine_config)?);
     // Wire the management-plane dispatcher into every backend that serves
@@ -1316,7 +1316,7 @@ async fn try_fuse(
         p2p_posture: p2p.posture,
         p2p_relay_endpoints: p2p.relay_endpoints.clone(),
         p2p_relay_shared_secret: p2p.relay_shared_secret,
-        backend_factory: Some(cli_backend_factory()),
+        backend_factory: Some(cli_backend_factory(&this_device())),
     };
     let engine = Arc::new(NativeEngine::new(engine_config)?);
     // Wire the management-plane dispatcher into every backend that serves
@@ -1418,7 +1418,7 @@ async fn try_nfs(
         p2p_posture: p2p.posture,
         p2p_relay_endpoints: p2p.relay_endpoints.clone(),
         p2p_relay_shared_secret: p2p.relay_shared_secret,
-        backend_factory: Some(cli_backend_factory()),
+        backend_factory: Some(cli_backend_factory(&this_device())),
     };
     let engine = Arc::new(NativeEngine::new(engine_config)?);
     // Wire the management-plane dispatcher into every backend that serves
@@ -1720,8 +1720,9 @@ pub fn stop(_ctx: &CliContext) -> anyhow::Result<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Rebuild backends from the main config in deterministic alphabetical order.
-/// Fails loudly on an empty or duplicate mount path.
+/// Rebuild backends from the main config in deterministic alphabetical order,
+/// each labelling its conflict copies with [`this_device`]. Fails loudly on an
+/// empty or duplicate mount path.
 pub(super) fn rebuild_backends(
     main_config: &CascadeConfig,
     config_dir: &Path,
@@ -1765,6 +1766,7 @@ pub(super) fn rebuild_backends(
         resolved.push((name, cfg, mount_str));
     }
 
+    let device = this_device();
     let mut mounted: Vec<cascade_engine::backend::MountedBackend> =
         Vec::with_capacity(resolved.len());
     for (name, cfg, mount_str) in resolved {
@@ -1773,6 +1775,7 @@ pub(super) fn rebuild_backends(
             name,
             &cfg.backend_type,
             &per_backend_config,
+            &device,
             Some(shared_http.clone()),
         )?;
         mounted.push(cascade_engine::backend::MountedBackend::new(

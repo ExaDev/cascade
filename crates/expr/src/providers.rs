@@ -104,11 +104,19 @@ impl DeviceProvider {
     pub fn collect() -> DeviceContext {
         DeviceContext {
             id: device_id(),
-            name: hostname(),
+            name: Self::name(),
             tags: Vec::new(),
             arch: std::env::consts::ARCH.to_string(),
             os: std::env::consts::OS.to_string(),
         }
+    }
+
+    /// This device's name, the one `DEVICE.name` evaluates to and the one a
+    /// conflict copy made on this device is labelled with: the host name, or
+    /// `unknown` when the `hostname` command cannot be run.
+    #[must_use]
+    pub fn name() -> String {
+        hostname()
     }
 }
 
