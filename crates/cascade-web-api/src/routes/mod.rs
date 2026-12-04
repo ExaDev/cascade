@@ -17,6 +17,9 @@ pub mod session;
 pub mod shares;
 pub mod tokens;
 
+use std::path::PathBuf;
+
+use cascade_engine::backend::mount_prefix_from_str;
 use cascade_engine::db::BackendRecord;
 use data_encoding::BASE64URL_NOPAD;
 
@@ -74,19 +77,30 @@ fn known_p2p_folders(state: &AppState) -> Result<Vec<(String, String)>, ApiError
         .collect())
 }
 
-/// Confirm `folder_id` is the canonical id of a registered P2P backend.
+/// The VFS prefix of the mounted backend `folder_id` names, for the file and
+/// holdings routes; `404 not_found` when no registered backend has that id.
 ///
-/// Folder-route path parameters are already canonical BEP ids (`p2p-<name>`);
-/// an unknown one is `404 not_found`.
-pub fn require_known_folder(state: &AppState, folder_id: &str) -> Result<(), ApiError> {
-    let known = known_p2p_folders(state)?;
-    if known.iter().any(|(_, id)| id == folder_id) {
-        Ok(())
-    } else {
-        Err(ApiError::not_found(format!(
-            "no folder with id `{folder_id}` is registered"
-        )))
-    }
+/// A P2P backend's folder id is its canonical BEP id (`p2p-<name>`); any other
+/// backend's (a composite, local, S3 or Drive mount) is its name. The prefix
+/// is the backend's registered mount, or its name when it records none.
+pub fn require_known_folder(state: &AppState, folder_id: &str) -> Result<PathBuf, ApiError> {
+    let backends = state
+        .engine
+        .db()
+        .list_backends()
+        .map_err(|e| ApiError::internal(format!("could not list backends: {e}")))?;
+    backends
+        .into_iter()
+        .find(|record| backend_folder_id(record).unwrap_or_else(|| record.id.clone()) == folder_id)
+        .map(|record| {
+            record
+                .mount_path
+                .as_deref()
+                .map_or_else(|| PathBuf::from(&record.id), mount_prefix_from_str)
+        })
+        .ok_or_else(|| {
+            ApiError::not_found(format!("no folder with id `{folder_id}` is registered"))
+        })
 }
 
 /// Resolve an operator-facing P2P backend name to its canonical BEP folder id
