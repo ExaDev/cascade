@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.153](https://github.com/ExaDev/cascade/compare/cascade-v0.1.152...cascade-v0.1.153) - 2026-12-04
+
+### Added
+
+- hold every mount's reads and writes to the scope policy
+
+### Fixed
+
+- drop a redundant clap import and resolve a doc link
+
+### Other
+
+- *(cascade)* move backend construction into its own module
+
 ## [0.1.152](https://github.com/ExaDev/cascade/compare/cascade-v0.1.151...cascade-v0.1.152) - 2026-12-03
 
 ### Other

@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.153](https://github.com/ExaDev/cascade/compare/cascade-exec-v0.1.152...cascade-exec-v0.1.153) - 2026-12-04
+
+### Added
+
+- *(exec)* make session kill and teardown race-free for the data plane
+- *(exec)* add crates/exec — PTY and process capability provider
+
+### Fixed
+
+- *(exec)* de-flake the Windows process-event tests
+- *(exec)* use cmd on Windows in the PTY spawn test
+- *(docs)* resolve two broken intra-doc links
+
+### Other
+
+- release v0.1.152 [skip ci]
+- release v0.1.151 [skip ci]
+- release v0.1.150 [skip ci]
+- release v0.1.149 [skip ci]
+- release v0.1.148 [skip ci]
+- release v0.1.147 [skip ci]
+- release v0.1.146 [skip ci]
+- release v0.1.145 [skip ci]
+- release v0.1.144 [skip ci]
+- release v0.1.143 [skip ci]
+- release v0.1.142 [skip ci]
+- release v0.1.141 [skip ci]
+- release v0.1.140 [skip ci]
+- release v0.1.139 [skip ci]
+- release v0.1.138 [skip ci]
+- release v0.1.137 [skip ci]
+- release v0.1.136 [skip ci]
+- release v0.1.135 [skip ci]
+- release v0.1.134 [skip ci]
+- release v0.1.133 [skip ci]
+- release v0.1.132 [skip ci]
+- release v0.1.131 [skip ci]
+- release v0.1.130 [skip ci]
+- release v0.1.129 [skip ci]
+- release v0.1.128 [skip ci]
+- release v0.1.127 [skip ci]
+- release v0.1.126 [skip ci]
+- release v0.1.125 [skip ci]
+- release v0.1.124 [skip ci]
+- release v0.1.123 [skip ci]
+- release v0.1.122 [skip ci]
+- release v0.1.121 [skip ci]
+
 ## [0.1.152](https://github.com/ExaDev/cascade/compare/cascade-exec-v0.1.151...cascade-exec-v0.1.152) - 2026-12-03
 
 ### Added
