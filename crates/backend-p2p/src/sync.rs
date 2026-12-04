@@ -33,8 +33,10 @@
 //!    increasing sequence order. A peer is not sent back rows it sent that
 //!    were stored unchanged.
 //! 4. When a `Backend::download` call discovers blocks missing from
-//!    the local [`BlockStore`], each connected peer is asked in turn
-//!    via [`BepMessage::Request`] and the first matching block is kept.
+//!    the local [`BlockStore`], they are requested via
+//!    [`BepMessage::Request`] with a window of requests in flight, each
+//!    asked first of the peer known to hold the file, then of the rest in
+//!    turn; the first matching block is kept (see `block_fetch`).
 //!
 //! Each [`BepMessage::Request`] carries a monotonic per-peer `request_id`
 //! chosen by the requester; the peer echoes it in the corresponding
@@ -421,7 +423,7 @@ pub struct Peer {
 }
 
 /// Handle to a live peer session — used to send messages and fetch blocks.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PeerHandle {
     /// How the peer's device id was established for this session. Only a
     /// [`CallerAuthentication::TlsVerified`] session may be reused for the
@@ -657,6 +659,14 @@ pub struct SyncEngine {
     preferred_peers: Arc<Mutex<Vec<String>>>,
     /// The work block fetches have done; see [`Self::block_fetch_stats`].
     fetch_counters: Arc<block_fetch::BlockFetchCounters>,
+    /// Block bytes requested and not yet answered, across every file and
+    /// peer, bounded by [`FETCH_WINDOW_BYTES`].
+    fetch_budget: Arc<tokio::sync::Semaphore>,
+    /// Blocks being fetched now, so a second reader of one waits for the
+    /// first request instead of sending its own.
+    fetch_inflight: block_fetch::InFlightBlocks,
+    /// Which peer to ask first for each file's blocks.
+    holder_hints: Arc<block_fetch::HolderHints>,
     /// Record of every peer we have successfully connected to (either
     /// direction), keyed by device ID. Populated as a local artefact for
     /// future gossip work; the transport itself is not wired yet.
@@ -864,6 +874,11 @@ impl SyncEngine {
             peers: Arc::new(Mutex::new(HashMap::new())),
             preferred_peers: Arc::new(Mutex::new(Vec::new())),
             fetch_counters: Arc::new(block_fetch::BlockFetchCounters::default()),
+            fetch_budget: Arc::new(tokio::sync::Semaphore::new(
+                block_fetch::FETCH_WINDOW_PERMITS,
+            )),
+            fetch_inflight: block_fetch::InFlightBlocks::default(),
+            holder_hints: Arc::new(block_fetch::HolderHints::default()),
             peer_book: Arc::new(RwLock::new(PeerBook::new())),
             local_nat_type: Arc::new(RwLock::new(NatType::Unknown)),
             local_external_addr: Arc::new(RwLock::new(None)),
@@ -2165,95 +2180,6 @@ impl SyncEngine {
         self.relay_terminals.lock().await.clear();
     }
 
-    /// Try every connected peer for `hash`, returning the first block whose
-    /// content matches it.
-    ///
-    /// # Errors
-    ///
-    /// [`BlockFetchError::NoPeerConnected`] when no session is open, and
-    /// [`BlockFetchError::NotSupplied`] with each asked peer's reason when no
-    /// peer returned the block. Each peer's failure is logged at `warn`.
-    pub async fn fetch_block(
-        &self,
-        name: &str,
-        block_index: usize,
-        block_size: u32,
-        hash: [u8; 32],
-    ) -> Result<Vec<u8>, BlockFetchError> {
-        let mut peers: Vec<(String, PeerHandle)> = {
-            let map = self.peers.lock().await;
-            map.iter()
-                .map(|(id, h)| {
-                    (
-                        id.clone(),
-                        PeerHandle {
-                            caller_auth: h.caller_auth,
-                            peer_domains: h.peer_domains.clone(),
-                            outbound: h.outbound.clone(),
-                            pending: h.pending.clone(),
-                            manage_pending: h.manage_pending.clone(),
-                            next_request_id: h.next_request_id.clone(),
-                        },
-                    )
-                })
-                .collect()
-        };
-        {
-            let preferred = self.preferred_peers.lock().await;
-            peers.sort_by_key(|(id, _)| {
-                (
-                    preferred
-                        .iter()
-                        .position(|p| p == id)
-                        .unwrap_or(preferred.len()),
-                    id.clone(),
-                )
-            });
-        }
-        if peers.is_empty() {
-            warn!(
-                target: "cascade::backend::p2p",
-                path = %name,
-                block = block_index,
-                "block is not held here and no peer is connected to fetch it from",
-            );
-            return Err(BlockFetchError::NoPeerConnected);
-        }
-        let offset = (block_index as u64) * u64::from(block_size);
-        let mut failures = Vec::with_capacity(peers.len());
-        for (device_id, handle) in peers {
-            let in_flight = self.fetch_counters.start();
-            let answer = handle
-                .request_block(
-                    self.folder_id.clone(),
-                    name.to_string(),
-                    offset,
-                    block_size,
-                    hash,
-                )
-                .await;
-            drop(in_flight);
-            if matches!(answer, Err(PeerFetchFailure::Empty { .. })) {
-                self.fetch_counters.note_empty();
-            }
-            match answer {
-                Ok(data) => return Ok(data),
-                Err(failure) => {
-                    warn!(
-                        target: "cascade::backend::p2p",
-                        peer = %device_id,
-                        path = %name,
-                        block = block_index,
-                        reason = %failure,
-                        "peer did not supply a block",
-                    );
-                    failures.push((device_id, failure));
-                }
-            }
-        }
-        Err(BlockFetchError::NotSupplied(failures))
-    }
-
     /// Manager side: send a [`ManageCommand`] to the connected peer identified
     /// by `device_id` and return the managed node's typed [`ManageResult`].
     ///
@@ -2282,14 +2208,7 @@ impl SyncEngine {
         // locked for the whole round-trip.
         let handle = {
             let peers = self.peers.lock().await;
-            peers.get(device_id).map(|h| PeerHandle {
-                caller_auth: h.caller_auth,
-                peer_domains: h.peer_domains.clone(),
-                outbound: h.outbound.clone(),
-                pending: h.pending.clone(),
-                manage_pending: h.manage_pending.clone(),
-                next_request_id: h.next_request_id.clone(),
-            })
+            peers.get(device_id).cloned()
         };
         let Some(handle) = handle else {
             anyhow::bail!("no live session to device {device_id}");

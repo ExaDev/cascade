@@ -62,6 +62,7 @@ use cascade_p2p::discovery::{Discovery, DiscoveryService, GossipDiscovery, LanDi
 use cascade_p2p::identity::DeviceIdentity;
 use cascade_p2p::protocol::{ManageCommand, ManageResult, ManageScope, Version};
 use cascade_p2p::store::BlockStore;
+use futures_util::StreamExt;
 
 /// Poll interval reported to the engine.
 ///
@@ -1102,27 +1103,12 @@ impl Backend for P2pBackend {
             .index
             .get(native)?
             .ok_or_else(|| anyhow::anyhow!("not in index: {native}"))?;
-        let block_size = entry.effective_block_size();
-        let mut buf = Vec::new();
-        // Block hashes are stored as concatenated 32-byte values.
-        for (idx, chunk) in entry.block_hashes.chunks(32).enumerate() {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(chunk);
-            let hash = BlockHash(h);
-            let data = if let Some(data) = self.blocks.get_block(&hash).await? {
-                data
-            } else {
-                let fetched = self
-                    .sync
-                    .fetch_block(native, idx, block_size, h)
-                    .await
-                    .with_context(|| format!("block {hash} of {native} is not held here"))?;
-                // Cache the fetched block locally so future reads hit
-                // the store without round-tripping the network.
-                self.blocks.store_block(&hash, &fetched).await?;
-                fetched
-            };
-            buf.extend_from_slice(&data);
+        let count = entry.block_hashes.len() / 32;
+        let mut buf = Vec::with_capacity(usize::try_from(entry.size).unwrap_or(0));
+        let blocks = self.sync.file_blocks(&entry, (0..count).collect());
+        futures_util::pin_mut!(blocks);
+        while let Some(block) = blocks.next().await {
+            buf.extend_from_slice(&block?);
         }
         Ok(buf)
     }
@@ -1196,30 +1182,12 @@ impl Backend for P2pBackend {
 
         // Fetch and concatenate only the covering blocks.
         let mut assembled: Vec<u8> = Vec::new();
-        for idx in first_block..=last_block {
-            let hash_start = idx.saturating_mul(32);
-            let hash_end = hash_start.saturating_add(32);
-            let chunk = entry
-                .block_hashes
-                .get(hash_start..hash_end)
-                .ok_or_else(|| anyhow::anyhow!("block hash {idx} out of range for {native}"))?;
-            let mut h = [0u8; 32];
-            h.copy_from_slice(chunk);
-            let hash = BlockHash(h);
-            let data = if let Some(data) = self.blocks.get_block(&hash).await? {
-                data
-            } else {
-                let fetched = self
-                    .sync
-                    .fetch_block(native, idx, block_size, h)
-                    .await
-                    .with_context(|| format!("block {hash} of {native} is not held here"))?;
-                // Cache the fetched block locally so future reads hit
-                // the store without round-tripping the network.
-                self.blocks.store_block(&hash, &fetched).await?;
-                fetched
-            };
-            assembled.extend_from_slice(&data);
+        let blocks = self
+            .sync
+            .file_blocks(&entry, (first_block..=last_block).collect());
+        futures_util::pin_mut!(blocks);
+        while let Some(block) = blocks.next().await {
+            assembled.extend_from_slice(&block?);
         }
 
         // Translate the absolute window into an offset within the
