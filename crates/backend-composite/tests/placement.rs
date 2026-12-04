@@ -17,13 +17,14 @@ mod p2p_harness;
 use std::path::Path;
 use std::sync::Arc;
 
+use cascade_backend_composite::IDLE_PASSES_BEFORE_PROMOTION;
 use cascade_backend_composite::{CompositeBackend, CompositeConfig, FixedPolicy, ResolvedScope};
 use cascade_config::{TargetClass, TargetRole};
 use cascade_engine::backend::Backend;
 use cascade_engine::holdings::HoldState;
 use cascade_engine::replication::{ReplicationPolicy, Target};
 use cascade_engine::types::FileId;
-use p2p_harness::{Mesh, Node, assert_eventually};
+use p2p_harness::{Mesh, Node, assert_eventually, link, trust_all};
 use sha2::{Digest, Sha256};
 
 /// Content unique to file `index`, so content-addressed blocks never dedupe
@@ -119,16 +120,24 @@ where
     .await;
 }
 
-/// Complete holders of `path` among `stores`, from each node's own answer to
-/// the verification query (cascade issue 57).
+/// The distinct targets holding every block of `path`, from the union of
+/// `stores`' answers to the verification query (cascade issue 57): each node
+/// reports its own blocks and the copies other machines confirmed to it, so a
+/// copy two nodes report is counted once.
 async fn complete_holders(stores: &[&CompositeBackend], path: &str) -> usize {
-    let mut complete = 0;
+    let mut complete = std::collections::BTreeSet::new();
     for store in stores {
         if let Ok(holdings) = store.path_holdings(Path::new(path)).await {
-            complete += holdings.complete_holders();
+            complete.extend(
+                holdings
+                    .holders
+                    .into_iter()
+                    .filter(|h| h.state == HoldState::Complete && !h.cache)
+                    .map(|h| h.holder),
+            );
         }
     }
-    complete
+    complete.len()
 }
 
 /// The three-store scenario with a writer that is only a cache: every file
@@ -479,5 +488,355 @@ async fn a_cache_evicts_only_what_another_target_still_holds() {
         kept.degraded(),
         "{} has no complete copy left and must report degraded",
         name(3)
+    );
+}
+
+/// One pass on each of `composites`, returning the last one's report.
+async fn pass(composites: &[&CompositeBackend]) -> cascade_backend_composite::ReconcileReport {
+    let mut last = None;
+    for c in composites {
+        last = Some(c.reconcile().await.unwrap());
+    }
+    last.unwrap()
+}
+
+/// The paths a report lists under `min_copies`, sorted.
+fn short(report: &cascade_backend_composite::ReconcileReport) -> Vec<String> {
+    let mut paths: Vec<String> = report
+        .replication
+        .under_replicated
+        .iter()
+        .map(|u| u.path.clone())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// A cache writer and three stores at `min_copies = 2`, where store `b` is
+/// connected and named but never runs a placement pass, so never fetches.
+/// Its files stay under-replicated, never counted, until `b` has been idle
+/// for the bound; then the next-ranked store is promoted, fetches them, and
+/// every file reaches two verified copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_peer_that_never_fetches_is_reported_and_passed_over() {
+    const FILES: u64 = 8;
+    const LEN: usize = 256 * 1024;
+    let mesh = Mesh::new(&["writer", "a", "b", "c"]).await;
+    let [writer_node, a, b, c] = &mesh.nodes[..] else {
+        unreachable!()
+    };
+    let targets = vec![
+        machine(
+            "writer",
+            writer_node,
+            TargetClass::Fast,
+            TargetRole::Cache,
+            None,
+        ),
+        machine("a", a, TargetClass::Fast, TargetRole::Store, None),
+        machine("b", b, TargetClass::Fast, TargetRole::Store, None),
+        machine("c", c, TargetClass::Fast, TargetRole::Store, None),
+    ];
+    let writer = composite(writer_node, &targets, policy(2, &[]), Vec::new());
+    let store_a = composite(a, &targets, policy(2, &[]), Vec::new());
+    let store_c = composite(c, &targets, policy(2, &[]), Vec::new());
+    write_all(&writer, FILES, LEN).await;
+    for node in [a, b, c] {
+        assert_eventually("every store to learn every row", || async {
+            node.has(&name(FILES - 1)).await
+        })
+        .await;
+    }
+    // b is named for the files it ranks top two for; a and c fetch theirs.
+    let first = pass(&[&store_a, &store_c, &writer]).await;
+    let owed_by_b: Vec<String> = first
+        .replication
+        .under_replicated
+        .iter()
+        .filter(|u| u.pending.iter().any(|p| p.holder == "b"))
+        .map(|u| u.path.clone())
+        .collect();
+    assert!(!owed_by_b.is_empty(), "b is named for no file: {first:?}");
+    assert_eq!(short(&first), owed_by_b, "only b's files may be short");
+    for entry in &first.replication.under_replicated {
+        assert_eq!(entry.verified.len(), 1, "{entry:?}");
+        assert!(!entry.verified.contains(&"b".to_owned()), "{entry:?}");
+    }
+    // Until the bound, b's files stay listed and nothing is promoted.
+    for _ in 1..IDLE_PASSES_BEFORE_PROMOTION {
+        let report = pass(&[&store_a, &store_c, &writer]).await;
+        assert_eq!(short(&report), owed_by_b, "{report:?}");
+        assert_eq!(report.replication.promoted_files, 0, "{report:?}");
+    }
+    // Past it, b is reported stalled and the next store takes its share.
+    let mut passes = 0;
+    let report = loop {
+        passes += 1;
+        let report = pass(&[&store_a, &store_c, &writer]).await;
+        if report.replication.under_replicated.is_empty() {
+            break report;
+        }
+        assert!(passes <= 3, "still short after {passes} passes: {report:?}");
+    };
+    assert_eq!(
+        report.replication.met_min_copies,
+        usize::try_from(FILES).unwrap()
+    );
+    assert_eq!(
+        report.replication.promoted_files,
+        owed_by_b.len(),
+        "{report:?}"
+    );
+    assert_eq!(
+        writer.replication_status().as_ref(),
+        Some(&report.replication)
+    );
+    let stalled = &report.replication.stalled_targets;
+    assert_eq!(stalled.len(), 1, "{stalled:?}");
+    assert_eq!(stalled[0].target, "b");
+    assert!(!stalled[0].cause.is_empty());
+    for path in &owed_by_b {
+        assert!(!b.holds_blocks(path), "b fetched {path}");
+        assert!(
+            a.holds_blocks(path) && c.holds_blocks(path),
+            "{path} is not on both a and c"
+        );
+    }
+}
+
+/// A store holding some blocks of a file is not a copy: the file stays under
+/// `min_copies` with that store pending at its block count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_with_part_of_a_file_is_not_counted() {
+    const LEN: usize = 1024 * 1024;
+    let mesh = Mesh::new(&["writer", "a", "b"]).await;
+    let [writer_node, a, b] = &mesh.nodes[..] else {
+        unreachable!()
+    };
+    let targets = vec![
+        machine(
+            "writer",
+            writer_node,
+            TargetClass::Fast,
+            TargetRole::Cache,
+            None,
+        ),
+        machine("a", a, TargetClass::Fast, TargetRole::Store, None),
+        machine("b", b, TargetClass::Fast, TargetRole::Store, None),
+    ];
+    let writer = composite(writer_node, &targets, policy(2, &[]), Vec::new());
+    let store_a = composite(a, &targets, policy(2, &[]), Vec::new());
+    let store_b = composite(b, &targets, policy(2, &[]), Vec::new());
+    write_all(&writer, 1, LEN).await;
+    let path = name(0);
+    assert_eventually("b to learn the row", || async { b.has(&path).await }).await;
+    // b reads one block's worth and never runs placement.
+    let entry = store_b.metadata(Path::new(&path)).await.unwrap();
+    store_b.read_range(&entry, 0, 1024).await.unwrap();
+    let report = pass(&[&store_a, &writer]).await;
+    let [entry] = &report.replication.under_replicated[..] else {
+        panic!("expected one short file: {report:?}")
+    };
+    assert_eq!(entry.verified, ["a"]);
+    let [pending] = &entry.pending[..] else {
+        panic!("expected b pending: {entry:?}")
+    };
+    assert_eq!(pending.holder, "b");
+    assert!(
+        pending.held_blocks > 0 && pending.held_blocks < pending.total_blocks,
+        "{pending:?}"
+    );
+    assert_ne!(pending.state, HoldState::Complete);
+    let holdings = writer.path_holdings(Path::new(&path)).await.unwrap();
+    assert_eq!(holdings.complete_holders(), 1, "{holdings:?}");
+    assert!(holdings.degraded());
+}
+
+/// Copies a node verified still count after it restarts, answered from its
+/// own record of them: with the holdings exchange turned off after the
+/// restart (so no peer can be asked anything), every file still has two
+/// verified copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_copies_survive_a_restart() {
+    const FILES: u64 = 4;
+    const LEN: usize = 256 * 1024;
+    let mut mesh = Mesh::new(&["writer", "a", "b"]).await;
+    let targets = {
+        let [writer_node, a, b] = &mesh.nodes[..] else {
+            unreachable!()
+        };
+        vec![
+            machine(
+                "writer",
+                writer_node,
+                TargetClass::Fast,
+                TargetRole::Cache,
+                None,
+            ),
+            machine("a", a, TargetClass::Fast, TargetRole::Store, None),
+            machine("b", b, TargetClass::Fast, TargetRole::Store, None),
+        ]
+    };
+    {
+        let [writer_node, a, b] = &mesh.nodes[..] else {
+            unreachable!()
+        };
+        let writer = composite(writer_node, &targets, policy(2, &[]), Vec::new());
+        let store_a = composite(a, &targets, policy(2, &[]), Vec::new());
+        let store_b = composite(b, &targets, policy(2, &[]), Vec::new());
+        write_all(&writer, FILES, LEN).await;
+        settle(
+            "the writer to verify every copy",
+            &[&store_a, &store_b, &writer],
+            || async {
+                writer
+                    .reconcile()
+                    .await
+                    .unwrap()
+                    .replication
+                    .under_replicated
+                    .is_empty()
+            },
+        )
+        .await;
+    }
+    let (writer_node, rest) = mesh.nodes.split_first_mut().unwrap();
+    writer_node.restart("writer").await;
+    trust_all(&[&*writer_node, &rest[0], &rest[1]]).await;
+    writer_node.backend.sync().set_advertise_holdings(false);
+    for store in rest.iter_mut() {
+        link(writer_node, store).await;
+    }
+    let writer = composite(writer_node, &targets, policy(2, &[]), Vec::new());
+    assert_eventually("the writer to reconnect to both stores", || async {
+        writer_node.backend.sync().peer_ids().await.len() == 2
+    })
+    .await;
+    let report = writer.reconcile().await.unwrap();
+    assert!(report.replication.under_replicated.is_empty(), "{report:?}");
+    assert_eq!(
+        report.replication.met_min_copies,
+        usize::try_from(FILES).unwrap()
+    );
+    for i in 0..FILES {
+        let holdings = writer.path_holdings(Path::new(&name(i))).await.unwrap();
+        assert_eq!(holdings.complete_holders(), 2, "{holdings:?}");
+    }
+}
+
+/// A peer that predates the holdings exchange still syncs (it learns every
+/// row and fetches its share), but its copies cannot be verified: it is
+/// never counted, and is reported stalled with that cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_peer_syncs_but_is_never_counted() {
+    const FILES: u64 = 3;
+    const LEN: usize = 128 * 1024;
+    let writer_node = Node::new("writer");
+    let mut a = Node::new("a");
+    let mut old = Node::new("old");
+    old.backend.sync().set_advertise_holdings(false);
+    trust_all(&[&writer_node, &a, &old]).await;
+    link(&writer_node, &mut a).await;
+    link(&writer_node, &mut old).await;
+    link(&a, &mut old).await;
+    let targets = vec![
+        machine(
+            "writer",
+            &writer_node,
+            TargetClass::Fast,
+            TargetRole::Cache,
+            None,
+        ),
+        machine("a", &a, TargetClass::Fast, TargetRole::Store, None),
+        machine("old", &old, TargetClass::Fast, TargetRole::Store, None),
+    ];
+    let writer = composite(&writer_node, &targets, policy(2, &[]), Vec::new());
+    let store_a = composite(&a, &targets, policy(2, &[]), Vec::new());
+    let store_old = composite(&old, &targets, policy(2, &[]), Vec::new());
+    write_all(&writer, FILES, LEN).await;
+    settle(
+        "the old peer and a to fetch every file",
+        &[&store_a, &store_old],
+        || async { (0..FILES).all(|i| a.holds_blocks(&name(i)) && old.holds_blocks(&name(i))) },
+    )
+    .await;
+    let mut report = writer.reconcile().await.unwrap();
+    for _ in 0..IDLE_PASSES_BEFORE_PROMOTION {
+        report = writer.reconcile().await.unwrap();
+    }
+    assert_eq!(
+        report.replication.under_replicated.len(),
+        usize::try_from(FILES).unwrap()
+    );
+    for entry in &report.replication.under_replicated {
+        assert_eq!(entry.verified, ["a"], "{entry:?}");
+        let [pending] = &entry.pending[..] else {
+            panic!("expected old pending: {entry:?}")
+        };
+        assert_eq!(pending.holder, "old");
+        assert!(
+            pending
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("predates")),
+            "{pending:?}"
+        );
+    }
+    let stalled = &report.replication.stalled_targets;
+    assert_eq!(stalled.len(), 1, "{stalled:?}");
+    assert_eq!(stalled[0].target, "old");
+}
+
+/// A cache keeps its blocks while the store placement names has not
+/// confirmed its copy, and drops them once it has: eviction counts the same
+/// verified copies as the report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cache_keeps_what_no_store_has_confirmed() {
+    const FILES: u64 = 2;
+    const LEN: usize = 256 * 1024;
+    let mesh = Mesh::new(&["cache", "store"]).await;
+    let [cache_node, store_node] = &mesh.nodes[..] else {
+        unreachable!()
+    };
+    let targets = vec![
+        machine(
+            "cache",
+            cache_node,
+            TargetClass::Fast,
+            TargetRole::Cache,
+            Some(1),
+        ),
+        machine(
+            "store",
+            store_node,
+            TargetClass::Fast,
+            TargetRole::Store,
+            None,
+        ),
+    ];
+    let cache = composite(cache_node, &targets, policy(1, &[]), Vec::new());
+    let store = composite(store_node, &targets, policy(1, &[]), Vec::new());
+    write_all(&cache, FILES, LEN).await;
+    assert_eventually("the store to learn every row", || async {
+        store_node.has(&name(FILES - 1)).await
+    })
+    .await;
+    // The store is connected and named but has fetched nothing.
+    let report = cache.reconcile().await.unwrap();
+    assert_eq!(report.evicted_files, 0, "{report:?}");
+    assert_eq!(
+        report.replication.under_replicated.len(),
+        usize::try_from(FILES).unwrap()
+    );
+    for i in 0..FILES {
+        assert!(cache_node.holds_blocks(&name(i)), "{} evicted", name(i));
+    }
+    store.reconcile().await.unwrap();
+    let report = cache.reconcile().await.unwrap();
+    assert!(report.replication.under_replicated.is_empty(), "{report:?}");
+    assert_eq!(
+        report.evicted_files,
+        usize::try_from(FILES).unwrap(),
+        "{report:?}"
     );
 }
