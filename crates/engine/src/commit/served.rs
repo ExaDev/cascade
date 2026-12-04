@@ -135,7 +135,8 @@ impl ServedVersions {
             .commit_edit(&Commit {
                 path,
                 data,
-                precondition: base.map_or(Precondition::CreateIfAbsent, Precondition::ReplaceIfVersion),
+                precondition: base
+                    .map_or(Precondition::CreateIfAbsent, Precondition::ReplaceIfVersion),
                 fence: None,
                 block_size: None,
             })
@@ -153,4 +154,3 @@ fn is_unsupported(error: &anyhow::Error) -> bool {
         Some(CommitError::Unsupported { .. })
     )
 }
-

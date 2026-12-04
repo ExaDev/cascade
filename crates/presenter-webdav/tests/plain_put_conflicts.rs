@@ -170,7 +170,11 @@ async fn a_plain_put_over_a_peer_edit_it_never_saw_is_forked() {
     assert!(dav_b.put("doc.txt", "edit on b").await.is_success());
 
     let held = converge_on(&a, &b, "doc", &["edit on a", "edit on b"]).await;
-    assert_eq!(held.len(), 2, "one file at the path and one conflict copy: {held:?}");
+    assert_eq!(
+        held.len(),
+        2,
+        "one file at the path and one conflict copy: {held:?}"
+    );
     assert!(held.contains_key("doc.txt"), "{held:?}");
 }
 
@@ -186,7 +190,10 @@ async fn a_plain_put_over_a_peer_edit_is_rejected_in_a_reject_scope() {
     })
     .await;
 
-    assert_eq!(dav_b.put("doc.txt", "edit on b").await, StatusCode::CONFLICT);
+    assert_eq!(
+        dav_b.put("doc.txt", "edit on b").await,
+        StatusCode::CONFLICT
+    );
 
     let held = converge_on(&a, &b, "doc", &["edit on a"]).await;
     assert_eq!(held.keys().collect::<Vec<_>>(), ["doc.txt"]);

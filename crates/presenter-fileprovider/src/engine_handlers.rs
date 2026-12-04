@@ -945,7 +945,11 @@ impl FileProviderHandlers for EngineHandlers {
             match backend.path_of_native_id(file_id.native_id()) {
                 // An edit of the version last fetched here: a version another
                 // node wrote since is kept by the scope's `conflicts` policy.
-                Some(path) => match self.served.write(backend.as_ref(), &path, &data, true).await? {
+                Some(path) => match self
+                    .served
+                    .write(backend.as_ref(), &path, &data, true)
+                    .await?
+                {
                     Some(CommitOutcome::Landed(committed)) => committed.entry,
                     Some(CommitOutcome::Forked { copy, .. }) => copy.entry,
                     None => backend.update(&file_id, &data).await?,
