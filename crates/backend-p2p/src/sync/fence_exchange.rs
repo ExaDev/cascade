@@ -11,15 +11,16 @@
 //!   once a new lease holder's advance returns, no connected peer accepts the
 //!   old holder's token.
 //! - At session open each side sends every mark it holds, before its index, so
-//!   a peer that was away when a mark was raised learns it before it applies
-//!   the rows written under it.
+//!   once a peer that was away holds this node's rows it holds its marks too,
+//!   and its next local commit is checked against them. A write it accepted
+//!   while away is an ordinary row and syncs like any other.
 //! - [`SyncEngine::broadcast_fence`] sends a mark a fenced commit raised,
 //!   without waiting.
 //!
 //! A mark only ever rises. A node raises its marks from a peer's frames only
 //! when that peer may write to this folder (the same gate as its index rows);
-//! a peer that may not is answered with no marks, and the sender does not
-//! count it as a target of the scope.
+//! a peer that may not is answered with no token for any scope, and the
+//! sender does not count it as a target of the scope.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -163,8 +164,8 @@ impl SyncEngine {
 
     /// Queue every mark this node holds on a newly opened session's
     /// `outbound`, in frames of at most [`MAX_FENCE_MARKS`], without waiting
-    /// for answers. Called before the session's index is sent, so the peer
-    /// holds the marks before it applies rows written under them.
+    /// for answers. Called before the session's index is sent, so once the
+    /// peer holds this node's rows it holds its marks too.
     ///
     /// # Errors
     ///

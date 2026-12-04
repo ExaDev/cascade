@@ -161,8 +161,10 @@ capability-agnostic delegation path as every other token. See
   lease holder raises a fence, and waits for every connected peer's answer
   before the raise returns, so no connected peer accepts the old holder's
   token afterwards; it sends all its marks when a session opens, before its
-  index, so a peer that was away learns them before it applies rows written
-  under them; and it sends the mark a fenced commit raised. A node also raises
+  index, so once a peer that was away holds the sender's rows it holds its
+  marks too and checks its next local commit against them (a write it
+  accepted while away is an ordinary row and syncs like any other); and it
+  sends the mark a fenced commit raised. A node also raises
   its marks to any higher token a `FenceAck` reports. Marks are write-gated: a
   node raises its marks only from a peer that may write to the folder, and
   answers any other peer with no token for each scope, which the sender takes
