@@ -217,6 +217,8 @@ async fn sequential_plain_puts_make_no_conflict_copy() {
 
     assert!(dav_b.put("doc.txt", "second").await.is_success());
     assert!(dav_b.put("doc.txt", "third").await.is_success());
+    // The writer reads its own write at once (cascade issue 170).
+    assert_eq!(dav_b.get("doc.txt").await, "third");
     converge_on(&a, &b, "doc", &["third"]).await;
 
     a.put("doc.txt", "fourth on a").await;
