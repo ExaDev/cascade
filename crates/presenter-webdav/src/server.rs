@@ -17,7 +17,9 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use cascade_engine::backend::BackendError;
-use cascade_engine::commit::{Commit, CommitError, ContentVersion, Precondition};
+use cascade_engine::backend::Backend;
+use cascade_engine::commit::served::ServedVersions;
+use cascade_engine::commit::{Commit, CommitError, CommitOutcome, ContentVersion, Precondition};
 use cascade_engine::sync::mount_path::apply_mount_prefix;
 use cascade_engine::types::{FileId, ItemId, VfsItem};
 use tokio::net::TcpListener;
@@ -124,6 +126,9 @@ pub struct AppState {
     pub expand_sem: Arc<tokio::sync::Semaphore>,
     /// Largest `PUT` body accepted, in bytes; a larger one is answered `413`.
     pub max_body_bytes: usize,
+    /// The version each path was last served or written at, the base of a
+    /// `PUT` with no `If-Match` (see [`ServedVersions`]).
+    pub served: Arc<ServedVersions>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -177,6 +182,7 @@ impl WebDavServer {
             expanded: Arc::new(RwLock::new(std::collections::HashSet::new())),
             expand_sem: Arc::new(tokio::sync::Semaphore::new(4)),
             max_body_bytes: DEFAULT_MAX_PUT_BODY_BYTES,
+            served: Arc::new(ServedVersions::new()),
         };
 
         let app = Router::new().fallback(webdav_handler).with_state(state);
@@ -651,8 +657,8 @@ async fn handle_get(state: &AppState, path: &str, headers: &HeaderMap) -> Respon
     // as its `ETag`. The cached copy records no version, so the content is
     // fetched afresh and the tag sent only if the version held still across
     // the fetch: a client's `If-Match` then names exactly what it read.
-    let etag_before = current_etag(state, &item_id, &backend_id).await;
-    if etag_before.is_some() {
+    let version_before = current_version(state, &item_id, &backend_id).await;
+    if version_before.is_some() {
         match tokio::fs::remove_file(&cache_path).await {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 tracing::warn!(%error, path = %cache_path.display(), "could not drop a cache entry");
@@ -682,10 +688,17 @@ async fn handle_get(state: &AppState, path: &str, headers: &HeaderMap) -> Respon
         }
     };
     let mut response = serve_from_cache(file, headers).await;
-    if let Some(etag) = etag_before
-        && current_etag(state, &item_id, &backend_id).await.as_ref() == Some(&etag)
+    // A version that held still across the fetch is the one served, and so
+    // the base of this client's next plain `PUT`.
+    if let Some((backend, relative, version)) = version_before
+        && current_version(state, &item_id, &backend_id)
+            .await
+            .is_some_and(|(_, _, after)| after == version)
     {
-        response.headers_mut().insert(header::ETAG, etag);
+        if let Some(etag) = etag_of(&version) {
+            response.headers_mut().insert(header::ETAG, etag);
+        }
+        state.served.record(backend.id(), &relative, version);
     }
     response
 }
@@ -810,16 +823,82 @@ fn put_condition(headers: &HeaderMap) -> Result<Option<Precondition>, StatusCode
 /// The `ETag` for an item: the version its backend has committed, quoted,
 /// when the backend reports versions; `None` otherwise.
 async fn current_etag(state: &AppState, item_id: &str, backend_id: &str) -> Option<HeaderValue> {
+    let (_, _, version) = current_version(state, item_id, backend_id).await?;
+    etag_of(&version)
+}
+
+/// An item's backend, backend-relative path and committed version, when its
+/// backend reports versions.
+async fn current_version(
+    state: &AppState,
+    item_id: &str,
+    backend_id: &str,
+) -> Option<(Arc<dyn Backend>, PathBuf, ContentVersion)> {
     let backend = {
         let backends = state.backends.read().await;
         backends.iter().find(|b| b.id() == backend_id).cloned()
     }?;
-    let native = item_id
-        .split_once(':')
-        .map_or(item_id, |(_, native)| native);
-    let path = backend.path_of_native_id(native)?;
+    let path = backend.path_of_native_id(native_of(item_id))?;
     let version = backend.committed_version(&path).await.ok()??;
+    Some((backend, path, version))
+}
+
+/// The native id inside an item id (`backend:native`).
+fn native_of(item_id: &str) -> &str {
+    item_id
+        .split_once(':')
+        .map_or(item_id, |(_, native)| native)
+}
+
+/// `version` as a quoted entity tag.
+fn etag_of(version: &ContentVersion) -> Option<HeaderValue> {
     HeaderValue::from_str(&format!("\"{}\"", version.as_str().trim_matches('"'))).ok()
+}
+
+/// Forget the served version of each of `item_ids` on `backend`, after a
+/// delete or move took them from their paths.
+fn forget_served(state: &AppState, backend: &dyn Backend, item_ids: &[String]) {
+    for item_id in item_ids {
+        if let Some(path) = backend.path_of_native_id(native_of(item_id)) {
+            state.served.forget(backend.id(), &path);
+        }
+    }
+}
+
+/// Write a `PUT` that carries no precondition as an edit of the version this
+/// presenter last served for the path (cascade issue 169): a peer's version
+/// the client never saw is kept by the scope's `conflicts` policy rather than
+/// replaced. `existing` is the file the presenter's listing holds at the path,
+/// if any. A backend without committed versions is written unconditionally.
+async fn plain_put(
+    state: &AppState,
+    backend: &dyn Backend,
+    path: &Path,
+    data: &[u8],
+    existing: Option<&FileId>,
+    parent_id: &FileId,
+) -> anyhow::Result<cascade_engine::types::FileEntry> {
+    match state
+        .served
+        .write(backend, path, data, existing.is_some())
+        .await?
+    {
+        Some(CommitOutcome::Landed(committed)) => Ok(committed.entry),
+        Some(CommitOutcome::Forked {
+            copy_path, copy, ..
+        }) => {
+            tracing::info!(
+                path = %path.display(),
+                conflict_copy = %copy_path.display(),
+                "kept a PUT over a version its client had not read as a conflict copy"
+            );
+            Ok(copy.entry)
+        }
+        None => match existing {
+            Some(file_id) => backend.update(file_id, data).await,
+            None => backend.upload(path, data, parent_id).await,
+        },
+    }
 }
 
 async fn populate_cache(
@@ -1318,19 +1397,25 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
                     block_size: None,
                 })
                 .await
-                .map(|committed| committed.entry)
+                .map(|committed| {
+                    state
+                        .served
+                        .record(backend.id(), relative_path, committed.version);
+                    committed.entry
+                })
         })
-        .await
-    } else if let Some(file_id) = existing_file_id {
-        tokio::time::timeout(
-            BACKEND_UPLOAD_TIMEOUT,
-            backend.update(&file_id, &upload_bytes),
-        )
         .await
     } else {
         tokio::time::timeout(
             BACKEND_UPLOAD_TIMEOUT,
-            backend.upload(&relative_path_owned, &upload_bytes, &parent_id),
+            plain_put(
+                state,
+                backend.as_ref(),
+                &relative_path_owned,
+                &upload_bytes,
+                existing_file_id.as_ref(),
+                &parent_id,
+            ),
         )
         .await
     };
@@ -1354,7 +1439,12 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
                 let _ = db.upsert_file(&entry);
             }
             let key = entry.id.0.clone();
-            let vfs_item = VfsItem::from(entry);
+            let mut vfs_item = VfsItem::from(entry);
+            // The backend names the file by its backend-relative path; the
+            // listing and URL lookups use the mount-prefixed one, as the
+            // directory expansion stamps it.
+            let prefix = mount_prefix_for_backend(state, &backend_id).await;
+            vfs_item.path = apply_mount_prefix(&prefix, vfs_item.path.trim_start_matches('/'));
             let cache_path = state.cache_dir.join(safe_filename(&key));
             if let Some(parent) = cache_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
@@ -1451,6 +1541,7 @@ async fn handle_delete(state: &AppState, path: &str) -> Response {
 
     match backend.delete(&file_entry).await {
         Ok(()) => {
+            forget_served(state, backend.as_ref(), std::slice::from_ref(&item_id));
             // Collect the deleted item and all its descendants from the in-memory
             // VFS so they can be evicted from both the DB and the store together.
             let to_remove: Vec<String> = {
@@ -1669,9 +1760,17 @@ async fn handle_move(state: &AppState, src_path: &str, headers: &HeaderMap) -> R
                 let _ = db.delete_file(&ItemId(src_key.clone()));
                 let _ = db.upsert_file(&entry);
             }
+            forget_served(
+                state,
+                backend.as_ref(),
+                &[src_key.clone(), entry.id.0.clone()],
+            );
+            let prefix = mount_prefix_for_backend(state, backend.id()).await;
+            let mut moved = VfsItem::from(entry);
+            moved.path = apply_mount_prefix(&prefix, moved.path.trim_start_matches('/'));
             let mut items = state.items.write().await;
             items.remove(&src_key);
-            items.insert(entry.id.0.clone(), VfsItem::from(entry));
+            items.insert(moved.id.0.clone(), moved);
             empty_response(StatusCode::CREATED)
         }
         Err(e) => {

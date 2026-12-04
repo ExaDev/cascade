@@ -128,12 +128,23 @@ async fn converge_on(a: &Node, b: &Node, stem: &str, want: &[&str]) -> BTreeMap<
 }
 
 /// Two linked nodes, each with its own presenter, and `doc.txt` holding
-/// `base` on both, read by B's client through B's presenter.
-async fn two_nodes_with_base_read_on_b() -> (Node, Node, p2p_harness::Link, Dav) {
+/// `base` on both, read by B's client through B's presenter. `cascade`, when
+/// given, is the folder's `.cascade` file, written before B reads anything so
+/// B's policy cache starts from it.
+async fn two_nodes_with_base_read_on_b(
+    cascade: Option<&str>,
+) -> (Node, Node, p2p_harness::Link, Dav) {
     let mut a = Node::new("a");
     let b = Node::new("b");
     trust_all(&[&a, &b]).await;
     let link = link(&b, &mut a).await;
+    if let Some(cascade) = cascade {
+        a.put(".cascade", cascade).await;
+        assert_eventually("b to hold the policy", || async {
+            b.read(".cascade").await.as_deref() == Some(cascade)
+        })
+        .await;
+    }
     a.put("doc.txt", "base").await;
     assert_eventually("b to read base", || async {
         b.read("doc.txt").await.as_deref() == Some("base")
@@ -149,7 +160,7 @@ async fn two_nodes_with_base_read_on_b() -> (Node, Node, p2p_harness::Link, Dav)
 /// then B's client writes. Both edits survive on both nodes.
 #[tokio::test]
 async fn a_plain_put_over_a_peer_edit_it_never_saw_is_forked() {
-    let (a, b, _link, dav_b) = two_nodes_with_base_read_on_b().await;
+    let (a, b, _link, dav_b) = two_nodes_with_base_read_on_b(None).await;
     a.put("doc.txt", "edit on a").await;
     assert_eventually("b to hold a's edit", || async {
         b.read("doc.txt").await.as_deref() == Some("edit on a")
@@ -167,11 +178,11 @@ async fn a_plain_put_over_a_peer_edit_it_never_saw_is_forked() {
 /// with `409`, nothing is copied and A's edit stands on both nodes.
 #[tokio::test]
 async fn a_plain_put_over_a_peer_edit_is_rejected_in_a_reject_scope() {
-    let (a, b, _link, dav_b) = two_nodes_with_base_read_on_b().await;
-    a.put(".cascade", ":policy conflicts=reject\n").await;
+    let (a, b, _link, dav_b) =
+        two_nodes_with_base_read_on_b(Some(":policy conflicts=reject\n")).await;
     a.put("doc.txt", "edit on a").await;
-    assert_eventually("b to hold the policy and a's edit", || async {
-        b.has(".cascade").await && b.read("doc.txt").await.as_deref() == Some("edit on a")
+    assert_eventually("b to hold a's edit", || async {
+        b.read("doc.txt").await.as_deref() == Some("edit on a")
     })
     .await;
 
@@ -185,7 +196,7 @@ async fn a_plain_put_over_a_peer_edit_is_rejected_in_a_reject_scope() {
 /// meantime: B's client's create is a concurrent edit too, so both survive.
 #[tokio::test]
 async fn a_plain_put_creating_a_file_a_peer_created_meanwhile_is_forked() {
-    let (a, b, _link, dav_b) = two_nodes_with_base_read_on_b().await;
+    let (a, b, _link, dav_b) = two_nodes_with_base_read_on_b(None).await;
     a.put("new.txt", "new on a").await;
     assert_eventually("b to hold a's new file", || async {
         b.read("new.txt").await.as_deref() == Some("new on a")
@@ -202,7 +213,7 @@ async fn a_plain_put_creating_a_file_a_peer_created_meanwhile_is_forked() {
 /// read between them, then a write after reading A's later edit.
 #[tokio::test]
 async fn sequential_plain_puts_make_no_conflict_copy() {
-    let (a, b, _link, dav_b) = two_nodes_with_base_read_on_b().await;
+    let (a, b, _link, dav_b) = two_nodes_with_base_read_on_b(None).await;
 
     assert!(dav_b.put("doc.txt", "second").await.is_success());
     assert!(dav_b.put("doc.txt", "third").await.is_success());

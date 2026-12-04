@@ -565,6 +565,7 @@ fn empty_state(
         expanded: Arc::new(RwLock::new(std::collections::HashSet::new())),
         expand_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         max_body_bytes: DEFAULT_MAX_PUT_BODY_BYTES,
+        served: Arc::new(ServedVersions::new()),
     }
 }
 
