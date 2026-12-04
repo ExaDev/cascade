@@ -6,7 +6,7 @@ use cascade_config::{TargetClass, TargetRole};
 use cascade_engine::backend::Backend;
 use cascade_engine::commit::CommitOutcome;
 use cascade_engine::commit::policy::{ScopePolicy, commit_with_policy};
-use cascade_engine::commit::{Commit, CommitError, Precondition};
+use cascade_engine::commit::{Commit, CommitError, Fence, FencingToken, Precondition};
 use cascade_engine::replication::Target;
 use cascade_engine::types::{Change, FileId};
 use tempfile::TempDir;
@@ -221,6 +221,95 @@ async fn durability_targets_hold_the_commit_before_it_returns() {
         panic!("{stale:#}")
     };
     assert!(actual.as_str().starts_with("mesh:"));
+}
+
+/// A new lease holder raises the fence through the composite, so the old
+/// holder's late write, made with the current version and its old token, is
+/// refused by the composite and by every child that keeps fences when
+/// written to directly, and no copy changes. This is the same-node half of
+/// the volume gate's stale-writer check; a peer that has not seen the raised
+/// mark is cascade issue 132.
+#[tokio::test]
+async fn a_stale_writer_is_refused_by_every_fencing_target() {
+    let (mesh_dir, vault_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mesh, vault) = (p2p(&mesh_dir), local(&vault_dir, "vault"));
+    let all = composite(
+        vec![("mesh".into(), mesh.clone()), ("vault".into(), vault.clone())],
+        &["vault"],
+    );
+    let fence = |token| Fence {
+        scope: "db".into(),
+        token: FencingToken(token),
+    };
+    let path = Path::new("db/rows");
+    let first = all
+        .commit(&Commit {
+            path,
+            data: b"holder one",
+            precondition: Precondition::CreateIfAbsent,
+            fence: Some(fence(1)),
+            block_size: None,
+        })
+        .await
+        .unwrap();
+    all.advance_fence(&fence(2)).await.unwrap();
+
+    let late = |precondition| Commit {
+        path,
+        data: b"late",
+        precondition,
+        fence: Some(fence(1)),
+        block_size: None,
+    };
+    let current = |backend: &Arc<dyn Backend>| {
+        let backend = Arc::clone(backend);
+        async move { backend.committed_version(path).await.unwrap().unwrap() }
+    };
+    let refusals = [
+        (
+            "composite",
+            all.commit(&late(Precondition::ReplaceIfVersion(first.version.clone())))
+                .await,
+        ),
+        (
+            "mesh",
+            mesh.commit(&late(Precondition::ReplaceIfVersion(current(&mesh).await)))
+                .await,
+        ),
+        (
+            "vault",
+            vault
+                .commit(&late(Precondition::ReplaceIfVersion(current(&vault).await)))
+                .await,
+        ),
+    ];
+    for (target, outcome) in refusals {
+        let error = outcome.err().unwrap_or_else(|| panic!("{target} took it"));
+        assert!(
+            matches!(
+                error.downcast_ref::<CommitError>(),
+                Some(CommitError::StaleFence { highest, .. }) if *highest == FencingToken(2)
+            ),
+            "{target}: {error:#}"
+        );
+    }
+    for child in [&mesh, &vault] {
+        let held = child.metadata(path).await.unwrap();
+        assert_eq!(child.download(&held).await.unwrap(), b"holder one");
+    }
+
+    // The new holder's own token still commits, to both copies.
+    all.commit(&Commit {
+        path,
+        data: b"holder two",
+        precondition: Precondition::ReplaceIfVersion(first.version),
+        fence: Some(fence(2)),
+        block_size: None,
+    })
+    .await
+    .unwrap();
+    let held = vault.metadata(path).await.unwrap();
+    assert_eq!(vault.download(&held).await.unwrap(), b"holder two");
 }
 
 /// A `durability` naming something that cannot acknowledge is refused before
