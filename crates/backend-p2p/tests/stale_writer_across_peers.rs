@@ -7,7 +7,8 @@
 //! The volume gate's stale-writer check across peers (cascade issues 132 and
 //! 152): once the new lease holder raises the fence on A, the old holder's
 //! late write through B, a peer that has not seen the raised mark, must be
-//! refused by B and must never reach A.
+//! refused by B and must never reach A, whether B was connected when the mark
+//! was raised or connects later.
 
 mod p2p_harness;
 
@@ -74,4 +75,50 @@ async fn a_stale_writer_is_refused_by_a_peer_that_has_not_seen_the_raised_fence(
     );
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     assert_eq!(a.read("db").await.as_deref(), Some("holder one"));
+}
+
+#[tokio::test]
+async fn a_peer_that_connects_after_the_fence_was_raised_refuses_the_stale_writer() {
+    let mut a = Node::new("a");
+    let b = Node::new("b");
+    trust_all(&[&a, &b]).await;
+    a.backend
+        .commit(&fenced("db", b"holder one", Precondition::CreateIfAbsent, 1))
+        .await
+        .unwrap();
+    a.backend
+        .advance_fence(&Fence {
+            scope: "db".into(),
+            token: FencingToken(2),
+        })
+        .await
+        .unwrap();
+
+    let _link = link(&b, &mut a).await;
+    // A sends its fence marks before its index, so once B holds A's row it
+    // holds A's marks too.
+    assert_eventually("b to read holder one", || async {
+        b.read("db").await.as_deref() == Some("holder one")
+    })
+    .await;
+    let current = b
+        .backend
+        .committed_version(Path::new("db"))
+        .await
+        .unwrap()
+        .unwrap();
+    let late = b
+        .backend
+        .commit(&fenced(
+            "db",
+            b"late",
+            Precondition::ReplaceIfVersion(current),
+            1,
+        ))
+        .await;
+    let refused = late.as_ref().err().and_then(|e| e.downcast_ref::<CommitError>());
+    assert!(
+        matches!(refused, Some(CommitError::StaleFence { .. })),
+        "b, connected after a raised the fence to 2, accepted token 1: {late:?}"
+    );
 }
