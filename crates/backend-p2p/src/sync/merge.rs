@@ -120,6 +120,9 @@ impl SyncEngine {
                 }
             }
         }
+        for row in &outcome.accepted {
+            self.note_row_from(peer_device_id, row);
+        }
         if let Some(max_seq) = files.iter().map(|f| f.sequence).max() {
             self.index
                 .advance_peer_max_sequence(peer_device_id, max_seq)?;

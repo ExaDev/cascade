@@ -5,10 +5,11 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use cascade_engine::holdings::{BlockHolder, HoldState, HolderBlocks};
 use cascade_p2p::block::BlockHash;
+use futures_util::StreamExt;
 
 use crate::P2pBackend;
 use crate::index::IndexEntry;
@@ -104,7 +105,7 @@ impl BlockHolder for P2pBackend {
             // Another prefetch of the path is running; it fetches the blocks.
             return Ok(0);
         }
-        let fetched = self.fetch_missing(&key, &entry).await;
+        let fetched = self.fetch_missing(&entry).await;
         self.prefetching.lock().await.remove(&key);
         fetched
     }
@@ -141,22 +142,17 @@ impl BlockHolder for P2pBackend {
 }
 
 impl P2pBackend {
-    async fn fetch_missing(&self, key: &str, entry: &IndexEntry) -> Result<u64> {
-        let block_size = entry.effective_block_size();
+    async fn fetch_missing(&self, entry: &IndexEntry) -> Result<u64> {
+        let missing: Vec<usize> = (0usize..)
+            .zip(block_hashes(entry))
+            .filter(|(_, hash)| !self.blocks.has_block(hash))
+            .map(|(index, _)| index)
+            .collect();
+        let blocks = self.sync.file_blocks(entry, missing);
+        futures_util::pin_mut!(blocks);
         let mut fetched = 0u64;
-        for (index, hash) in (0usize..).zip(block_hashes(entry)) {
-            if self.blocks.has_block(&hash) {
-                continue;
-            }
-            let data = self
-                .sync
-                .fetch_block(key, index, block_size, hash.0)
-                .await
-                .with_context(|| {
-                    format!("block {hash} of {key} is not held by any connected peer")
-                })?;
-            self.blocks.store_block(&hash, &data).await?;
-            fetched = fetched.saturating_add(u64::try_from(data.len())?);
+        while let Some(block) = blocks.next().await {
+            fetched = fetched.saturating_add(u64::try_from(block?.len())?);
         }
         Ok(fetched)
     }

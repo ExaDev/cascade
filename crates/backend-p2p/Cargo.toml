@@ -19,7 +19,7 @@ toml.workspace = true
 rusqlite = { version = "0.40", features = ["bundled"] }
 sha2 = "0.11"
 dirs.workspace = true
-futures-util = { version = "0.3.32", default-features = false }
+futures-util = { version = "0.3.32", default-features = false, features = ["alloc"] }
 tokio-tungstenite = { version = "0.29.0", default-features = false }
 tokio-util = { version = "0.7", features = ["rt"] }
 

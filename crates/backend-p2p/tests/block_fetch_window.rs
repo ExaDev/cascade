@@ -139,7 +139,12 @@ async fn cut_the_server_mid_file(mesh: &mut Mesh, holders: &[usize], size: u64) 
     .await;
     let server = server.unwrap();
     assert!(
-        carried(mesh, 0, server, before[holders.iter().position(|&h| h == server).unwrap()]) < size,
+        carried(
+            mesh,
+            0,
+            server,
+            before[holders.iter().position(|&h| h == server).unwrap()]
+        ) < size,
         "the server must be cut before it has sent the whole file",
     );
     mesh.kill(server).await;
