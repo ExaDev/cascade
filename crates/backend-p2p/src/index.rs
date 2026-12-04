@@ -9,13 +9,93 @@
 //!
 //! The index lives in its own `SQLite` database file (one per backend instance)
 //! so it can be rebuilt or wiped without touching the main cascade state DB.
+//! The file runs in write-ahead logging, so its `-wal` and `-shm` files beside
+//! it are part of the index: moving, copying or wiping the index means all
+//! three together, with no process holding it open.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::watch;
+
+/// How long an index operation waits for another connection's write lock on
+/// the file before it fails with [`IndexError::Busy`].
+///
+/// Under write-ahead logging only a writer waits, and only on another
+/// writer's transaction. A peer's index is merged inside its session's read
+/// loop, so a wait longer than one [`KEEPALIVE_INTERVAL`](crate::sync::KEEPALIVE_INTERVAL)
+/// leaves that session reading no frames for longer than a live session is
+/// allowed to stay quiet; past that bound the write fails loudly instead.
+pub const BUSY_DEADLINE: Duration = crate::sync::KEEPALIVE_INTERVAL;
+
+/// The sleeps, in milliseconds, between attempts to take a lock another
+/// connection holds: `SQLite`'s own default busy handler's schedule, the last
+/// repeated. The deadline is measured against elapsed time, not against the
+/// sum of these, since a sleep can run past what it requested.
+const BUSY_SLEEPS_MS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
+
+thread_local! {
+    /// When the current statement on this thread first found the lock held.
+    static BUSY_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The deadline of the index whose statement is running on this thread.
+    static BUSY_LIMIT: Cell<Duration> = const { Cell::new(BUSY_DEADLINE) };
+}
+
+/// `SQLite` busy handler: wait for a held lock until [`BUSY_LIMIT`] has
+/// elapsed since the statement first found it held. `count` is zero on the
+/// first call for each statement.
+fn wait_for_lock(count: i32) -> bool {
+    if count == 0 {
+        BUSY_SINCE.set(Some(Instant::now()));
+    }
+    let limit = BUSY_LIMIT.get();
+    if !BUSY_SINCE
+        .get()
+        .is_some_and(|since| since.elapsed() < limit)
+    {
+        return false;
+    }
+    // Past the end of the schedule its last sleep repeats.
+    let [.., last] = BUSY_SLEEPS_MS;
+    let sleep = usize::try_from(count)
+        .ok()
+        .and_then(|n| BUSY_SLEEPS_MS.get(n))
+        .copied()
+        .unwrap_or(last);
+    std::thread::sleep(Duration::from_millis(sleep));
+    true
+}
+
+/// Why an index operation failed because of the database file itself.
+#[derive(Debug, thiserror::Error)]
+pub enum IndexError {
+    /// Another connection to the file held its write lock for longer than
+    /// the deadline: another process on the host writing the same index.
+    #[error("index {path} was locked by another connection's write for longer than {deadline:?}")]
+    Busy {
+        /// The index file.
+        path: PathBuf,
+        /// The deadline the operation waited for.
+        deadline: Duration,
+    },
+    /// The file could not be put in write-ahead logging, which the index
+    /// needs so readers are never blocked by a writer. `SQLite` refuses it on
+    /// a filesystem without shared memory, as network filesystems are.
+    #[error(
+        "index {path} cannot use write-ahead logging (its journal mode stayed {mode}); \
+         keep the data directory on a local filesystem, not a network share"
+    )]
+    WalUnavailable {
+        /// The index file.
+        path: PathBuf,
+        /// The journal mode `SQLite` reported instead.
+        mode: String,
+    },
+}
 
 /// One row in the folder index.
 #[derive(Debug, Clone)]
@@ -136,6 +216,8 @@ pub struct FolderIndex {
     /// the connection lock is still held, so subscribers see it rise in step
     /// with the rows; see [`Self::subscribe`].
     written: watch::Sender<i64>,
+    /// How long an operation waits for another connection's write lock.
+    busy_deadline: Duration,
 }
 
 impl std::fmt::Debug for FolderIndex {
@@ -166,13 +248,66 @@ impl FolderIndex {
     /// `PRAGMA table_info` and `ALTER TABLE`. `PRAGMA user_version`
     /// records the highest applied migration so already-migrated
     /// databases skip the column check on subsequent opens.
+    ///
+    /// The database is put in write-ahead logging before anything else, so a
+    /// reader never waits on a writer and a writer never waits on a reader;
+    /// only two writers wait on each other, for at most [`BUSY_DEADLINE`],
+    /// after which the operation fails with [`IndexError::Busy`]. Write-ahead
+    /// logging needs shared memory between the processes opening the file, so
+    /// the index must be on a local filesystem: one on a network share (a
+    /// `data_dir` there, or a configuration directory redirected to one)
+    /// fails to open with [`IndexError::WalUnavailable`].
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_busy_deadline(path, BUSY_DEADLINE)
+    }
+
+    fn open_with_busy_deadline(path: &Path, busy_deadline: Duration) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         let mut conn =
             Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        conn.busy_handler(Some(wait_for_lock))
+            .context("install busy handler")?;
+        BUSY_LIMIT.set(busy_deadline);
+        Self::migrate(&mut conn, path).map_err(|e| name_busy(e, path, busy_deadline))?;
+        let max_sequence: Option<i64> = conn
+            .query_row("SELECT MAX(version) FROM files", [], |r| r.get(0))
+            .context("read highest row sequence")
+            .map_err(|e| name_busy(e, path, busy_deadline))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            db_path: path.to_path_buf(),
+            written: watch::Sender::new(max_sequence.unwrap_or(0)),
+            busy_deadline,
+        })
+    }
+
+    /// Run `op` on the connection under its lock, naming a lock another
+    /// connection held past the deadline as [`IndexError::Busy`].
+    fn with_conn<T>(&self, op: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        BUSY_LIMIT.set(self.busy_deadline);
+        op(&mut conn).map_err(|e| name_busy(e, &self.db_path, self.busy_deadline))
+    }
+
+    /// Put the database in write-ahead logging and bring its schema to
+    /// [`SCHEMA_VERSION`].
+    fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
+        // The journal mode cannot change inside a transaction, and `SQLite`
+        // reports the mode in effect rather than failing when it cannot
+        // switch, so the answer is checked.
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .context("set journal mode")?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(IndexError::WalUnavailable {
+                path: path.to_path_buf(),
+                mode,
+            }
+            .into());
+        }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Exclusive)
             .context("begin schema transaction")?;
@@ -321,14 +456,7 @@ impl FolderIndex {
         }
 
         tx.commit().context("commit schema transaction")?;
-        let max_sequence: Option<i64> = conn
-            .query_row("SELECT MAX(version) FROM files", [], |r| r.get(0))
-            .context("read highest row sequence")?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-            db_path: path.to_path_buf(),
-            written: watch::Sender::new(max_sequence.unwrap_or(0)),
-        })
+        Ok(())
     }
 
     /// Insert or update an entry. Always bumps the row sequence number.
@@ -341,10 +469,11 @@ impl FolderIndex {
     /// connection lock, so concurrent writers never share a sequence: the
     /// delta index exchange relies on every row having its own.
     pub fn upsert(&self, entry: &IndexEntry) -> Result<i64> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let row_version = Self::upsert_with(&conn, entry)?;
-        self.written.send_replace(row_version);
-        Ok(row_version)
+        self.with_conn(|conn| {
+            let row_version = Self::upsert_with(conn, entry)?;
+            self.written.send_replace(row_version);
+            Ok(row_version)
+        })
     }
 
     /// Decide rows to write from what the index holds now, and write them,
@@ -360,111 +489,117 @@ impl FolderIndex {
     where
         F: FnOnce(&mut AtomicWrite<'_>) -> Result<Vec<IndexEntry>>,
     {
-        let mut conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        // IMMEDIATE takes the write lock before the decision reads, so a
-        // second process writing the same file waits on the busy timeout
-        // instead of failing to upgrade a read lock mid-decision: a decision
-        // that checks a precondition sees the row it then replaces.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut write = AtomicWrite {
-            conn: &tx,
-            deferred: Vec::new(),
-        };
-        let rows = decide(&mut write)?;
-        let deferred = write.deferred;
-        let mut written = Vec::with_capacity(rows.len());
-        for mut row in rows {
-            row.row_version = Self::upsert_with(&tx, &row)?;
-            written.push(row);
-        }
-        for copy in &deferred {
-            // The same loser (path, time and content) already waiting stays
-            // as it is: its copy is the same whatever vector it arrived with,
-            // since a copy takes a vector of its own.
-            tx.execute(
-                "INSERT INTO pending_copies (path, size, modified, block_hashes, version_blob, block_size)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (path, modified, block_hashes) DO NOTHING",
-                params![
-                    copy.path,
-                    i64::try_from(copy.size).unwrap_or(i64::MAX),
-                    copy.modified,
-                    copy.block_hashes,
-                    encode_version_blob(&copy.version),
-                    copy.block_size,
-                ],
-            )?;
-        }
-        tx.commit()?;
-        if let Some(last) = written.last() {
-            self.written.send_replace(last.row_version);
-        }
-        Ok(written)
+        self.with_conn(|conn| {
+            // IMMEDIATE takes the write lock before the decision reads, so a
+            // second process writing the same file waits on the busy timeout
+            // instead of failing to upgrade a read lock mid-decision: a decision
+            // that checks a precondition sees the row it then replaces.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut write = AtomicWrite {
+                conn: &tx,
+                deferred: Vec::new(),
+            };
+            let rows = decide(&mut write)?;
+            let deferred = write.deferred;
+            let mut written = Vec::with_capacity(rows.len());
+            for mut row in rows {
+                row.row_version = Self::upsert_with(&tx, &row)?;
+                written.push(row);
+            }
+            for copy in &deferred {
+                // The same loser (path, time and content) already waiting stays
+                // as it is: its copy is the same whatever vector it arrived with,
+                // since a copy takes a vector of its own.
+                tx.execute(
+                    "INSERT INTO pending_copies (path, size, modified, block_hashes, version_blob, block_size)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT (path, modified, block_hashes) DO NOTHING",
+                    params![
+                        copy.path,
+                        i64::try_from(copy.size).unwrap_or(i64::MAX),
+                        copy.modified,
+                        copy.block_hashes,
+                        encode_version_blob(&copy.version),
+                        copy.block_size,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            if let Some(last) = written.last() {
+                self.written.send_replace(last.row_version);
+            }
+            Ok(written)
+        })
     }
 
     /// Every conflict copy waiting for its loser's blocks, oldest path
     /// first.
     pub fn pending_copies(&self) -> Result<Vec<PendingCopy>> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let mut stmt = conn.prepare(
-            "SELECT path, 0, size, modified, block_hashes, 0, 0, version_blob, block_size,
-                    attempts, next_attempt
-             FROM pending_copies ORDER BY path, modified",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(PendingCopy {
-                    loser: Self::map_row(r)?,
-                    attempts: r.get::<_, i64>(9)?.cast_unsigned(),
-                    next_attempt: r.get(10)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT path, 0, size, modified, block_hashes, 0, 0, version_blob, block_size,
+                        attempts, next_attempt
+                 FROM pending_copies ORDER BY path, modified",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(PendingCopy {
+                        loser: Self::map_row(r)?,
+                        attempts: r.get::<_, i64>(9)?.cast_unsigned(),
+                        next_attempt: r.get(10)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// Drop the pending copy of `loser`: written, or no longer needed.
     pub fn clear_pending_copy(&self, loser: &IndexEntry) -> Result<()> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        conn.execute(
-            "DELETE FROM pending_copies WHERE path = ?1 AND modified = ?2 AND block_hashes = ?3",
-            params![loser.path, loser.modified, loser.block_hashes],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM pending_copies WHERE path = ?1 AND modified = ?2 AND block_hashes = ?3",
+                params![loser.path, loser.modified, loser.block_hashes],
+            )?;
+            Ok(())
+        })
     }
 
     /// Record a failed attempt to fetch `loser`'s blocks: it is not tried
     /// again before `next_attempt` (Unix seconds).
     pub fn back_off_pending_copy(&self, loser: &IndexEntry, next_attempt: i64) -> Result<()> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        conn.execute(
-            "UPDATE pending_copies SET attempts = attempts + 1, next_attempt = ?4
-             WHERE path = ?1 AND modified = ?2 AND block_hashes = ?3",
-            params![loser.path, loser.modified, loser.block_hashes, next_attempt],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE pending_copies SET attempts = attempts + 1, next_attempt = ?4
+                 WHERE path = ?1 AND modified = ?2 AND block_hashes = ?3",
+                params![loser.path, loser.modified, loser.block_hashes, next_attempt],
+            )?;
+            Ok(())
+        })
     }
 
     /// Make every pending copy due now, as when a new peer connects that may
     /// hold the blocks.
     pub fn make_pending_copies_due(&self) -> Result<()> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        conn.execute("UPDATE pending_copies SET next_attempt = 0", [])?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute("UPDATE pending_copies SET next_attempt = 0", [])?;
+            Ok(())
+        })
     }
 
     /// Raise the fencing token recorded for `scope` to `token`, as a new
     /// lease holder does before its first commit. Returns the highest token
     /// recorded before, if any; a higher one is left in place.
     pub fn advance_fence(&self, scope: &str, token: u64) -> Result<Option<u64>> {
-        let mut conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let highest = Self::fence_with(&tx, scope)?;
-        if highest.is_none_or(|highest| token > highest) {
-            Self::set_fence_with(&tx, scope, token)?;
-        }
-        tx.commit()?;
-        Ok(highest)
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let highest = Self::fence_with(&tx, scope)?;
+            if highest.is_none_or(|highest| token > highest) {
+                Self::set_fence_with(&tx, scope, token)?;
+            }
+            tx.commit()?;
+            Ok(highest)
+        })
     }
 
     fn fence_with(conn: &Connection, scope: &str) -> Result<Option<u64>> {
@@ -539,24 +674,24 @@ impl FolderIndex {
     /// supplied directly through `upsert`.
     pub fn mark_deleted(&self, path: &str) -> Result<i64> {
         let now = chrono::Utc::now().timestamp();
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let row_version = conn.query_row(
-            "UPDATE files
-             SET deleted = 1, modified = ?2,
-                 version = (SELECT COALESCE(MAX(version), 0) + 1 FROM files)
-             WHERE path = ?1
-             RETURNING version",
-            params![path, now],
-            |r| r.get(0),
-        )?;
-        self.written.send_replace(row_version);
-        Ok(row_version)
+        self.with_conn(|conn| {
+            let row_version = conn.query_row(
+                "UPDATE files
+                 SET deleted = 1, modified = ?2,
+                     version = (SELECT COALESCE(MAX(version), 0) + 1 FROM files)
+                 WHERE path = ?1
+                 RETURNING version",
+                params![path, now],
+                |r| r.get(0),
+            )?;
+            self.written.send_replace(row_version);
+            Ok(row_version)
+        })
     }
 
     /// Get a single entry by path.
     pub fn get(&self, path: &str) -> Result<Option<IndexEntry>> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        Self::get_with(&conn, path)
+        self.with_conn(|conn| Self::get_with(conn, path))
     }
 
     /// List direct children of a parent path (no recursion).
@@ -569,33 +704,35 @@ impl FolderIndex {
         } else {
             format!("{parent}/")
         };
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let mut stmt = conn.prepare(
-            "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
-             FROM files
-             WHERE substr(path, 1, length(?1)) = ?1
-               AND deleted = 0
-               AND instr(substr(path, length(?1) + 1), '/') = 0
-               AND length(path) > length(?1)",
-        )?;
-        let rows = stmt
-            .query_map(params![prefix], Self::map_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
+                 FROM files
+                 WHERE substr(path, 1, length(?1)) = ?1
+                   AND deleted = 0
+                   AND instr(substr(path, length(?1) + 1), '/') = 0
+                   AND length(path) > length(?1)",
+            )?;
+            let rows = stmt
+                .query_map(params![prefix], Self::map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// All entries (including tombstones) with row sequence greater
     /// than `since`. Used to generate Change events from a cursor.
     pub fn entries_since(&self, since: i64) -> Result<Vec<IndexEntry>> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let mut stmt = conn.prepare(
-            "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
-             FROM files WHERE version > ?1 ORDER BY version ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![since], Self::map_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
+                 FROM files WHERE version > ?1 ORDER BY version ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![since], Self::map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// Up to `limit` entries (including tombstones) with row sequence greater
@@ -607,15 +744,16 @@ impl FolderIndex {
     /// misses nothing.
     pub fn entries_after(&self, since: i64, limit: usize) -> Result<Vec<IndexEntry>> {
         let limit = i64::try_from(limit).context("row limit exceeds i64::MAX")?;
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let mut stmt = conn.prepare(
-            "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
-             FROM files WHERE version > ?1 ORDER BY version ASC LIMIT ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![since, limit], Self::map_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
+                 FROM files WHERE version > ?1 ORDER BY version ASC LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![since, limit], Self::map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// Watch the highest row sequence written. The receiver is marked
@@ -628,27 +766,29 @@ impl FolderIndex {
     /// Current max row sequence number (cursor value to report after a
     /// `changes()` poll).
     pub fn max_version(&self) -> Result<i64> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let v: Option<i64> = conn
-            .query_row("SELECT MAX(version) FROM files", [], |r| r.get(0))
-            .optional()?
-            .flatten();
-        Ok(v.unwrap_or(0))
+        self.with_conn(|conn| {
+            let v: Option<i64> = conn
+                .query_row("SELECT MAX(version) FROM files", [], |r| r.get(0))
+                .optional()?
+                .flatten();
+            Ok(v.unwrap_or(0))
+        })
     }
 
     /// This index's own id: random, non-zero, drawn when the database was
     /// created. A peer that recorded a different id for this device holds
     /// rows of some other index, and is sent this index in full.
     pub fn index_id(&self) -> Result<u64> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let value: String = conn
-            .query_row("SELECT value FROM meta WHERE key = 'index_id'", [], |r| {
-                r.get(0)
-            })
-            .context("read index_id")?;
-        value
-            .parse()
-            .with_context(|| format!("malformed index_id {value:?}"))
+        self.with_conn(|conn| {
+            let value: String = conn
+                .query_row("SELECT value FROM meta WHERE key = 'index_id'", [], |r| {
+                    r.get(0)
+                })
+                .context("read index_id")?;
+            value
+                .parse()
+                .with_context(|| format!("malformed index_id {value:?}"))
+        })
     }
 
     /// What this index holds of `peer_device_id`'s index: the id of that
@@ -656,41 +796,43 @@ impl FolderIndex {
     /// received from it. Both are zero for a peer never heard from, and the
     /// id is zero for a peer recorded before index ids existed.
     pub fn peer_index(&self, peer_device_id: &str) -> Result<PeerIndex> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        let row: Option<(i64, i64, i64)> = conn
-            .query_row(
-                "SELECT index_id, max_sequence, held_from FROM peer_sequences
-                 WHERE peer_device_id = ?1",
-                params![peer_device_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        self.with_conn(|conn| {
+            let row: Option<(i64, i64, i64)> = conn
+                .query_row(
+                    "SELECT index_id, max_sequence, held_from FROM peer_sequences
+                     WHERE peer_device_id = ?1",
+                    params![peer_device_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            Ok(
+                row.map_or_else(PeerIndex::default, |(index_id, max_sequence, held_from)| {
+                    PeerIndex {
+                        index_id: index_id.cast_unsigned(),
+                        max_sequence: max_sequence.cast_unsigned(),
+                        held_from: held_from.cast_unsigned(),
+                    }
+                }),
             )
-            .optional()?;
-        Ok(
-            row.map_or_else(PeerIndex::default, |(index_id, max_sequence, held_from)| {
-                PeerIndex {
-                    index_id: index_id.cast_unsigned(),
-                    max_sequence: max_sequence.cast_unsigned(),
-                    held_from: held_from.cast_unsigned(),
-                }
-            }),
-        )
+        })
     }
 
     /// Record that `peer_device_id`'s index is now `index_id`. When that
     /// differs from the id on record, the recorded sequence restarts at
     /// zero: sequences of a different index say nothing about this one.
     pub fn set_peer_index_id(&self, peer_device_id: &str, index_id: u64) -> Result<()> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        conn.execute(
-            "INSERT INTO peer_sequences (peer_device_id, index_id, max_sequence)
-             VALUES (?1, ?2, 0)
-             ON CONFLICT(peer_device_id) DO UPDATE SET
-               max_sequence = CASE WHEN index_id = excluded.index_id
-                                   THEN max_sequence ELSE 0 END,
-               index_id = excluded.index_id",
-            params![peer_device_id, index_id.cast_signed()],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO peer_sequences (peer_device_id, index_id, max_sequence)
+                 VALUES (?1, ?2, 0)
+                 ON CONFLICT(peer_device_id) DO UPDATE SET
+                   max_sequence = CASE WHEN index_id = excluded.index_id
+                                       THEN max_sequence ELSE 0 END,
+                   index_id = excluded.index_id",
+                params![peer_device_id, index_id.cast_signed()],
+            )?;
+            Ok(())
+        })
     }
 
     /// Raise the highest sequence held of `peer_device_id`'s index to
@@ -699,15 +841,16 @@ impl FolderIndex {
     pub fn advance_peer_max_sequence(&self, peer_device_id: &str, sequence: u64) -> Result<()> {
         let stored = i64::try_from(sequence)
             .with_context(|| format!("peer sequence {sequence} exceeds i64::MAX"))?;
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        conn.execute(
-            "INSERT INTO peer_sequences (peer_device_id, max_sequence)
-             VALUES (?1, ?2)
-             ON CONFLICT(peer_device_id) DO UPDATE SET
-               max_sequence = MAX(max_sequence, excluded.max_sequence)",
-            params![peer_device_id, stored],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO peer_sequences (peer_device_id, max_sequence)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(peer_device_id) DO UPDATE SET
+                   max_sequence = MAX(max_sequence, excluded.max_sequence)",
+                params![peer_device_id, stored],
+            )?;
+            Ok(())
+        })
     }
 
     /// Record that `peer_device_id`'s row at `sequence` was set aside, so
@@ -716,27 +859,29 @@ impl FolderIndex {
     pub fn hold_peer_sequence(&self, peer_device_id: &str, sequence: u64) -> Result<()> {
         let stored = i64::try_from(sequence)
             .with_context(|| format!("peer sequence {sequence} exceeds i64::MAX"))?;
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        conn.execute(
-            "INSERT INTO peer_sequences (peer_device_id, max_sequence, held_from)
-             VALUES (?1, 0, ?2)
-             ON CONFLICT(peer_device_id) DO UPDATE SET
-               held_from = CASE WHEN held_from = 0 THEN excluded.held_from
-                                ELSE MIN(held_from, excluded.held_from) END",
-            params![peer_device_id, stored],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO peer_sequences (peer_device_id, max_sequence, held_from)
+                 VALUES (?1, 0, ?2)
+                 ON CONFLICT(peer_device_id) DO UPDATE SET
+                   held_from = CASE WHEN held_from = 0 THEN excluded.held_from
+                                    ELSE MIN(held_from, excluded.held_from) END",
+                params![peer_device_id, stored],
+            )?;
+            Ok(())
+        })
     }
 
     /// Clear the hold [`Self::hold_peer_sequence`] placed: the rows set aside
     /// have been sent again and taken.
     pub fn release_peer_hold(&self, peer_device_id: &str) -> Result<()> {
-        let conn = self.conn.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
-        conn.execute(
-            "UPDATE peer_sequences SET held_from = 0 WHERE peer_device_id = ?1",
-            params![peer_device_id],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE peer_sequences SET held_from = 0 WHERE peer_device_id = ?1",
+                params![peer_device_id],
+            )?;
+            Ok(())
+        })
     }
 
     fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexEntry> {
@@ -755,6 +900,24 @@ impl FolderIndex {
             version,
             block_size: row.get(8)?,
         })
+    }
+}
+
+/// `error` with [`IndexError::Busy`] as its context when any cause in it is
+/// `SQLite` reporting a lock still held after the busy handler gave up.
+fn name_busy(error: anyhow::Error, path: &Path, deadline: Duration) -> anyhow::Error {
+    let busy = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|e| e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy))
+    });
+    if busy {
+        error.context(IndexError::Busy {
+            path: path.to_path_buf(),
+            deadline,
+        })
+    } else {
+        error
     }
 }
 
@@ -874,8 +1037,58 @@ mod tests {
         let rows = idx.entries_since(0).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].size, 1, "a read sees only committed rows");
-        assert!(!holder.is_autocommit(), "the write lock was held throughout");
+        assert!(
+            !holder.is_autocommit(),
+            "the write lock was held throughout"
+        );
         holder.execute_batch("ROLLBACK").unwrap();
+    }
+
+    /// A write that finds another connection holding the file's write lock
+    /// past the deadline fails with [`IndexError::Busy`], keeping `SQLite`'s
+    /// error as its cause, and the same write succeeds once the lock is
+    /// released.
+    #[test]
+    fn a_write_locked_out_past_the_deadline_fails_as_busy() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let idx = FolderIndex::open_with_busy_deadline(&db, Duration::from_millis(50)).unwrap();
+        let holder = Connection::open(&db).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let error = idx.upsert(&entry("locked-out", false, 1)).unwrap_err();
+        let busy = error.downcast_ref::<IndexError>();
+        assert!(
+            matches!(busy, Some(IndexError::Busy { path, .. }) if *path == db),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.downcast_ref::<rusqlite::Error>().is_some()),
+            "SQLite's error stays in the chain: {error:?}"
+        );
+        assert!(
+            !holder.is_autocommit(),
+            "the write lock was held throughout"
+        );
+
+        holder.execute_batch("COMMIT").unwrap();
+        assert_eq!(idx.upsert(&entry("locked-out", false, 1)).unwrap(), 1);
+    }
+
+    /// The index runs in write-ahead logging, which every connection to the
+    /// file then shares.
+    #[test]
+    fn open_puts_the_index_in_write_ahead_logging() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        drop(FolderIndex::open(&db).unwrap());
+        let probe = Connection::open(&db).unwrap();
+        let mode: String = probe
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
     }
 
     #[test]
