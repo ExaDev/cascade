@@ -69,7 +69,7 @@ use crate::db::{
 #[cfg(feature = "p2p")]
 use crate::manage::token::CapabilityToken;
 use crate::manage::{Grant, Scope};
-use crate::types::{CacheState, Cursor, FileEntry, ItemId};
+use crate::types::{CacheState, Cursor, FileEntry, ItemId, ParkedChange};
 
 /// A boxed future — the portable spelling of "some async work that yields `T`".
 /// Used where a trait must name a future type without committing to a concrete
@@ -265,6 +265,16 @@ pub trait StateStorage: Send + Sync {
 
     /// Read the sync cursor for a backend, or `None` if none is stored.
     async fn get_cursor(&self, backend_id: &str) -> Result<Option<Cursor>, StorageError>;
+
+    /// Replace the changes parked for a backend; an empty slice clears them.
+    async fn set_parked(
+        &self,
+        backend_id: &str,
+        parked: &[ParkedChange],
+    ) -> Result<(), StorageError>;
+
+    /// The changes parked for a backend, in the order they were parked.
+    async fn get_parked(&self, backend_id: &str) -> Result<Vec<ParkedChange>, StorageError>;
 
     // ── Backend registration ──
 

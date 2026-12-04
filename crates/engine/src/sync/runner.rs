@@ -1,7 +1,8 @@
 //! Sync runner — orchestrates change polling across all backends.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::backend::Backend;
@@ -15,11 +16,105 @@ use crate::portable::{FileSystem, RuntimeHandle, StateStorage};
 use crate::presenter::VfsPresenter;
 use crate::sync::conflict::{ConflictCheck, check_conflict, conflict_name, conflict_vfs_path};
 use crate::sync::mount_path::{apply_mount_prefix, strip_mount_prefix};
-use crate::types::{CacheState, Change, FileEntry, FileId, ItemId, VfsItem};
+use crate::types::{
+    CacheState, Change, FileEntry, FileId, ItemId, ParkCause, ParkedChange, VfsItem,
+};
 
 /// Default poll interval when the backend doesn't specify one.
 #[allow(unknown_lints, clippy::duration_suboptimal_units)]
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The number a runner gives its first sync cycle of each backend.
+const FIRST_CYCLE: u64 = 1;
+
+/// Scheduled attempts a parked change gets; after the last, only its parent
+/// being stored makes it tried again.
+const PARK_RETRY_LIMIT: u32 = 8;
+
+/// Cycles from a failed attempt to the next scheduled one: one after the
+/// first attempt, doubling with each attempt after it.
+const fn retry_delay(attempts: u32) -> u64 {
+    1 << attempts.saturating_sub(1)
+}
+
+/// What one application of parked and new changes did.
+#[derive(Debug, Default)]
+struct ApplyOutcome {
+    /// The changes applied, in application order, each with its assembled
+    /// path.
+    applied: Vec<Change>,
+    /// The changes not applied, to be stored as parked.
+    parked: Vec<ParkedChange>,
+}
+
+/// A change waiting to be applied within one cycle.
+#[derive(Debug)]
+struct Pending {
+    change: Change,
+    /// Whether this cycle is one the change is scheduled to be tried in.
+    scheduled: bool,
+    /// Whether the change's last failure was a missing parent.
+    waits_for_parent: bool,
+    /// The parked record the change came from, if it was parked before.
+    record: Option<ParkedChange>,
+    /// The cause of this cycle's failed attempt, if one was made.
+    failure: Option<ParkCause>,
+}
+
+/// A failure to apply a change other than a missing parent.
+fn failed(error: impl std::fmt::Display) -> ParkCause {
+    ParkCause::Failed {
+        message: format!("{error:#}"),
+    }
+}
+
+/// The parked record for a change left unapplied in `cycle`, logging a
+/// change when it is first parked and when its scheduled attempts run out.
+fn park(item: Pending, cycle: u64, backend_id: &str) -> ParkedChange {
+    let id = item.change.entry().id.clone();
+    let Some(cause) = item.failure else {
+        // Not tried this cycle: off its schedule, or held behind an earlier
+        // change to the same item.
+        return item.record.unwrap_or_else(|| ParkedChange {
+            change: item.change,
+            cause: ParkCause::Behind { id },
+            attempts: 0,
+            retry_at_cycle: cycle,
+        });
+    };
+    // An unscheduled try (only a parked change has one: its parent was looked
+    // up) is not an attempt.
+    let record = match item.record {
+        Some(record) if !item.scheduled => return ParkedChange { cause, ..record },
+        record => record,
+    };
+    let previous = record.as_ref().map_or(0, |record| record.attempts);
+    let attempts = previous.saturating_add(1);
+    if record.is_none() {
+        tracing::warn!(
+            backend = %backend_id,
+            item = ?id,
+            cause = %cause,
+            "change parked: it is retried on a backoff and applied once it can be"
+        );
+    } else if attempts == PARK_RETRY_LIMIT {
+        tracing::error!(
+            backend = %backend_id,
+            item = ?id,
+            cause = %cause,
+            attempts,
+            "parked change still cannot be applied: no more scheduled retries"
+        );
+    } else {
+        tracing::debug!(backend = %backend_id, item = ?id, cause = %cause, attempts, "parked change retried");
+    }
+    ParkedChange {
+        change: item.change,
+        cause,
+        attempts,
+        retry_at_cycle: cycle.saturating_add(retry_delay(attempts)),
+    }
+}
 
 /// A backend paired with the VFS mount prefix it is mounted at in the tree.
 ///
@@ -80,6 +175,9 @@ pub struct SyncRunner<R: RuntimeHandle> {
     /// Available only on native builds (uses `tokio::sync::RwLock`).
     #[cfg(feature = "native")]
     change_feed: Option<Arc<ChangeFeed>>,
+    /// The sync cycles run so far, per backend id, counting the backoff of
+    /// parked changes.
+    cycles: Mutex<HashMap<String, u64>>,
 }
 
 impl<R: RuntimeHandle> std::fmt::Debug for SyncRunner<R> {
@@ -116,6 +214,7 @@ impl<R: RuntimeHandle> SyncRunner<R> {
             p2p: None,
             #[cfg(feature = "native")]
             change_feed: None,
+            cycles: Mutex::new(HashMap::new()),
         }
     }
 
@@ -211,18 +310,35 @@ impl<R: RuntimeHandle> SyncRunner<R> {
 
     /// Sync a single backend: fetch changes, apply to DB, notify presenter.
     /// Returns the number of changes applied.
+    ///
+    /// The changes parked for the backend in earlier cycles are applied
+    /// together with the new batch (see [`Self::apply_changes`]); whatever is
+    /// still unapplied is stored as parked before the backend's new cursor,
+    /// so the cursor always moves past the batch and nothing it carried is
+    /// lost. An error is returned only when the backend's feed or the state
+    /// store fails, never because one change could not be applied.
     async fn sync_backend(&self, mounted: &MountedRunnerBackend) -> anyhow::Result<usize> {
         let backend = &mounted.backend;
         let backend_id = backend.id();
+        let cycle = self.next_cycle(backend_id);
         let cursor = self
             .storage
             .get_cursor(backend_id)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let (changes, new_cursor) = backend.changes(cursor.as_ref()).await?;
+        let parked = self
+            .storage
+            .get_parked(backend_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        let applied = self.apply_changes(mounted, &changes).await?;
+        let outcome = self.apply_changes(mounted, parked, &changes, cycle).await;
 
+        self.storage
+            .set_parked(backend_id, &outcome.parked)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         self.storage
             .set_cursor(backend_id, &new_cursor)
             .await
@@ -233,18 +349,43 @@ impl<R: RuntimeHandle> SyncRunner<R> {
         // canonical poll loop — the feed never polls backends itself.
         #[cfg(feature = "native")]
         if let Some(feed) = &self.change_feed {
-            feed.record(backend_id, &applied);
+            feed.record(backend_id, &outcome.applied);
         }
 
-        Ok(applied.len())
+        Ok(outcome.applied.len())
     }
 
-    /// Apply a batch of changes to the state database and notify the presenter.
-    /// Files matching `.cascade` ignore rules are skipped.
+    /// Advance and return the sync cycle count of `backend_id`, starting at
+    /// [`FIRST_CYCLE`].
+    fn next_cycle(&self, backend_id: &str) -> u64 {
+        let mut cycles = self
+            .cycles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cycle = cycles
+            .entry(backend_id.to_owned())
+            .or_insert(FIRST_CYCLE - 1);
+        *cycle += 1;
+        *cycle
+    }
+
+    /// Apply the changes parked in earlier cycles, then `changes`, to the
+    /// state database and the presenter, in the order the backend reported
+    /// them except where an entry's parent comes later. Files matching
+    /// `.cascade` ignore rules are skipped.
     ///
-    /// Returns the changes that were actually applied (i.e. survived the
-    /// `.cascade` ignore filter), in application order, so the caller can
-    /// file the same set into the change feed.
+    /// A change that cannot be applied does not stop the others. A change
+    /// whose parent is not stored yet waits, and is tried again in the same
+    /// cycle once a pass applies something, so a batch listing a child before
+    /// its parent is applied whole, parent first. A change to an item that
+    /// has an earlier change waiting waits behind it, so changes to one item
+    /// are never applied out of order. Whatever remains is returned as
+    /// parked: a change is retried on a backoff counted in cycles (see
+    /// [`retry_delay`]) for [`PARK_RETRY_LIMIT`] attempts, each in the first
+    /// cycle of a runner too, and a change waiting for its parent is also
+    /// tried in every cycle, at the cost of one lookup, so it applies in the
+    /// cycle its parent does. Parking is logged once, and so is reaching the
+    /// limit.
     ///
     /// # Path assembly
     ///
@@ -264,188 +405,238 @@ impl<R: RuntimeHandle> SyncRunner<R> {
     async fn apply_changes(
         &self,
         mounted: &MountedRunnerBackend,
+        parked: Vec<ParkedChange>,
         changes: &[Change],
-    ) -> anyhow::Result<Vec<Change>> {
-        let prefix = &mounted.mount_prefix;
-        let backend = &mounted.backend;
+        cycle: u64,
+    ) -> ApplyOutcome {
+        let mut pending: Vec<Pending> = parked
+            .into_iter()
+            .map(|record| {
+                let scheduled = record.attempts < PARK_RETRY_LIMIT
+                    && (cycle == FIRST_CYCLE || cycle >= record.retry_at_cycle);
+                Pending {
+                    change: record.change.clone(),
+                    scheduled,
+                    waits_for_parent: matches!(record.cause, ParkCause::MissingParent { .. }),
+                    record: Some(record),
+                    failure: None,
+                }
+            })
+            .chain(changes.iter().map(|change| Pending {
+                change: change.clone(),
+                scheduled: true,
+                waits_for_parent: false,
+                record: None,
+                failure: None,
+            }))
+            .collect();
         let mut applied = Vec::new();
 
-        for change in changes {
-            // Re-assemble the surviving entry of each variant with its full,
-            // mount-prefixed VFS path stamped into `entry.path`. The applied
-            // change pushed onto the result carries the re-pathed entry so the
-            // change feed and any later consumer observe the same VFS path.
-            let repathed: Option<Change> = match change {
-                Change::Created(entry) => {
-                    let entry = self.repath_entry(prefix, backend.as_ref(), entry).await?;
-                    Some(Change::Created(entry))
+        loop {
+            let mut progressed = false;
+            let mut held: HashSet<ItemId> = HashSet::new();
+            let mut waiting = Vec::new();
+            for mut item in pending {
+                let id = item.change.entry().id.clone();
+                let tried_before = item.failure.is_some();
+                // A change already tried this cycle is tried again only while
+                // it waits for its parent; a parked change off its schedule
+                // only when it waits for its parent too.
+                let due = if tried_before {
+                    item.waits_for_parent
+                } else {
+                    item.scheduled || item.waits_for_parent
+                };
+                if held.contains(&id) || !due {
+                    held.insert(id);
+                    waiting.push(item);
+                    continue;
                 }
-                Change::Updated { old, new } => {
-                    let new = self.repath_entry(prefix, backend.as_ref(), new).await?;
-                    Some(Change::Updated {
-                        old: old.clone(),
-                        new,
-                    })
-                }
-                Change::Moved { from, to } => {
-                    let to = self.repath_entry(prefix, backend.as_ref(), to).await?;
-                    Some(Change::Moved {
-                        from: from.clone(),
-                        to,
-                    })
-                }
-                // Deletion is keyed on the stable ItemId; there is no path to
-                // assemble.
-                Change::Deleted(_) => None,
-            };
-
-            match repathed.as_ref().unwrap_or(change) {
-                Change::Created(entry) => {
-                    if self.is_ignored_entry(entry) {
-                        continue;
+                match self.apply_change(mounted, &item.change).await {
+                    Ok(change) => {
+                        applied.extend(change);
+                        progressed = true;
                     }
-                    if self.exceeds_max_file_length(entry).await {
-                        tracing::warn!(
-                            path = %entry.path,
-                            "file exceeds max file length rule — skipped"
-                        );
-                        continue;
+                    Err(cause) => {
+                        item.waits_for_parent = matches!(cause, ParkCause::MissingParent { .. });
+                        item.failure = Some(cause);
+                        held.insert(id);
+                        waiting.push(item);
                     }
-                    self.storage
-                        .upsert_file(entry)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    self.apply_pin_rules(entry).await?;
-                    // Index cached files for P2P sharing.
-                    #[cfg(feature = "p2p")]
-                    if let Some(bridge) = &self.p2p
-                        && entry.size.is_some_and(|s| s > 0)
-                        && let Err(e) = bridge.index_file(&entry.path, &Vec::new()).await
-                    {
-                        tracing::debug!(
-                            path = %entry.path,
-                            error = %e,
-                            "P2P indexing skipped for file without local data"
-                        );
-                    }
-                    let item: VfsItem = entry.clone().into();
-                    self.presenter.upsert_item(item).await?;
-                }
-                Change::Updated { new, .. } => {
-                    if self.is_ignored_entry(new) {
-                        continue;
-                    }
-                    if self.exceeds_max_file_length(new).await {
-                        tracing::warn!(
-                            path = %new.path,
-                            "file exceeds max file length rule — skipped"
-                        );
-                        continue;
-                    }
-                    // Check for conflict: if the local file is dirty and remote changed.
-                    let local = self
-                        .storage
-                        .get_file(&new.id)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    if let Some(local) = local {
-                        match check_conflict(&local, new, false) {
-                            ConflictCheck::Conflict {
-                                local_entry,
-                                remote_entry: _,
-                            } => {
-                                // The remote version wins. The local version is
-                                // kept as a conflict copy at the same VFS path
-                                // as the original, with a timestamped device
-                                // suffix inserted before the extension.
-                                //
-                                // `conflict_vfs_path` operates on the full,
-                                // mount-prefixed VFS path so the conflict copy
-                                // lands inside the correct directory under the
-                                // mount — not just at the bare basename.
-                                let conflict_file_name =
-                                    conflict_name(&local_entry.name, "cascade");
-                                let conflict_path = conflict_vfs_path(&local_entry.path, "cascade");
-                                tracing::warn!(
-                                    original = %local_entry.path,
-                                    conflict = %conflict_path,
-                                    "conflict detected — local version preserved as conflict copy"
-                                );
-                                // Synthesise a conflict-copy entry: a new ItemId
-                                // (the native id with a `.conflict` suffix so it
-                                // is distinct in the backend's namespace) stamped
-                                // with the full, mount-prefixed conflict path.
-                                let conflict_id = ItemId::new(
-                                    local_entry.id.backend_id(),
-                                    &format!("{}.conflict", local_entry.id.native_id()),
-                                );
-                                let conflict_entry = FileEntry::file(
-                                    conflict_id,
-                                    local_entry.parent_id.clone(),
-                                    conflict_file_name,
-                                )
-                                .with_path(conflict_path)
-                                .with_size(local_entry.size)
-                                .with_hash(local_entry.hash.clone());
-                                if let Err(e) = self.storage.upsert_file(&conflict_entry).await {
-                                    tracing::warn!(
-                                        error = %e,
-                                        "failed to store conflict copy entry"
-                                    );
-                                } else {
-                                    let conflict_item: VfsItem = conflict_entry.into();
-                                    if let Err(e) = self.presenter.upsert_item(conflict_item).await
-                                    {
-                                        tracing::warn!(
-                                            error = %e,
-                                            "failed to surface conflict copy in presenter"
-                                        );
-                                    }
-                                }
-                            }
-                            ConflictCheck::NoConflict => {}
-                        }
-                    }
-                    self.storage
-                        .upsert_file(new)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    self.apply_pin_rules(new).await?;
-                    let item: VfsItem = new.clone().into();
-                    self.presenter.upsert_item(item).await?;
-                }
-                Change::Deleted(entry) => {
-                    self.storage
-                        .delete_file(&entry.id)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    self.presenter.delete_item(&entry.id).await?;
-                }
-                Change::Moved { to, .. } => {
-                    if self.is_ignored_entry(to) {
-                        continue;
-                    }
-                    if self.exceeds_max_file_length(to).await {
-                        tracing::warn!(
-                            path = %to.path,
-                            "file exceeds max file length rule — skipped"
-                        );
-                        continue;
-                    }
-                    self.storage
-                        .upsert_file(to)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    self.apply_pin_rules(to).await?;
-                    let item: VfsItem = to.clone().into();
-                    self.presenter.upsert_item(item).await?;
                 }
             }
-
-            applied.push(repathed.unwrap_or_else(|| change.clone()));
+            pending = waiting;
+            if !progressed || pending.is_empty() {
+                break;
+            }
         }
 
-        Ok(applied)
+        let parked = pending
+            .into_iter()
+            .map(|item| park(item, cycle, mounted.backend.id()))
+            .collect();
+        ApplyOutcome { applied, parked }
+    }
+
+    /// Apply one change, returning it as applied (with its assembled path)
+    /// or `None` when a rule skipped it.
+    async fn apply_change(
+        &self,
+        mounted: &MountedRunnerBackend,
+        change: &Change,
+    ) -> Result<Option<Change>, ParkCause> {
+        let prefix = &mounted.mount_prefix;
+        let backend = mounted.backend.as_ref();
+        // Re-assemble the surviving entry of each variant with its full,
+        // mount-prefixed VFS path stamped into `entry.path`. The applied
+        // change carries the re-pathed entry so the change feed and any later
+        // consumer observe the same VFS path.
+        let repathed = match change {
+            Change::Created(entry) => {
+                Change::Created(self.repath_entry(prefix, backend, entry).await?)
+            }
+            Change::Updated { old, new } => Change::Updated {
+                old: old.clone(),
+                new: self.repath_entry(prefix, backend, new).await?,
+            },
+            Change::Moved { from, to } => Change::Moved {
+                from: from.clone(),
+                to: self.repath_entry(prefix, backend, to).await?,
+            },
+            // Deletion is keyed on the stable ItemId; there is no path to
+            // assemble.
+            Change::Deleted(entry) => Change::Deleted(entry.clone()),
+        };
+
+        match &repathed {
+            Change::Created(entry) => {
+                if self.is_ignored_entry(entry) {
+                    return Ok(None);
+                }
+                if self.exceeds_max_file_length(entry).await {
+                    tracing::warn!(
+                        path = %entry.path,
+                        "file exceeds max file length rule — skipped"
+                    );
+                    return Ok(None);
+                }
+                self.storage.upsert_file(entry).await.map_err(failed)?;
+                self.apply_pin_rules(entry).await.map_err(failed)?;
+                // Index cached files for P2P sharing.
+                #[cfg(feature = "p2p")]
+                if let Some(bridge) = &self.p2p
+                    && entry.size.is_some_and(|s| s > 0)
+                    && let Err(e) = bridge.index_file(&entry.path, &Vec::new()).await
+                {
+                    tracing::debug!(
+                        path = %entry.path,
+                        error = %e,
+                        "P2P indexing skipped for file without local data"
+                    );
+                }
+                let item: VfsItem = entry.clone().into();
+                self.presenter.upsert_item(item).await.map_err(failed)?;
+            }
+            Change::Updated { new, .. } => {
+                if self.is_ignored_entry(new) {
+                    return Ok(None);
+                }
+                if self.exceeds_max_file_length(new).await {
+                    tracing::warn!(
+                        path = %new.path,
+                        "file exceeds max file length rule — skipped"
+                    );
+                    return Ok(None);
+                }
+                // Check for conflict: if the local file is dirty and remote changed.
+                let local = self.storage.get_file(&new.id).await.map_err(failed)?;
+                if let Some(local) = local {
+                    match check_conflict(&local, new, false) {
+                        ConflictCheck::Conflict {
+                            local_entry,
+                            remote_entry: _,
+                        } => {
+                            // The remote version wins. The local version is
+                            // kept as a conflict copy at the same VFS path
+                            // as the original, with a timestamped device
+                            // suffix inserted before the extension.
+                            //
+                            // `conflict_vfs_path` operates on the full,
+                            // mount-prefixed VFS path so the conflict copy
+                            // lands inside the correct directory under the
+                            // mount — not just at the bare basename.
+                            let conflict_file_name = conflict_name(&local_entry.name, "cascade");
+                            let conflict_path = conflict_vfs_path(&local_entry.path, "cascade");
+                            tracing::warn!(
+                                original = %local_entry.path,
+                                conflict = %conflict_path,
+                                "conflict detected — local version preserved as conflict copy"
+                            );
+                            // Synthesise a conflict-copy entry: a new ItemId
+                            // (the native id with a `.conflict` suffix so it
+                            // is distinct in the backend's namespace) stamped
+                            // with the full, mount-prefixed conflict path.
+                            let conflict_id = ItemId::new(
+                                local_entry.id.backend_id(),
+                                &format!("{}.conflict", local_entry.id.native_id()),
+                            );
+                            let conflict_entry = FileEntry::file(
+                                conflict_id,
+                                local_entry.parent_id.clone(),
+                                conflict_file_name,
+                            )
+                            .with_path(conflict_path)
+                            .with_size(local_entry.size)
+                            .with_hash(local_entry.hash.clone());
+                            if let Err(e) = self.storage.upsert_file(&conflict_entry).await {
+                                tracing::warn!(
+                                    error = %e,
+                                    "failed to store conflict copy entry"
+                                );
+                            } else {
+                                let conflict_item: VfsItem = conflict_entry.into();
+                                if let Err(e) = self.presenter.upsert_item(conflict_item).await {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "failed to surface conflict copy in presenter"
+                                    );
+                                }
+                            }
+                        }
+                        ConflictCheck::NoConflict => {}
+                    }
+                }
+                self.storage.upsert_file(new).await.map_err(failed)?;
+                self.apply_pin_rules(new).await.map_err(failed)?;
+                let item: VfsItem = new.clone().into();
+                self.presenter.upsert_item(item).await.map_err(failed)?;
+            }
+            Change::Deleted(entry) => {
+                self.storage.delete_file(&entry.id).await.map_err(failed)?;
+                self.presenter
+                    .delete_item(&entry.id)
+                    .await
+                    .map_err(failed)?;
+            }
+            Change::Moved { to, .. } => {
+                if self.is_ignored_entry(to) {
+                    return Ok(None);
+                }
+                if self.exceeds_max_file_length(to).await {
+                    tracing::warn!(
+                        path = %to.path,
+                        "file exceeds max file length rule — skipped"
+                    );
+                    return Ok(None);
+                }
+                self.storage.upsert_file(to).await.map_err(failed)?;
+                self.apply_pin_rules(to).await.map_err(failed)?;
+                let item: VfsItem = to.clone().into();
+                self.presenter.upsert_item(item).await.map_err(failed)?;
+            }
+        }
+
+        Ok(Some(repathed))
     }
 
     /// Return a clone of `entry` with its full, mount-prefixed VFS path stamped
@@ -453,26 +644,24 @@ impl<R: RuntimeHandle> SyncRunner<R> {
     ///
     /// The parent's already-stored VFS path (the full, mount-prefixed
     /// `files.path` value) is looked up via [`StateStorage::get_file_path`] and
-    /// the entry's basename is joined onto it. Parents precede their children in
-    /// a backend's change stream, so the parent path is present by the time the
-    /// child is processed.
+    /// the entry's basename is joined onto it.
     ///
     /// When the parent has no stored path, the parent is either a recognised
-    /// backend root container — in which case the entry sits directly under the
-    /// mount prefix and its path is `apply_mount_prefix(prefix, name)` — or a
-    /// genuine ordering bug (a child arrived before its parent), in which case
-    /// this fails loudly rather than silently falling back to the basename.
+    /// backend root container, in which case the entry sits directly under the
+    /// mount prefix and its path is `apply_mount_prefix(prefix, name)`, or it
+    /// has not been applied yet, which is [`ParkCause::MissingParent`]: the
+    /// path is never guessed from the basename.
     async fn repath_entry(
         &self,
         prefix: &Path,
         backend: &dyn Backend,
         entry: &FileEntry,
-    ) -> anyhow::Result<FileEntry> {
+    ) -> Result<FileEntry, ParkCause> {
         let vfs_path = match self
             .storage
             .get_file_path(&entry.parent_id)
             .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .map_err(failed)?
         {
             // The parent's stored path is already the full, mount-prefixed VFS
             // path; the child sits directly beneath it.
@@ -482,11 +671,11 @@ impl<R: RuntimeHandle> SyncRunner<R> {
             None if backend.is_root_native_id(entry.parent_id.native_id()) => {
                 apply_mount_prefix(prefix, &entry.name)
             }
-            None => anyhow::bail!(
-                "cannot assemble VFS path: parent {:?} has no stored path and is \
-                 not a backend root — child applied before its parent",
-                entry.parent_id,
-            ),
+            None => {
+                return Err(ParkCause::MissingParent {
+                    parent: entry.parent_id.clone(),
+                });
+            }
         };
         Ok(entry.clone().with_path(vfs_path))
     }
@@ -1458,7 +1647,10 @@ mod tests {
             },
         ];
 
-        let applied = runner.apply_changes(&scr_mount(), &changes).await.unwrap();
+        let applied = runner
+            .apply_changes(&scr_mount(), Vec::new(), &changes, FIRST_CYCLE)
+            .await
+            .applied;
 
         // Every variant survived (none ignored, none oversized).
         assert_eq!(applied.len(), changes.len());
@@ -1508,7 +1700,10 @@ mod tests {
         let config = Arc::new(ConfigResolver::new(PathBuf::from("/tmp/empty")));
         let runner = make_native_runner(db.clone(), vec![], presenter.clone(), config);
 
-        let applied = runner.apply_changes(&scr_mount(), &[]).await.unwrap();
+        let applied = runner
+            .apply_changes(&scr_mount(), Vec::new(), &[], FIRST_CYCLE)
+            .await
+            .applied;
 
         assert!(applied.is_empty());
         assert!(presenter.upserts.lock().unwrap().is_empty());
@@ -1586,8 +1781,10 @@ mod tests {
         assert!(db.get_cursor("scr").unwrap().is_none());
     }
 
+    /// A presenter failure parks the change it failed on instead of failing
+    /// the cycle: the cursor moves on and the change is kept to retry.
     #[tokio::test]
-    async fn sync_backend_propagates_presenter_failure() {
+    async fn sync_backend_parks_a_change_the_presenter_failed_on() {
         let db = Arc::new(StateDb::open_in_memory().unwrap());
         db.register_backend("scr", "scripted", "Scripted", None, None)
             .unwrap();
@@ -1598,12 +1795,22 @@ mod tests {
         let backend_dyn: Arc<dyn Backend> = backend;
         let runner = make_native_runner(db.clone(), vec![], presenter, config);
 
-        let result = runner.sync_backend(&at_root(backend_dyn.clone())).await;
+        let count = runner
+            .sync_backend(&at_root(backend_dyn.clone()))
+            .await
+            .unwrap();
 
-        let err = result.unwrap_err();
-        assert!(err.to_string().contains("presenter upsert failed"));
-        // The cursor must not advance when applying the batch failed mid-way.
-        assert!(db.get_cursor("scr").unwrap().is_none());
+        assert_eq!(count, 0);
+        assert_cursor(db.get_cursor("scr").unwrap(), Some("scr-cursor"));
+        let parked = db.get_parked("scr").unwrap();
+        let [record] = parked.as_slice() else {
+            panic!("the change must be parked, got {parked:?}");
+        };
+        assert!(
+            matches!(&record.cause, ParkCause::Failed { message } if message.contains("presenter upsert failed")),
+            "{:?}",
+            record.cause,
+        );
     }
 
     #[tokio::test]
@@ -1692,7 +1899,10 @@ mod tests {
                 skip_name,
             )),
         ];
-        let applied = runner.apply_changes(&scr_mount(), &changes).await.unwrap();
+        let applied = runner
+            .apply_changes(&scr_mount(), Vec::new(), &changes, FIRST_CYCLE)
+            .await
+            .applied;
 
         // Only the non-ignored entry was applied.
         assert_eq!(applied.len(), 1);
@@ -1733,9 +1943,9 @@ mod tests {
         );
 
         let applied = runner
-            .apply_changes(&scr_mount(), &[too_big, within])
+            .apply_changes(&scr_mount(), Vec::new(), &[too_big, within], FIRST_CYCLE)
             .await
-            .unwrap();
+            .applied;
 
         // The oversized file is skipped; the one at the limit is applied.
         assert_eq!(applied.len(), 1);
@@ -1756,9 +1966,14 @@ mod tests {
         let runner = make_native_runner(db.clone(), vec![], presenter, config);
 
         runner
-            .apply_changes(&scr_mount(), &[created("scr", "p1", "pinme.txt")])
+            .apply_changes(
+                &scr_mount(),
+                Vec::new(),
+                &[created("scr", "p1", "pinme.txt")],
+                FIRST_CYCLE,
+            )
             .await
-            .unwrap();
+            .applied;
         let entry = FileEntry::file(
             ItemId::new("scr", "p1"),
             ItemId::new("scr", "root"),
@@ -1768,7 +1983,10 @@ mod tests {
             old: entry.clone(),
             new: entry.with_hash(Some("new-content".to_owned())),
         };
-        runner.apply_changes(&scr_mount(), &[update]).await.unwrap();
+        runner
+            .apply_changes(&scr_mount(), Vec::new(), &[update], FIRST_CYCLE)
+            .await
+            .applied;
 
         assert_eq!(
             db.get_cache_state(&ItemId::new("scr", "p1")).unwrap(),
@@ -1777,9 +1995,14 @@ mod tests {
 
         // A move onto a pinned name is pinned the same way.
         runner
-            .apply_changes(&scr_mount(), &[created("scr", "p2", "other.txt")])
+            .apply_changes(
+                &scr_mount(),
+                Vec::new(),
+                &[created("scr", "p2", "other.txt")],
+                FIRST_CYCLE,
+            )
             .await
-            .unwrap();
+            .applied;
         let from = FileEntry::file(
             ItemId::new("scr", "p2"),
             ItemId::new("scr", "root"),
@@ -1791,9 +2014,14 @@ mod tests {
             "pinme.txt".to_string(),
         );
         runner
-            .apply_changes(&scr_mount(), &[Change::Moved { from, to }])
+            .apply_changes(
+                &scr_mount(),
+                Vec::new(),
+                &[Change::Moved { from, to }],
+                FIRST_CYCLE,
+            )
             .await
-            .unwrap();
+            .applied;
         assert_eq!(
             db.get_cache_state(&ItemId::new("scr", "p3")).unwrap(),
             Some(CacheState::Pinned)
@@ -1815,7 +2043,10 @@ mod tests {
             created("scr", "p1", "pinme.txt"),
             created("scr", "p2", "ordinary.txt"),
         ];
-        let applied = runner.apply_changes(&scr_mount(), &changes).await.unwrap();
+        let applied = runner
+            .apply_changes(&scr_mount(), Vec::new(), &changes, FIRST_CYCLE)
+            .await
+            .applied;
         assert_eq!(applied.len(), 2);
 
         // The matching entry was auto-pinned; the other stays Online.
@@ -1987,10 +2218,12 @@ mod tests {
         first
             .apply_changes(
                 &scr_mount_at("personal"),
+                Vec::new(),
                 &[Change::Created(dir), Change::Created(file)],
+                FIRST_CYCLE,
             )
             .await
-            .unwrap();
+            .applied;
         drop(first);
 
         // Cold restart: a fresh runner over the same DB hydrates a fresh
@@ -2245,7 +2478,10 @@ mod tests {
         );
         let changes = vec![Change::Created(dir), Change::Created(nested)];
 
-        runner.apply_changes(&scr_mount(), &changes).await.unwrap();
+        runner
+            .apply_changes(&scr_mount(), Vec::new(), &changes, FIRST_CYCLE)
+            .await
+            .applied;
 
         // Root child: bare name. Nested child: parent/child, no mount prefix.
         assert_eq!(
@@ -2287,9 +2523,9 @@ mod tests {
         let changes = vec![Change::Created(dir), Change::Created(nested)];
 
         runner
-            .apply_changes(&scr_mount_at("personal"), &changes)
+            .apply_changes(&scr_mount_at("personal"), Vec::new(), &changes, FIRST_CYCLE)
             .await
-            .unwrap();
+            .applied;
 
         assert_eq!(
             db.get_file_path(&ItemId::new("scr", "d"))
@@ -2306,10 +2542,10 @@ mod tests {
     }
 
     /// A child whose parent is neither stored nor a recognised backend root is
-    /// a changefeed-ordering bug; the runner fails that change loudly rather
-    /// than silently falling back to the basename.
+    /// parked with a typed cause naming the parent, never stored under a path
+    /// guessed from its basename.
     #[tokio::test]
-    async fn apply_changes_missing_non_root_parent_fails_loudly() {
+    async fn apply_changes_parks_a_child_whose_parent_is_missing() {
         let db = Arc::new(StateDb::open_in_memory().unwrap());
         db.register_backend("scr", "scripted", "Scripted", None, None)
             .unwrap();
@@ -2323,17 +2559,231 @@ mod tests {
             ItemId::new("scr", "ghost"),
             "lost.txt".into(),
         );
-        let result = runner
-            .apply_changes(&scr_mount(), &[Change::Created(orphan)])
+        let outcome = runner
+            .apply_changes(
+                &scr_mount(),
+                Vec::new(),
+                &[Change::Created(orphan)],
+                FIRST_CYCLE,
+            )
             .await;
 
-        let err = result.unwrap_err();
-        assert!(
-            err.to_string().contains("no stored path"),
-            "unexpected error: {err}"
+        assert!(outcome.applied.is_empty());
+        let [parked] = outcome.parked.as_slice() else {
+            panic!("the orphan must be parked, got {:?}", outcome.parked);
+        };
+        assert_eq!(
+            parked.cause,
+            ParkCause::MissingParent {
+                parent: ItemId::new("scr", "ghost")
+            }
         );
+        assert_eq!(parked.attempts, 1);
         // Nothing was written for the orphan.
         assert!(db.get_file(&ItemId::new("scr", "f")).unwrap().is_none());
+    }
+
+    /// A batch listing files before the directory they sit in (as a feed
+    /// ordered by row sequence does once the directory row is rewritten after
+    /// them) is applied whole in one cycle, each parent before its children,
+    /// and the cursor moves past it.
+    #[tokio::test]
+    async fn sync_backend_applies_children_listed_before_their_parent_in_one_cycle() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.register_backend("scr", "scripted", "Scripted", None, None)
+            .unwrap();
+        let presenter = Arc::new(MockPresenter::default());
+        let config = Arc::new(ConfigResolver::new(PathBuf::from("/tmp/child-first")));
+        let dir = FileEntry::dir(
+            ItemId::new("scr", "acceptance"),
+            ItemId::new("scr", "root"),
+            "acceptance".into(),
+        );
+        let sub = FileEntry::dir(
+            ItemId::new("scr", "acceptance/sub"),
+            ItemId::new("scr", "acceptance"),
+            "sub".into(),
+        );
+        let file = |name: &str, parent: &str| {
+            Change::Created(FileEntry::file(
+                ItemId::new("scr", &format!("{parent}/{name}")),
+                ItemId::new("scr", parent),
+                name.into(),
+            ))
+        };
+        let backend = Arc::new(ScriptedBackend::new("scr").with_batch(vec![
+            file("deep.txt", "acceptance/sub"),
+            file("a.txt", "acceptance"),
+            Change::Created(sub),
+            file("b.txt", "acceptance"),
+            Change::Created(dir),
+        ]));
+        let backend_dyn: Arc<dyn Backend> = backend.clone();
+        let runner = make_native_runner(db.clone(), vec![], presenter.clone(), config);
+
+        let count = runner
+            .sync_backend(&at_root(backend_dyn.clone()))
+            .await
+            .unwrap();
+
+        assert_eq!(count, 5, "every change applies in the first cycle");
+        assert_eq!(backend.changes_call_count(), 1);
+        assert_cursor(db.get_cursor("scr").unwrap(), Some("scr-cursor"));
+        assert!(db.get_parked("scr").unwrap().is_empty());
+        for (id, path) in [
+            ("acceptance", "acceptance"),
+            ("acceptance/sub", "acceptance/sub"),
+            ("acceptance/a.txt", "acceptance/a.txt"),
+            ("acceptance/b.txt", "acceptance/b.txt"),
+            ("acceptance/sub/deep.txt", "acceptance/sub/deep.txt"),
+        ] {
+            assert_eq!(
+                db.get_file_path(&ItemId::new("scr", id))
+                    .unwrap()
+                    .as_deref(),
+                Some(path),
+            );
+        }
+        // The presenter saw each parent before any child under it.
+        let upserts = presenter.upserts.lock().unwrap().clone();
+        let at = |path: &str| upserts.iter().position(|p| p == path).unwrap();
+        assert!(at("acceptance") < at("acceptance/a.txt"));
+        assert!(at("acceptance") < at("acceptance/sub"));
+        assert!(at("acceptance/sub") < at("acceptance/sub/deep.txt"));
+    }
+
+    /// A change whose parent never came is parked beside the changes that
+    /// applied, the cursor moves on, scheduled retries follow the backoff
+    /// counted in cycles, and the change applies in the cycle its parent
+    /// arrives.
+    #[tokio::test]
+    async fn sync_backend_parks_an_orphan_retries_on_backoff_and_applies_it_with_its_parent() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.register_backend("scr", "scripted", "Scripted", None, None)
+            .unwrap();
+        let presenter = Arc::new(MockPresenter::default());
+        let config = Arc::new(ConfigResolver::new(PathBuf::from("/tmp/orphan-backoff")));
+        let orphan = Change::Created(FileEntry::file(
+            ItemId::new("scr", "late/f.txt"),
+            ItemId::new("scr", "late"),
+            "f.txt".into(),
+        ));
+        let parent = Change::Created(FileEntry::dir(
+            ItemId::new("scr", "late"),
+            ItemId::new("scr", "root"),
+            "late".into(),
+        ));
+        const QUIET_CYCLES: usize = 9;
+        let mut backend = ScriptedBackend::new("scr")
+            .with_batch(vec![created("scr", "good", "good.txt"), orphan]);
+        for _ in 0..QUIET_CYCLES {
+            backend = backend.with_batch(vec![]);
+        }
+        let backend = Arc::new(backend.with_batch(vec![parent]).with_batch(vec![]));
+        let backend_dyn: Arc<dyn Backend> = backend.clone();
+        let runner = make_native_runner(db.clone(), vec![], presenter, config);
+        let mount = at_root(backend_dyn.clone());
+
+        let mut attempts = Vec::new();
+        for _ in 0..=QUIET_CYCLES {
+            runner.sync_backend(&mount).await.unwrap();
+            assert_cursor(db.get_cursor("scr").unwrap(), Some("scr-cursor"));
+            let parked = db.get_parked("scr").unwrap();
+            let [record] = parked.as_slice() else {
+                panic!("exactly the orphan must stay parked, got {parked:?}");
+            };
+            assert_eq!(
+                record.cause,
+                ParkCause::MissingParent {
+                    parent: ItemId::new("scr", "late")
+                }
+            );
+            attempts.push(record.attempts);
+        }
+        assert!(
+            db.get_file(&ItemId::new("scr", "good")).unwrap().is_some(),
+            "the change beside the orphan applied in the first cycle",
+        );
+        // Attempts in cycles 1, 2, 4 and 8: one cycle after the first
+        // attempt, doubling after each later one.
+        assert_eq!(attempts, [1, 2, 2, 3, 3, 3, 3, 4, 4, 4]);
+
+        let count = runner.sync_backend(&mount).await.unwrap();
+        assert_eq!(count, 2, "the parent and the orphan apply in one cycle");
+        assert!(db.get_parked("scr").unwrap().is_empty());
+        assert_eq!(
+            db.get_file_path(&ItemId::new("scr", "late/f.txt"))
+                .unwrap()
+                .as_deref(),
+            Some("late/f.txt"),
+        );
+        assert_eq!(backend.changes_call_count(), QUIET_CYCLES + 2);
+    }
+
+    /// Scheduled retries stop at the limit, so a change that never applies is
+    /// not retried every cycle forever, and it stays parked rather than being
+    /// dropped.
+    #[tokio::test]
+    async fn sync_backend_stops_scheduled_retries_at_the_limit() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.register_backend("scr", "scripted", "Scripted", None, None)
+            .unwrap();
+        let config = Arc::new(ConfigResolver::new(PathBuf::from("/tmp/retry-limit")));
+        let backend = Arc::new(
+            ScriptedBackend::new("scr")
+                .with_batch(vec![created("scr", "c1", "x.txt")])
+                .with_batch(vec![]),
+        );
+        let backend_dyn: Arc<dyn Backend> = backend;
+        let runner = make_native_runner(db.clone(), vec![], Arc::new(FailingPresenter), config);
+        let mount = at_root(backend_dyn);
+
+        // Enough cycles for every scheduled attempt and as many again.
+        let cycles = (1..PARK_RETRY_LIMIT).map(retry_delay).sum::<u64>() * 2;
+        for _ in 0..cycles {
+            runner.sync_backend(&mount).await.unwrap();
+        }
+        let parked = db.get_parked("scr").unwrap();
+        let [record] = parked.as_slice() else {
+            panic!("the change must stay parked, got {parked:?}");
+        };
+        assert_eq!(record.attempts, PARK_RETRY_LIMIT);
+        assert!(
+            matches!(&record.cause, ParkCause::Failed { message } if message.contains("presenter upsert failed"))
+        );
+    }
+
+    /// Changes to one item apply in the order the backend reported them: a
+    /// later change waits behind an earlier one that is parked.
+    #[tokio::test]
+    async fn apply_changes_holds_a_later_change_behind_a_parked_one_to_the_same_item() {
+        let db = Arc::new(StateDb::open_in_memory().unwrap());
+        db.register_backend("scr", "scripted", "Scripted", None, None)
+            .unwrap();
+        let presenter = Arc::new(MockPresenter::default());
+        let config = Arc::new(ConfigResolver::new(PathBuf::from("/tmp/same-item")));
+        let runner = make_native_runner(db.clone(), vec![], presenter, config);
+        let orphan = FileEntry::file(
+            ItemId::new("scr", "f"),
+            ItemId::new("scr", "ghost"),
+            "f.txt".into(),
+        );
+        let outcome = runner
+            .apply_changes(
+                &scr_mount(),
+                Vec::new(),
+                &[Change::Created(orphan.clone()), Change::Deleted(orphan)],
+                FIRST_CYCLE,
+            )
+            .await;
+        assert!(outcome.applied.is_empty(), "{:?}", outcome.applied);
+        assert_eq!(outcome.parked.len(), 2);
+        assert_eq!(
+            outcome.parked[1].cause,
+            ParkCause::Behind {
+                id: ItemId::new("scr", "f")
+            }
+        );
     }
 
     /// `flush_dirty_files` strips the mount prefix from the stored VFS path

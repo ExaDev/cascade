@@ -208,12 +208,70 @@ impl FileEntry {
 }
 
 /// A change event from a backend.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Change {
     Created(FileEntry),
     Updated { old: FileEntry, new: FileEntry },
     Deleted(FileEntry),
     Moved { from: FileEntry, to: FileEntry },
+}
+
+impl Change {
+    /// The entry the change leaves behind (the removed one for a deletion).
+    #[must_use]
+    pub const fn entry(&self) -> &FileEntry {
+        match self {
+            Self::Created(entry)
+            | Self::Deleted(entry)
+            | Self::Updated { new: entry, .. }
+            | Self::Moved { to: entry, .. } => entry,
+        }
+    }
+}
+
+/// Why the sync runner could not apply a change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum ParkCause {
+    /// The entry's parent is neither stored nor a backend root, so the
+    /// entry's path cannot be assembled until the parent is applied.
+    #[error("parent {parent:?} has no stored path and is not a backend root")]
+    MissingParent {
+        /// The parent the entry names.
+        parent: ItemId,
+    },
+    /// An earlier change to the same item is waiting, and changes to one
+    /// item are applied in order.
+    #[error("an earlier change to {id:?} has not been applied")]
+    Behind {
+        /// The item both changes are to.
+        id: ItemId,
+    },
+    /// Applying the change failed for another reason.
+    #[error("{message}")]
+    Failed {
+        /// The failure, with its causes.
+        message: String,
+    },
+}
+
+/// A change the sync runner holds back because it could not apply it yet.
+///
+/// The runner moves its cursor past a parked change, so the change is kept
+/// here, in the state store, until it is applied: it is retried on a backoff
+/// counted in sync cycles, up to a limit, and a change waiting for its parent
+/// is also tried in any cycle that finds the parent stored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParkedChange {
+    /// The change as the backend reported it.
+    pub change: Change,
+    /// Why the last attempt failed.
+    pub cause: ParkCause,
+    /// Attempts made so far, the first included.
+    pub attempts: u32,
+    /// The sync cycle of this runner from which the next scheduled retry is
+    /// due. Cycles restart at zero with the runner, which retries every
+    /// parked change in its first cycle.
+    pub retry_at_cycle: u64,
 }
 
 /// Cache state for a file.
