@@ -1,0 +1,27 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.154](https://github.com/ExaDev/cascade/compare/cascade-backend-composite-v0.1.153...cascade-backend-composite-v0.1.154) - 2026-12-04
+
+### Added
+
+- *(backend-composite)* name paths by native id
+- *(backend-composite)* place files on several backends by policy
+
+### Fixed
+
+- *(backend-composite)* join an upload's directory and name with a slash
+- *(backend-composite)* report absent paths as not found and close every child
+
+### Other
+
+- run the scaled composite scenario once, in a release build
+- *(backend-composite)* format and satisfy clippy on the close and not-found paths
+- *(backend-composite)* a malformed policy tree fails the resolve
+- *(backend-composite)* a replica arriving in a later poll is not reported

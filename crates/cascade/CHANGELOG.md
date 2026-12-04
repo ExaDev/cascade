@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.154](https://github.com/ExaDev/cascade/compare/cascade-v0.1.153...cascade-v0.1.154) - 2026-12-04
+
+### Added
+
+- *(cascade)* build composite backends from the daemon config
+
+### Fixed
+
+- *(cascade)* wrap a composite mount once, in the policy its placement uses
+
+### Other
+
+- *(backend-composite)* format and satisfy clippy on the close and not-found paths
+
 ## [0.1.153](https://github.com/ExaDev/cascade/compare/cascade-v0.1.152...cascade-v0.1.153) - 2026-12-04
 
 ### Added
