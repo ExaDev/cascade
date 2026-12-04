@@ -1558,6 +1558,49 @@ async fn holdings_requires_status_read() {
 }
 
 #[tokio::test]
+async fn replication_requires_status_read() {
+    let h = Harness::new();
+    let node = h.node_id();
+    let token = h.issue(
+        "dr",
+        &node,
+        Capability::DataRead,
+        Scope::folder("p2p-shared"),
+    );
+    let (status, _, body) = h
+        .send(authed_get(
+            "/v1/folders/p2p-shared/replication",
+            &token,
+            &node,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_error_code(&body, "unauthorised");
+}
+
+/// A backend that places no copies has no replication status to serve.
+#[tokio::test]
+async fn replication_of_a_backend_without_placement_is_not_found() {
+    let h = Harness::new();
+    let node = h.node_id();
+    let token = h.issue(
+        "sr",
+        &node,
+        Capability::StatusRead,
+        Scope::folder("p2p-shared"),
+    );
+    let (status, _, body) = h
+        .send(authed_get(
+            "/v1/folders/p2p-shared/replication",
+            &token,
+            &node,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    assert_error_code(&body, "not_found");
+}
+
+#[tokio::test]
 async fn holdings_of_an_absent_path_is_not_found() {
     let h = Harness::new();
     let node = h.node_id();
