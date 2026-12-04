@@ -1116,6 +1116,68 @@ mod tests {
     }
 
     #[test]
+    fn open_backfills_missing_ancestor_directories() {
+        // An index at schema 6 holds file rows with no directory row for
+        // their ancestors, as every receiving node's index did before
+        // ancestors were kept. Opening it adds a live directory row for each
+        // missing ancestor of a live file, and none for a tombstone's.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("v6.db");
+        {
+            let index = FolderIndex::open(&path).unwrap();
+            index.upsert(&entry("a/b/live.txt", false, 1)).unwrap();
+            let mut gone = entry("x/gone.txt", false, 1);
+            gone.deleted = true;
+            index.upsert(&gone).unwrap();
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("DELETE FROM files WHERE is_dir = 1; PRAGMA user_version = 6;")
+                .unwrap();
+        }
+        let index = FolderIndex::open(&path).unwrap();
+        for ancestor in ["a", "a/b"] {
+            let row = index
+                .get(ancestor)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{ancestor} must be backfilled"));
+            assert!(row.is_dir && !row.deleted, "{ancestor}: {row:?}");
+        }
+        assert!(
+            index.get("x").unwrap().is_none(),
+            "a tombstone implies no directory"
+        );
+    }
+
+    #[test]
+    fn a_live_row_is_written_after_a_directory_row_for_each_ancestor() {
+        let dir = tempdir().unwrap();
+        let index = FolderIndex::open(&dir.path().join("index.db")).unwrap();
+        let child = index.upsert(&entry("a/b/c.txt", false, 1)).unwrap();
+        let rows = index.entries_since(0).unwrap();
+        let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["a", "a/b", "a/b/c.txt"],
+            "parents first, in sequence order"
+        );
+        assert!(rows.iter().take(2).all(|r| r.is_dir && !r.deleted));
+        assert_eq!(rows.last().unwrap().row_version, child);
+
+        // A tombstoned ancestor is brought back by a live child; a tombstone
+        // child brings back nothing.
+        let mut gone = entry("a", true, 0);
+        gone.deleted = true;
+        index.upsert(&gone).unwrap();
+        index.upsert(&entry("a/again.txt", false, 1)).unwrap();
+        assert!(!index.get("a").unwrap().unwrap().deleted);
+        let mut tomb = entry("z/t.txt", false, 1);
+        tomb.deleted = true;
+        index.upsert(&tomb).unwrap();
+        assert!(index.get("z").unwrap().is_none());
+    }
+
+    #[test]
     fn open_migrates_pre_version_blob_database() {
         // Build a database with the *old* schema (no version_blob), then
         // reopen via FolderIndex::open and confirm the column is added
