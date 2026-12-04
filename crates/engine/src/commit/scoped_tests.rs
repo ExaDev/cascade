@@ -379,7 +379,11 @@ async fn a_volume_scope_keeps_its_cascade_file_editable() {
         .unwrap();
     assert_eq!(inner.body("vol/disk.img").as_deref(), Some("new"));
     backend
-        .upload(Path::new("vol/.cascade"), b":policy class=volume\n", &root())
+        .upload(
+            Path::new("vol/.cascade"),
+            b":policy class=volume\n",
+            &root(),
+        )
         .await
         .unwrap();
     backend.delete(&config).await.unwrap();
