@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.162](https://github.com/ExaDev/cascade/compare/cascade-v0.1.161...cascade-v0.1.162) - 2026-12-04
+
+### Fixed
+
+- *(engine)* refuse configuring a volume scope while the class is disabled
+
+### Other
+
+- refuse configuring a volume scope through a mount and in config-validate
+
 ## [0.1.161](https://github.com/ExaDev/cascade/compare/cascade-v0.1.160...cascade-v0.1.161) - 2026-12-04
 
 ### Fixed
