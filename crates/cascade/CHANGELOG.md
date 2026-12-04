@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.155](https://github.com/ExaDev/cascade/compare/cascade-v0.1.154...cascade-v0.1.155) - 2026-12-04
+
+### Fixed
+
+- *(engine)* register each mounted backend under its configured type
+
 ## [0.1.154](https://github.com/ExaDev/cascade/compare/cascade-v0.1.153...cascade-v0.1.154) - 2026-12-04
 
 ### Added
