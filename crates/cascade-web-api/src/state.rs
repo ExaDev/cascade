@@ -5,10 +5,12 @@
 //! signing identity, the immutable bind configuration, and the F3 readiness
 //! flag.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cascade_engine::commit::served::ServedVersions;
 use cascade_engine::engine::NativeEngine;
 use cascade_engine::manage::DeviceId;
 use cascade_p2p::identity::DeviceIdentity;
@@ -179,6 +181,30 @@ pub struct AppState {
     /// authenticated HTTP path (which can set headers) and the websocket
     /// upgrade (which cannot).
     pub exec_tickets: Arc<TicketStore>,
+    /// The versions served to and written by each caller, the base of a
+    /// write that carries no `If-Match`.
+    pub served: Arc<ServedByCaller>,
+}
+
+/// A [`ServedVersions`] per caller: each bearer's plain write is an edit of
+/// the version that bearer read, not one another caller read since.
+#[derive(Debug, Default)]
+pub struct ServedByCaller {
+    callers: Mutex<HashMap<DeviceId, Arc<ServedVersions>>>,
+}
+
+impl ServedByCaller {
+    /// The record of the versions served to and written by `caller`.
+    #[must_use]
+    pub fn of(&self, caller: &DeviceId) -> Arc<ServedVersions> {
+        Arc::clone(
+            self.callers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(caller.clone())
+                .or_default(),
+        )
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -206,6 +232,7 @@ impl AppState {
             bind: Arc::new(bind),
             readiness,
             exec_tickets: Arc::new(TicketStore::new()),
+            served: Arc::new(ServedByCaller::default()),
         }
     }
 }
