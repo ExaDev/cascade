@@ -310,15 +310,11 @@ mod tests {
         std::fs::write(ctx.config_dir.join("shared.toml"), backend).unwrap();
     }
 
-    /// Register the P2P backend row in the state DB so `resolve_p2p_folder_id`
-    /// can map the operator-facing name to its canonical BEP folder id. The
-    /// production code does this in `cascade backend add`; the share CLI
-    /// resolves the name against this row, so the test must set it up
-    /// directly. The backend row's `id` is the user-facing name; the folder
-    /// id the runtime gate checks is `p2p-<id>`.
+    /// Register the P2P backend row in the state DB as `cascade backend add` does, under the backend's folder id, so `resolve_p2p_folder_id` can map the operator-facing name to it.
     fn register_p2p_backend(ctx: &CliContext, name: &str) {
         let db = StateDb::open(&ctx.db_path).unwrap();
-        db.register_backend(name, "p2p", name, None, None).unwrap();
+        let id = super::super::cache::registered_backend_id(name, "p2p");
+        db.register_backend(&id, "p2p", name, None, None).unwrap();
     }
 
     // ── ShareDirection parsing ──

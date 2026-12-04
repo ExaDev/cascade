@@ -43,6 +43,7 @@ pub mod connection;
 pub mod discovery;
 #[cfg(feature = "exec")]
 pub mod exec_stream;
+pub mod folder_id;
 pub mod framed;
 pub mod identity;
 pub mod nat;

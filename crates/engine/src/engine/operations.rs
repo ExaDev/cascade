@@ -97,10 +97,11 @@ pub(super) async fn backend_add<R: RuntimeHandle, C: Clock>(
     // Persist the mount as the source of truth so a restart re-mounts the
     // backend at the same place, then mount it live at the resolved prefix
     // (an explicit `"/"` resolves to the empty prefix — the at-root case).
+    // The row is keyed by the backend's id, the key engine start registers and looks the persisted mount up by; for a P2P backend that is its folder id, not the operator-facing `name`.
     engine
         .storage
         .register_backend(
-            name,
+            backend.id(),
             backend_type,
             backend.display_name(),
             Some(mount_path),
@@ -124,12 +125,16 @@ pub(super) async fn backend_remove<R: RuntimeHandle, C: Clock>(
     // empty prefix) is unmounted by the same prefix it was mounted under.
     // The unmounted backend is closed before its registration goes, so its
     // background tasks have released its files by the time this returns.
-    if let Some(backend) =
-        engine.unmount_backend(&crate::backend::mount_prefix_from_str(mount_path))
-    {
-        backend.close().await?;
-    }
-    let removed = engine.storage.remove_backend(name).await?;
+    // The row of a mounted backend is keyed by its id (see `backend_add`); a row registered while no backend was mounted at `mount_path` is removed by the name the operator gave.
+    let registered_id =
+        match engine.unmount_backend(&crate::backend::mount_prefix_from_str(mount_path)) {
+            Some(backend) => {
+                backend.close().await?;
+                backend.id().to_owned()
+            }
+            None => name.to_owned(),
+        };
+    let removed = engine.storage.remove_backend(&registered_id).await?;
     Ok(if removed {
         format!("backend {name} removed from {mount_path}")
     } else {

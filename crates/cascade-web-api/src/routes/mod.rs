@@ -47,17 +47,14 @@ pub fn decode_cursor(cursor: &str) -> Result<i64, ApiError> {
 /// The backend type that owns a canonical BEP folder id.
 const P2P_BACKEND_TYPE: &str = "p2p";
 
-/// The canonical BEP folder id for a P2P backend named `name`.
-#[must_use]
-fn folder_id_for(name: &str) -> String {
-    format!("{P2P_BACKEND_TYPE}-{name}")
-}
-
-/// The canonical BEP folder id of a backend record, or `None` for a non-P2P
-/// backend.
+/// The canonical BEP folder id of a backend record, or `None` for a non-P2P backend.
+///
+/// The engine registers every mounted backend under its [`Backend::id`], and a P2P backend's id is already its folder id (`p2p-<name>`), so the record's id is returned as it is: prefixing it again would name `p2p-p2p-<name>`.
+///
+/// [`Backend::id`]: cascade_engine::backend::Backend::id
 #[must_use]
 pub fn backend_folder_id(record: &BackendRecord) -> Option<String> {
-    (record.backend_type == P2P_BACKEND_TYPE).then(|| folder_id_for(&record.id))
+    (record.backend_type == P2P_BACKEND_TYPE).then(|| record.id.clone())
 }
 
 /// Every registered P2P backend, as `(operator-name, canonical-folder-id)`.
@@ -67,14 +64,19 @@ fn known_p2p_folders(state: &AppState) -> Result<Vec<(String, String)>, ApiError
         .db()
         .list_backends()
         .map_err(|e| ApiError::internal(format!("could not list backends: {e}")))?;
-    Ok(backends
+    Ok(p2p_folders(backends))
+}
+
+/// The `(operator-name, canonical-folder-id)` pair of every P2P record in `backends` whose id is a folder id ([`cascade_p2p::folder_id::name_of_folder_id`]).
+fn p2p_folders(backends: Vec<BackendRecord>) -> Vec<(String, String)> {
+    backends
         .into_iter()
-        .filter(|record| record.backend_type == P2P_BACKEND_TYPE)
-        .map(|record| {
-            let id = folder_id_for(&record.id);
-            (record.id, id)
+        .filter_map(|record| {
+            let folder_id = backend_folder_id(&record)?;
+            let name = cascade_p2p::folder_id::name_of_folder_id(&folder_id)?.to_owned();
+            Some((name, folder_id))
         })
-        .collect())
+        .collect()
 }
 
 /// The VFS prefix of the mounted backend `folder_id` names, for the file and
@@ -139,5 +141,42 @@ pub fn require_data_plane_ready(state: &AppState) -> Result<(), ApiError> {
         Err(ApiError::data_plane_not_ready(
             "the data plane is not yet ready to serve file content",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(id: &str, backend_type: &str) -> BackendRecord {
+        BackendRecord {
+            id: id.to_owned(),
+            backend_type: backend_type.to_owned(),
+            display_name: id.to_owned(),
+            mount_path: None,
+            config: None,
+        }
+    }
+
+    /// The engine registers a P2P backend under its instance id, which the P2P factory derives from the name; the folder id is that id, never the id prefixed again, whatever the name (`p2p` included).
+    #[test]
+    fn a_p2p_record_id_is_its_folder_id_and_maps_back_to_its_name() {
+        for name in ["shared", "p2p", "p2p-shared"] {
+            let id = cascade_p2p::folder_id::folder_id_for(name);
+            let p2p = record(&id, P2P_BACKEND_TYPE);
+            assert_eq!(backend_folder_id(&p2p), Some(id.clone()), "name `{name}`");
+            assert_eq!(
+                p2p_folders(vec![p2p]),
+                vec![(name.to_owned(), id)],
+                "name `{name}`"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_p2p_record_has_no_folder_id() {
+        let local = record("p2p-notes", "local");
+        assert_eq!(backend_folder_id(&local), None);
+        assert!(p2p_folders(vec![local]).is_empty());
     }
 }

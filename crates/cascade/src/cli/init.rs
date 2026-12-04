@@ -467,7 +467,7 @@ fn write_main_config(
         .find(|&&(key, _)| key == backend_type)
         .map_or(backend_type, |&(_, name)| name);
     db.register_backend(
-        name,
+        &super::cache::registered_backend_id(name, backend_type),
         backend_type,
         &format!("{display_name} ({name})"),
         Some(name),
@@ -710,7 +710,7 @@ fn run_interactive(ctx: &CliContext) -> Result<()> {
     let db_path = ctx.db_path.clone();
     let db = StateDb::open(&db_path)?;
     db.register_backend(
-        &name,
+        &super::cache::registered_backend_id(&name, backend_type),
         backend_type,
         &format!("{backend_display_name} ({name})"),
         Some(&name),

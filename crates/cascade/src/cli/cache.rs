@@ -412,7 +412,7 @@ pub fn backend_add(
     // Register in the state DB.
     let db = open_db(ctx)?;
     db.register_backend(
-        backend_name,
+        &registered_backend_id(backend_name, backend_type),
         backend_type,
         &format!("{} ({backend_name})", backend_type_display(backend_type)),
         mount_path,
@@ -543,6 +543,15 @@ fn render_p2p_config(
     Ok(out)
 }
 
+/// The id the state database registers the backend `name` of `backend_type` under: a P2P backend's folder id (the id the engine registers it by, and the one share and grant resolution reads), otherwise `name`.
+pub(super) fn registered_backend_id(name: &str, backend_type: &str) -> String {
+    if backend_type == "p2p" {
+        cascade_p2p::folder_id::folder_id_for(name)
+    } else {
+        name.to_owned()
+    }
+}
+
 /// Remove a backend configuration.
 pub fn backend_remove(ctx: &CliContext, name: &str) -> Result<()> {
     let config_path = ctx.config_dir.join(format!("{name}.toml"));
@@ -551,6 +560,11 @@ pub fn backend_remove(ctx: &CliContext, name: &str) -> Result<()> {
         anyhow::bail!("Backend '{name}' not found.");
     }
 
+    let backend_type = toml::from_str::<toml::Table>(&std::fs::read_to_string(&config_path)?)?
+        .get("type")
+        .and_then(toml::Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("{} names no backend type", config_path.display()))?;
     std::fs::remove_file(&config_path)?;
 
     // Remove from config.toml so `cascade start` no longer tries to load it.
@@ -565,7 +579,7 @@ pub fn backend_remove(ctx: &CliContext, name: &str) -> Result<()> {
 
     // Remove from the state DB.
     let db = open_db(ctx)?;
-    db.remove_backend(name)?;
+    db.remove_backend(&registered_backend_id(name, &backend_type))?;
 
     println!("Removed backend: {name}");
     println!("  Config deleted: {}", config_path.display());
