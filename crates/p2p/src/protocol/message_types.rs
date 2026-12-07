@@ -1,6 +1,9 @@
 //! The frozen message type discriminants of the BEP frame family. Each value
 //! is the first `u32` of a frame body and never changes once released.
 
+#[cfg(doc)]
+use super::BepMessage;
+
 pub(super) const MSG_CLUSTER_CONFIG: u32 = 0;
 pub(super) const MSG_INDEX: u32 = 1;
 pub(super) const MSG_INDEX_UPDATE: u32 = 2;
