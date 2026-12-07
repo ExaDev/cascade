@@ -62,7 +62,7 @@ single **Handshake** frame (message type 17) carrying:
 
 The usable capability set for the connection is the **intersection** of what the
 local node advertises and what the peer advertised, taken in the frozen domain
-discriminant order `content < management < exec < oplog < holdings < fences`, so the negotiated set
+discriminant order `content < management < exec < oplog < holdings < fences < budget`, so the negotiated set
 is independent of the order either side listed its domains. A peer must not send
 frames for a capability domain that is not in the negotiated set (one the other
 did not advertise), and must reject (or quarantine) frames it does not understand
@@ -91,6 +91,7 @@ design.
 | `oplog`         | `OplogHave` / `OplogRequest` / `OplogData` per-peer log sync    | 3        | envelope frozen (v1)         |
 | `holdings`      | `HoldingsRequest` / `HoldingsResponse` block holdings exchange  | 4        | frozen (v1)                  |
 | `fences`        | `FenceAdvance` / `FenceAck` fence high-water marks              | 5        | frozen (v1)                  |
+| `budget`        | `BudgetRequest` / `BudgetResponse` stored and free bytes        | 6        | frozen (v1)                  |
 
 The `oplog` envelope is frozen; the *entry payload* it carries is opaque, so a
 node may advertise `oplog` only once it has agreed the entry schema with its
@@ -224,6 +225,8 @@ some) followed, when present, by the value.
 | 25   | `HoldingsResponse` | holdings      | yes    |
 | 26   | `FenceAdvance`     | fences        | yes    |
 | 27   | `FenceAck`         | fences        | yes    |
+| 28   | `BudgetRequest`    | budget        | yes    |
+| 29   | `BudgetResponse`   | budget        | yes    |
 
 Transport frames (the handshake itself, keepalive, NAT-traversal, and relay
 frames) are domain-independent: every peer speaks them regardless of the
@@ -289,7 +292,7 @@ sent the whole index.
 
 Body: `u32 protocol_version`, `u32 domain_count`, then `domain_count` × `u32`
 domain discriminant (`0` content, `1` management, `2` exec, `3` oplog, `4`
-holdings, `5` fences). An
+holdings, `5` fences, `6` budget). An
 unknown discriminant is dropped, never assumed. `domain_count` is bounded.
 
 ### Exec control verbs (within `ManageRequest`, type 15)
@@ -355,6 +358,13 @@ carries `signal`; the CLI maps it to `128 + signal` per the shell convention.
   gap. Each entry is opaque to the protocol crate — its schema, signature, and the
   reduce/merge consumers apply are the co-design items, not part of the frozen
   envelope.
+
+### Budget exchange (types 28–29)
+
+- `BudgetRequest` (28): `u64 request_id`, string `folder`.
+- `BudgetResponse` (29): `u64 request_id` (echoing the request's), `u64 stored_bytes` (what the answering node's block store holds), `u64 free_bytes` (free on the disk that block store is on). A node answers only a peer that may read the folder, and a request for another folder gets no answer.
+
+A node sends these frames only to a peer that advertised `budget`. A placement pass weighs each store target by `stored_bytes + free_bytes`.
 
 ### Holdings exchange (types 24–25)
 

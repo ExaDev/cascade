@@ -356,7 +356,11 @@ fn weighted_choice(
         let end = start + chance;
         // The chosen points are `point + k * ONE`; the first one at or past
         // `start` is `k = 0` when `point` is, else the next whole step.
-        let k = if start <= point { 0 } else { (start - point).div_ceil(ONE) };
+        let k = if start <= point {
+            0
+        } else {
+            (start - point).div_ceil(ONE)
+        };
         if point + k * ONE < end {
             chosen.push((*name).to_owned());
         }

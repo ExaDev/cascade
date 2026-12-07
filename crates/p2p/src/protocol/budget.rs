@@ -8,9 +8,9 @@
 
 use anyhow::Result;
 
+use super::BepMessage;
 #[cfg(doc)]
 use super::CapabilityDomain;
-use super::BepMessage;
 use super::xdr::{decode_string, decode_u64, encode_string, encode_u64};
 
 /// Encode a `BudgetRequest` body: `u64 request_id`, `string folder`.

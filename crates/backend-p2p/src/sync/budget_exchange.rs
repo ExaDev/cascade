@@ -109,12 +109,7 @@ impl SyncEngine {
 
     /// Hand a peer's `BudgetResponse` to the request waiting for it; an
     /// answer nobody waits for (it came after the timeout) is dropped.
-    pub(super) async fn deliver_budget(
-        &self,
-        peer: &str,
-        request_id: u64,
-        budget: StorageBudget,
-    ) {
+    pub(super) async fn deliver_budget(&self, peer: &str, request_id: u64, budget: StorageBudget) {
         let waiter = self
             .budget
             .waiters
