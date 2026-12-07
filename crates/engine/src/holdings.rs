@@ -152,10 +152,11 @@ pub enum PeerQueryError {
     Unanswered(String),
 }
 
-/// What a store target can hold: the bytes it stores now and the bytes its
-/// disk has free. Their sum is the target's weight in placement; it does not
-/// shrink as files are placed on the target, so placement does not chase its
-/// own effects.
+/// What a store target can hold: the bytes it stores and the bytes its disk
+/// has free.
+///
+/// Their sum is the target's weight in placement. It does not shrink as files
+/// are placed on the target, so placement does not chase its own effects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageBudget {
     /// Bytes the target's block store holds.
@@ -170,7 +171,7 @@ impl StorageBudget {
     /// weight, and with it where files go, unchanged until the figure crosses
     /// into the next step.
     #[must_use]
-    pub fn weight(self) -> u64 {
+    pub const fn weight(self) -> u64 {
         let total = self.stored_bytes.saturating_add(self.free_bytes);
         let drop = (u64::BITS - total.leading_zeros()).saturating_sub(3);
         (total >> drop) << drop
