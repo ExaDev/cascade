@@ -62,6 +62,10 @@ const MSG_HOLDINGS_RESPONSE: u32 = 25;
 const MSG_FENCE_ADVANCE: u32 = 26;
 /// Answer a [`MSG_FENCE_ADVANCE`]. FROZEN at 27.
 const MSG_FENCE_ACK: u32 = 27;
+/// Ask a peer for its storage budget. FROZEN at 28.
+const MSG_BUDGET_REQUEST: u32 = 28;
+/// Answer a [`MSG_BUDGET_REQUEST`]. FROZEN at 29.
+const MSG_BUDGET_RESPONSE: u32 = 29;
 
 /// The protocol version this implementation speaks. FROZEN; a version bump is
 /// gated by the conformance vectors in `docs/conformance/`.
@@ -1104,6 +1108,25 @@ pub enum BepMessage {
         /// The answering node's marks.
         marks: Vec<FenceMark>,
     },
+    /// Ask a peer how many bytes it stores for `folder` and how many its disk
+    /// has free. Sent only to a peer that advertised
+    /// [`CapabilityDomain::Budget`]; answered with a
+    /// [`BepMessage::BudgetResponse`] echoing `request_id`.
+    BudgetRequest {
+        /// Correlation id chosen by the requester.
+        request_id: u64,
+        /// The folder whose stored bytes are asked.
+        folder: String,
+    },
+    /// The answer to a [`BepMessage::BudgetRequest`].
+    BudgetResponse {
+        /// Echoes the request's `request_id`.
+        request_id: u64,
+        /// Bytes the answering node's block store holds for the folder.
+        stored_bytes: u64,
+        /// Bytes free on the disk that block store is on.
+        free_bytes: u64,
+    },
 }
 
 impl BepMessage {
@@ -1137,6 +1160,8 @@ impl BepMessage {
             Self::HoldingsResponse { .. } => MSG_HOLDINGS_RESPONSE,
             Self::FenceAdvance { .. } => MSG_FENCE_ADVANCE,
             Self::FenceAck { .. } => MSG_FENCE_ACK,
+            Self::BudgetRequest { .. } => MSG_BUDGET_REQUEST,
+            Self::BudgetResponse { .. } => MSG_BUDGET_RESPONSE,
         }
     }
 
@@ -1158,6 +1183,7 @@ impl BepMessage {
     /// - `oplog` covers `OplogHave` / `OplogRequest` / `OplogData`.
     /// - `holdings` covers `HoldingsRequest` / `HoldingsResponse`.
     /// - `fences` covers `FenceAdvance` / `FenceAck`.
+    /// - `budget` covers `BudgetRequest` / `BudgetResponse`.
     /// - Everything else is transport plumbing (the handshake itself, keepalive,
     ///   NAT-traversal and relay frames) that every peer speaks regardless of the
     ///   negotiated capability set, so it maps to `None`.
@@ -1182,6 +1208,9 @@ impl BepMessage {
                 Some(CapabilityDomain::Holdings)
             }
             Self::FenceAdvance { .. } | Self::FenceAck { .. } => Some(CapabilityDomain::Fences),
+            Self::BudgetRequest { .. } | Self::BudgetResponse { .. } => {
+                Some(CapabilityDomain::Budget)
+            }
             Self::Ping
             | Self::Close { .. }
             | Self::Gossip { .. }
@@ -1424,6 +1453,14 @@ pub fn encode_message(msg: &BepMessage) -> Result<Vec<u8>> {
         BepMessage::FenceAck { request_id, marks } => {
             fences::encode_ack(&mut body, *request_id, marks)?;
         }
+        BepMessage::BudgetRequest { request_id, folder } => {
+            budget::encode_request(&mut body, *request_id, folder)?;
+        }
+        BepMessage::BudgetResponse {
+            request_id,
+            stored_bytes,
+            free_bytes,
+        } => budget::encode_response(&mut body, *request_id, *stored_bytes, *free_bytes),
     }
 
     let body_len = u32::try_from(body.len())
@@ -1825,6 +1862,8 @@ pub fn decode_message(frame: &[u8]) -> Result<BepMessage> {
         MSG_HOLDINGS_RESPONSE => holdings::decode_response(rest),
         MSG_FENCE_ADVANCE => fences::decode_advance(rest),
         MSG_FENCE_ACK => fences::decode_ack(rest),
+        MSG_BUDGET_REQUEST => budget::decode_request(rest),
+        MSG_BUDGET_RESPONSE => budget::decode_response(rest),
         _ => anyhow::bail!("unknown message type: {msg_type}"),
     }
 }
@@ -2460,6 +2499,8 @@ pub use domain::{CapabilityDomain, negotiate_domains};
 
 mod holdings;
 pub use holdings::{HoldingReport, MAX_HOLDINGS_PATHS};
+
+mod budget;
 
 mod fences;
 pub use fences::{FenceMark, MAX_FENCE_MARKS};

@@ -7,7 +7,9 @@ use std::path::Path;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use cascade_engine::holdings::{BlockHolder, HoldState, HolderBlocks, PeerHoldings};
+use cascade_engine::holdings::{
+    BlockHolder, HoldState, HolderBlocks, PeerHoldings, PeerQueryError, StorageBudget,
+};
 use cascade_p2p::block::BlockHash;
 use futures_util::StreamExt;
 
@@ -103,6 +105,14 @@ impl BlockHolder for P2pBackend {
             error: self.fetch_error(&key),
             cache: false,
         })
+    }
+
+    async fn own_budget(&self) -> Result<StorageBudget> {
+        self.sync.own_budget()
+    }
+
+    async fn peer_budget(&self, peer: &str) -> Result<StorageBudget, PeerQueryError> {
+        self.sync.request_budget(peer).await
     }
 
     async fn peer_holdings(&self, peer: &str, paths: &[String]) -> Result<PeerHoldings> {

@@ -28,6 +28,10 @@ pub enum CapabilityDomain {
     /// highest fencing token recorded per fence scope between peers, so a
     /// stale lease holder is refused by every peer.
     Fences,
+    /// Storage budget exchange: `BudgetRequest` / `BudgetResponse`, which
+    /// tell a peer how many bytes this node stores and how many its disk has
+    /// free, so placement can weigh targets by what they can hold.
+    Budget,
 }
 
 /// Wire discriminant for [`CapabilityDomain::Content`]. FROZEN.
@@ -42,6 +46,8 @@ const CAP_DOMAIN_OPLOG: u32 = 3;
 const CAP_DOMAIN_HOLDINGS: u32 = 4;
 /// Wire discriminant for [`CapabilityDomain::Fences`]. FROZEN.
 const CAP_DOMAIN_FENCES: u32 = 5;
+/// Wire discriminant for [`CapabilityDomain::Budget`]. FROZEN.
+const CAP_DOMAIN_BUDGET: u32 = 6;
 
 impl CapabilityDomain {
     /// The stable wire/storage identifier for this domain.
@@ -54,6 +60,7 @@ impl CapabilityDomain {
             Self::Oplog => "oplog",
             Self::Holdings => "holdings",
             Self::Fences => "fences",
+            Self::Budget => "budget",
         }
     }
 
@@ -68,6 +75,7 @@ impl CapabilityDomain {
             "oplog" => Some(Self::Oplog),
             "holdings" => Some(Self::Holdings),
             "fences" => Some(Self::Fences),
+            "budget" => Some(Self::Budget),
             _ => None,
         }
     }
@@ -82,6 +90,7 @@ impl CapabilityDomain {
             Self::Oplog => CAP_DOMAIN_OPLOG,
             Self::Holdings => CAP_DOMAIN_HOLDINGS,
             Self::Fences => CAP_DOMAIN_FENCES,
+            Self::Budget => CAP_DOMAIN_BUDGET,
         }
     }
 
@@ -97,6 +106,7 @@ impl CapabilityDomain {
             CAP_DOMAIN_OPLOG => Some(Self::Oplog),
             CAP_DOMAIN_HOLDINGS => Some(Self::Holdings),
             CAP_DOMAIN_FENCES => Some(Self::Fences),
+            CAP_DOMAIN_BUDGET => Some(Self::Budget),
             _ => None,
         }
     }
@@ -104,13 +114,14 @@ impl CapabilityDomain {
     /// Every domain this protocol version knows, in their frozen discriminant
     /// order. The canonical ordering for a negotiated set, so two implementations
     /// that intersect the same inputs produce the same ordered result.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Content,
         Self::Management,
         Self::Exec,
         Self::Oplog,
         Self::Holdings,
         Self::Fences,
+        Self::Budget,
     ];
 }
 

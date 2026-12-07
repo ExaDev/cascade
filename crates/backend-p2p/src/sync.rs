@@ -841,6 +841,8 @@ pub struct SyncEngine {
     /// The holdings exchange: whether it is advertised, the fetched-block
     /// counter and fetch errors it reports, and requests awaiting answers.
     holdings: Arc<holdings_exchange::HoldingsState>,
+    /// The budget exchange: requests awaiting an answer.
+    budget: Arc<budget_exchange::BudgetState>,
     /// The fence exchange: advances awaiting a peer's answer.
     fences: Arc<fence_exchange::FenceState>,
 }
@@ -923,6 +925,7 @@ impl SyncEngine {
             advertise_exec: Arc::new(AtomicBool::new(false)),
             exec_stream_consumers: Arc::new(Mutex::new(HashMap::new())),
             holdings: Arc::new(holdings_exchange::HoldingsState::default()),
+            budget: Arc::new(budget_exchange::BudgetState::default()),
             fences: Arc::new(fence_exchange::FenceState::default()),
         }
     }
@@ -2375,6 +2378,10 @@ mod block_fetch;
 // Asking peers what they hold, and answering them, lives in a child module for
 // the same reason.
 mod holdings_exchange;
+
+// The storage budget a node reports to its peers lives in a child module of
+// its own.
+mod budget_exchange;
 
 mod fence_exchange;
 pub use block_fetch::{BlockFetchStats, FETCH_WINDOW_BYTES, fetch_window};

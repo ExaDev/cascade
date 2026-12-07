@@ -197,6 +197,38 @@ impl BlockStore {
         Ok(())
     }
 
+    /// Bytes the stored blocks take on disk, not counting blocks still being
+    /// written.
+    ///
+    /// # Errors
+    ///
+    /// The block directories cannot be listed.
+    pub fn stored_bytes(&self) -> Result<u64> {
+        let mut total = 0u64;
+        for shard in std::fs::read_dir(&self.root)
+            .with_context(|| format!("listing {}", self.root.display()))?
+        {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() || shard.file_name() == PARTIAL_DIR_NAME {
+                continue;
+            }
+            for block in std::fs::read_dir(shard.path())? {
+                total = total.saturating_add(block?.metadata()?.len());
+            }
+        }
+        Ok(total)
+    }
+
+    /// Bytes free to this process on the disk the block store is on.
+    ///
+    /// # Errors
+    ///
+    /// The disk's free space cannot be read.
+    pub fn free_bytes(&self) -> Result<u64> {
+        fs2::available_space(&self.root)
+            .with_context(|| format!("reading free space under {}", self.root.display()))
+    }
+
     /// Return the on-disk path for a block hash.
     fn block_path(&self, hash: &BlockHash) -> PathBuf {
         let hex = hash.to_string();
