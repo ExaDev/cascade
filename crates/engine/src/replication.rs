@@ -400,10 +400,8 @@ fn capped_chances(need: usize, budgets: &[u128]) -> Vec<u128> {
                 .map(|(b, c)| {
                     if *c {
                         ONE
-                    } else if open_total == 0 {
-                        0
                     } else {
-                        left * b / open_total
+                        (left * b).checked_div(open_total).unwrap_or(0)
                     }
                 })
                 .collect();
