@@ -259,6 +259,13 @@ pub fn place(
         })
         .collect();
     ranked.sort_by_key(|t| std::cmp::Reverse(rendezvous(path, &t.name)));
+    let need = wanted.saturating_sub(holders.len());
+    let weights: Vec<Option<u64>> = ranked.iter().map(|t| state(t).budget_bytes).collect();
+    if let Some(chosen) = weighted_choice(path, need, &ranked, &weights) {
+        // The sampled targets lead the ranking, each group in rendezvous
+        // order, so the zone pass below takes them first.
+        ranked.sort_by_key(|t| !chosen.contains(&t.name));
+    }
     let mut zones: Vec<&str> = targets
         .iter()
         .filter(|t| holders.contains(&t.name))
@@ -297,6 +304,125 @@ pub fn place(
     );
     shortfall += wanted.saturating_sub(holders.len());
     Placement { holders, shortfall }
+}
+
+/// One whole probability, in the fixed-point scale `weighted_choice` works in.
+const ONE: u128 = 1 << 32;
+
+/// Which `need` of the `candidates` hold a copy of `path` when each target's
+/// share of the copies follows its budget, or `None` when the budgets say
+/// nothing (a candidate reports none, they are all equal, or they are all
+/// zero), in which case the unweighted rendezvous ranking stands.
+///
+/// A target's chance of holding a given file is `need * budget / total`, but
+/// never above one: a copy goes to a target at most once per file, so a
+/// target whose budget is over its share holds every file and the rest of
+/// the copies are shared out by the other budgets. The chances are found by
+/// repeatedly capping the targets over one and spreading what is left over
+/// the rest, then laid end to end on a line of length `need`. The file's hash
+/// picks a point in `[0, 1)`, and the targets whose stretch of the line holds
+/// that point, or that point plus a whole number, are chosen. Each target is
+/// chosen with exactly its chance and no target twice, because no stretch is
+/// longer than one.
+///
+/// All of it is integer arithmetic over sorted names, so every node on every
+/// build chooses the same targets from the same figures.
+fn weighted_choice(
+    path: &str,
+    need: usize,
+    candidates: &[&Target],
+    budgets: &[Option<u64>],
+) -> Option<Vec<String>> {
+    let known: Vec<u64> = budgets.iter().copied().collect::<Option<_>>()?;
+    let first = *known.first()?;
+    if need == 0 || need >= candidates.len() || known.iter().all(|b| *b == first) {
+        return None;
+    }
+    let total: u128 = known.iter().map(|b| u128::from(*b)).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut by_name: Vec<(&str, u128)> = candidates
+        .iter()
+        .zip(&known)
+        .map(|(t, b)| (t.name.as_str(), u128::from(*b)))
+        .collect();
+    by_name.sort_by_key(|(name, _)| *name);
+    let chances = capped_chances(need, &by_name.iter().map(|(_, b)| *b).collect::<Vec<_>>());
+    let point = u128::from(rendezvous(path, "\0weighted") >> 32);
+    let mut chosen = Vec::with_capacity(need);
+    let mut start = 0u128;
+    for ((name, _), chance) in by_name.iter().zip(&chances) {
+        let end = start + chance;
+        // The chosen points are `point + k * ONE`; the first one at or past
+        // `start` is `k = 0` when `point` is, else the next whole step.
+        let k = if start <= point { 0 } else { (start - point).div_ceil(ONE) };
+        if point + k * ONE < end {
+            chosen.push((*name).to_owned());
+        }
+        start = end;
+    }
+    Some(chosen)
+}
+
+/// Each budget's chance of a copy, in units of `ONE`, summing to exactly
+/// `need * ONE`, none above `ONE`. Budgets over their share are capped at
+/// `ONE` one pass at a time and the rest spread over the others by budget;
+/// the rounding left over goes, a unit each, to the uncapped targets below
+/// `ONE`, largest budget first.
+fn capped_chances(need: usize, budgets: &[u128]) -> Vec<u128> {
+    let need = u128::try_from(need).unwrap_or(0);
+    let mut capped = vec![false; budgets.len()];
+    loop {
+        let open_total: u128 = budgets
+            .iter()
+            .zip(&capped)
+            .filter(|(_, c)| !**c)
+            .map(|(b, _)| *b)
+            .sum();
+        let fixed = u128::try_from(capped.iter().filter(|c| **c).count()).unwrap_or(0);
+        let left = need.saturating_sub(fixed) * ONE;
+        let over: Vec<usize> = budgets
+            .iter()
+            .zip(&capped)
+            .enumerate()
+            .filter(|(_, (b, c))| !**c && left * **b > ONE * open_total)
+            .map(|(i, _)| i)
+            .collect();
+        if over.is_empty() {
+            let mut chances: Vec<u128> = budgets
+                .iter()
+                .zip(&capped)
+                .map(|(b, c)| {
+                    if *c {
+                        ONE
+                    } else if open_total == 0 {
+                        0
+                    } else {
+                        left * b / open_total
+                    }
+                })
+                .collect();
+            let mut order: Vec<usize> = (0..budgets.len()).collect();
+            order.sort_by_key(|i| std::cmp::Reverse(budgets.get(*i).copied().unwrap_or(0)));
+            let mut short = (need * ONE).saturating_sub(chances.iter().sum());
+            for i in order {
+                if short == 0 {
+                    break;
+                }
+                if let Some(slot) = chances.get_mut(i).filter(|c| **c < ONE) {
+                    *slot += 1;
+                    short -= 1;
+                }
+            }
+            return chances;
+        }
+        for i in over {
+            if let Some(c) = capped.get_mut(i) {
+                *c = true;
+            }
+        }
+    }
 }
 
 /// Order `holders` for a read: fastest class first, then name.
