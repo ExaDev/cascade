@@ -524,6 +524,7 @@ impl SyncEngine {
             local_domains.push(CapabilityDomain::Holdings);
         }
         local_domains.push(CapabilityDomain::Fences);
+        local_domains.push(CapabilityDomain::Budget);
 
         // Register handle with the pre-version-peer baseline domains. These
         // are overwritten below once the peer's own Handshake is received.
@@ -1454,6 +1455,39 @@ impl SyncEngine {
                     peer = %peer_device_id,
                     "dropping holdings frame: the holdings domain was not negotiated",
                 );
+                Ok(())
+            }
+            BepMessage::BudgetRequest { .. } | BepMessage::BudgetResponse { .. }
+                if !peer_domains.contains(&CapabilityDomain::Budget) =>
+            {
+                // A budget frame on a session where the domain was not
+                // negotiated is dropped, never answered or guessed at.
+                debug!(
+                    target: "cascade::backend::p2p",
+                    peer = %peer_device_id,
+                    "dropping budget frame: the budget domain was not negotiated",
+                );
+                Ok(())
+            }
+            BepMessage::BudgetRequest { request_id, folder } => {
+                self.answer_budget(peer_device_id, caller_auth, request_id, &folder, outbound)
+                    .await;
+                Ok(())
+            }
+            BepMessage::BudgetResponse {
+                request_id,
+                stored_bytes,
+                free_bytes,
+            } => {
+                self.deliver_budget(
+                    peer_device_id,
+                    request_id,
+                    cascade_engine::holdings::StorageBudget {
+                        stored_bytes,
+                        free_bytes,
+                    },
+                )
+                .await;
                 Ok(())
             }
             BepMessage::HoldingsRequest {

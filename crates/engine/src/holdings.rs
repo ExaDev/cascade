@@ -152,6 +152,30 @@ pub enum PeerQueryError {
     Unanswered(String),
 }
 
+/// What a store target can hold: the bytes it stores now and the bytes its
+/// disk has free. Their sum is the target's weight in placement; it does not
+/// shrink as files are placed on the target, so placement does not chase its
+/// own effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageBudget {
+    /// Bytes the target's block store holds.
+    pub stored_bytes: u64,
+    /// Bytes free on the disk the block store is on.
+    pub free_bytes: u64,
+}
+
+impl StorageBudget {
+    /// What the target can hold in all, rounded down to its top three bits
+    /// so a small change in free space does not move the weight, and with
+    /// it files between targets, until the figure has moved by an eighth.
+    #[must_use]
+    pub fn weight(self) -> u64 {
+        let total = self.stored_bytes.saturating_add(self.free_bytes);
+        let drop = (u64::BITS - total.leading_zeros()).saturating_sub(3);
+        (total >> drop) << drop
+    }
+}
+
 /// Every known holder's blocks of one path.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PathHoldings {
@@ -233,6 +257,21 @@ pub trait BlockHolder: Send + Sync {
 
     /// Device ids of the peers connected now.
     async fn connected_holders(&self) -> Vec<String>;
+
+    /// This node's own storage budget: the bytes its block store holds and
+    /// the bytes free on its disk.
+    ///
+    /// # Errors
+    ///
+    /// The block store or the disk cannot be read.
+    async fn own_budget(&self) -> anyhow::Result<StorageBudget>;
+
+    /// The storage budget the peer `peer` (a device id) reports.
+    ///
+    /// # Errors
+    ///
+    /// [`PeerQueryError`] when the peer cannot be asked or does not answer.
+    async fn peer_budget(&self, peer: &str) -> Result<StorageBudget, PeerQueryError>;
 
     /// Ask peers for missing blocks in this order (device ids, first tried
     /// first); peers not named are tried after, in any order.

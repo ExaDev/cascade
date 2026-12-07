@@ -15,7 +15,7 @@ use std::path::Path;
 use anyhow::Result;
 use cascade_config::TargetRole;
 use cascade_engine::holdings::{
-    BlockHolder, HoldState, HolderBlocks, PathHoldings, PeerHoldings, ReplicationStatus,
+    BlockHolder, StorageBudget, HoldState, HolderBlocks, PathHoldings, PeerHoldings, ReplicationStatus,
     UnderReplicated,
 };
 use cascade_engine::replication::{Placement, ReplicationPolicy, Target, TargetState, place};
@@ -80,13 +80,14 @@ fn place_verified(
     size: u64,
     policy: &ReplicationPolicy,
     targets: &[Target],
+    budgets: &HashMap<String, u64>,
     live: &impl Fn(&Target) -> bool,
     stalled: &impl Fn(&str) -> bool,
 ) -> Placement {
     let state = |t: &Target| TargetState {
         live: live(t) && !stalled(&t.name),
         used_bytes: 0,
-        budget_bytes: None,
+        budget_bytes: budgets.get(&t.name).copied(),
     };
     let owed: Vec<String> = policy
         .must_hold
@@ -122,6 +123,7 @@ async fn plan<'a>(
     holder: Option<&dyn BlockHolder>,
     me: Option<&str>,
     connected: &[String],
+    budgets: &HashMap<String, u64>,
     files: &'a [(String, FileEntry)],
 ) -> Result<(Vec<Plan<'a>>, ReplicationStatus)> {
     let live = |target: &Target| -> bool {
@@ -161,8 +163,8 @@ async fn plan<'a>(
         let mut asks: HashMap<String, Vec<String>> = HashMap::new();
         for ((path, entry), policy) in files.iter().zip(&policies) {
             let size = entry.size.unwrap_or(0);
-            let base = place_verified(path, size, policy, &inner.targets, &live, &|_| false);
-            let now = place_verified(path, size, policy, &inner.targets, &live, &|t| {
+            let base = place_verified(path, size, policy, &inner.targets, budgets, &live, &|_| false);
+            let now = place_verified(path, size, policy, &inner.targets, budgets, &live, &|t| {
                 ledger.stalled(t, path)
             });
             let named: HashSet<&String> = base.holders.iter().chain(&now.holders).collect();
@@ -206,8 +208,8 @@ async fn plan<'a>(
         }
         for ((path, entry), policy) in files.iter().zip(&policies) {
             let size = entry.size.unwrap_or(0);
-            let base = place_verified(path, size, policy, &inner.targets, &live, &|_| false);
-            let placement = place_verified(path, size, policy, &inner.targets, &live, &|t| {
+            let base = place_verified(path, size, policy, &inner.targets, budgets, &live, &|_| false);
+            let placement = place_verified(path, size, policy, &inner.targets, budgets, &live, &|t| {
                 ledger.stalled(t, path)
             });
             if placement.holders != base.holders {
@@ -324,6 +326,44 @@ fn lock(ledger: &std::sync::Mutex<Ledger>) -> std::sync::MutexGuard<'_, Ledger> 
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// What each store target can hold, as the weight placement shares copies by:
+/// a machine target's own report (this node reads its disk, a connected peer
+/// is asked), banded so a drifting figure does not move files, and a target
+/// that reports nothing (a cloud store) by its declared capacity. A machine
+/// that cannot be asked, or that reports nothing, is left out, and while any
+/// store target is left out placement shares copies evenly, as it did before
+/// budgets existed.
+async fn target_budgets(
+    inner: &Inner,
+    holder: Option<&dyn BlockHolder>,
+    me: Option<&str>,
+    connected: &[String],
+) -> HashMap<String, u64> {
+    let mut budgets = HashMap::new();
+    for target in inner
+        .targets
+        .iter()
+        .filter(|t| t.role == TargetRole::Store)
+    {
+        let weight = match (target.device.as_deref(), holder) {
+            (Some(device), Some(holder)) if me == Some(device) => {
+                holder.own_budget().await.ok().map(StorageBudget::weight)
+            }
+            (Some(device), Some(holder)) if connected.iter().any(|c| c == device) => holder
+                .peer_budget(device)
+                .await
+                .ok()
+                .map(StorageBudget::weight),
+            (Some(_), _) => None,
+            (None, _) => target.capacity,
+        };
+        if let Some(weight) = weight {
+            budgets.insert(target.name.clone(), weight);
+        }
+    }
+    budgets
+}
+
 pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
     let mut report = ReconcileReport::default();
     let mesh = inner
@@ -342,11 +382,13 @@ pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
         )
     };
     let files = files(inner).await?;
+    let budgets = target_budgets(inner, mesh.map(|(_, h)| h), me.as_deref(), &connected).await;
     let (plans, status) = plan(
         inner,
         mesh.map(|(_, h)| h),
         me.as_deref(),
         &connected,
+        &budgets,
         &files,
     )
     .await?;
