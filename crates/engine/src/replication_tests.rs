@@ -312,9 +312,11 @@ fn copies_follow_each_targets_budget() {
 
 /// A target whose budget is over its share of the copies cannot hold more
 /// than every file: it holds all of them, and the rest of the copies follow
-/// the other budgets. Budgets 342, 215 and 86 with two copies give `a` every
-/// file, then `b` and `c` the second copy in the ratio 215 to 86, about 2143
-/// and 857 of the files.
+/// the other budgets. Budgets 800, 150 and 50 with two copies give `a` every
+/// file, then `b` and `c` the second copy in the ratio 150 to 50, so 2250 and
+/// 750 of the files. Without the cap `a` would claim 1.6 copies of every file
+/// and the others would be left with 0.4 between them, holding about 1800 and
+/// 600.
 #[test]
 fn a_target_over_its_share_holds_every_file_and_the_rest_follow() {
     let stores = targets(STORES);
@@ -322,10 +324,10 @@ fn a_target_over_its_share_holds_every_file_and_the_rest_follow() {
         &stores,
         "min_copies=2",
         FILES,
-        budgets(&[("a", 342), ("b", 215), ("c", 86)]),
+        budgets(&[("a", 800), ("b", 150), ("c", 50)]),
     );
     assert_eq!(held.get("a").copied(), Some(FILES));
-    for (name, expected) in [("b", 2143), ("c", 857)] {
+    for (name, expected) in [("b", 2250), ("c", 750)] {
         let got = held.get(name).copied().unwrap_or(0);
         assert!(
             got.abs_diff(expected) <= TOLERANCE,
