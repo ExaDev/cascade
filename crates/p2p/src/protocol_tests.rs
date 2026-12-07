@@ -1690,3 +1690,20 @@ fn fence_frames_round_trip_and_bound_their_marks() {
     frame.splice(count_at.., (MAX_FENCE_MARKS + 1).to_be_bytes());
     assert!(decode_message(&frame).is_err());
 }
+
+#[test]
+fn budget_frames_round_trip_and_belong_to_the_budget_domain() {
+    let request = BepMessage::BudgetRequest {
+        request_id: 9,
+        folder: "docs".into(),
+    };
+    let response = BepMessage::BudgetResponse {
+        request_id: 9,
+        stored_bytes: u64::MAX,
+        free_bytes: 0,
+    };
+    assert_eq!(request.frame_domain(), Some(CapabilityDomain::Budget));
+    assert_eq!(response.frame_domain(), Some(CapabilityDomain::Budget));
+    round_trip(request);
+    round_trip(response);
+}

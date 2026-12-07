@@ -165,9 +165,10 @@ pub struct StorageBudget {
 }
 
 impl StorageBudget {
-    /// What the target can hold in all, rounded down to its top three bits
-    /// so a small change in free space does not move the weight, and with
-    /// it files between targets, until the figure has moved by an eighth.
+    /// What the target can hold in all, rounded down to its top three bits:
+    /// four steps to each doubling, so a small change in free space leaves the
+    /// weight, and with it where files go, unchanged until the figure crosses
+    /// into the next step.
     #[must_use]
     pub fn weight(self) -> u64 {
         let total = self.stored_bytes.saturating_add(self.free_bytes);
@@ -276,4 +277,49 @@ pub trait BlockHolder: Send + Sync {
     /// Ask peers for missing blocks in this order (device ids, first tried
     /// first); peers not named are tried after, in any order.
     async fn prefer_holders(&self, order: Vec<String>);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StorageBudget;
+
+    fn weight(total: u64) -> u64 {
+        StorageBudget {
+            stored_bytes: total / 2,
+            free_bytes: total - total / 2,
+        }
+        .weight()
+    }
+
+    #[test]
+    fn weight_keeps_three_significant_bits_and_never_exceeds_the_total() {
+        assert_eq!(weight(0), 0);
+        assert_eq!(weight(7), 7);
+        for total in [8, 100, 1_000_000, 1_040_000, u64::MAX] {
+            let banded = weight(total);
+            assert!(banded <= total);
+            // Three significant bits keep at least four fifths of the value.
+            assert!(u128::from(banded) * 5 >= u128::from(total) * 4);
+        }
+    }
+
+    #[test]
+    fn nearby_totals_share_a_weight_and_a_doubling_does_not() {
+        assert_eq!(weight(1_000_000), weight(1_040_000));
+        assert_eq!(weight(2_000_000), 2 * weight(1_000_000));
+        assert_ne!(weight(1_000_000), weight(1_100_000));
+    }
+
+    #[test]
+    fn weight_ignores_how_the_total_splits_into_stored_and_free() {
+        let a = StorageBudget {
+            stored_bytes: 900,
+            free_bytes: 100,
+        };
+        let b = StorageBudget {
+            stored_bytes: 0,
+            free_bytes: 1000,
+        };
+        assert_eq!(a.weight(), b.weight());
+    }
 }

@@ -338,7 +338,13 @@ fn equal_or_missing_budgets_keep_the_unweighted_ranking() {
     for i in 0..200 {
         let path = format!("f{i}");
         let plain = place(&path, 1, &two, &stores, all_live);
-        let equal = place(&path, 1, &two, &stores, budgets(&[("a", 7), ("b", 7), ("c", 7)]));
+        let equal = place(
+            &path,
+            1,
+            &two,
+            &stores,
+            budgets(&[("a", 7), ("b", 7), ("c", 7)]),
+        );
         assert_eq!(plain, equal);
     }
 }

@@ -15,8 +15,8 @@ use std::path::Path;
 use anyhow::Result;
 use cascade_config::TargetRole;
 use cascade_engine::holdings::{
-    BlockHolder, StorageBudget, HoldState, HolderBlocks, PathHoldings, PeerHoldings, ReplicationStatus,
-    UnderReplicated,
+    BlockHolder, HoldState, HolderBlocks, PathHoldings, PeerHoldings, ReplicationStatus,
+    StorageBudget, UnderReplicated,
 };
 use cascade_engine::replication::{Placement, ReplicationPolicy, Target, TargetState, place};
 use cascade_engine::types::{Change, FileEntry};
@@ -163,7 +163,9 @@ async fn plan<'a>(
         let mut asks: HashMap<String, Vec<String>> = HashMap::new();
         for ((path, entry), policy) in files.iter().zip(&policies) {
             let size = entry.size.unwrap_or(0);
-            let base = place_verified(path, size, policy, &inner.targets, budgets, &live, &|_| false);
+            let base = place_verified(path, size, policy, &inner.targets, budgets, &live, &|_| {
+                false
+            });
             let now = place_verified(path, size, policy, &inner.targets, budgets, &live, &|t| {
                 ledger.stalled(t, path)
             });
@@ -208,10 +210,13 @@ async fn plan<'a>(
         }
         for ((path, entry), policy) in files.iter().zip(&policies) {
             let size = entry.size.unwrap_or(0);
-            let base = place_verified(path, size, policy, &inner.targets, budgets, &live, &|_| false);
-            let placement = place_verified(path, size, policy, &inner.targets, budgets, &live, &|t| {
-                ledger.stalled(t, path)
+            let base = place_verified(path, size, policy, &inner.targets, budgets, &live, &|_| {
+                false
             });
+            let placement =
+                place_verified(path, size, policy, &inner.targets, budgets, &live, &|t| {
+                    ledger.stalled(t, path)
+                });
             if placement.holders != base.holders {
                 status.promoted_files += 1;
             }
@@ -340,11 +345,7 @@ async fn target_budgets(
     connected: &[String],
 ) -> HashMap<String, u64> {
     let mut budgets = HashMap::new();
-    for target in inner
-        .targets
-        .iter()
-        .filter(|t| t.role == TargetRole::Store)
-    {
+    for target in inner.targets.iter().filter(|t| t.role == TargetRole::Store) {
         let weight = match (target.device.as_deref(), holder) {
             (Some(device), Some(holder)) if me == Some(device) => {
                 holder.own_budget().await.ok().map(StorageBudget::weight)
