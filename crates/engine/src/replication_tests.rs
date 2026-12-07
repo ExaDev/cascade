@@ -17,6 +17,7 @@ fn all_live(_: &Target) -> TargetState {
     TargetState {
         live: true,
         used_bytes: 0,
+        budget_bytes: None,
     }
 }
 
@@ -24,6 +25,7 @@ fn live_except(down: &'static [&'static str]) -> impl Fn(&Target) -> TargetState
     move |t| TargetState {
         live: !down.contains(&t.name.as_str()),
         used_bytes: 0,
+        budget_bytes: None,
     }
 }
 
@@ -247,4 +249,96 @@ fn rendezvous_weights_are_stable() {
     assert_eq!(rendezvous("f", "a"), rendezvous("f", "a"));
     assert_ne!(rendezvous("f", "a"), rendezvous("f", "b"));
     assert_ne!(rendezvous("f", "a"), rendezvous("fa", ""));
+}
+
+/// Budgets keyed by target name, as each target reported them.
+fn budgets(figures: &'static [(&'static str, u64)]) -> impl Fn(&Target) -> TargetState {
+    move |t| TargetState {
+        live: true,
+        used_bytes: 0,
+        budget_bytes: figures
+            .iter()
+            .find(|(name, _)| *name == t.name)
+            .map(|(_, bytes)| *bytes),
+    }
+}
+
+/// How many of `files` paths each target holds a copy of.
+fn copies_held(
+    stores: &[Target],
+    copies: &str,
+    files: usize,
+    state: impl Fn(&Target) -> TargetState,
+) -> HashMap<String, usize> {
+    let wanted = policy(copies).unwrap();
+    let mut held: HashMap<String, usize> = HashMap::new();
+    for i in 0..files {
+        for holder in place(&format!("f{i}"), 1, &wanted, stores, &state).holders {
+            *held.entry(holder).or_default() += 1;
+        }
+    }
+    held
+}
+
+/// Files over targets of unequal budget: a target holds a copy of a file with
+/// probability `min_copies * budget / total`, so its share of copies tracks
+/// its share of budget. With budgets 40, 35 and 25 and two copies the
+/// probabilities are 0.80, 0.70 and 0.50. The tolerance is three standard
+/// deviations of a binomial count over the files (`3 * sqrt(0.25 / files)`),
+/// as a fraction of the files.
+#[test]
+fn copies_follow_each_targets_budget() {
+    const FILES: usize = 3000;
+    let stores = targets(STORES);
+    let held = copies_held(
+        &stores,
+        "min_copies=2",
+        FILES,
+        budgets(&[("a", 40), ("b", 35), ("c", 25)]),
+    );
+    let tolerance = 3.0 * (0.25 / FILES as f64).sqrt();
+    for (name, expected) in [("a", 0.80), ("b", 0.70), ("c", 0.50)] {
+        let held = held.get(name).copied().unwrap_or(0) as f64 / FILES as f64;
+        assert!(
+            (held - expected).abs() <= tolerance,
+            "{name} holds {held} of the files, expected {expected} within {tolerance}"
+        );
+    }
+}
+
+/// A target whose budget is over its share of the copies cannot hold more
+/// than every file: it holds all of them, and the rest of the copies follow
+/// the other budgets. Budgets 342, 215 and 86 with two copies give `a` every
+/// file, then `b` and `c` the second copy in the ratio 215 to 86.
+#[test]
+fn a_target_over_its_share_holds_every_file_and_the_rest_follow() {
+    const FILES: usize = 3000;
+    let stores = targets(STORES);
+    let held = copies_held(
+        &stores,
+        "min_copies=2",
+        FILES,
+        budgets(&[("a", 342), ("b", 215), ("c", 86)]),
+    );
+    assert_eq!(held.get("a").copied(), Some(FILES));
+    let tolerance = 3.0 * (0.25 / FILES as f64).sqrt();
+    let b = held.get("b").copied().unwrap_or(0) as f64 / FILES as f64;
+    let c = held.get("c").copied().unwrap_or(0) as f64 / FILES as f64;
+    assert!((b - 215.0 / 301.0).abs() <= tolerance, "b holds {b}");
+    assert!((c - 86.0 / 301.0).abs() <= tolerance, "c holds {c}");
+}
+
+/// Equal budgets, or none reported, rank exactly as the unweighted
+/// rendezvous does, so a deployment that reports nothing keeps every path
+/// where it is.
+#[test]
+fn equal_or_missing_budgets_keep_the_unweighted_ranking() {
+    let stores = targets(STORES);
+    let two = policy("min_copies=2").unwrap();
+    for i in 0..200 {
+        let path = format!("f{i}");
+        let plain = place(&path, 1, &two, &stores, all_live);
+        let equal = place(&path, 1, &two, &stores, budgets(&[("a", 7), ("b", 7), ("c", 7)]));
+        assert_eq!(plain, equal);
+    }
 }
