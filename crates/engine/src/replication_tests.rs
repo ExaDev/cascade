@@ -280,15 +280,20 @@ fn copies_held(
     held
 }
 
+/// Files placed in the share tests.
+const FILES: usize = 3000;
+
+/// Three standard deviations of a binomial count over [`FILES`] files, at
+/// worst `3 * sqrt(FILES / 4)`, rounded up.
+const TOLERANCE: usize = 83;
+
 /// Files over targets of unequal budget: a target holds a copy of a file with
 /// probability `min_copies * budget / total`, so its share of copies tracks
 /// its share of budget. With budgets 40, 35 and 25 and two copies the
-/// probabilities are 0.80, 0.70 and 0.50. The tolerance is three standard
-/// deviations of a binomial count over the files (`3 * sqrt(0.25 / files)`),
-/// as a fraction of the files.
+/// probabilities are 0.80, 0.70 and 0.50, so the targets hold about 2400,
+/// 2100 and 1500 of the files.
 #[test]
 fn copies_follow_each_targets_budget() {
-    const FILES: usize = 3000;
     let stores = targets(STORES);
     let held = copies_held(
         &stores,
@@ -296,12 +301,11 @@ fn copies_follow_each_targets_budget() {
         FILES,
         budgets(&[("a", 40), ("b", 35), ("c", 25)]),
     );
-    let tolerance = 3.0 * (0.25 / FILES as f64).sqrt();
-    for (name, expected) in [("a", 0.80), ("b", 0.70), ("c", 0.50)] {
-        let held = held.get(name).copied().unwrap_or(0) as f64 / FILES as f64;
+    for (name, expected) in [("a", 2400), ("b", 2100), ("c", 1500)] {
+        let got = held.get(name).copied().unwrap_or(0);
         assert!(
-            (held - expected).abs() <= tolerance,
-            "{name} holds {held} of the files, expected {expected} within {tolerance}"
+            got.abs_diff(expected) <= TOLERANCE,
+            "{name} holds {got} of {FILES} files, expected {expected} within {TOLERANCE}"
         );
     }
 }
@@ -309,10 +313,10 @@ fn copies_follow_each_targets_budget() {
 /// A target whose budget is over its share of the copies cannot hold more
 /// than every file: it holds all of them, and the rest of the copies follow
 /// the other budgets. Budgets 342, 215 and 86 with two copies give `a` every
-/// file, then `b` and `c` the second copy in the ratio 215 to 86.
+/// file, then `b` and `c` the second copy in the ratio 215 to 86, about 2143
+/// and 857 of the files.
 #[test]
 fn a_target_over_its_share_holds_every_file_and_the_rest_follow() {
-    const FILES: usize = 3000;
     let stores = targets(STORES);
     let held = copies_held(
         &stores,
@@ -321,11 +325,13 @@ fn a_target_over_its_share_holds_every_file_and_the_rest_follow() {
         budgets(&[("a", 342), ("b", 215), ("c", 86)]),
     );
     assert_eq!(held.get("a").copied(), Some(FILES));
-    let tolerance = 3.0 * (0.25 / FILES as f64).sqrt();
-    let b = held.get("b").copied().unwrap_or(0) as f64 / FILES as f64;
-    let c = held.get("c").copied().unwrap_or(0) as f64 / FILES as f64;
-    assert!((b - 215.0 / 301.0).abs() <= tolerance, "b holds {b}");
-    assert!((c - 86.0 / 301.0).abs() <= tolerance, "c holds {c}");
+    for (name, expected) in [("b", 2143), ("c", 857)] {
+        let got = held.get(name).copied().unwrap_or(0);
+        assert!(
+            got.abs_diff(expected) <= TOLERANCE,
+            "{name} holds {got} of {FILES} files, expected {expected} within {TOLERANCE}"
+        );
+    }
 }
 
 /// Equal budgets, or none reported, rank exactly as the unweighted
