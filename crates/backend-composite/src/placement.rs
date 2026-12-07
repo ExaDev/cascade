@@ -86,6 +86,7 @@ fn place_verified(
     let state = |t: &Target| TargetState {
         live: live(t) && !stalled(&t.name),
         used_bytes: 0,
+        budget_bytes: None,
     };
     let owed: Vec<String> = policy
         .must_hold

@@ -198,6 +198,12 @@ pub struct TargetState {
     pub live: bool,
     /// Bytes the target already stores, counted against its capacity.
     pub used_bytes: u64,
+    /// The bytes the target can hold for placement: what it stores plus what
+    /// its disk has free, as the target itself measured and reported. It is
+    /// the target's weight, so a file's copies land on targets in proportion
+    /// to it. `None` when the target reports nothing (a cloud store, or a
+    /// machine whose figure has not arrived).
+    pub budget_bytes: Option<u64>,
 }
 
 /// The targets that should hold a file.
