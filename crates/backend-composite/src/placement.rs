@@ -339,13 +339,13 @@ fn lock(ledger: &std::sync::Mutex<Ledger>) -> std::sync::MutexGuard<'_, Ledger> 
 /// store target is left out placement shares copies evenly, as it did before
 /// budgets existed.
 async fn target_budgets(
-    inner: &Inner,
+    targets: &[Target],
     holder: Option<&dyn BlockHolder>,
     me: Option<&str>,
     connected: &[String],
 ) -> HashMap<String, u64> {
     let mut budgets = HashMap::new();
-    for target in inner.targets.iter().filter(|t| t.role == TargetRole::Store) {
+    for target in targets.iter().filter(|t| t.role == TargetRole::Store) {
         let weight = match (target.device.as_deref(), holder) {
             (Some(device), Some(holder)) if me == Some(device) => {
                 holder.own_budget().await.ok().map(StorageBudget::weight)
@@ -383,7 +383,13 @@ pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
         )
     };
     let files = files(inner).await?;
-    let budgets = target_budgets(inner, mesh.map(|(_, h)| h), me.as_deref(), &connected).await;
+    let budgets = target_budgets(
+        &inner.targets,
+        mesh.map(|(_, h)| h),
+        me.as_deref(),
+        &connected,
+    )
+    .await;
     let (plans, status) = plan(
         inner,
         mesh.map(|(_, h)| h),
@@ -579,3 +585,7 @@ pub async fn holdings(inner: &Inner, path: &Path) -> Result<PathHoldings> {
         required_copies: Some(policy.min_copies),
     })
 }
+
+#[cfg(test)]
+#[path = "budget_tests.rs"]
+mod budget_tests;
