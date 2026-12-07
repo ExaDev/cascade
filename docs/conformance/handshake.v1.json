@@ -63,7 +63,7 @@
       "local_domains": ["content", "management", "holdings"],
       "peer_domains": ["holdings", "content", "management"],
       "expected_negotiated": ["content", "management", "holdings"],
-      "expected_refusals": ["exec", "oplog", "fences"]
+      "expected_refusals": ["exec", "oplog", "fences", "budget"]
     },
     {
       "name": "holdings_peer_predates_it",
@@ -74,10 +74,17 @@
     },
     {
       "name": "fences_on_both_sides",
-      "local_domains": ["content", "management", "holdings", "fences", "budget"],
+      "local_domains": ["content", "management", "holdings", "fences"],
       "peer_domains": ["fences", "content", "management"],
       "expected_negotiated": ["content", "management", "fences"],
-      "expected_refusals": ["exec", "oplog", "holdings"]
+      "expected_refusals": ["exec", "oplog", "holdings", "budget"]
+    },
+    {
+      "name": "budget_on_both_sides",
+      "local_domains": ["content", "management", "budget"],
+      "peer_domains": ["budget", "content", "management"],
+      "expected_negotiated": ["content", "management", "budget"],
+      "expected_refusals": ["exec", "oplog", "holdings", "fences"]
     }
   ]
 }
