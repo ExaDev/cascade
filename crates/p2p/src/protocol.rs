@@ -11,7 +11,14 @@ use anyhow::Result;
 use crate::candidate::{Candidate, CandidateKind};
 
 // ── Message type constants ── (see `message_types`)
-use message_types::*;
+use message_types::{
+    MSG_BUDGET_REQUEST, MSG_BUDGET_RESPONSE, MSG_CANDIDATES, MSG_CLOSE, MSG_CLUSTER_CONFIG,
+    MSG_EXEC_EXIT, MSG_EXEC_STREAM, MSG_EXEC_STREAM_ACK, MSG_FENCE_ACK, MSG_FENCE_ADVANCE,
+    MSG_GOSSIP, MSG_HANDSHAKE, MSG_HOLDINGS_REQUEST, MSG_HOLDINGS_RESPONSE, MSG_INDEX,
+    MSG_INDEX_UPDATE, MSG_MANAGE_REQUEST, MSG_MANAGE_RESPONSE, MSG_OBSERVED_ADDRESS,
+    MSG_OPLOG_DATA, MSG_OPLOG_HAVE, MSG_OPLOG_REQUEST, MSG_PING, MSG_RELAY_CONNECT, MSG_RELAY_DATA,
+    MSG_RELAY_INBOUND, MSG_RELAY_OFFER, MSG_REQUEST, MSG_RESPONSE, MSG_SYNC_PUNCH,
+};
 
 /// The protocol version this implementation speaks. FROZEN; a version bump is
 /// gated by the conformance vectors in `docs/conformance/`.
