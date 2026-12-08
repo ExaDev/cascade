@@ -9,7 +9,7 @@
 //! node has no PTY or process-exec capability anyway.
 //!
 //! The API is declared with proc-macros only — no UDL — so [`uniffi::setup_scaffolding`]
-//! emits the scaffolding and `src/bin/uniffi-bindgen.rs` emits the foreign glue.
+//! emits the scaffolding and `tools/uniffi-bindgen` emits the foreign glue.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

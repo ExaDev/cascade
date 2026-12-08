@@ -48,6 +48,9 @@ members = [
 # `cargo check --target wasm32-unknown-unknown` from its own directory.
 exclude = [
     "workers/announce",
+    # The UniFFI bindings generator: its own workspace, so the `uniffi` cli feature stays out of
+    # `cargo build --workspace`. Run it with `--manifest-path tools/uniffi-bindgen/Cargo.toml`.
+    "tools/uniffi-bindgen",
 ]
 
 [workspace.package]
