@@ -123,6 +123,13 @@ dirs = "6"
 # Network interface enumeration (used by cascade-p2p host candidate gathering)
 if-addrs = "0.15"
 
+# Dev and test builds keep file and line tables, so backtraces and panics still name the source
+# line, but drop the per-variable debug info, which adds compile and link work in a workspace
+# this size. A debugger session that inspects locals sets `CARGO_PROFILE_DEV_DEBUG=true`; the
+# release profile is unaffected.
+[profile.dev]
+debug = "line-tables-only"
+
 [workspace.lints.rust]
 # Denied at workspace level. Per-site #[allow] requires explicit justification
 # (a comment naming the legitimate cross-platform or FFI need).
