@@ -1,0 +1,17 @@
+[package]
+name = "uniffi-bindgen"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# The UniFFI bindings generator for `cascade-ffi`. It is a package of its own so the `cli`
+# feature of `uniffi` (and the bindgen crates it pulls in) stays out of every workspace build
+# and out of the library a mobile app links. The `uniffi` version must equal the one
+# `cascade-ffi` uses: swift/CascadeFileProvideriOS/bootstrap.sh refuses to generate otherwise.
+[dependencies]
+uniffi = { version = "0.31", features = ["cli"] }
+
+# Its own workspace table, so cargo does not walk up into the root manifest (which lists this
+# directory under `exclude`).
+[workspace]

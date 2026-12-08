@@ -21,9 +21,20 @@ for target in aarch64-apple-ios aarch64-apple-ios-sim; do
   ( cd "$repo" && cargo build -p cascade-ffi --target "$target" --release )
 done
 
+# The generator is its own package (tools/uniffi-bindgen) so the `uniffi` cli feature stays out of
+# the workspace build. It must be the same `uniffi` version as the library it reads.
+uniffi_version() { grep -A1 '^name = "uniffi"$' "$1" | sed -n 's/^version = "\(.*\)"$/\1/p'; }
+lib_version="$(uniffi_version "$repo/Cargo.lock")"
+tool_version="$(uniffi_version "$repo/tools/uniffi-bindgen/Cargo.lock")"
+if [ "$lib_version" != "$tool_version" ]; then
+  echo "uniffi $lib_version in Cargo.lock but $tool_version in tools/uniffi-bindgen/Cargo.lock;" >&2
+  echo "run: cargo update -p uniffi --precise $lib_version --manifest-path tools/uniffi-bindgen/Cargo.toml" >&2
+  exit 1
+fi
+
 echo "==> Generating Swift bindings from the built library"
 lib="$repo/target/aarch64-apple-ios/release/libcascade_ffi.dylib"
-( cd "$repo" && cargo run -p cascade-ffi --bin uniffi-bindgen -- generate \
+( cd "$repo" && cargo run --manifest-path tools/uniffi-bindgen/Cargo.toml -- generate \
     --library "$lib" --language swift \
     --out-dir "$here/Extension/_bindings" )
 

@@ -21,20 +21,15 @@ serde_json.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 toml.workspace = true
-uniffi = { version = "0.31", features = ["cli", "tokio"] }
+uniffi = { version = "0.31", features = ["tokio"] }
 
 # UniFFI is driven entirely by proc-macros (uniffi::setup_scaffolding!() in
 # lib.rs), so no UDL file and no build.rs scaffolding step are needed. The
 # `[lib]` crate-types below give the C-callable cdylib/staticlib the mobile
-# toolchains link against alongside the Rust `lib` used by the bindgen binary.
+# toolchains link against alongside the Rust `lib`. The bindings generator reads the built
+# library and lives in tools/uniffi-bindgen, outside this workspace.
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]
-
-# Binary that generates the foreign-language bindings, invoked as
-# `cargo run --bin uniffi-bindgen -- generate ...`.
-[[bin]]
-name = "uniffi-bindgen"
-path = "src/bin/uniffi-bindgen.rs"
 
 [lints]
 workspace = true
