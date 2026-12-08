@@ -175,6 +175,9 @@ struct Inner {
     reads: AtomicU64,
     /// What placement has verified of other machines' copies, across passes.
     ledger: std::sync::Mutex<verify::Ledger>,
+    /// The last weight placement used for each store target, so a machine
+    /// that fails to answer one pass keeps its last measured figure.
+    budgets: std::sync::Mutex<HashMap<String, u64>>,
     /// The last placement pass's verified replication counts.
     replication: std::sync::Mutex<Option<ReplicationStatus>>,
 }
@@ -270,6 +273,7 @@ impl CompositeBackend {
             last_read: Mutex::new(HashMap::new()),
             reads: AtomicU64::new(0),
             ledger: std::sync::Mutex::new(verify::Ledger::default()),
+            budgets: std::sync::Mutex::new(HashMap::new()),
             replication: std::sync::Mutex::new(None),
         };
         inner.authority()?;

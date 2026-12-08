@@ -14,6 +14,7 @@
 //! path and target name first), so adding or removing one target moves only
 //! the files that target held or now wins.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use cascade_config::{PolicyConfig, TargetClass, TargetConfig, TargetRole};
@@ -260,17 +261,17 @@ pub fn place(
         .collect();
     ranked.sort_by_key(|t| std::cmp::Reverse(rendezvous(path, &t.name)));
     let need = wanted.saturating_sub(holders.len());
-    let weights: Vec<Option<u64>> = ranked.iter().map(|t| state(t).budget_bytes).collect();
-    if let Some(chosen) = weighted_choice(path, need, &ranked, &weights) {
-        // The sampled targets lead the ranking, each group in rendezvous
-        // order, so the zone pass below takes them first.
-        ranked.sort_by_key(|t| !chosen.contains(&t.name));
-    }
     let mut zones: Vec<&str> = targets
         .iter()
         .filter(|t| holders.contains(&t.name))
         .filter_map(|t| t.zone.as_deref())
         .collect();
+    let weights: Vec<Option<u64>> = ranked.iter().map(|t| state(t).budget_bytes).collect();
+    if let Some(chosen) = weighted_choice(path, need, &ranked, &weights, &zones) {
+        // The sampled targets lead the ranking, each group in rendezvous
+        // order, so the zone pass below takes them first.
+        ranked.sort_by_key(|t| !chosen.contains(&t.name));
+    }
     // First pass: one target per zone not yet holding a copy (a target with no
     // zone is its own zone). Second pass: fill from what is left, in order.
     let mut chosen: Vec<&str> = Vec::new();
@@ -314,16 +315,13 @@ const ONE: u128 = 1 << 32;
 /// nothing (a candidate reports none, they are all equal, or they are all
 /// zero), in which case the unweighted rendezvous ranking stands.
 ///
-/// A target's chance of holding a given file is `need * budget / total`, but
-/// never above one: a copy goes to a target at most once per file, so a
-/// target whose budget is over its share holds every file and the rest of
-/// the copies are shared out by the other budgets. The chances are found by
-/// repeatedly capping the targets over one and spreading what is left over
-/// the rest, then laid end to end on a line of length `need`. The file's hash
-/// picks a point in `[0, 1)`, and the targets whose stretch of the line holds
-/// that point, or that point plus a whole number, are chosen. Each target is
-/// chosen with exactly its chance and no target twice, because no stretch is
-/// longer than one.
+/// Zones are kept apart first: the candidates not in a zone in `held_zones`
+/// form one unit per zone (a target with no zone is a unit of its own) whose
+/// budget is the sum of its members', `need` units are chosen by those
+/// budgets, and one member of each chosen unit by theirs. So no two copies
+/// share a zone while there are zones left, and a zone's chance of a copy
+/// follows its budget. When `need` is more than the units, every unit is
+/// taken and the rest are chosen over the remaining candidates by budget.
 ///
 /// All of it is integer arithmetic over sorted names, so every node on every
 /// build chooses the same targets from the same figures.
@@ -332,24 +330,75 @@ fn weighted_choice(
     need: usize,
     candidates: &[&Target],
     budgets: &[Option<u64>],
+    held_zones: &[&str],
 ) -> Option<Vec<String>> {
     let known: Vec<u64> = budgets.iter().copied().collect::<Option<_>>()?;
     let first = *known.first()?;
     if need == 0 || need >= candidates.len() || known.iter().all(|b| *b == first) {
         return None;
     }
-    let total: u128 = known.iter().map(|b| u128::from(*b)).sum();
-    if total == 0 {
-        return None;
+    let mut units: BTreeMap<String, Vec<(&str, u128)>> = BTreeMap::new();
+    for (target, budget) in candidates.iter().zip(&known) {
+        let key = match target.zone.as_deref() {
+            Some(zone) if held_zones.contains(&zone) => continue,
+            Some(zone) => format!("z{zone}"),
+            None => format!("t{}", target.name),
+        };
+        units
+            .entry(key)
+            .or_default()
+            .push((target.name.as_str(), u128::from(*budget)));
     }
-    let mut by_name: Vec<(&str, u128)> = candidates
+    let totals: Vec<(&str, u128)> = units
         .iter()
-        .zip(&known)
-        .map(|(t, b)| (t.name.as_str(), u128::from(*b)))
+        .map(|(key, members)| (key.as_str(), members.iter().map(|(_, b)| *b).sum()))
         .collect();
+    let mut chosen: Vec<String> = Vec::with_capacity(need);
+    for key in pick(path, "\0weighted", need, &totals) {
+        if let Some(members) = units.get(&key) {
+            chosen.extend(pick(path, &format!("\0member\0{key}"), 1, members));
+        }
+    }
+    if chosen.len() < need {
+        let rest: Vec<(&str, u128)> = candidates
+            .iter()
+            .zip(&known)
+            .filter(|(t, _)| !chosen.contains(&t.name))
+            .map(|(t, b)| (t.name.as_str(), u128::from(*b)))
+            .collect();
+        chosen.extend(pick(path, "\0rest", need - chosen.len(), &rest));
+    }
+    Some(chosen)
+}
+
+/// The `need` of `items` that hold a copy of `path`, each with the chance its
+/// budget gives it, found by laying the capped chances end to end on a line of
+/// length `need`: the file's hash under `salt` picks a point in `[0, 1)`, and
+/// the items whose stretch holds that point, or that point plus a whole
+/// number, are chosen. Each is chosen with exactly its chance and none twice,
+/// because no stretch is longer than one. Items whose budgets are all equal
+/// (or all zero) are ranked by rendezvous hash under `salt` instead; `need`
+/// of `items.len()` or more takes them all.
+fn pick(path: &str, salt: &str, need: usize, items: &[(&str, u128)]) -> Vec<String> {
+    let mut by_name = items.to_vec();
     by_name.sort_by_key(|(name, _)| *name);
+    if need >= by_name.len() {
+        return by_name.iter().map(|(name, _)| (*name).to_owned()).collect();
+    }
+    let total: u128 = by_name.iter().map(|(_, b)| *b).sum();
+    let first = by_name.first().map_or(0, |(_, b)| *b);
+    if total == 0 || by_name.iter().all(|(_, b)| *b == first) {
+        by_name.sort_by_key(|(name, _)| {
+            std::cmp::Reverse(rendezvous(path, &format!("{salt}\0{name}")))
+        });
+        return by_name
+            .iter()
+            .take(need)
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+    }
     let chances = capped_chances(need, &by_name.iter().map(|(_, b)| *b).collect::<Vec<_>>());
-    let point = u128::from(rendezvous(path, "\0weighted") >> 32);
+    let point = u128::from(rendezvous(path, salt) >> 32);
     let mut chosen = Vec::with_capacity(need);
     let mut start = 0u128;
     for ((name, _), chance) in by_name.iter().zip(&chances) {
@@ -366,7 +415,7 @@ fn weighted_choice(
         }
         start = end;
     }
-    Some(chosen)
+    chosen
 }
 
 /// Each budget's chance of a copy, in units of `ONE`, summing to exactly

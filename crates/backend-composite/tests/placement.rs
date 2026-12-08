@@ -840,3 +840,39 @@ async fn a_cache_keeps_what_no_store_has_confirmed() {
         "{report:?}"
     );
 }
+
+/// The status a pass publishes names the weight each store target was shared
+/// copies by, measured on its own machine: a cache is never weighed, and
+/// every store has some free space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_reports_the_weight_it_shared_copies_by() {
+    let mesh = Mesh::new(&["writer", "a", "b"]).await;
+    let [writer_node, a, b] = &mesh.nodes[..] else {
+        unreachable!()
+    };
+    let targets = vec![
+        machine(
+            "writer",
+            writer_node,
+            TargetClass::Fast,
+            TargetRole::Cache,
+            None,
+        ),
+        machine("a", a, TargetClass::Fast, TargetRole::Store, None),
+        machine("b", b, TargetClass::Fast, TargetRole::Store, None),
+    ];
+    let writer = composite(writer_node, &targets, policy(2, &[]), Vec::new());
+    write_all(&writer, 1, 4096).await;
+    let report = writer.reconcile().await.unwrap();
+    let weighed: Vec<&str> = report
+        .replication
+        .budgets
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(weighed, ["a", "b"], "{report:?}");
+    assert!(
+        report.replication.budgets.values().all(|w| *w > 0),
+        "{report:?}"
+    );
+}

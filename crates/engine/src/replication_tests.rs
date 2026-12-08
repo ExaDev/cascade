@@ -356,3 +356,37 @@ fn equal_or_missing_budgets_keep_the_unweighted_ranking() {
         assert_eq!(plain, equal);
     }
 }
+
+/// Weights and zones together: `a` and `b` share a zone holding 60 of the 100
+/// in budgets, so by budget that zone is over its share and takes one copy of
+/// every file, split between its members in the ratio 30 to 30; the other
+/// copy goes to `c` or `d` in the ratio 20 to 20. No file ever has both of
+/// the shared zone's members, which sampling targets one by one would give
+/// to about a quarter of the files.
+#[test]
+fn weighted_copies_still_take_one_per_zone() {
+    let stores = targets(
+        ":target name=a zone=west\n:target name=b zone=west\n:target name=c zone=east\n:target name=d zone=north\n",
+    );
+    let wanted = policy("min_copies=2").unwrap();
+    let state = budgets(&[("a", 30), ("b", 30), ("c", 20), ("d", 20)]);
+    let mut held: HashMap<String, usize> = HashMap::new();
+    for i in 0..FILES {
+        let holders = place(&format!("f{i}"), 1, &wanted, &stores, &state).holders;
+        assert_eq!(holders.len(), 2);
+        assert!(
+            !(holders.contains(&"a".to_owned()) && holders.contains(&"b".to_owned())),
+            "f{i} holds both targets of one zone: {holders:?}"
+        );
+        for holder in holders {
+            *held.entry(holder).or_default() += 1;
+        }
+    }
+    for (name, expected) in [("a", 1500), ("b", 1500), ("c", 1500), ("d", 1500)] {
+        let got = held.get(name).copied().unwrap_or(0);
+        assert!(
+            got.abs_diff(expected) <= TOLERANCE,
+            "{name} holds {got} of {FILES} files, expected {expected} within {TOLERANCE}"
+        );
+    }
+}
