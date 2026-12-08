@@ -50,7 +50,8 @@ impl BlockHolder for Fixed {
     async fn prefer_holders(&self, _: Vec<String>) {}
 
     async fn own_budget(&self) -> anyhow::Result<StorageBudget> {
-        self.own.ok_or_else(|| anyhow::anyhow!("the disk cannot be read"))
+        self.own
+            .ok_or_else(|| anyhow::anyhow!("the disk cannot be read"))
     }
 
     async fn peer_budget(&self, peer: &str) -> Result<StorageBudget, PeerQueryError> {
