@@ -1954,15 +1954,6 @@ jobs:
     timeout-minutes: 15
     runs-on: windows-2025-vs2026
     steps:
-      - name: Cache Scoop downloads
-        # Caching the full ~/scoop dir restores an older cascade across
-        # releases, so `scoop install` becomes a no-op and the version
-        # check fails. Cache only the bottle download dir.
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ~\scoop\cache
-          key: scoop-downloads-${{ needs.release.outputs.version }}
-          restore-keys: scoop-downloads-
       - name: Install Scoop
         shell: pwsh
         run: |
@@ -1971,6 +1962,16 @@ jobs:
             Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression
           }
           Add-Content $env:GITHUB_PATH "$env:USERPROFILE\scoop\shims"
+      - name: Cache Scoop downloads
+        # Runs after Install Scoop: restoring ~\scoop\cache first creates a non-empty ~\scoop, and the installer refuses to run into it.
+        # Caching the full ~/scoop dir restores an older cascade across
+        # releases, so `scoop install` becomes a no-op and the version
+        # check fails. Cache only the bottle download dir.
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~\scoop\cache
+          key: scoop-downloads-${{ needs.release.outputs.version }}
+          restore-keys: scoop-downloads-
       - name: Add bucket and install cascade
         shell: pwsh
         run: |
@@ -2162,15 +2163,6 @@ jobs:
     timeout-minutes: 20
     runs-on: windows-2025-vs2026
     steps:
-      - name: Cache Scoop downloads
-        # Caching the full ~/scoop dir restores an older cascade across
-        # releases, so `scoop install` becomes a no-op and the version
-        # check fails. Cache only the bottle download dir.
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ~\scoop\cache
-          key: scoop-downloads-${{ needs.release.outputs.version }}
-          restore-keys: scoop-downloads-
       - name: Install Scoop
         shell: pwsh
         run: |
@@ -2179,6 +2171,16 @@ jobs:
             Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression
           }
           Add-Content $env:GITHUB_PATH "$env:USERPROFILE\scoop\shims"
+      - name: Cache Scoop downloads
+        # Runs after Install Scoop: restoring ~\scoop\cache first creates a non-empty ~\scoop, and the installer refuses to run into it.
+        # Caching the full ~/scoop dir restores an older cascade across
+        # releases, so `scoop install` becomes a no-op and the version
+        # check fails. Cache only the bottle download dir.
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~\scoop\cache
+          key: scoop-downloads-${{ needs.release.outputs.version }}
+          restore-keys: scoop-downloads-
       - name: Add bucket and install cascade
         shell: pwsh
         run: |
