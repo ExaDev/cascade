@@ -17,7 +17,7 @@ use super::{settled_holders, target_budgets};
 /// A holder whose figures are fixed: its own budget, and what each connected
 /// peer answers.
 struct Fixed {
-    own: StorageBudget,
+    own: Option<StorageBudget>,
     peers: HashMap<String, StorageBudget>,
 }
 
@@ -50,7 +50,7 @@ impl BlockHolder for Fixed {
     async fn prefer_holders(&self, _: Vec<String>) {}
 
     async fn own_budget(&self) -> anyhow::Result<StorageBudget> {
-        Ok(self.own)
+        self.own.ok_or_else(|| anyhow::anyhow!("the disk cannot be read"))
     }
 
     async fn peer_budget(&self, peer: &str) -> Result<StorageBudget, PeerQueryError> {
@@ -82,7 +82,7 @@ const fn budget(stored_bytes: u64, free_bytes: u64) -> StorageBudget {
 #[tokio::test]
 async fn each_machine_weighs_what_it_reports_and_a_cloud_store_what_it_declares() {
     let holder = Fixed {
-        own: budget(1 << 30, 3 << 30),
+        own: Some(budget(1 << 30, 3 << 30)),
         peers: HashMap::from([("dev-b".to_owned(), budget(0, 8 << 30))]),
     };
     let targets = [
@@ -108,7 +108,7 @@ async fn each_machine_weighs_what_it_reports_and_a_cloud_store_what_it_declares(
 #[tokio::test]
 async fn a_machine_that_cannot_be_asked_is_left_out() {
     let holder = Fixed {
-        own: budget(0, 4 << 30),
+        own: Some(budget(0, 4 << 30)),
         peers: HashMap::new(),
     };
     let targets = [
@@ -147,7 +147,7 @@ async fn without_a_mesh_only_declared_capacities_weigh() {
 #[tokio::test]
 async fn a_peer_that_misses_one_answer_keeps_its_last_figure() {
     let holder = Fixed {
-        own: budget(0, 4 << 30),
+        own: Some(budget(0, 4 << 30)),
         peers: HashMap::new(),
     };
     let targets = [
@@ -170,7 +170,7 @@ async fn a_peer_that_misses_one_answer_keeps_its_last_figure() {
 #[tokio::test]
 async fn a_peer_that_is_not_connected_is_not_weighed_by_an_old_figure() {
     let holder = Fixed {
-        own: budget(0, 4 << 30),
+        own: Some(budget(0, 4 << 30)),
         peers: HashMap::new(),
     };
     let targets = [target("b", TargetRole::Store, Some("dev-b"), None)];
@@ -202,4 +202,20 @@ fn a_file_with_its_wanted_copies_keeps_them_when_figures_move() {
 fn a_file_short_of_copies_or_of_a_required_one_is_still_placed() {
     assert_eq!(settled_holders(&names(&["a"]), 2, false), None);
     assert_eq!(settled_holders(&names(&["a", "b"]), 2, true), None);
+}
+
+/// This node's own disk failing to read for one pass is a missed answer like a
+/// peer's: it keeps the figure it last had.
+#[tokio::test]
+async fn this_node_keeps_its_last_figure_when_its_own_disk_cannot_be_read() {
+    let holder = Fixed {
+        own: None,
+        peers: HashMap::new(),
+    };
+    let targets = [target("a", TargetRole::Store, Some("me"), None)];
+    let last = HashMap::from([("a".to_owned(), 4u64 << 30)]);
+    let budgets = target_budgets(&targets, Some(&holder), Some("me"), &[], &last).await;
+    assert_eq!(budgets.get("a"), Some(&(4u64 << 30)));
+    let none = target_budgets(&targets, Some(&holder), Some("me"), &[], &HashMap::new()).await;
+    assert!(none.is_empty(), "with no earlier figure it is left out");
 }
