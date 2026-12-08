@@ -817,7 +817,6 @@ jobs:
 
   nat-integration:
     name: NAT integration (Linux netns)
-    needs: [check, test]
     timeout-minutes: 20
     runs-on: ubuntu-latest
     env:
@@ -901,7 +900,6 @@ jobs:
 
   relay-update:
     name: Relay side-by-side update (systemd --user)
-    needs: [check]
     timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
@@ -934,7 +932,6 @@ jobs:
 
   dht-live:
     name: DHT live tests (local mainline testnet)
-    needs: [check, test]
     runs-on: ubuntu-latest
     env:
       RUSTC_WRAPPER: sccache
@@ -1006,7 +1003,6 @@ jobs:
 
   projfs-probe:
     name: ProjFS availability probe (Windows)
-    needs: [check, test]
     timeout-minutes: 20
     runs-on: windows-2025-vs2026
     steps:
@@ -1063,7 +1059,6 @@ jobs:
 
   projfs-live:
     name: ProjFS live integration (Windows)
-    needs: [check, test]
     timeout-minutes: 20
     runs-on: windows-2025-vs2026
     steps:
@@ -1114,7 +1109,6 @@ jobs:
 
   e2e-p2p:
     name: E2E (P2P mesh in Docker Compose)
-    needs: [check, test]
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
