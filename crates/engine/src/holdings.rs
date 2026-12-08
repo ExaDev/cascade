@@ -12,6 +12,7 @@
 //! by reading the file, so a health checker can ask about a tree of large
 //! files cheaply.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -116,6 +117,11 @@ pub struct ReplicationStatus {
     pub stalled_targets: Vec<StalledTarget>,
     /// Files placed on a lower-ranked target because a named one stalled.
     pub promoted_files: usize,
+    /// The weight in bytes placement shared copies by this pass, per store
+    /// target; a target missing here reported nothing and, while any is
+    /// missing, copies are shared evenly.
+    #[serde(default)]
+    pub budgets: BTreeMap<String, u64>,
 }
 
 /// What a peer told this node about its blocks of some files.

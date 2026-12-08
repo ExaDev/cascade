@@ -12,7 +12,7 @@ use cascade_engine::holdings::{
 };
 use cascade_engine::replication::Target;
 
-use super::target_budgets;
+use super::{settled_holders, target_budgets};
 
 /// A holder whose figures are fixed: its own budget, and what each connected
 /// peer answers.
@@ -91,7 +91,14 @@ async fn each_machine_weighs_what_it_reports_and_a_cloud_store_what_it_declares(
         target("cloud", TargetRole::Store, None, Some(16 << 30)),
         target("cache", TargetRole::Cache, Some("dev-c"), None),
     ];
-    let budgets = target_budgets(&targets, Some(&holder), Some("me"), &["dev-b".to_owned()]).await;
+    let budgets = target_budgets(
+        &targets,
+        Some(&holder),
+        Some("me"),
+        &["dev-b".to_owned()],
+        &HashMap::new(),
+    )
+    .await;
     assert_eq!(budgets.get("a"), Some(&(4u64 << 30)));
     assert_eq!(budgets.get("b"), Some(&(8u64 << 30)));
     assert_eq!(budgets.get("cloud"), Some(&(16u64 << 30)));
@@ -112,7 +119,14 @@ async fn a_machine_that_cannot_be_asked_is_left_out() {
         target("c", TargetRole::Store, Some("dev-c"), None),
     ];
     let connected = ["dev-b".to_owned()];
-    let budgets = target_budgets(&targets, Some(&holder), Some("me"), &connected).await;
+    let budgets = target_budgets(
+        &targets,
+        Some(&holder),
+        Some("me"),
+        &connected,
+        &HashMap::new(),
+    )
+    .await;
     assert_eq!(budgets.len(), 1);
     assert!(budgets.contains_key("a"));
 }
@@ -123,7 +137,69 @@ async fn without_a_mesh_only_declared_capacities_weigh() {
         target("a", TargetRole::Store, Some("me"), None),
         target("cloud", TargetRole::Store, None, Some(1 << 30)),
     ];
-    let budgets = target_budgets(&targets, None, None, &[]).await;
+    let budgets = target_budgets(&targets, None, None, &[], &HashMap::new()).await;
     assert_eq!(budgets.len(), 1);
     assert_eq!(budgets.get("cloud"), Some(&(1u64 << 30)));
+}
+
+/// A peer that is connected but gives no answer this pass keeps the figure it
+/// last had, so one missed answer does not drop every target to even sharing.
+#[tokio::test]
+async fn a_peer_that_misses_one_answer_keeps_its_last_figure() {
+    let holder = Fixed {
+        own: budget(0, 4 << 30),
+        peers: HashMap::new(),
+    };
+    let targets = [
+        target("a", TargetRole::Store, Some("me"), None),
+        target("b", TargetRole::Store, Some("dev-b"), None),
+    ];
+    let connected = ["dev-b".to_owned()];
+    let last = HashMap::from([("b".to_owned(), 8u64 << 30), ("gone".to_owned(), 1)]);
+    let budgets = target_budgets(&targets, Some(&holder), Some("me"), &connected, &last).await;
+    assert_eq!(budgets.get("a"), Some(&(4u64 << 30)));
+    assert_eq!(budgets.get("b"), Some(&(8u64 << 30)));
+    assert!(
+        !budgets.contains_key("gone"),
+        "only listed targets are weighed"
+    );
+}
+
+/// A machine that is not connected is left out whatever it last reported:
+/// placement does not name it while it is down.
+#[tokio::test]
+async fn a_peer_that_is_not_connected_is_not_weighed_by_an_old_figure() {
+    let holder = Fixed {
+        own: budget(0, 4 << 30),
+        peers: HashMap::new(),
+    };
+    let targets = [target("b", TargetRole::Store, Some("dev-b"), None)];
+    let last = HashMap::from([("b".to_owned(), 8u64 << 30)]);
+    let budgets = target_budgets(&targets, Some(&holder), Some("me"), &[], &last).await;
+    assert!(budgets.is_empty());
+}
+
+fn names(held: &[&str]) -> Vec<String> {
+    held.iter().map(|n| (*n).to_owned()).collect()
+}
+
+/// A file with the copies its policy wants keeps exactly those: a placement
+/// that now names others, from figures that moved, adds nothing.
+#[test]
+fn a_file_with_its_wanted_copies_keeps_them_when_figures_move() {
+    assert_eq!(
+        settled_holders(&names(&["a", "c"]), 2, false),
+        Some(names(&["a", "c"]))
+    );
+    assert_eq!(
+        settled_holders(&names(&["a", "b", "c"]), 2, false),
+        Some(names(&["a", "b", "c"])),
+        "copies beyond the wanted are kept too"
+    );
+}
+
+#[test]
+fn a_file_short_of_copies_or_of_a_required_one_is_still_placed() {
+    assert_eq!(settled_holders(&names(&["a"]), 2, false), None);
+    assert_eq!(settled_holders(&names(&["a", "b"]), 2, true), None);
 }

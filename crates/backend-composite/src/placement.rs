@@ -106,6 +106,19 @@ fn place_verified(
     placement
 }
 
+/// The holders a file keeps when its verified copies already meet what its
+/// policy wants and none it must hold is missing: exactly those copies, so a
+/// placement that now names other targets (figures moved across a band edge,
+/// or two nodes read them at different moments) never adds a copy for it.
+/// `None` while the file is short of copies or of a required one.
+fn settled_holders(
+    verified: &[String],
+    wanted: usize,
+    missing_required: bool,
+) -> Option<Vec<String>> {
+    (!missing_required && verified.len() >= wanted).then(|| verified.to_vec())
+}
+
 /// One file's plan for this pass.
 struct Plan<'a> {
     path: &'a str,
@@ -192,6 +205,7 @@ async fn plan<'a>(
     // held across an await.
     let mut status = ReplicationStatus {
         files: files.len(),
+        budgets: budgets.iter().map(|(t, b)| (t.clone(), *b)).collect(),
         ..ReplicationStatus::default()
     };
     let mut seen: Vec<(Placement, Placement, Vec<HolderBlocks>)> = Vec::with_capacity(files.len());
@@ -225,7 +239,7 @@ async fn plan<'a>(
     }
     let mut plans = Vec::with_capacity(files.len());
     let own = inner.own_target();
-    for (((path, entry), policy), (base, placement, copies)) in
+    for (((path, entry), policy), (base, mut placement, copies)) in
         files.iter().zip(&policies).zip(seen)
     {
         let verified_peers: Vec<String> = copies
@@ -255,6 +269,7 @@ async fn plan<'a>(
         }
         let required = usize::try_from(policy.min_copies).unwrap_or(usize::MAX);
         let missing_required = policy.must_hold.iter().any(|n| !verified.contains(n));
+        let settled = settled_holders(&verified, policy.wanted_copies(), missing_required);
         if verified.len() >= required {
             status.met_min_copies += 1;
         }
@@ -278,6 +293,13 @@ async fn plan<'a>(
                 verified,
                 pending,
             });
+        }
+        // A file that already holds the copies its policy wants stays where
+        // it is: figures drifting across a band edge, or two nodes reading
+        // them at different moments, never name a further target for it.
+        if let Some(held) = settled {
+            placement.holders = held;
+            placement.shortfall = 0;
         }
         plans.push(Plan {
             path,
@@ -335,26 +357,31 @@ fn lock(ledger: &std::sync::Mutex<Ledger>) -> std::sync::MutexGuard<'_, Ledger> 
 /// a machine target's own report (this node reads its disk, a connected peer
 /// is asked), banded so a drifting figure does not move files, and a target
 /// that reports nothing (a cloud store) by its declared capacity. A machine
-/// that cannot be asked, or that reports nothing, is left out, and while any
-/// store target is left out placement shares copies evenly, as it did before
-/// budgets existed.
+/// that cannot be asked this pass keeps the figure it last had in `last`, and
+/// one that never reported is left out. While any store target is left out
+/// placement shares copies evenly, as it did before budgets existed.
 async fn target_budgets(
     targets: &[Target],
     holder: Option<&dyn BlockHolder>,
     me: Option<&str>,
     connected: &[String],
+    last: &HashMap<String, u64>,
 ) -> HashMap<String, u64> {
     let mut budgets = HashMap::new();
     for target in targets.iter().filter(|t| t.role == TargetRole::Store) {
         let weight = match (target.device.as_deref(), holder) {
-            (Some(device), Some(holder)) if me == Some(device) => {
-                holder.own_budget().await.ok().map(StorageBudget::weight)
-            }
+            (Some(device), Some(holder)) if me == Some(device) => holder
+                .own_budget()
+                .await
+                .ok()
+                .map(StorageBudget::weight)
+                .or_else(|| last.get(&target.name).copied()),
             (Some(device), Some(holder)) if connected.iter().any(|c| c == device) => holder
                 .peer_budget(device)
                 .await
                 .ok()
-                .map(StorageBudget::weight),
+                .map(StorageBudget::weight)
+                .or_else(|| last.get(&target.name).copied()),
             (Some(_), _) => None,
             (None, _) => target.capacity,
         };
@@ -383,13 +410,25 @@ pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
         )
     };
     let files = files(inner).await?;
+    let last = inner
+        .budgets
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let budgets = target_budgets(
         &inner.targets,
         mesh.map(|(_, h)| h),
         me.as_deref(),
         &connected,
+        &last,
     )
     .await;
+    budgets.clone_into(
+        &mut inner
+            .budgets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     let (plans, status) = plan(
         inner,
         mesh.map(|(_, h)| h),

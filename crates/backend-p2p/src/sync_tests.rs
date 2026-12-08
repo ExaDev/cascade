@@ -4226,3 +4226,43 @@ async fn a_fence_ack_with_a_higher_mark_raises_this_nodes_mark() {
         .await;
     assert_eq!(engine.index.fence("db").unwrap(), Some(7));
 }
+
+/// Whether a `BudgetRequest` for `folder` from `peer-x` got a `BudgetResponse`.
+async fn budget_answered(engine: &SyncEngine, auth: CallerAuthentication, folder: &str) -> bool {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    engine.answer_budget("peer-x", auth, 7, folder, &tx).await;
+    matches!(
+        rx.try_recv(),
+        Ok(BepMessage::BudgetResponse { request_id: 7, .. })
+    )
+}
+
+/// The figures describe this node's disk, so only a verified peer that may
+/// read the folder, asking about that folder, is told them.
+#[tokio::test]
+async fn a_budget_request_is_answered_only_for_a_peer_that_may_read_the_folder() {
+    let (_dir, engine) = make_engine("f");
+    assert!(
+        budget_answered(&engine, CallerAuthentication::TlsVerified, "f").await,
+        "with no data authority the folder is open"
+    );
+    engine
+        .set_data_authority(FixedDataAuthority::new(true, false))
+        .await;
+    assert!(budget_answered(&engine, CallerAuthentication::TlsVerified, "f").await);
+    assert!(
+        !budget_answered(&engine, CallerAuthentication::TlsVerified, "other").await,
+        "another folder's figures are not this folder's to give"
+    );
+    assert!(
+        !budget_answered(&engine, CallerAuthentication::Unverified, "f").await,
+        "an unverified session has no principal to grant read to"
+    );
+    engine
+        .set_data_authority(FixedDataAuthority::new(false, false))
+        .await;
+    assert!(
+        !budget_answered(&engine, CallerAuthentication::TlsVerified, "f").await,
+        "a peer that may not read the folder gets no answer"
+    );
+}
