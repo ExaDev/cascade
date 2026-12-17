@@ -15,10 +15,17 @@
 //! through a FUSE mount.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{IoSlice, IoSliceMut, Write};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+#[cfg(unix)]
+use std::io::{IoSlice, IoSliceMut};
+#[cfg(unix)]
 use std::mem::MaybeUninit;
+#[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -26,6 +33,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use fabric_schema::runtime::{ArtifactRoot, StatePresenterKind};
 use fabric_traits::{FabricError, FabricResult, PresentedState, StatePresenter};
+#[cfg(unix)]
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
@@ -129,6 +137,7 @@ pub struct StagedCasBlob {
 }
 
 /// Sends a slice of borrowed file descriptors over an `AF_UNIX` stream using kernel `SCM_RIGHTS`.
+#[cfg(unix)]
 pub fn send_fds_over_unix(
     socket: &UnixStream,
     header: CasDirectTransferHeader,
@@ -142,7 +151,8 @@ pub fn send_fds_over_unix(
 
     let wire = header.to_bytes();
     let iov = [IoSlice::new(&wire)];
-    let mut cmsg_space = vec![MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(fds.len()))];
+    let mut cmsg_space =
+        vec![MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(fds.len()))];
     let mut anc = SendAncillaryBuffer::new(&mut cmsg_space);
     if !anc.push(SendAncillaryMessage::ScmRights(fds)) {
         return Err(FabricError::Transport(
@@ -155,6 +165,7 @@ pub fn send_fds_over_unix(
 }
 
 /// Receives kernel-duplicated `OwnedFd` descriptors and header metadata from `AF_UNIX` `SCM_RIGHTS`.
+#[cfg(unix)]
 pub fn recv_fds_over_unix(
     socket: &UnixStream,
     max_fds: usize,
@@ -271,6 +282,7 @@ impl CasDirectPresenter {
     }
 
     /// Open a kernel descriptor for a staged CAS blob and pass it via `SCM_RIGHTS`.
+    #[cfg(unix)]
     pub fn handoff_blob_fd(
         &self,
         socket: &UnixStream,
@@ -378,12 +390,14 @@ fn hex_prefix(bytes: &[u8; 32]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::io::Read;
 
     use fabric_schema::runtime::MediaType;
 
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn scm_rights_passes_live_cas_fd_across_unix_pair() {
         let dir = tempfile::tempdir().unwrap();
@@ -438,8 +452,11 @@ mod tests {
         assert!(out_state.mount_or_fd_hint.starts_with("cas-direct:"));
 
         presenter.quiesce_mount(session).await.unwrap();
-        let (tx, _rx) = UnixStream::pair().unwrap();
-        let missing = presenter.handoff_blob_fd(&tx, root);
-        assert!(matches!(missing, Err(FabricError::NotFound(_))));
+        #[cfg(unix)]
+        {
+            let (tx, _rx) = UnixStream::pair().unwrap();
+            let missing = presenter.handoff_blob_fd(&tx, root);
+            assert!(matches!(missing, Err(FabricError::NotFound(_))));
+        }
     }
 }

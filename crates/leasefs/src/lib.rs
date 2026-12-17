@@ -25,7 +25,9 @@ use async_trait::async_trait;
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord};
 use fabric_schema::runtime::ArtifactRoot;
-use fabric_traits::{CasLeaseStore, ExtentCommitResult, FabricError, FabricResult, ReconcileReport};
+use fabric_traits::{
+    CasLeaseStore, ExtentCommitResult, FabricError, FabricResult, ReconcileReport,
+};
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
@@ -213,8 +215,8 @@ impl LocalCasLeaseStore {
                 extents: Vec::new(),
             });
         }
-        let bytes = fs::read(&path)
-            .map_err(|e| FabricError::NotFound(format!("read manifest: {e}")))?;
+        let bytes =
+            fs::read(&path).map_err(|e| FabricError::NotFound(format!("read manifest: {e}")))?;
         minicbor::decode(&bytes)
             .map_err(|e| FabricError::Transport(format!("decode manifest: {e}")))
     }
@@ -290,8 +292,14 @@ impl VolumeFencedGuard {
 
 #[async_trait]
 impl CasLeaseStore for LocalCasLeaseStore {
-    async fn fetch_range(&self, cas_root: Digest32, offset: u64, len: u64) -> FabricResult<Vec<u8>> {
-        let out_len = usize::try_from(len).map_err(|_| FabricError::InvalidState("len overflow".into()))?;
+    async fn fetch_range(
+        &self,
+        cas_root: Digest32,
+        offset: u64,
+        len: u64,
+    ) -> FabricResult<Vec<u8>> {
+        let out_len =
+            usize::try_from(len).map_err(|_| FabricError::InvalidState("len overflow".into()))?;
         let mut out = vec![0u8; out_len];
         let manifest = self.load_manifest(cas_root)?;
         let req_end = offset.saturating_add(len);
@@ -329,7 +337,9 @@ impl CasLeaseStore for LocalCasLeaseStore {
         lease.validate(&self.policy)?;
         let now = BootTime::now();
         if !lease.is_active_at(now) {
-            return Err(FabricError::Denied("lease expired per CLOCK_BOOTTIME".into()));
+            return Err(FabricError::Denied(
+                "lease expired per CLOCK_BOOTTIME".into(),
+            ));
         }
 
         let (prev_root, next_fence) = {
@@ -541,7 +551,10 @@ mod tests {
             .unwrap();
         assert_eq!(store.stored_chunk_count().unwrap(), 2);
 
-        let fetched = store.fetch_range(commit1.new_cas_root, 0, 8192).await.unwrap();
+        let fetched = store
+            .fetch_range(commit1.new_cas_root, 0, 8192)
+            .await
+            .unwrap();
         assert_eq!(fetched.len(), 8192);
         assert!(fetched.iter().all(|&b| b == 0x41));
 
@@ -561,7 +574,8 @@ mod tests {
     #[tokio::test]
     async fn volume_fenced_guard_and_pin_cas_pack() {
         let dir = tempfile::tempdir().unwrap();
-        let mut guard = VolumeFencedGuard::open(dir.path().join("vol.img"), FencingToken::new(1, 5)).unwrap();
+        let mut guard =
+            VolumeFencedGuard::open(dir.path().join("vol.img"), FencingToken::new(1, 5)).unwrap();
         guard
             .write_block_fenced(FencingToken::new(1, 5), 0, b"durable-p1-block")
             .unwrap();
@@ -571,7 +585,8 @@ mod tests {
         ));
         assert_eq!(guard.read_block(0, 16).unwrap(), b"durable-p1-block");
 
-        let store = LocalCasLeaseStore::open(dir.path().join("cas"), LeaseTimingPolicy::default()).unwrap();
+        let store =
+            LocalCasLeaseStore::open(dir.path().join("cas"), LeaseTimingPolicy::default()).unwrap();
         let root = ArtifactRoot {
             root_hash: [0x55u8; 32],
             media_type: MediaType(MediaType::UNIKRAFT_KERNEL_ELF.into()),

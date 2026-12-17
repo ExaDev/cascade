@@ -248,12 +248,8 @@ impl IoUringRecallController {
             };
             fd_routes.push((fd_desc.fd, route));
             if let Some((start, len)) = fd_desc.posix_lock {
-                self.pending_setlk_reassert.push((
-                    fd_desc.owner_pid,
-                    fd_desc.inode,
-                    start,
-                    len,
-                ));
+                self.pending_setlk_reassert
+                    .push((fd_desc.owner_pid, fd_desc.inode, start, len));
             }
         }
 

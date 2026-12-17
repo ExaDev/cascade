@@ -81,9 +81,9 @@ impl VmAttachPresenter {
         transport: VmAttachTransport,
     ) -> FabricResult<StagedVmAttachment> {
         if let Some(bytes) = raw_kernel_bytes {
-            let magic = bytes
-                .get(0..4)
-                .ok_or_else(|| FabricError::InvalidState("kernel image shorter than 4-byte ELF header".into()))?;
+            let magic = bytes.get(0..4).ok_or_else(|| {
+                FabricError::InvalidState("kernel image shorter than 4-byte ELF header".into())
+            })?;
             if magic != ELF_MAGIC {
                 return Err(FabricError::InvalidState(
                     "boot payload bytes missing \\x7fELF header".into(),
@@ -100,7 +100,9 @@ impl VmAttachPresenter {
         }
 
         let slot_name = hex_prefix(&artifact.root_hash);
-        let slot_dir = self.staging_root.join(format!("{}-{slot_name}", transport.label()));
+        let slot_dir = self
+            .staging_root
+            .join(format!("{}-{slot_name}", transport.label()));
         fs::create_dir_all(&slot_dir)
             .map_err(|e| FabricError::Transport(format!("create slot dir: {e}")))?;
 
@@ -143,11 +145,7 @@ impl StatePresenter for VmAttachPresenter {
         let staged = self.stage_boot_payload(artifact, None, self.default_transport)?;
         Ok(PresentedState {
             presenter_kind: StatePresenterKind::VmAttach,
-            mount_or_fd_hint: format!(
-                "{}:{}",
-                staged.transport.label(),
-                staged.slot_dir.display()
-            ),
+            mount_or_fd_hint: format!("{}:{}", staged.transport.label(), staged.slot_dir.display()),
             passed_fds_count: 0,
             read_only,
         })

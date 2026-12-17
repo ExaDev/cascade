@@ -76,7 +76,11 @@ impl SplitDaxManager {
 
     /// Deterministically route `< 2 MiB` EROFS to `virtio-pmem` and `>= 2 MiB` to `virtio-fs` DAX.
     #[must_use]
-    pub const fn select_backing(size_bytes: u64, dax_available: bool, dax_window_max: u64) -> DaxBacking {
+    pub const fn select_backing(
+        size_bytes: u64,
+        dax_available: bool,
+        dax_window_max: u64,
+    ) -> DaxBacking {
         if !dax_available || dax_window_max == 0 {
             return DaxBacking::ErofsBuffered;
         }

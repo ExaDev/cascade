@@ -7,8 +7,10 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 blake3 = "1.5"
-fabric-schema = { path = "../../../fabric/crates/fabric-schema" }
-fabric-traits = { path = "../../../fabric/crates/fabric-traits" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "af1390d652f4fe101681308ce40a299c37f44ad9" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "af1390d652f4fe101681308ce40a299c37f44ad9" }
+
+[target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["net"] }
 
 [dev-dependencies]
