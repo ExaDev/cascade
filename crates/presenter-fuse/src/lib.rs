@@ -14,6 +14,7 @@
 //! errors — the crate compiles but does not mount.
 
 pub mod inode;
+pub mod io_uring_recall;
 pub mod ops;
 pub mod split_dax;
 
