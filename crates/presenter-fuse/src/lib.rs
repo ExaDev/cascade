@@ -15,6 +15,7 @@
 
 pub mod inode;
 pub mod ops;
+pub mod split_dax;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
