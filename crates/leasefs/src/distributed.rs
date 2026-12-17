@@ -36,11 +36,7 @@ const fn gf_mul(mut a: u8, mut b: u8) -> u8 {
         }
         let carry = (a & 0x80) != 0;
         let shifted = (a as u16) << 1;
-        let reduced = if carry {
-            shifted ^ GF_POLY
-        } else {
-            shifted
-        };
+        let reduced = if carry { shifted ^ GF_POLY } else { shifted };
         a = (reduced & 0xff) as u8;
         b >>= 1;
         bit += 1;
@@ -64,11 +60,7 @@ const fn gf_pow(mut base: u8, mut exp: u8) -> u8 {
 #[must_use]
 #[inline]
 const fn gf_inv(a: u8) -> u8 {
-    if a == 0 {
-        0
-    } else {
-        gf_pow(a, 254)
-    }
+    if a == 0 { 0 } else { gf_pow(a, 254) }
 }
 
 /// Encode `data` into `k + m` equal-sized systematic Cauchy Reed-Solomon shards over `GF(2^8)`.
@@ -231,9 +223,7 @@ pub fn reconstruct_cauchy_rs(
         )));
     }
 
-    let shard_len = available
-        .first()
-        .map_or(0, |(_, b)| b.len());
+    let shard_len = available.first().map_or(0, |(_, b)| b.len());
     if shard_len == 0 || available.iter().any(|(_, b)| b.len() != shard_len) {
         return Err(FabricError::InvalidState(
             "inconsistent shard lengths in RS reconstruction".into(),
@@ -442,7 +432,9 @@ impl DistributedWalRing {
     ) -> FabricResult<WalStripeCommit> {
         lease.validate(&self.policy)?;
         if !lease.is_active_at(now_boot) {
-            return Err(FabricError::Denied("lease expired before 1+m WAL commit".into()));
+            return Err(FabricError::Denied(
+                "lease expired before 1+m WAL commit".into(),
+            ));
         }
         let total = k.saturating_add(m);
         if placement.len() < total {
@@ -872,7 +864,15 @@ mod tests {
         let data = b"important checkpoint state block across 4+2 cauchy shards".to_vec();
 
         let commit = ring
-            .commit_1_plus_m_wal(&lease, BootTime::from_millis(2_000), [0x11; 16], &data, 4, 2, &placement)
+            .commit_1_plus_m_wal(
+                &lease,
+                BootTime::from_millis(2_000),
+                [0x11; 16],
+                &data,
+                4,
+                2,
+                &placement,
+            )
             .unwrap();
 
         // Corrupt shard 0 silently and mark host(2) slow/offline -> fastest-k recovers cleanly from shards 2,3,4,5!
