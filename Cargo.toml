@@ -14,6 +14,8 @@ members = [
     "crates/presenter-fuse",
     "crates/presenter-fileprovider",
     "crates/presenter-fskit",
+    "crates/presenter-vm-attach",
+    "crates/leasefs",
     "crates/cascade",
     "crates/p2p",
     "crates/presenter-webdav",
