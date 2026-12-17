@@ -13,6 +13,8 @@
 //! - `CLOCK_BOOTTIME` lease validation (`LeaseTimingPolicy`)
 //! - `P1` volume positional fenced commit guard & Merkle overlay reconciliation
 
+pub mod distributed;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
