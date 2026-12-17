@@ -1,0 +1,19 @@
+[package]
+name = "cascade-presenter-cas-direct"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+blake3 = "1.5"
+fabric-schema = { path = "../../../fabric/crates/fabric-schema" }
+fabric-traits = { path = "../../../fabric/crates/fabric-traits" }
+rustix = { version = "1", features = ["net"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio.workspace = true
+
+[lints]
+workspace = true

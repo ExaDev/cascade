@@ -12,6 +12,7 @@ members = [
     "crates/backend-composite",
     "crates/backend-p2p",
     "crates/presenter-fuse",
+    "crates/presenter-cas-direct",
     "crates/presenter-fileprovider",
     "crates/presenter-fskit",
     "crates/presenter-vm-attach",
