@@ -791,6 +791,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cascade-presenter-cas-direct"
+version = "0.1.168"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "fabric-schema",
+ "fabric-traits",
+ "rustix",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "cascade-presenter-fileprovider"
 version = "0.1.168"
 dependencies = [
