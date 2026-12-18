@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.169](https://github.com/ExaDev/cascade/compare/cascade-presenter-cas-direct-v0.1.168...cascade-presenter-cas-direct-v0.1.169) - 2026-12-18
+
+### Added
+
+- *(m5)* add cascade-presenter-cas-direct with AF_UNIX SCM_RIGHTS FD handoff
+
+### Fixed
+
+- *(m7)* pin cross-OS fabric-schema/traits and cfg-gate unix cas-direct
