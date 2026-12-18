@@ -14,6 +14,8 @@
 //! - `P1` volume positional fenced commit guard & Merkle overlay reconciliation
 
 pub mod distributed;
+pub mod durability;
+pub mod mesh_replication;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -67,7 +69,18 @@ struct PersistedFenceState {
     latest_root: Digest32,
 }
 
-/// Durable single-host `CasLeaseStore` backed by `4 KB` BLAKE3 chunks and `fsync()` WAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+struct WalShardIndexRecord {
+    #[cbor(n(1), with = "minicbor::bytes")]
+    stripe_id: [u8; 16],
+    #[n(2)]
+    shard_idx: u32,
+    #[n(3)]
+    digest: Digest32,
+}
+
+/// Durable single-host `CasLeaseStore` backed by `4 KB` BLAKE3 chunks and durable WAL.
 #[derive(Debug)]
 pub struct LocalCasLeaseStore {
     root_dir: PathBuf,
@@ -110,7 +123,13 @@ impl LocalCasLeaseStore {
         Ok(store)
     }
 
-    /// Return the current monotonic host persistence generation anchored across `fsync()`.
+    /// Return the active host durability backend (`APFS` `F_FULLFSYNC` on macOS, `fsync()` on POSIX).
+    #[must_use]
+    pub const fn durability_backend(&self) -> durability::DurabilityBackend {
+        durability::host_durability_backend()
+    }
+
+    /// Return the current monotonic host persistence generation anchored across durable flush.
     pub fn persisted_gen(&self) -> FabricResult<u64> {
         let guard = self
             .state
@@ -128,8 +147,9 @@ impl LocalCasLeaseStore {
             minicbor::to_vec(&*guard)
                 .map_err(|e| FabricError::Transport(format!("encode fence wal: {e}")))?
         };
-        let tmp_path = self.root_dir.join("wal/fence.cbor.tmp");
-        let final_path = self.root_dir.join("wal/fence.cbor");
+        let wal_dir = self.root_dir.join("wal");
+        let tmp_path = wal_dir.join("fence.cbor.tmp");
+        let final_path = wal_dir.join("fence.cbor");
         {
             let mut file = OpenOptions::new()
                 .create(true)
@@ -138,11 +158,13 @@ impl LocalCasLeaseStore {
                 .open(&tmp_path)
                 .map_err(|e| FabricError::Transport(format!("open fence tmp: {e}")))?;
             file.write_all(&bytes)
-                .and_then(|()| file.sync_all())
+                .and_then(|()| durability::sync_file_durable(&file))
                 .map_err(|e| FabricError::Transport(format!("sync fence tmp: {e}")))?;
         }
         fs::rename(&tmp_path, &final_path)
             .map_err(|e| FabricError::Transport(format!("rename fence wal: {e}")))?;
+        durability::sync_dir_durable(&wal_dir)
+            .map_err(|e| FabricError::Transport(format!("sync wal dir: {e}")))?;
         Ok(())
     }
 
@@ -150,25 +172,127 @@ impl LocalCasLeaseStore {
         let digest = Digest32(*blake3::hash(data).as_bytes());
         let path = self.chunk_path(digest);
         if !path.exists() {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&path)
-                .or_else(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        Ok(OpenOptions::new().read(true).open(&path)?)
-                    } else {
-                        Err(e)
-                    }
-                })
-                .map_err(|e| FabricError::Transport(format!("open chunk: {e}")))?;
-            if file.metadata().map_or(0, |m| m.len()) == 0 && !data.is_empty() {
-                file.write_all(data)
-                    .and_then(|()| file.sync_all())
-                    .map_err(|e| FabricError::Transport(format!("write chunk: {e}")))?;
+            let mut wrote_new = false;
+            {
+                let mut file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&path)
+                    .or_else(|e| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            OpenOptions::new().read(true).open(&path)
+                        } else {
+                            Err(e)
+                        }
+                    })
+                    .map_err(|e| FabricError::Transport(format!("open chunk: {e}")))?;
+                if file.metadata().map_or(0, |m| m.len()) == 0 && !data.is_empty() {
+                    file.write_all(data)
+                        .and_then(|()| durability::sync_file_durable(&file))
+                        .map_err(|e| FabricError::Transport(format!("write chunk: {e}")))?;
+                    wrote_new = true;
+                }
+            }
+            if wrote_new {
+                durability::sync_dir_durable(&self.root_dir.join("chunks"))
+                    .map_err(|e| FabricError::Transport(format!("sync chunks dir: {e}")))?;
             }
         }
         Ok(digest)
+    }
+
+    /// Store a chunk after verifying its `BLAKE3` digest matches `expected`.
+    pub fn put_chunk_verified(&self, expected: Digest32, data: &[u8]) -> FabricResult<Digest32> {
+        let actual = Digest32(*blake3::hash(data).as_bytes());
+        if actual != expected {
+            return Err(FabricError::Denied(
+                "incoming chunk digest mismatch against BLAKE3".into(),
+            ));
+        }
+        self.write_chunk(data)
+    }
+
+    /// Store raw chunk bytes and return their content-addressed `BLAKE3` digest.
+    pub fn put_chunk_raw(&self, data: &[u8]) -> FabricResult<Digest32> {
+        self.write_chunk(data)
+    }
+
+    /// Read a chunk and verify its on-disk `BLAKE3` digest before returning.
+    pub fn get_chunk_verified(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
+        let bytes = self.read_chunk(digest)?;
+        let actual = Digest32(*blake3::hash(&bytes).as_bytes());
+        if actual != digest {
+            return Err(FabricError::Denied(
+                "stored chunk failed BLAKE3 integrity verification".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Durably persist one erasure-coded `WAL` stripe shard plus its atomic `CBOR` index entry.
+    pub fn store_wal_shard(
+        &self,
+        stripe_id: [u8; 16],
+        shard_idx: usize,
+        expected: Digest32,
+        data: &[u8],
+    ) -> FabricResult<Digest32> {
+        let idx_u32 = u32::try_from(shard_idx)
+            .map_err(|_| FabricError::InvalidState("wal shard_idx overflows u32".into()))?;
+        let stored = self.put_chunk_verified(expected, data)?;
+        let rec = WalShardIndexRecord {
+            stripe_id,
+            shard_idx: idx_u32,
+            digest: stored,
+        };
+        let encoded = minicbor::to_vec(rec)
+            .map_err(|e| FabricError::InvalidState(format!("encode wal shard index: {e}")))?;
+
+        let wal_dir = self.root_dir.join("wal");
+        let name = format!("stripe_{}_{idx_u32}.cbor", encode_hex(&stripe_id));
+        let tmp_path = wal_dir.join(format!("{name}.tmp"));
+        let final_path = wal_dir.join(name);
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp_path)
+                .map_err(|e| FabricError::Transport(format!("open wal shard tmp: {e}")))?;
+            file.write_all(&encoded)
+                .and_then(|()| durability::sync_file_durable(&file))
+                .map_err(|e| FabricError::Transport(format!("sync wal shard tmp: {e}")))?;
+        }
+        fs::rename(&tmp_path, &final_path)
+            .map_err(|e| FabricError::Transport(format!("rename wal shard index: {e}")))?;
+        durability::sync_dir_durable(&wal_dir)
+            .map_err(|e| FabricError::Transport(format!("sync wal dir: {e}")))?;
+        Ok(stored)
+    }
+
+    /// Load and verify one persisted `WAL` stripe shard by stripe identifier and expected digest.
+    pub fn load_wal_shard(
+        &self,
+        stripe_id: [u8; 16],
+        shard_idx: usize,
+        expected: Digest32,
+    ) -> FabricResult<Vec<u8>> {
+        let idx_u32 = u32::try_from(shard_idx)
+            .map_err(|_| FabricError::InvalidState("wal shard_idx overflows u32".into()))?;
+        let path = self
+            .root_dir
+            .join("wal")
+            .join(format!("stripe_{}_{idx_u32}.cbor", encode_hex(&stripe_id)));
+        let raw = fs::read(&path)
+            .map_err(|e| FabricError::NotFound(format!("wal shard index missing: {e}")))?;
+        let rec: WalShardIndexRecord = minicbor::decode(&raw)
+            .map_err(|e| FabricError::InvalidState(format!("decode wal shard index: {e}")))?;
+        if rec.stripe_id != stripe_id || rec.shard_idx != idx_u32 || rec.digest != expected {
+            return Err(FabricError::Denied(
+                "wal shard index record mismatch".into(),
+            ));
+        }
+        self.get_chunk_verified(expected)
     }
 
     fn read_chunk(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
@@ -201,8 +325,10 @@ impl LocalCasLeaseStore {
                 .open(&path)
                 .map_err(|e| FabricError::Transport(format!("open manifest: {e}")))?;
             f.write_all(&bytes)
-                .and_then(|()| f.sync_all())
+                .and_then(|()| durability::sync_file_durable(&f))
                 .map_err(|e| FabricError::Transport(format!("write manifest: {e}")))?;
+            durability::sync_dir_durable(&self.root_dir.join("manifests"))
+                .map_err(|e| FabricError::Transport(format!("sync manifests dir: {e}")))?;
         }
         Ok(digest)
     }
@@ -273,7 +399,7 @@ impl VolumeFencedGuard {
         self.backing_file
             .seek(SeekFrom::Start(offset))
             .and_then(|_| self.backing_file.write_all(data))
-            .and_then(|()| self.backing_file.sync_all())
+            .and_then(|()| durability::sync_file_durable(&self.backing_file))
             .map_err(|e| FabricError::Transport(format!("positional write failed: {e}")))?;
         self.min_fence = incoming_fence;
         Ok(())
@@ -492,7 +618,7 @@ fn glob_match(pattern: &str, candidate: &str) -> bool {
     pattern == candidate
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {
