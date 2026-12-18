@@ -8,8 +8,12 @@
     )
 )]
 //! Generic `vm-attach` `StatePresenter` exposing CAS artifacts (`initrd`, `virtio-blk`,
-//! `virtio-fs`, `virtio-9p`) and validating declarative `BootPayloadSpec`s (e.g. Unikraft)
-//! without hardcoded runtime enums or kernel-image assumptions.
+//! `virtio-fs`, `virtio-9p`) and producing live host driver plans for Linux `/dev/kvm`
+//! (`CloudHypervisor` / `QEMU`) and macOS (`Virtualization.framework` / `Hypervisor.framework`).
+
+pub mod cas_stage;
+pub mod kvm_binding;
+pub mod vz_binding;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -20,9 +24,16 @@ use async_trait::async_trait;
 use fabric_schema::runtime::{ArtifactRoot, BootPayloadSpec, StatePresenterKind};
 use fabric_traits::{FabricError, FabricResult, PresentedState, StatePresenter};
 
-const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+pub use cas_stage::{
+    DiskStagingInput, KernelImageFormat, PmemPackInput, StageVmBundleSpec, StagedDiskAttachment,
+    StagedPmemPack, StagedVirtioFsShare, StagedVmBundle, VirtioFsDirSpec, stage_bundle_into_slot,
+};
+pub use kvm_binding::{KvmAttachmentPlan, VirtiofsdLaunchSpec, build_kvm_attachment_plan};
+pub use vz_binding::{
+    VzAttachmentPlan, VzDiskAttachmentSpec, VzVirtioFsShareSpec, build_vz_attachment_plan,
+};
 
-/// Supported block/boot attachment transport presented to `core.kvm` Level 0–2 guests.
+/// Supported block/boot attachment transport presented to `core.kvm` Level 0-2 and `core.vz` guests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmAttachTransport {
     Initrd,
@@ -50,7 +61,7 @@ pub struct StagedVmAttachment {
     pub boot_payload: Option<BootPayloadSpec>,
 }
 
-/// Implements `StatePresenter` (`VmAttach`) for zero-FUSE Level 0 microVM/unikernel attachments.
+/// Implements `StatePresenter` (`VmAttach`) for zero-FUSE microVM and unikernel attachments.
 #[derive(Debug)]
 pub struct VmAttachPresenter {
     staging_root: PathBuf,
@@ -73,55 +84,81 @@ impl VmAttachPresenter {
         })
     }
 
-    /// Validate an optional ELF kernel payload and pre-stage a Level 0 attachment slot cleanly.
+    /// Validate an optional kernel payload and pre-stage a Level 0 attachment slot cleanly.
     pub fn stage_boot_payload(
         &self,
         artifact: &ArtifactRoot,
         raw_kernel_bytes: Option<&[u8]>,
         transport: VmAttachTransport,
     ) -> FabricResult<StagedVmAttachment> {
-        if let Some(bytes) = raw_kernel_bytes {
-            let magic = bytes.get(0..4).ok_or_else(|| {
-                FabricError::InvalidState("kernel image shorter than 4-byte ELF header".into())
-            })?;
-            if magic != ELF_MAGIC {
-                return Err(FabricError::InvalidState(
-                    "boot payload bytes missing \\x7fELF header".into(),
-                ));
-            }
-            if let Some(boot) = &artifact.boot_payload {
-                let actual = *blake3::hash(bytes).as_bytes();
-                if actual != boot.kernel_digest {
-                    return Err(FabricError::InvalidState(
-                        "kernel digest mismatches BootPayloadSpec::kernel_digest".into(),
-                    ));
-                }
-            }
-        }
-
-        let slot_name = hex_prefix(&artifact.root_hash);
-        let slot_dir = self
-            .staging_root
-            .join(format!("{}-{slot_name}", transport.label()));
-        fs::create_dir_all(&slot_dir)
-            .map_err(|e| FabricError::Transport(format!("create slot dir: {e}")))?;
-
-        if let Some(bytes) = raw_kernel_bytes {
-            fs::write(slot_dir.join("kernel.elf"), bytes)
-                .map_err(|e| FabricError::Transport(format!("write staged kernel.elf: {e}")))?;
-        }
-
+        let spec = StageVmBundleSpec {
+            kernel_bytes: raw_kernel_bytes.map(<[u8]>::to_vec),
+            ..StageVmBundleSpec::default()
+        };
+        let slot_dir = self.slot_dir_for(artifact, transport);
+        let bundle = stage_bundle_into_slot(&slot_dir, artifact, &spec)?;
         let staged = StagedVmAttachment {
-            slot_dir,
+            slot_dir: bundle.slot_dir,
             transport,
             boot_payload: artifact.boot_payload.clone(),
         };
+        self.record_slot(artifact.root_hash, staged.clone())?;
+        Ok(staged)
+    }
+
+    /// Stage a full multi-device VM attachment bundle (kernel, initrd, disks, virtiofs, pmem DAX).
+    pub fn stage_vm_bundle(
+        &self,
+        artifact: &ArtifactRoot,
+        spec: &StageVmBundleSpec,
+        transport: VmAttachTransport,
+    ) -> FabricResult<StagedVmBundle> {
+        let slot_dir = self.slot_dir_for(artifact, transport);
+        let bundle = stage_bundle_into_slot(&slot_dir, artifact, spec)?;
+        self.record_slot(
+            artifact.root_hash,
+            StagedVmAttachment {
+                slot_dir: bundle.slot_dir.clone(),
+                transport,
+                boot_payload: bundle.boot_payload.clone(),
+            },
+        )?;
+        Ok(bundle)
+    }
+
+    /// Generate a live Linux `/dev/kvm` (`CloudHypervisor` + `QEMU` + `virtiofsd`) attachment plan.
+    pub fn build_kvm_plan(
+        &self,
+        bundle: &StagedVmBundle,
+        runtime_socket_dir: &Path,
+        transport: VmAttachTransport,
+    ) -> FabricResult<KvmAttachmentPlan> {
+        build_kvm_attachment_plan(bundle, runtime_socket_dir, transport)
+    }
+
+    /// Generate a live macOS `Virtualization.framework` (`core.vz`) / `Hypervisor.framework` plan.
+    pub fn build_vz_plan(
+        &self,
+        bundle: &StagedVmBundle,
+        enable_rosetta: bool,
+        read_only_rootfs: bool,
+    ) -> FabricResult<VzAttachmentPlan> {
+        build_vz_attachment_plan(bundle, enable_rosetta, read_only_rootfs)
+    }
+
+    fn slot_dir_for(&self, artifact: &ArtifactRoot, transport: VmAttachTransport) -> PathBuf {
+        let slot_name = hex_prefix(&artifact.root_hash);
+        self.staging_root
+            .join(format!("{}-{slot_name}", transport.label()))
+    }
+
+    fn record_slot(&self, root_hash: [u8; 32], staged: StagedVmAttachment) -> FabricResult<()> {
         let mut slots = self
             .active_slots
             .lock()
             .map_err(|_| FabricError::Transport("lock poisoned".into()))?;
-        slots.insert(artifact.root_hash, staged.clone());
-        Ok(staged)
+        slots.insert(root_hash, staged);
+        Ok(())
     }
 }
 
@@ -183,27 +220,32 @@ mod tests {
 
     use super::*;
 
+    fn test_artifact(kernel: &[u8], initrd: Option<&[u8]>) -> ArtifactRoot {
+        let digest = *blake3::hash(kernel).as_bytes();
+        let initrd_digest = initrd.map(|b| *blake3::hash(b).as_bytes());
+        ArtifactRoot {
+            root_hash: [0x12u8; 32],
+            media_type: MediaType(MediaType::UNIKRAFT_KERNEL_ELF.into()),
+            size_bytes: u64::try_from(kernel.len()).unwrap(),
+            manifest_cbor: vec![0xa0],
+            boot_payload: Some(BootPayloadSpec {
+                payload_kind: "linux".into(),
+                kernel_digest: digest,
+                initrd_digest,
+                cmdline: vec!["console=hvc0".into(), "netdev.ip=10.0.0.2/24".into()],
+                extra: BTreeMap::new(),
+            }),
+            extra: BTreeMap::new(),
+        }
+    }
+
     #[tokio::test]
     async fn declarative_unikraft_boot_payload_stages_under_10ms() {
         let dir = tempfile::tempdir().unwrap();
         let presenter = VmAttachPresenter::new(dir.path(), VmAttachTransport::VirtioBlk).unwrap();
 
         let elf_kernel = b"\x7fELF\x02\x01\x01\x00unikraft-test-kernel".to_vec();
-        let digest = *blake3::hash(&elf_kernel).as_bytes();
-        let artifact = ArtifactRoot {
-            root_hash: [0x12u8; 32],
-            media_type: MediaType(MediaType::UNIKRAFT_KERNEL_ELF.into()),
-            size_bytes: u64::try_from(elf_kernel.len()).unwrap(),
-            manifest_cbor: vec![0xa0],
-            boot_payload: Some(BootPayloadSpec {
-                payload_kind: "unikraft".into(),
-                kernel_digest: digest,
-                initrd_digest: None,
-                cmdline: vec!["netdev.ip=10.0.0.2/24".into()],
-                extra: BTreeMap::new(),
-            }),
-            extra: BTreeMap::new(),
-        };
+        let artifact = test_artifact(&elf_kernel, None);
 
         let start = Instant::now();
         let staged = presenter
@@ -231,7 +273,6 @@ mod tests {
         assert!(out_state.read_only);
         assert!(out_state.mount_or_fd_hint.starts_with("virtio-blk:"));
 
-        // Invalid ELF rejected cleanly.
         assert!(
             presenter
                 .stage_boot_payload(&artifact, Some(b"NOT_ELF"), VmAttachTransport::Initrd)
@@ -239,5 +280,98 @@ mod tests {
         );
 
         presenter.quiesce_mount([0x12u8; 16]).await.unwrap();
+    }
+
+    #[test]
+    fn kernel_formats_kvm_and_vz_plans_build_cleanly() {
+        let mut arm64 = vec![0u8; 64];
+        arm64[0x38..0x3c].copy_from_slice(b"ARM\x64");
+        assert_eq!(
+            KernelImageFormat::detect(&arm64).unwrap(),
+            KernelImageFormat::Arm64Image
+        );
+
+        let gzip = vec![0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02];
+        assert_eq!(
+            KernelImageFormat::detect(&gzip).unwrap(),
+            KernelImageFormat::Gzip
+        );
+
+        let mut bz = vec![0u8; 520];
+        bz[0x202..0x206].copy_from_slice(b"HdrS");
+        assert_eq!(
+            KernelImageFormat::detect(&bz).unwrap(),
+            KernelImageFormat::X86BzImage
+        );
+        assert!(KernelImageFormat::detect(b"bad").is_err());
+
+        let root = tempfile::tempdir().unwrap();
+        let share_dir = root.path().join("shared");
+        fs::create_dir_all(&share_dir).unwrap();
+        let initrd = b"070701cpio-initrd".to_vec();
+        let artifact = test_artifact(&arm64, Some(&initrd));
+
+        let presenter =
+            VmAttachPresenter::new(root.path().join("stage"), VmAttachTransport::VirtioFs).unwrap();
+        let bundle = presenter
+            .stage_vm_bundle(
+                &artifact,
+                &StageVmBundleSpec {
+                    kernel_bytes: Some(arm64),
+                    initrd_bytes: Some(initrd),
+                    disk_images: vec![DiskStagingInput {
+                        label: "rootfs".into(),
+                        bytes: vec![0xaa; 4096],
+                        read_only: true,
+                    }],
+                    virtiofs_dirs: vec![VirtioFsDirSpec {
+                        tag: "casroot".into(),
+                        host_path: share_dir,
+                        read_only: false,
+                    }],
+                    pmem_dax_packs: vec![PmemPackInput {
+                        label: "layer0".into(),
+                        bytes: vec![0x55; 2048],
+                    }],
+                },
+                VmAttachTransport::VirtioFs,
+            )
+            .unwrap();
+
+        let kvm_plan = presenter
+            .build_kvm_plan(
+                &bundle,
+                &root.path().join("socks"),
+                VmAttachTransport::VirtioFs,
+            )
+            .unwrap();
+        assert!(
+            kvm_plan.cloud_hypervisor_payload["kernel"]
+                .as_str()
+                .unwrap()
+                .ends_with("kernel.img")
+        );
+        assert!(
+            kvm_plan.cloud_hypervisor_payload["initramfs"]
+                .as_str()
+                .unwrap()
+                .ends_with("initrd.cpio")
+        );
+        assert_eq!(kvm_plan.cloud_hypervisor_disks.len(), 1);
+        assert_eq!(kvm_plan.cloud_hypervisor_fs.len(), 1);
+        assert_eq!(kvm_plan.cloud_hypervisor_pmem.len(), 1);
+        assert_eq!(kvm_plan.virtiofsd_daemons.len(), 1);
+        assert!(
+            kvm_plan.qemu_args.contains(
+                &"vhost-user-fs-pci,queue-size=1024,chardev=chr0,tag=casroot".to_string()
+            )
+        );
+
+        let vz_plan = presenter.build_vz_plan(&bundle, true, false).unwrap();
+        assert!(vz_plan.kernel_path.ends_with("kernel.img"));
+        assert_eq!(vz_plan.block_attachments.len(), 1);
+        assert_eq!(vz_plan.virtiofs_shares.len(), 1);
+        assert!(vz_plan.enable_rosetta);
+        assert_eq!(vz_plan.rosetta_tag, "rosetta");
     }
 }
