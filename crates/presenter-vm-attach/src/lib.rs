@@ -27,6 +27,7 @@ use fabric_traits::{FabricError, FabricResult, PresentedState, StatePresenter};
 pub use cas_stage::{
     DiskStagingInput, KernelImageFormat, PmemPackInput, StageVmBundleSpec, StagedDiskAttachment,
     StagedPmemPack, StagedVirtioFsShare, StagedVmBundle, VirtioFsDirSpec, stage_bundle_into_slot,
+    stage_bundle_into_slot_with_sync,
 };
 pub use kvm_binding::{KvmAttachmentPlan, VirtiofsdLaunchSpec, build_kvm_attachment_plan};
 pub use vz_binding::{
@@ -96,7 +97,7 @@ impl VmAttachPresenter {
             ..StageVmBundleSpec::default()
         };
         let slot_dir = self.slot_dir_for(artifact, transport);
-        let bundle = stage_bundle_into_slot(&slot_dir, artifact, &spec)?;
+        let bundle = stage_bundle_into_slot_with_sync(&slot_dir, artifact, &spec, false)?;
         let staged = StagedVmAttachment {
             slot_dir: bundle.slot_dir,
             transport,
@@ -114,7 +115,7 @@ impl VmAttachPresenter {
         transport: VmAttachTransport,
     ) -> FabricResult<StagedVmBundle> {
         let slot_dir = self.slot_dir_for(artifact, transport);
-        let bundle = stage_bundle_into_slot(&slot_dir, artifact, spec)?;
+        let bundle = stage_bundle_into_slot_with_sync(&slot_dir, artifact, spec, true)?;
         self.record_slot(
             artifact.root_hash,
             StagedVmAttachment {

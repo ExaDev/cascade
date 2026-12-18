@@ -144,6 +144,10 @@ pub fn sanitize_label(raw: &str) -> FabricResult<String> {
 }
 
 pub fn write_atomic_durable(dest: &Path, bytes: &[u8]) -> FabricResult<[u8; 32]> {
+    write_atomic(dest, bytes, true)
+}
+
+pub fn write_atomic(dest: &Path, bytes: &[u8], durable_sync: bool) -> FabricResult<[u8; 32]> {
     let parent = dest
         .parent()
         .ok_or_else(|| FabricError::InvalidState("destination path lacks parent".into()))?;
@@ -160,8 +164,10 @@ pub fn write_atomic_durable(dest: &Path, bytes: &[u8]) -> FabricResult<[u8; 32]>
         .map_err(|e| FabricError::Transport(format!("create temp file: {e}")))?;
     file.write_all(bytes)
         .map_err(|e| FabricError::Transport(format!("write temp file: {e}")))?;
-    file.sync_all()
-        .map_err(|e| FabricError::Transport(format!("sync temp file: {e}")))?;
+    if durable_sync {
+        file.sync_all()
+            .map_err(|e| FabricError::Transport(format!("sync temp file: {e}")))?;
+    }
     drop(file);
     fs::rename(&tmp_path, dest)
         .map_err(|e| FabricError::Transport(format!("rename staged file: {e}")))?;
@@ -172,6 +178,15 @@ pub fn stage_bundle_into_slot(
     slot_dir: &Path,
     artifact: &ArtifactRoot,
     spec: &StageVmBundleSpec,
+) -> FabricResult<StagedVmBundle> {
+    stage_bundle_into_slot_with_sync(slot_dir, artifact, spec, true)
+}
+
+pub fn stage_bundle_into_slot_with_sync(
+    slot_dir: &Path,
+    artifact: &ArtifactRoot,
+    spec: &StageVmBundleSpec,
+    durable_sync: bool,
 ) -> FabricResult<StagedVmBundle> {
     fs::create_dir_all(slot_dir)
         .map_err(|e| FabricError::Transport(format!("create slot dir: {e}")))?;
@@ -188,7 +203,7 @@ pub fn stage_bundle_into_slot(
                 ));
             }
             let kp = slot_dir.join(fmt.file_name());
-            write_atomic_durable(&kp, bytes)?;
+            write_atomic(&kp, bytes, durable_sync)?;
             (Some(kp), Some(fmt))
         }
         None => (None, None),
@@ -205,7 +220,7 @@ pub fn stage_bundle_into_slot(
                 ));
             }
             let ip = slot_dir.join("initrd.cpio");
-            write_atomic_durable(&ip, bytes)?;
+            write_atomic(&ip, bytes, durable_sync)?;
             Some(ip)
         }
         None => None,
@@ -215,7 +230,7 @@ pub fn stage_bundle_into_slot(
     for disk in &spec.disk_images {
         let safe = sanitize_label(&disk.label)?;
         let path = slot_dir.join("disks").join(format!("{safe}.img"));
-        let digest = write_atomic_durable(&path, &disk.bytes)?;
+        let digest = write_atomic(&path, &disk.bytes, durable_sync)?;
         let size_bytes = u64::try_from(disk.bytes.len()).unwrap_or(u64::MAX);
         disks.push(StagedDiskAttachment {
             label: safe,
@@ -246,7 +261,7 @@ pub fn stage_bundle_into_slot(
     for pmem in &spec.pmem_dax_packs {
         let safe = sanitize_label(&pmem.label)?;
         let path = slot_dir.join("pmem").join(format!("{safe}.dax"));
-        let digest = write_atomic_durable(&path, &pmem.bytes)?;
+        let digest = write_atomic(&path, &pmem.bytes, durable_sync)?;
         let size_bytes = u64::try_from(pmem.bytes.len()).unwrap_or(u64::MAX);
         pmem_images.push(StagedPmemPack {
             label: safe,
