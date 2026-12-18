@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.170](https://github.com/ExaDev/cascade/compare/cascade-presenter-vm-attach-v0.1.169...cascade-presenter-vm-attach-v0.1.170) - 2026-12-18
+
+### Added
+
+- *(m1)* add leasefs CasLeaseStore, presenter-vm-attach, and presenter-fuse split DAX (Spike S3)
+
+### Fixed
+
+- *(m7)* pin cross-OS fabric-schema/traits and cfg-gate unix cas-direct
+
+### Other
+
+- release v0.1.169 [skip ci]
+
 ## [0.1.169](https://github.com/ExaDev/cascade/compare/cascade-presenter-vm-attach-v0.1.168...cascade-presenter-vm-attach-v0.1.169) - 2026-12-18
 
 ### Added
