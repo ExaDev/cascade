@@ -491,6 +491,11 @@ mod tests {
             n1.store().durability_backend(),
             DurabilityBackend::PosixFsync
         );
+        #[cfg(not(unix))]
+        assert_eq!(
+            n1.store().durability_backend(),
+            DurabilityBackend::StandardSyncAll
+        );
 
         let data = vec![0x5Au8; 4096];
         let peers = [n2.host_id(), n3.host_id()];
