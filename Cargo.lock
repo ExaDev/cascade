@@ -896,6 +896,8 @@ dependencies = [
  "blake3",
  "fabric-schema",
  "fabric-traits",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
