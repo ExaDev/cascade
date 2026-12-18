@@ -64,34 +64,33 @@ pub fn sync_file_durable(file: &File) -> io::Result<()> {
 }
 
 /// Durably flush directory entries (for example after an atomic `rename`).
+#[cfg(unix)]
 pub fn sync_dir_durable(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let dir_file = match File::open(dir) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
-            Err(err) => return Err(err),
-        };
-        match sync_file_durable(&dir_file) {
-            Ok(()) => Ok(()),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::Unsupported
-                        | io::ErrorKind::InvalidInput
-                        | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                Ok(())
-            }
-            Err(err) => Err(err),
+    let dir_file = match File::open(dir) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    match sync_file_durable(&dir_file) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::Unsupported
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(())
         }
+        Err(err) => Err(err),
     }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
+}
+
+/// Durably flush directory entries (no-op on platforms without directory-descriptor `fsync`).
+#[cfg(not(unix))]
+pub const fn sync_dir_durable(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
