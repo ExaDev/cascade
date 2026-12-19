@@ -104,3 +104,50 @@ pub fn build_vz_attachment_plan(
         read_only_rootfs,
     })
 }
+
+/// Append a validated CAS directory projection (`virtio-fs`) onto an existing `VzAttachmentPlan`.
+pub fn attach_cas_virtiofs_projection(
+    plan: &mut VzAttachmentPlan,
+    tag: impl Into<String>,
+    host_dir: &Path,
+    read_only: bool,
+) -> FabricResult<()> {
+    let resolved = validate_absolute_or_canonical(host_dir)?;
+    plan.virtiofs_shares.push(VzVirtioFsShareSpec {
+        tag: tag.into(),
+        host_dir: resolved,
+        read_only: read_only || plan.read_only_rootfs,
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_cas_virtiofs_projection_canonicalizes_and_respects_ro() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = dir.path().join("vmlinuz");
+        let cas_dir = dir.path().join("cas-proj");
+        std::fs::write(&kernel, b"k").unwrap();
+        std::fs::create_dir_all(&cas_dir).unwrap();
+
+        let bundle = StagedVmBundle {
+            slot_dir: dir.path().to_path_buf(),
+            kernel_path: Some(kernel),
+            kernel_format: None,
+            initrd_path: None,
+            disks: Vec::new(),
+            virtiofs_shares: Vec::new(),
+            pmem_images: Vec::new(),
+            boot_payload: None,
+        };
+        let mut plan = build_vz_attachment_plan(&bundle, true, false).unwrap();
+        attach_cas_virtiofs_projection(&mut plan, "fabric-cas", &cas_dir, true).unwrap();
+        assert_eq!(plan.virtiofs_shares.len(), 1);
+        assert_eq!(plan.virtiofs_shares[0].tag, "fabric-cas");
+        assert!(plan.virtiofs_shares[0].read_only);
+        assert!(plan.virtiofs_shares[0].host_dir.is_absolute());
+    }
+}

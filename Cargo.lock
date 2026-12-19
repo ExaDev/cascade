@@ -830,9 +830,11 @@ version = "0.1.170"
 dependencies = [
  "anyhow",
  "async-trait",
+ "blake3",
  "cascade-engine",
  "chrono",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -846,6 +848,7 @@ version = "0.1.170"
 dependencies = [
  "anyhow",
  "async-trait",
+ "blake3",
  "cascade-engine",
  "dirs",
  "fuser",
