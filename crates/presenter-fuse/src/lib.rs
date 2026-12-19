@@ -15,6 +15,7 @@
 
 pub mod inode;
 pub mod io_uring_recall;
+pub mod live_mount;
 pub mod ops;
 pub mod split_dax;
 

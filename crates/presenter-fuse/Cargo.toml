@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 cascade-engine = { path = "../engine" }
 async-trait.workspace = true
+blake3 = "1.5"
 tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
