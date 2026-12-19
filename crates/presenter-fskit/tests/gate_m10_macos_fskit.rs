@@ -11,10 +11,7 @@ use cascade_presenter_fskit::native_macos::{
 
 #[test]
 fn select_macos_backend_handles_fskit_and_file_provider_fallbacks() {
-    assert_eq!(
-        parse_macos_major_minor("15.4.1"),
-        (15, 4)
-    );
+    assert_eq!(parse_macos_major_minor("15.4.1"), (15, 4));
     assert_eq!(
         select_macos_backend(15, 4, true, true),
         MacOsFsBackend::FsKit

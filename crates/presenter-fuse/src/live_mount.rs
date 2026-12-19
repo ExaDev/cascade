@@ -282,7 +282,13 @@ impl CasFuseState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .dax
-            .register_and_mmap(digest, byte_len, page_size_bytes, dax_available, dax_window_max)
+            .register_and_mmap(
+                digest,
+                byte_len,
+                page_size_bytes,
+                dax_available,
+                dax_window_max,
+            )
             .backing
     }
 
@@ -331,7 +337,11 @@ impl CasFuseState {
 
     /// Return a deterministic default freeze classification helper for a single writer PID.
     #[must_use]
-    pub fn default_writer_recall(&self, pid: u32, ino: u64) -> (Vec<ProcessDescriptor>, Vec<OpenFdDescriptor>) {
+    pub fn default_writer_recall(
+        &self,
+        pid: u32,
+        ino: u64,
+    ) -> (Vec<ProcessDescriptor>, Vec<OpenFdDescriptor>) {
         let _ = FdPinRoute::PerOpPin;
         (
             vec![ProcessDescriptor {
@@ -536,13 +546,7 @@ mod linux {
             reply.entry(&NO_CACHE_TTL, &attr, Generation(0));
         }
 
-        fn getattr(
-            &self,
-            _req: &Request,
-            ino: INodeNo,
-            _fh: Option<FileHandle>,
-            reply: ReplyAttr,
-        ) {
+        fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
             let ino_u64 = u64::from(ino);
             if ino_u64 == ROOT_INODE {
                 reply.attr(&NO_CACHE_TTL, &root_attr());
@@ -590,7 +594,12 @@ mod linux {
                 if next_off <= offset {
                     continue;
                 }
-                if reply.add(INodeNo(entry.ino), next_off, FileType::RegularFile, &entry.name) {
+                if reply.add(
+                    INodeNo(entry.ino),
+                    next_off,
+                    FileType::RegularFile,
+                    &entry.name,
+                ) {
                     reply.ok();
                     return;
                 }
