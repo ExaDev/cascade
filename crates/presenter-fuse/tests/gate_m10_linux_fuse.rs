@@ -114,7 +114,10 @@ fn live_linux_dev_fuse_mount_read_write_and_recall() {
 
     let state = Arc::new(CasFuseState::new(caps.config_fuse_io_uring).unwrap());
     let (seed_ino, seed_digest) = state.put_file("seed.txt", b"hello-from-cascade-cas\n".to_vec());
-    assert_eq!(seed_digest, *blake3::hash(b"hello-from-cascade-cas\n").as_bytes());
+    assert_eq!(
+        seed_digest,
+        *blake3::hash(b"hello-from-cascade-cas\n").as_bytes()
+    );
 
     let mount_dir = tempfile::tempdir().unwrap();
     let cfg = LiveCasFuseConfig::new(mount_dir.path());

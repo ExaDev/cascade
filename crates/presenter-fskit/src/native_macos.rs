@@ -240,7 +240,8 @@ fn collect_projected_files(
     dir: &Path,
     out: &mut BTreeMap<String, [u8; 32]>,
 ) -> Result<()> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut entries: Vec<_> =
+        std::fs::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
 
     for entry in entries {
@@ -309,7 +310,8 @@ mod macos_bridge {
                     if stream.read_exact(&mut len_buf).await.is_err() {
                         continue;
                     }
-                    let body_len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
+                    let body_len =
+                        usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
                     let mut body = vec![0u8; body_len];
                     if stream.read_exact(&mut body).await.is_err() {
                         continue;
@@ -363,9 +365,7 @@ mod macos_bridge {
         state: &Arc<Mutex<BridgeState>>,
     ) -> Response {
         match req.method.as_str() {
-            "startPresenter" | "stopPresenter" | "updateState" => {
-                Response::ok(req.id, json!({}))
-            }
+            "startPresenter" | "stopPresenter" | "updateState" => Response::ok(req.id, json!({})),
             "upsertItem" => {
                 let Some(item_val) = req.params.get("item") else {
                     return Response::error(req.id, "missing item field");
@@ -396,10 +396,10 @@ mod macos_bridge {
                     let guard = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.items.get(id).map_or_else(
-                        || id.replace(':', "_"),
-                        |item| item.filename.clone(),
-                    )
+                    guard
+                        .items
+                        .get(id)
+                        .map_or_else(|| id.replace(':', "_"), |item| item.filename.clone())
                 };
                 let target = projector.root_dir().join(&filename);
                 if !target.exists()
