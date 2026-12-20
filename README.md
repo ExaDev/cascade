@@ -121,19 +121,32 @@ If you installed via Homebrew, `brew services start cascade` works out of the bo
 
 The daemon exits cleanly with a log message when no backends are configured, so a freshly-installed service does not crash-loop before `cascade backend add` has been run.
 
-### Keeping an adopted mount in place
+### Keeping a mounted endpoint in place (macOS)
 
-A directory that a consumer app reads and writes can be a `WebDAV` mount of a loopback Cascade endpoint, for example one reached through an SSH tunnel. When the `webdavfs_agent` behind a macOS mount exits, the path silently becomes an empty local directory and the consumer sees no data. `cascade mount-watch` detects that and mounts the endpoint again:
+An app can read and write a directory that is really a WebDAV mount of a loopback Cascade endpoint, for example an endpoint on another machine reached through an SSH tunnel (`ssh -L 8080:127.0.0.1:<remote port> host`). When the `webdavfs_agent` process behind a macOS mount exits, the directory silently turns back into an empty local one and the app sees no data. `cascade mount-watch` notices that and mounts the endpoint again. It also does the first mount when the directory exists, is empty and the endpoint answers. It runs on macOS only, because it drives the system `mount_webdav`.
 
 ```bash
-cascade mount-watch http://localhost:8080/shared/ /Users/me/project            # supervise, checking every 30 seconds
-cascade mount-watch --check http://localhost:8080/shared/ /Users/me/project    # check once, exit non-zero when the mount is missing
+# Supervise: check every 30 seconds (change it with --interval-secs) and remount when the mount is missing
+cascade mount-watch http://localhost:8080/shared/ /Users/me/project
+
+# Check once: prints "ok: <dir> is mounted" and exits 0, or prints an error and exits 1 without mounting
+cascade mount-watch --check http://localhost:8080/shared/ /Users/me/project
+
+# Run the supervisor in the background as a service
 cascade service install --mount-watch-url http://localhost:8080/shared/ --mount-watch-dir /Users/me/project
 ```
 
-The supervisor holds no privacy grant. macOS gates opening files on a network volume (Network Volumes, Full Disk Access) by the process that opens them, which is the consumer, so the supervisor only reads the mount table, asks the endpoint a liveness question over HTTP and runs `mount_webdav`; it never opens a file through the mount. It never unmounts and never signals `webdavfs_agent`, because killing the agent while its mount is being unmounted wedges the kernel mount. It never mounts over a directory that holds files, since that would hide data written while the mount was gone.
+The URL is the loopback endpoint with an explicit port and a trailing slash. The directory is an absolute path and must exist and be empty whenever nothing is mounted there.
 
-Use `localhost`, not `127.0.0.1`: `webdavfs_agent` looks up a keychain internet password for the exact host string, and an unrelated item for the numeric address makes the mount block on a prompt nobody can answer. A numeric loopback address is rewritten to `localhost`. An unreachable endpoint or a failed or stalled `mount_webdav` is logged as an error and retried every interval. A directory that holds files, is not a directory or does not exist ends the supervisor with an error, so a service manager reports it instead of retrying silently. `--check` runs once and fails, without mounting, when the path is an unmounted empty directory.
+The service is a separate registration from the daemon's, labelled `io.cascade.mount-watch.` followed by a short digest of the directory, so each watched directory has its own. Its output goes to `mount-watch-<digest>.out.log` and `.err.log` in the config directory. `start`, `stop`, `status` and `uninstall` take the same two `--mount-watch-*` flags to address it.
+
+What it does and does not do:
+
+- It reads the mount table, makes one HTTP liveness request to the endpoint and runs `mount_webdav`. It never opens a file through the mount, so it needs no privacy permission. macOS gates opening files on a network volume (Network Volumes, Full Disk Access) by the process that opens them, which is the app using the directory.
+- It never unmounts and never signals `webdavfs_agent`. Killing the agent while its mount is being unmounted wedges the kernel mount.
+- It never mounts over a directory that holds files, since that would hide data written while the mount was gone. If it stops with "holds files", move the files out and start it again.
+- Write the URL with `localhost`. A numeric loopback address such as `127.0.0.1` is accepted but rewritten to `localhost`, because `webdavfs_agent` looks up a keychain internet password for the exact host string and an unrelated item for the numeric address makes the mount block on a prompt nobody can answer.
+- When the endpoint is unreachable, or `mount_webdav` fails or stalls, it logs an error and tries again at the next interval. When the directory holds files, is not a directory or does not exist, retrying cannot help, so it exits with an error and a service manager reports the failure.
 
 ## Build, test, and lint
 
