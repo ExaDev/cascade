@@ -523,6 +523,11 @@ mod tests {
         assert!(!should_skip_entry(&root.join("hello.txt"), root));
     }
 
+    /// Walked paths with `/` separators, so one assertion holds on every platform.
+    fn slash_paths(states: &[FileState]) -> Vec<String> {
+        states.iter().map(|s| s.path.replace('\\', "/")).collect()
+    }
+
     /// Lay out a tree whose `.cascade` ignores `node_modules/` and `.env`, with content
     /// inside both so a walk that ignored the rules would return it.
     async fn ignored_tree() -> tempfile::TempDir {
@@ -560,7 +565,7 @@ mod tests {
     async fn walk_tree_leaves_out_what_cascade_ignores() {
         let dir = ignored_tree().await;
         let states = walk_tree(dir.path(), &[]).await.unwrap();
-        let mut paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
+        let mut paths = slash_paths(&states);
         paths.sort_unstable();
         assert_eq!(paths, ["pkg/b.txt", "src/a.txt"]);
     }
@@ -600,7 +605,7 @@ mod tests {
             .await
             .unwrap();
         let states = walk_tree(root, &[]).await.unwrap();
-        let mut paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
+        let mut paths = slash_paths(&states);
         paths.sort_unstable();
         assert_eq!(paths, ["build/keep.bin"]);
     }
@@ -626,7 +631,7 @@ mod tests {
         assert_eq!(none.len(), 6);
         let presets = [Preset::Secrets, Preset::Regenerable];
         let states = walk_tree(root, &presets).await.unwrap();
-        let mut paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
+        let mut paths = slash_paths(&states);
         paths.sort_unstable();
         assert_eq!(
             paths,
