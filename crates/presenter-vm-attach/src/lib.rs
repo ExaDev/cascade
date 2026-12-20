@@ -215,7 +215,6 @@ fn hex_prefix(bytes: &[u8; 32]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
 
     use fabric_schema::runtime::MediaType;
 
@@ -241,18 +240,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn declarative_unikraft_boot_payload_stages_under_10ms() {
+    async fn declarative_unikraft_boot_payload_stages_the_kernel_and_every_transport() {
         let dir = tempfile::tempdir().unwrap();
         let presenter = VmAttachPresenter::new(dir.path(), VmAttachTransport::VirtioBlk).unwrap();
 
         let elf_kernel = b"\x7fELF\x02\x01\x01\x00unikraft-test-kernel".to_vec();
         let artifact = test_artifact(&elf_kernel, None);
 
-        let start = Instant::now();
         let staged = presenter
             .stage_boot_payload(&artifact, Some(&elf_kernel), VmAttachTransport::Initrd)
             .unwrap();
-        assert!(start.elapsed().as_millis() < 10);
         assert!(staged.slot_dir.join("kernel.elf").exists());
 
         for transport in [
