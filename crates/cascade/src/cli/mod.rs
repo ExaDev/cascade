@@ -434,7 +434,8 @@ pub enum Commands {
 
     #[command(
         name = "mount-watch",
-        about = "Keep a loopback WebDAV mount in place: mount it again when it goes missing"
+        about = "Keep a loopback WebDAV mount in place: mount it again when it goes missing",
+        after_help = "Examples:\n  cascade mount-watch http://localhost:8080/shared/ /Users/me/project\n  cascade mount-watch --check http://localhost:8080/shared/ /Users/me/project\n  cascade service install --mount-watch-url http://localhost:8080/shared/ --mount-watch-dir /Users/me/project"
     )]
     MountWatch {
         #[arg(
