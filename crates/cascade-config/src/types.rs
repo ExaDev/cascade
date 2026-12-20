@@ -85,6 +85,16 @@ pub struct IgnoreRule {
     pub conditions: Vec<String>,
 }
 
+impl IgnoreRule {
+    /// Whether the rule's pattern names `path`, a directory when `is_dir`, ignoring `negated` and `conditions`.
+    ///
+    /// A rule written with a trailing slash names directories only, and the slash is not part of the name matched.
+    #[must_use]
+    pub fn matches(&self, path: &str, is_dir: bool) -> bool {
+        (is_dir || !self.dir_only) && glob_match(self.pattern.trim_end_matches('/'), path)
+    }
+}
+
 /// A lifecycle policy for cache eviction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LifecyclePolicy {
@@ -372,7 +382,7 @@ impl ResolvedConfig {
     pub fn is_ignored(&self, path: &str, is_dir: bool) -> bool {
         let mut ignored = false;
         for rule in &self.ignores {
-            if (is_dir || !rule.dir_only) && glob_match(rule.pattern.trim_end_matches('/'), path) {
+            if rule.matches(path, is_dir) {
                 ignored = !rule.negated;
             }
         }
