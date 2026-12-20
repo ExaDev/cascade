@@ -310,6 +310,16 @@ pub struct WalkPlan {
 /// How many of the largest files a [`WalkPlan`] names.
 pub const WALK_PLAN_LARGEST: usize = 10;
 
+/// `path` below `root` as a relative path with `/` between components on every platform, the form a remote tree and a variant path use.
+fn slash_relative(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// One thing a walk met.
 #[derive(Debug)]
 pub enum WalkEvent {
@@ -361,12 +371,7 @@ pub fn walk_visit(
         } else if entry.file_type().is_file() {
             match entry.metadata() {
                 Ok(metadata) => visit(WalkEvent::File {
-                    relative: entry
-                        .path()
-                        .strip_prefix(root)
-                        .unwrap_or_else(|_| entry.path())
-                        .to_string_lossy()
-                        .into_owned(),
+                    relative: slash_relative(entry.path(), root),
                     size: metadata.len(),
                 }),
                 Err(error) => visit(WalkEvent::Unreadable(error.to_string())),
@@ -391,10 +396,7 @@ pub fn walk_plan(root: &Path, presets: &[Preset]) -> anyhow::Result<WalkPlan> {
         WalkEvent::File { relative, size } => {
             plan.files += 1;
             plan.bytes += size;
-            let top = relative
-                .split(std::path::MAIN_SEPARATOR)
-                .next()
-                .unwrap_or_default();
+            let top = relative.split('/').next().unwrap_or_default();
             let counted = plan.top_level.entry(top.to_string()).or_insert((0, 0));
             counted.0 += 1;
             counted.1 += size;
@@ -766,6 +768,13 @@ mod tests {
                 "repo/src/main.rs"
             ]
         );
+    }
+
+    #[test]
+    fn a_relative_path_uses_slashes_between_components_on_every_platform() {
+        let root = Path::new("root");
+        let path = root.join("a").join("b").join("c.txt");
+        assert_eq!(slash_relative(&path, root), "a/b/c.txt");
     }
 
     #[cfg(unix)]
