@@ -310,13 +310,31 @@ pub struct WalkPlan {
 /// How many of the largest files a [`WalkPlan`] names.
 pub const WALK_PLAN_LARGEST: usize = 10;
 
-/// Count what a walk of `root` would index, by the same filter [`walk_tree`] uses, reading directory entries and file sizes only.
+/// One thing a walk met.
+#[derive(Debug)]
+pub enum WalkEvent {
+    /// A regular file the walk would index, with its path relative to the root and its size.
+    File { relative: String, size: u64 },
+    /// A directory left out by an exclusion, never entered.
+    SkippedDir,
+    /// A file left out by an exclusion.
+    SkippedFile,
+    /// A symbolic link; the walk never follows or indexes it.
+    Symlink,
+    /// An entry that could not be read, with the reason.
+    Unreadable(String),
+}
+
+/// Walk `root` by the filter [`walk_tree`] uses and report each entry to `visit`, reading directory entries and file sizes only.
 ///
 /// # Errors
 ///
-/// Returns an error when `root` itself cannot be read; an unreadable entry below it is recorded in [`WalkPlan::unreadable`].
-pub fn walk_plan(root: &Path, presets: &[Preset]) -> anyhow::Result<WalkPlan> {
-    let mut plan = WalkPlan::default();
+/// Returns an error when `root` itself cannot be read; an unreadable entry below it is reported as [`WalkEvent::Unreadable`].
+pub fn walk_visit(
+    root: &Path,
+    presets: &[Preset],
+    visit: &mut dyn FnMut(WalkEvent),
+) -> anyhow::Result<()> {
     let mut filter = WalkFilter::new(root, presets);
     let mut walker = walkdir::WalkDir::new(root).follow_links(false).into_iter();
     while let Some(entry) = walker.next() {
@@ -324,7 +342,7 @@ pub fn walk_plan(root: &Path, presets: &[Preset]) -> anyhow::Result<WalkPlan> {
             Ok(entry) => entry,
             Err(error) if error.depth() == 0 => return Err(error.into()),
             Err(error) => {
-                plan.unreadable.push(error.to_string());
+                visit(WalkEvent::Unreadable(error.to_string()));
                 continue;
             }
         };
@@ -332,28 +350,45 @@ pub fn walk_plan(root: &Path, presets: &[Preset]) -> anyhow::Result<WalkPlan> {
         if entry.depth() > 0 && filter.skips(entry.path(), is_dir) {
             if is_dir {
                 walker.skip_current_dir();
-                plan.skipped_dirs += 1;
+                visit(WalkEvent::SkippedDir);
             } else {
-                plan.skipped_files += 1;
+                visit(WalkEvent::SkippedFile);
             }
             continue;
         }
         if entry.file_type().is_symlink() {
-            plan.symlinks += 1;
+            visit(WalkEvent::Symlink);
         } else if entry.file_type().is_file() {
-            let size = match entry.metadata() {
-                Ok(metadata) => metadata.len(),
-                Err(error) => {
-                    plan.unreadable.push(error.to_string());
-                    continue;
-                }
-            };
-            let relative = entry
-                .path()
-                .strip_prefix(root)
-                .unwrap_or_else(|_| entry.path())
-                .to_string_lossy()
-                .into_owned();
+            match entry.metadata() {
+                Ok(metadata) => visit(WalkEvent::File {
+                    relative: entry
+                        .path()
+                        .strip_prefix(root)
+                        .unwrap_or_else(|_| entry.path())
+                        .to_string_lossy()
+                        .into_owned(),
+                    size: metadata.len(),
+                }),
+                Err(error) => visit(WalkEvent::Unreadable(error.to_string())),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Count what a walk of `root` would index, by the same filter [`walk_tree`] uses, reading directory entries and file sizes only.
+///
+/// # Errors
+///
+/// Returns an error when `root` itself cannot be read; an unreadable entry below it is recorded in [`WalkPlan::unreadable`].
+pub fn walk_plan(root: &Path, presets: &[Preset]) -> anyhow::Result<WalkPlan> {
+    let mut plan = WalkPlan::default();
+    walk_visit(root, presets, &mut |event| match event {
+        WalkEvent::SkippedDir => plan.skipped_dirs += 1,
+        WalkEvent::SkippedFile => plan.skipped_files += 1,
+        WalkEvent::Symlink => plan.symlinks += 1,
+        WalkEvent::Unreadable(reason) => plan.unreadable.push(reason),
+        WalkEvent::File { relative, size } => {
             plan.files += 1;
             plan.bytes += size;
             let top = relative
@@ -368,7 +403,7 @@ pub fn walk_plan(root: &Path, presets: &[Preset]) -> anyhow::Result<WalkPlan> {
                 .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             plan.largest.truncate(WALK_PLAN_LARGEST);
         }
-    }
+    })?;
     Ok(plan)
 }
 
