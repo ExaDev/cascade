@@ -191,7 +191,8 @@ pub async fn walk_tree(root: &Path, presets: &[Preset]) -> anyhow::Result<Vec<Fi
         let entry = entry?;
         let path = entry.path();
 
-        if !path.is_file() {
+        // A symbolic link is not content: following it would index whatever it points at under a name no exclusion rule was written for.
+        if !entry.file_type().is_file() {
             continue;
         }
 
@@ -256,6 +257,10 @@ impl WalkFilter {
     /// Ignore rules are matched against the path relative to the walk root, the
     /// anchoring the sync runner uses for a backend mounted at `/`.
     pub fn skips(&mut self, path: &Path, is_dir: bool) -> bool {
+        // The walk root is what was asked for, whatever its name: a root called `target` or `node_modules` is not a directory to leave out.
+        if path == self.root {
+            return false;
+        }
         if should_skip_entry(path, &self.root)
             || self
                 .presets
@@ -270,9 +275,6 @@ impl WalkFilter {
         let Ok(relative) = path.strip_prefix(&self.root) else {
             return false;
         };
-        if relative.as_os_str().is_empty() {
-            return false;
-        }
         let root = &self.root;
         let config = self
             .resolved
@@ -641,6 +643,29 @@ mod tests {
                 "repo/src/main.rs"
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn walk_tree_does_not_follow_a_symlink_to_a_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("id_rsa"), b"private").unwrap();
+        std::fs::write(dir.path().join("real.txt"), b"real").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("id_rsa"), dir.path().join("notes.txt"))
+            .unwrap();
+        let states = walk_tree(dir.path(), &[Preset::Secrets]).await.unwrap();
+        assert_eq!(slash_paths(&states), ["real.txt"]);
+    }
+
+    #[tokio::test]
+    async fn a_walk_root_named_like_an_excluded_directory_is_still_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("node_modules");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("kept.txt"), b"k").unwrap();
+        let states = walk_tree(&root, &[Preset::Regenerable]).await.unwrap();
+        assert_eq!(slash_paths(&states), ["kept.txt"]);
     }
 
     #[tokio::test]

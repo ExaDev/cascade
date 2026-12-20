@@ -37,23 +37,60 @@ impl Preset {
         };
         match self {
             Self::Secrets => !is_dir && is_secret_file(name),
-            Self::Regenerable => is_dir && is_regenerable_dir(path, name),
+            Self::Regenerable => {
+                if is_dir {
+                    is_regenerable_dir(path, name)
+                } else {
+                    is_desktop_litter(name)
+                }
+            }
         }
     }
 }
 
-/// File names that hold credentials: environment files, private keys, package-manager and registry auth files and anything named for a secret.
+/// Files a desktop creates beside real content and recreates on demand: Finder's folder state, `AppleDouble` forks and Windows thumbnail caches.
+fn is_desktop_litter(name: &str) -> bool {
+    name == ".DS_Store" || name.starts_with("._") || name.eq_ignore_ascii_case("Thumbs.db")
+}
+
+/// File names that hold credentials: environment files, private keys and keystores, package-manager and registry auth files, Terraform state and anything named for a secret. Public keys (`*.pub`) are not secrets.
 fn is_secret_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    let extension = Path::new(&lower).extension().and_then(|ext| ext.to_str());
     lower == ".env"
         || lower.starts_with(".env.")
-        || Path::new(&lower)
-            .extension()
-            .is_some_and(|ext| matches!(ext.to_str(), Some("pem" | "p12" | "pfx" | "key")))
+        || matches!(
+            extension,
+            Some(
+                "env"
+                    | "pem"
+                    | "p12"
+                    | "pfx"
+                    | "key"
+                    | "p8"
+                    | "jks"
+                    | "keystore"
+                    | "ppk"
+                    | "tfstate"
+                    | "tfvars"
+            )
+        )
         || matches!(
             lower.as_str(),
-            ".npmrc" | ".yarnrc" | ".yarnrc.yml" | ".pypirc" | ".netrc" | "id_rsa" | "id_ed25519"
+            ".npmrc"
+                | ".yarnrc"
+                | ".yarnrc.yml"
+                | ".pypirc"
+                | ".netrc"
+                | ".pgpass"
+                | ".htpasswd"
+                | ".git-credentials"
+                | ".dev.vars"
+                | "credentials"
         )
+        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix) && extension != Some("pub"))
         || lower.contains("kubeconfig")
         || lower.contains("secret")
 }
@@ -98,7 +135,35 @@ mod tests {
                 "{name} must be excluded"
             );
         }
-        for name in ["README.md", "environment.ts", "keyboard.rs", "main.rs"] {
+        for name in [
+            "prod.env",
+            "id_rsa_work",
+            "id_ecdsa",
+            "id_ed25519_sk",
+            ".git-credentials",
+            "credentials",
+            ".dev.vars",
+            "terraform.tfstate",
+            "prod.tfvars",
+            ".pgpass",
+            ".htpasswd",
+            "AuthKey_ABC123.p8",
+            "release.jks",
+            "upload.keystore",
+            "putty.ppk",
+        ] {
+            assert!(
+                Preset::Secrets.excludes(&dir.path().join(name), false),
+                "{name} must be excluded"
+            );
+        }
+        for name in [
+            "README.md",
+            "environment.ts",
+            "keyboard.rs",
+            "main.rs",
+            "credits.txt",
+        ] {
             assert!(
                 !Preset::Secrets.excludes(&dir.path().join(name), false),
                 "{name} must be kept"
@@ -127,6 +192,18 @@ mod tests {
             );
         }
         assert!(!Preset::Regenerable.excludes(&dir.path().join("node_modules"), false));
+    }
+
+    #[test]
+    fn regenerable_excludes_the_files_a_desktop_recreates() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [".DS_Store", "._photo.jpg", "Thumbs.db"] {
+            assert!(
+                Preset::Regenerable.excludes(&dir.path().join("a").join(name), false),
+                "{name} must be excluded"
+            );
+        }
+        assert!(!Preset::Regenerable.excludes(&dir.path().join("a/photo.jpg"), false));
     }
 
     #[test]
