@@ -34,7 +34,7 @@ use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
 
 use super::CliContext;
-use super::mount_watch::WatchSpec;
+use super::mount_watch::{WatchSpec, ensure_supported};
 
 mod linux;
 mod macos;
@@ -179,7 +179,8 @@ impl ServiceSpec {
         }
     }
 
-    /// Build the spec that runs `cascade mount-watch` for one mount.
+    /// Build the spec that runs `cascade mount-watch` for one mount (macOS only,
+    /// since the supervisor drives `mount_webdav`).
     ///
     /// The label carries a short digest of the directory, so two supervised
     /// mounts never share a registration and one mount always maps to the same
@@ -191,11 +192,12 @@ impl ServiceSpec {
     /// Returns an error if the endpoint or directory is not valid or the
     /// executable path cannot be resolved.
     pub fn mount_watch(ctx: &CliContext, url: &str, dir: &Path) -> Result<Self> {
+        ensure_supported()?;
         let watch = WatchSpec::new(url, dir)?;
         let program = std::env::current_exe()
             .map_err(|e| anyhow::anyhow!("could not resolve the cascade executable path: {e}"))?;
         let digest = HEXLOWER.encode(&Sha256::digest(watch.dir().as_os_str().as_encoded_bytes()));
-        let suffix: String = digest.chars().take(8).collect();
+        let suffix: String = digest.chars().take(16).collect();
         Ok(Self {
             label: format!("{MOUNT_WATCH_LABEL_PREFIX}.{suffix}"),
             program,
@@ -600,6 +602,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn mount_watch_spec_runs_the_supervisor_for_one_directory() {
         let ctx = test_ctx();
@@ -625,6 +628,7 @@ mod tests {
         assert!(spec.stdout_log.starts_with(&ctx.config_dir));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn mount_watch_label_follows_the_directory_only() {
         let ctx = test_ctx();
@@ -638,6 +642,7 @@ mod tests {
         assert_ne!(one, SERVICE_LABEL);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn mount_watch_spec_rejects_an_invalid_endpoint_at_install_time() {
         let ctx = test_ctx();
@@ -648,6 +653,34 @@ mod tests {
             ServiceSpec::mount_watch(&ctx, "http://localhost:8080/shared/", Path::new("relative"))
                 .is_err()
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn mount_watch_spec_is_refused_where_the_supervisor_cannot_run() {
+        let ctx = test_ctx();
+        let error =
+            ServiceSpec::mount_watch(&ctx, "http://localhost:8080/shared/", &absolute("one"))
+                .unwrap_err();
+        assert!(format!("{error:#}").contains("macOS only"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mount_watch_label_ignores_how_the_directory_is_spelled() {
+        let ctx = test_ctx();
+        let label = |dir: &Path| {
+            ServiceSpec::mount_watch(&ctx, "http://localhost:8080/shared/", dir)
+                .unwrap()
+                .label
+        };
+        let plain = label(&absolute("one"));
+        let mut with_slash = absolute("one").into_os_string();
+        with_slash.push(std::path::MAIN_SEPARATOR_STR);
+        assert_eq!(plain, label(&PathBuf::from(with_slash)));
+        assert_eq!(plain, label(&absolute("one").join(".")));
+        // Sixteen hex digits of the digest follow the prefix.
+        assert_eq!(plain.len(), MOUNT_WATCH_LABEL_PREFIX.len() + 1 + 16);
     }
 
     #[test]
