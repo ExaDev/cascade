@@ -166,6 +166,35 @@ impl WebDavServer {
         mounts: Arc<tokio::sync::RwLock<Vec<(PathBuf, Arc<dyn cascade_engine::backend::Backend>)>>>,
         db: Option<Arc<cascade_engine::db::StateDb>>,
     ) -> anyhow::Result<Self> {
+        Self::start_with_max_put_body(
+            bind_addr,
+            items,
+            cache_dir,
+            backends,
+            mounts,
+            db,
+            DEFAULT_MAX_PUT_BODY_BYTES,
+        )
+        .await
+    }
+
+    /// Start the server with `max_put_body_bytes` as the largest `PUT` body it accepts.
+    ///
+    /// The server holds each body in memory until the backend and the cache have it, so the limit is also the most memory one upload takes: raise it only on a host with room for the largest file it will be sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `bind_addr` cannot be bound.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_max_put_body(
+        bind_addr: &str,
+        items: Arc<RwLock<HashMap<String, VfsItem>>>,
+        cache_dir: PathBuf,
+        backends: Arc<tokio::sync::RwLock<Vec<Arc<dyn cascade_engine::backend::Backend>>>>,
+        mounts: Arc<tokio::sync::RwLock<Vec<(PathBuf, Arc<dyn cascade_engine::backend::Backend>)>>>,
+        db: Option<Arc<cascade_engine::db::StateDb>>,
+        max_put_body_bytes: usize,
+    ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(bind_addr).await?;
         let port = listener.local_addr()?.port();
         // Leftover temporary files only take space, so failing to sweep them is no reason not to serve.
@@ -181,7 +210,7 @@ impl WebDavServer {
             db,
             expanded: Arc::new(RwLock::new(std::collections::HashSet::new())),
             expand_sem: Arc::new(tokio::sync::Semaphore::new(4)),
-            max_body_bytes: DEFAULT_MAX_PUT_BODY_BYTES,
+            max_body_bytes: max_put_body_bytes,
             served: Arc::new(ServedVersions::new()),
         };
 
