@@ -1,0 +1,203 @@
+//! Test module for `adopt_run.rs`, declared from there so it stays a child module.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use super::*;
+
+/// A shared tree held in memory.
+#[derive(Default)]
+struct Memory {
+    files: Mutex<BTreeMap<String, Vec<u8>>>,
+    writes: Mutex<u64>,
+}
+
+impl Memory {
+    fn holding(files: &[(&str, &[u8])]) -> Arc<Self> {
+        let memory = Self::default();
+        for (rel, data) in files {
+            memory
+                .files
+                .lock()
+                .unwrap()
+                .insert((*rel).to_string(), data.to_vec());
+        }
+        Arc::new(memory)
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.files.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn writes(&self) -> u64 {
+        *self.writes.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl Remote for Memory {
+    async fn probe(&self, rel: &str, source: &Path, _size: u64) -> Result<Probe> {
+        let local = std::fs::read(source)?;
+        Ok(match self.files.lock().unwrap().get(rel) {
+            None => Probe::Absent,
+            Some(stored) if *stored == local => Probe::Same,
+            Some(_) => Probe::Different,
+        })
+    }
+
+    async fn put_new(&self, rel: &str, source: &Path, _size: u64) -> Result<Put> {
+        let data = std::fs::read(source)?;
+        let mut files = self.files.lock().unwrap();
+        if files.contains_key(rel) {
+            return Ok(Put::Exists);
+        }
+        files.insert(rel.to_string(), data);
+        *self.writes.lock().unwrap() += 1;
+        Ok(Put::Created)
+    }
+}
+
+fn source(files: &[(&str, &[u8])]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (rel, data) in files {
+        std::fs::create_dir_all(dir.path().join(rel).parent().unwrap()).unwrap();
+        std::fs::write(dir.path().join(rel), data).unwrap();
+    }
+    dir
+}
+
+async fn adopt(
+    remote: &Arc<Memory>,
+    origin: &str,
+    dir: &tempfile::TempDir,
+    write: bool,
+) -> RunReport {
+    let remote: Arc<dyn Remote> = remote.clone();
+    run_adoption(
+        remote,
+        origin,
+        dir.path(),
+        &[Preset::Secrets, Preset::Regenerable],
+        4,
+        write,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn new_files_are_stored_at_their_own_path() {
+    let remote = Memory::holding(&[]);
+    let dir = source(&[("a/one.txt", b"one"), ("two.txt", b"two")]);
+    let report = adopt(&remote, "alpha", &dir, true).await;
+    assert_eq!((report.added, report.identical, report.variants), (2, 0, 0));
+    assert_eq!(report.bytes_stored, 6);
+    assert_eq!(remote.paths(), ["a/one.txt", "two.txt"]);
+}
+
+#[tokio::test]
+async fn a_path_holding_the_same_bytes_is_left_alone() {
+    let remote = Memory::holding(&[("two.txt", b"two")]);
+    let dir = source(&[("two.txt", b"two")]);
+    let report = adopt(&remote, "alpha", &dir, true).await;
+    assert_eq!((report.added, report.identical, report.variants), (0, 1, 0));
+    assert_eq!(remote.writes(), 0);
+}
+
+#[tokio::test]
+async fn a_path_holding_different_bytes_is_never_overwritten() {
+    let remote = Memory::holding(&[("two.txt", b"theirs")]);
+    let dir = source(&[("two.txt", b"mine")]);
+    let report = adopt(&remote, "alpha", &dir, true).await;
+    assert_eq!((report.added, report.identical, report.variants), (0, 0, 1));
+    assert_eq!(
+        remote.files.lock().unwrap()["two.txt"],
+        b"theirs",
+        "the other host's bytes must survive"
+    );
+    assert_eq!(
+        remote.files.lock().unwrap()[".hosts/alpha/two.txt"],
+        b"mine"
+    );
+}
+
+#[tokio::test]
+async fn adopting_twice_changes_nothing_the_second_time() {
+    let remote = Memory::holding(&[("two.txt", b"theirs")]);
+    let dir = source(&[("two.txt", b"mine"), ("new.txt", b"new")]);
+    adopt(&remote, "alpha", &dir, true).await;
+    let writes = remote.writes();
+    let again = adopt(&remote, "alpha", &dir, true).await;
+    assert_eq!((again.added, again.identical, again.variants), (0, 2, 0));
+    assert_eq!(remote.writes(), writes);
+}
+
+#[tokio::test]
+async fn two_hosts_adopting_the_same_path_keep_both_versions() {
+    let remote = Memory::holding(&[]);
+    adopt(&remote, "alpha", &source(&[("p/f", b"from alpha")]), true).await;
+    adopt(&remote, "beta", &source(&[("p/f", b"from beta")]), true).await;
+    assert_eq!(remote.files.lock().unwrap()["p/f"], b"from alpha");
+    assert_eq!(
+        remote.files.lock().unwrap()[".hosts/beta/p/f"],
+        b"from beta"
+    );
+}
+
+#[tokio::test]
+async fn a_dry_run_reports_the_same_outcomes_and_writes_nothing() {
+    let remote = Memory::holding(&[("two.txt", b"theirs"), ("same.txt", b"same")]);
+    let dir = source(&[
+        ("two.txt", b"mine"),
+        ("same.txt", b"same"),
+        ("new.txt", b"n"),
+    ]);
+    let report = adopt(&remote, "alpha", &dir, false).await;
+    assert_eq!((report.added, report.identical, report.variants), (1, 1, 1));
+    assert_eq!(remote.writes(), 0);
+    assert_eq!(remote.paths(), ["same.txt", "two.txt"]);
+}
+
+#[tokio::test]
+async fn credentials_and_regenerable_directories_are_never_stored() {
+    let remote = Memory::holding(&[]);
+    let dir = source(&[
+        ("repo/.env", b"KEY=value"),
+        ("repo/node_modules/x/index.js", b"x"),
+        ("repo/main.rs", b"fn main() {}"),
+    ]);
+    let report = adopt(&remote, "alpha", &dir, true).await;
+    assert_eq!(report.added, 1);
+    assert_eq!(remote.paths(), ["repo/main.rs"]);
+}
+
+#[tokio::test]
+async fn a_variant_path_holding_other_bytes_fails_that_file_and_not_the_rest() {
+    let remote = Memory::holding(&[("two.txt", b"theirs"), (".hosts/alpha/two.txt", b"stale")]);
+    let dir = source(&[("two.txt", b"mine"), ("ok.txt", b"ok")]);
+    let report = adopt(&remote, "alpha", &dir, true).await;
+    assert_eq!(report.added, 1);
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, "two.txt");
+    assert!(report.failed[0].1.contains(".hosts/alpha/two.txt"));
+}
+
+#[tokio::test]
+async fn an_origin_that_could_leave_the_hosts_directory_is_refused() {
+    let remote: Arc<dyn Remote> = Memory::holding(&[]);
+    let dir = source(&[("a", b"a")]);
+    for origin in ["", "..", "a/b", "x y"] {
+        let result = run_adoption(remote.clone(), origin, dir.path(), &[], 1, true).await;
+        assert!(result.is_err(), "origin {origin:?} must be refused");
+    }
+}
+
+#[tokio::test]
+async fn a_source_path_inside_the_variant_directory_is_refused() {
+    let remote = Memory::holding(&[]);
+    let dir = source(&[(".hosts/other/f", b"x"), ("ok.txt", b"ok")]);
+    let report = adopt(&remote, "alpha", &dir, true).await;
+    assert_eq!(report.added, 1);
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, ".hosts/other/f");
+}

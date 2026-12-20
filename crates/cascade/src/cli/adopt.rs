@@ -3,11 +3,15 @@
 //! `adopt plan` reads a directory's entries and file sizes, applies the exclusions adoption would apply and reports what would be indexed. It never opens a file's content and never writes, so it is safe to run on a tree that other tools are using.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use cascade_backend_local::manifest::{WalkPlan, walk_plan};
 use cascade_backend_local::preset::Preset;
 use clap::Subcommand;
+
+use super::adopt_remote::WebDavRemote;
+use super::adopt_run::{RunReport, run_adoption};
 
 /// What `cascade adopt` can do.
 #[derive(Debug, Subcommand)]
@@ -25,6 +29,34 @@ pub enum AdoptCommand {
         #[arg(long)]
         json: bool,
     },
+
+    /// Copy a directory's files into a shared tree over `WebDAV` without replacing anything already there
+    ///
+    /// A file whose path holds the same bytes is skipped. A file whose path holds other bytes is stored under `.hosts/<origin>/<path>`, so every host's bytes stay readable. Running it again changes nothing. The directory itself is only read.
+    Run {
+        /// The directory to adopt
+        dir: PathBuf,
+
+        /// Base URL of the shared tree's `WebDAV` endpoint, with a trailing slash
+        #[arg(long)]
+        url: String,
+
+        /// Name of this host, used in the variant path `.hosts/<origin>/` (letters, digits, `.`, `_`, `-`)
+        #[arg(long)]
+        origin: String,
+
+        /// Index the directories a build or a package manager recreates instead of leaving them out; credential files are always left out
+        #[arg(long)]
+        keep_regenerable: bool,
+
+        /// Files stored at once
+        #[arg(long, default_value_t = 8)]
+        concurrency: usize,
+
+        /// Compare against the shared tree and report what would be stored, without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// The exclusions adoption applies: credential files always, regenerable directories unless asked to keep them.
@@ -41,8 +73,8 @@ pub fn presets(keep_regenerable: bool) -> Vec<Preset> {
 ///
 /// # Errors
 ///
-/// Returns an error when the directory cannot be read.
-pub fn run(command: &AdoptCommand) -> Result<()> {
+/// Returns an error when the directory cannot be read, the endpoint is not a usable URL, or any file could not be adopted (after reporting every outcome).
+pub async fn run(command: &AdoptCommand) -> Result<()> {
     match command {
         AdoptCommand::Plan {
             dir,
@@ -57,8 +89,71 @@ pub fn run(command: &AdoptCommand) -> Result<()> {
             println!("{}", render(&root, &plan, *json)?);
             Ok(())
         }
+        AdoptCommand::Run {
+            dir,
+            url,
+            origin,
+            keep_regenerable,
+            concurrency,
+            dry_run,
+        } => {
+            let root = dir
+                .canonicalize()
+                .with_context(|| format!("cannot read {}", dir.display()))?;
+            let remote = Arc::new(WebDavRemote::new(url)?);
+            let report = run_adoption(
+                remote,
+                origin,
+                &root,
+                &presets(*keep_regenerable),
+                *concurrency,
+                !dry_run,
+            )
+            .await?;
+            println!("{}", render_report(&root, &report, *dry_run));
+            if report.failed.is_empty() {
+                Ok(())
+            } else {
+                anyhow::bail!("{} files could not be adopted", report.failed.len())
+            }
+        }
     }
 }
+
+/// An adoption's totals as text, naming up to [`FAILURES_SHOWN`] failures.
+#[must_use]
+pub fn render_report(root: &Path, report: &RunReport, dry_run: bool) -> String {
+    let verb = if dry_run { "would be" } else { "were" };
+    let mut lines = vec![
+        format!(
+            "{}: adoption {}.",
+            root.display(),
+            if dry_run { "dry run" } else { "finished" }
+        ),
+        format!(
+            "Stored at their own path: {} files {verb} added.",
+            report.added
+        ),
+        format!("Already stored with the same bytes: {}.", report.identical),
+        format!(
+            "Stored under .hosts/<origin>/ because the path holds other bytes: {}.",
+            report.variants
+        ),
+        format!("Bytes {verb} stored: {}.", report.bytes_stored),
+        format!("Failed: {}.", report.failed.len()),
+    ];
+    lines.extend(
+        report
+            .failed
+            .iter()
+            .take(FAILURES_SHOWN)
+            .map(|(rel, reason)| format!("  {rel}: {reason}")),
+    );
+    lines.join("\n")
+}
+
+/// How many failures [`render_report`] names.
+const FAILURES_SHOWN: usize = 20;
 
 /// The plan as text, or as JSON when `json` is set.
 ///

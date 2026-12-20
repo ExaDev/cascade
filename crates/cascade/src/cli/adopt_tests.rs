@@ -62,8 +62,8 @@ fn the_json_plan_names_every_counter() {
     assert_eq!(value["largest"][0]["path"], "repo/src/main.rs");
 }
 
-#[test]
-fn planning_a_missing_directory_fails_loudly() {
+#[tokio::test]
+async fn planning_a_missing_directory_fails_loudly() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("absent");
     let command = AdoptCommand::Plan {
@@ -71,5 +71,40 @@ fn planning_a_missing_directory_fails_loudly() {
         keep_regenerable: false,
         json: false,
     };
-    assert!(run(&command).is_err());
+    assert!(run(&command).await.is_err());
+}
+
+#[test]
+fn the_report_names_each_outcome_and_the_first_failures() {
+    let report = RunReport {
+        added: 3,
+        identical: 2,
+        variants: 1,
+        bytes_stored: 40,
+        failed: vec![("a/b".to_string(), "boom".to_string())],
+    };
+    let text = render_report(Path::new("/src"), &report, false);
+    assert!(text.contains("adoption finished"), "{text}");
+    assert!(text.contains("3 files were added"), "{text}");
+    assert!(text.contains("same bytes: 2"), "{text}");
+    assert!(text.contains("other bytes: 1"), "{text}");
+    assert!(text.contains("Failed: 1"), "{text}");
+    assert!(text.contains("  a/b: boom"), "{text}");
+    let dry = render_report(Path::new("/src"), &report, true);
+    assert!(dry.contains("dry run"), "{dry}");
+    assert!(dry.contains("would be added"), "{dry}");
+}
+
+#[tokio::test]
+async fn an_adoption_with_a_bad_url_fails_before_reading_the_tree() {
+    let dir = tree();
+    let command = AdoptCommand::Run {
+        dir: dir.path().to_path_buf(),
+        url: "not a url".to_string(),
+        origin: "alpha".to_string(),
+        keep_regenerable: false,
+        concurrency: 1,
+        dry_run: true,
+    };
+    assert!(run(&command).await.is_err());
 }
