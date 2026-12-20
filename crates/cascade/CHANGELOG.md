@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.172](https://github.com/ExaDev/cascade/compare/cascade-v0.1.171...cascade-v0.1.172) - 2026-12-20
+
+### Added
+
+- *(cli)* add mount-watch to keep an adopted mount in place
+
+### Fixed
+
+- *(cli)* harden mount-watch against mounts it cannot recognise and wedged volumes
+- *(cli)* make mount-watch check mode name the missing mount and run on Windows
+
+### Other
+
+- *(cli)* assert the not-a-directory case below a file on Unix only
+- *(cli)* show examples in mount-watch help
+
 ## [0.1.171](https://github.com/ExaDev/cascade/compare/cascade-v0.1.170...cascade-v0.1.171) - 2026-12-19
 
 ### Other
