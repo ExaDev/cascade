@@ -14,18 +14,22 @@
 //!   opens the file, which is the consumer. Mounting, reading the mount table
 //!   and a plain HTTP request need no grant, so the supervisor only does those
 //!   and never opens a file through the mount.
-//! * It never kills the agent. Terminating `webdavfs_agent` while its mount is
-//!   being unmounted wedges the kernel mount, so this module never unmounts and
-//!   never signals the agent; it only starts the single `mount_webdav` child it
-//!   waits for, bounded by a timeout.
+//! * It never signals the agent. Terminating `webdavfs_agent` while its mount
+//!   is being unmounted wedges the kernel mount, so this module never unmounts
+//!   and never signals the agent. The only process it ever kills is the single
+//!   `mount_webdav` child it started, when that child outlives its time limit.
 //! * It mounts a loopback endpoint as `localhost`. `webdavfs_agent` looks up a
 //!   keychain internet password for the exact host string, and an unrelated
 //!   item for the numeric `127.0.0.1` makes the mount block on a prompt nobody
 //!   can answer.
 //! * It never mounts over a non-empty directory, since that would hide data a
-//!   consumer wrote while the mount was gone.
+//!   consumer wrote while the mount was gone, and it never mounts where
+//!   something else is already mounted.
+//!
+//! Every call that touches the filesystem or a child process is bounded by a
+//! time limit. Filesystem calls run on detached threads, so a wedged volume
+//! costs one parked thread and can never keep the process from exiting.
 
-use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -40,7 +44,7 @@ const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long reading the mount table may take.
 const TABLE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long inspecting an unmounted directory may take.
+/// How long a filesystem inspection may take.
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A validated description of the mount to keep: a loopback endpoint and the
@@ -54,10 +58,12 @@ pub struct WatchSpec {
 impl WatchSpec {
     /// Validate the endpoint and directory.
     ///
-    /// The endpoint must be an `http` loopback URL with an explicit port, a
-    /// trailing slash and no credentials, query or fragment. A numeric loopback
-    /// host is rewritten to `localhost` (see the module documentation). The
-    /// directory must be absolute and free of `..` components.
+    /// The endpoint must be an `http` URL on `localhost` or `127.0.0.1`, with a
+    /// trailing slash and no credentials, query or fragment; `127.0.0.1` is
+    /// rewritten to `localhost` (see the module documentation). The directory
+    /// must be an absolute UTF-8 path without `..` components, and it is
+    /// normalised so a trailing slash or `.` component does not make the same
+    /// directory look like another one.
     ///
     /// # Errors
     ///
@@ -73,23 +79,18 @@ impl WatchSpec {
         if parsed.query().is_some() || parsed.fragment().is_some() {
             bail!("the mount URL must not have a query or fragment");
         }
-        let host = parsed.host_str().unwrap_or_default();
-        let numeric_loopback = host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-        if numeric_loopback {
-            parsed
+        match parsed.host_str().unwrap_or_default() {
+            "localhost" => {}
+            "127.0.0.1" => parsed
                 .set_host(Some("localhost"))
-                .context("could not rewrite the loopback address to localhost")?;
-        } else if host != "localhost" {
-            bail!("the mount URL must point at a loopback address, not `{host}`");
-        }
-        if parsed.port().is_none() {
-            bail!("the mount URL must name an explicit port");
+                .context("could not rewrite 127.0.0.1 to localhost")?,
+            other => bail!("the mount URL must use localhost or 127.0.0.1, not `{other}`"),
         }
         if !parsed.path().ends_with('/') {
             bail!("the mount URL must end with a slash");
+        }
+        if dir.to_str().is_none() {
+            bail!("the mount directory must be valid UTF-8");
         }
         if !dir.is_absolute() {
             bail!("the mount directory must be an absolute path");
@@ -102,20 +103,34 @@ impl WatchSpec {
         }
         Ok(Self {
             url: parsed,
-            dir: dir.to_path_buf(),
+            dir: dir.components().collect(),
         })
     }
 
-    /// The endpoint to mount, with a numeric loopback host rewritten to `localhost`.
+    /// The endpoint to mount, with `127.0.0.1` rewritten to `localhost`.
     #[must_use]
     pub const fn url(&self) -> &Url {
         &self.url
     }
 
-    /// The directory the endpoint is mounted at.
+    /// The normalised directory the endpoint is mounted at.
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+}
+
+/// Fail on a platform the supervisor cannot drive.
+///
+/// # Errors
+///
+/// Returns an error anywhere but macOS, where mounting goes through the system
+/// `mount_webdav`.
+pub fn ensure_supported() -> Result<()> {
+    if cfg!(target_os = "macos") {
+        Ok(())
+    } else {
+        bail!("mount-watch supports macOS only: it drives mount_webdav")
     }
 }
 
@@ -135,8 +150,12 @@ pub enum DirState {
 /// What the host reported about the mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Observation {
-    /// A filesystem is mounted at the directory. The directory is not read.
+    /// The expected endpoint is mounted at the directory. The directory is not
+    /// read.
     Mounted,
+    /// Something other than the expected endpoint is mounted there. The
+    /// directory is not read.
+    OtherMount,
     /// Nothing is mounted there.
     Unmounted {
         /// What the plain directory holds.
@@ -146,7 +165,7 @@ pub enum Observation {
     },
 }
 
-/// Why a mount was not attempted.
+/// Why a mount was not attempted, or could not be confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// The endpoint did not answer; mounting would stall or fail.
@@ -157,13 +176,20 @@ pub enum Refusal {
     DirNotADirectory,
     /// The directory holds entries a mount would hide.
     DirNotEmpty,
+    /// A different filesystem or endpoint is already mounted there; this module
+    /// never unmounts, so a person must.
+    MountedElsewhere,
+    /// `mount_webdav` succeeded but the path is still not the expected mount
+    /// point, so another attempt could only stack mounts.
+    MountNotVisible,
     /// Check mode only: the path is an unmounted empty directory.
     NotMounted,
 }
 
 impl Refusal {
     /// Whether waiting could cure the refusal. An unreachable endpoint can come
-    /// back; a path that holds the wrong thing needs a person.
+    /// back and a missing mount is what the supervisor repairs; a path that
+    /// holds the wrong thing needs a person.
     #[must_use]
     pub const fn is_transient(self) -> bool {
         matches!(self, Self::EndpointUnreachable | Self::NotMounted)
@@ -186,6 +212,7 @@ pub enum Decision {
 pub const fn decide(observation: Observation) -> Decision {
     match observation {
         Observation::Mounted => Decision::Healthy,
+        Observation::OtherMount => Decision::Refuse(Refusal::MountedElsewhere),
         Observation::Unmounted {
             dir,
             endpoint_reachable,
@@ -197,6 +224,15 @@ pub const fn decide(observation: Observation) -> Decision {
             DirState::Empty => Decision::Refuse(Refusal::EndpointUnreachable),
         },
     }
+}
+
+/// Whether to repair a missing mount or only report it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Fail when the mount is missing.
+    Check,
+    /// Mount the endpoint again when it is missing.
+    Repair,
 }
 
 /// Decide what to do for an observation in a given mode.
@@ -239,11 +275,11 @@ impl std::error::Error for Refused {}
 
 fn refused(reason: Refusal, spec: &WatchSpec) -> anyhow::Error {
     let dir = spec.dir().display();
+    let url = spec.url();
     let message = match reason {
-        Refusal::EndpointUnreachable => format!(
-            "{dir} is not mounted and {} did not answer, so it was not mounted",
-            spec.url()
-        ),
+        Refusal::EndpointUnreachable => {
+            format!("{dir} is not mounted and {url} did not answer, so it cannot be mounted")
+        }
         Refusal::DirMissing => {
             format!("{dir} is not mounted and does not exist; it is not created")
         }
@@ -251,23 +287,19 @@ fn refused(reason: Refusal, spec: &WatchSpec) -> anyhow::Error {
             format!("{dir} is not mounted and is a file or symbolic link, not a directory")
         }
         Refusal::DirNotEmpty => format!(
-            "{dir} is not mounted and holds files; mounting would hide them, so it was not mounted"
+            "{dir} is not mounted and holds files; mounting would hide them, so move them out first"
         ),
-        Refusal::NotMounted => format!(
-            "{dir} is an unmounted empty directory, not the adopted project mount of {}",
-            spec.url()
+        Refusal::MountedElsewhere => format!(
+            "{dir} has something other than {url} mounted on it; unmount it first, this command never unmounts"
         ),
+        Refusal::MountNotVisible => format!(
+            "mount_webdav succeeded but {dir} is still not a mount of {url}; not trying again, to avoid stacking mounts"
+        ),
+        Refusal::NotMounted => {
+            format!("{dir} is an unmounted empty directory, not the mount of {url}")
+        }
     };
     anyhow::Error::new(Refused { reason, message })
-}
-
-/// Whether to repair a missing mount or only report it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// Fail when the mount is missing.
-    Check,
-    /// Mount the endpoint again when it is missing.
-    Repair,
 }
 
 /// The result of one successful pass.
@@ -282,8 +314,8 @@ pub enum Outcome {
 /// The side effects the supervisor needs, so the logic runs against a fake.
 #[async_trait]
 pub trait MountHost: Send + Sync {
-    /// Report whether the directory is a mount point and, when it is not, what
-    /// it holds and whether the endpoint answers.
+    /// Report what is mounted at the directory and, when nothing is, what the
+    /// plain directory holds and whether the endpoint answers.
     async fn observe(&self, spec: &WatchSpec) -> Result<Observation>;
 
     /// Mount the endpoint at the directory, bounded by a timeout.
@@ -296,7 +328,9 @@ pub trait MountHost: Send + Sync {
 ///
 /// Returns a [`Refused`] error when the mount is missing and must not or cannot
 /// be mounted, and any I/O error from the host. The mount is verified after
-/// mounting, so a mount that reports success but is absent is an error.
+/// mounting, and a mount that reports success but is not visible is a
+/// permanent [`Refusal::MountNotVisible`], so a mismatch can never stack
+/// mounts.
 pub async fn run_once<H: MountHost + ?Sized>(
     host: &H,
     spec: &WatchSpec,
@@ -309,23 +343,22 @@ pub async fn run_once<H: MountHost + ?Sized>(
             host.mount(spec).await?;
             match host.observe(spec).await? {
                 Observation::Mounted => Ok(Outcome::Remounted),
-                Observation::Unmounted { .. } => bail!(
-                    "mount_webdav succeeded but {} is still not a mount point",
-                    spec.dir().display()
-                ),
+                Observation::OtherMount | Observation::Unmounted { .. } => {
+                    Err(refused(Refusal::MountNotVisible, spec))
+                }
             }
         }
     }
 }
 
 /// Keep the mount in place until `max_rounds` passes have run (forever when
-/// `None`).
+/// `None`; zero rounds returns at once).
 ///
 /// A transient problem (the endpoint is down, a mount attempt failed or
 /// stalled) is logged at error level and retried on the next round. A problem
-/// waiting cannot cure (the path holds files, is not a directory or is missing)
-/// ends the loop with an error, so a service manager reports the failure
-/// instead of retrying silently.
+/// waiting cannot cure (the path holds files, is not a directory, is missing or
+/// has another mount on it) ends the loop with an error, so a service manager
+/// reports the failure instead of retrying silently.
 ///
 /// # Errors
 ///
@@ -337,7 +370,7 @@ pub async fn watch<H: MountHost + ?Sized>(
     max_rounds: Option<u64>,
 ) -> Result<()> {
     let mut rounds = 0_u64;
-    loop {
+    while max_rounds != Some(rounds) {
         match run_once(host, spec, Mode::Repair).await {
             Ok(Outcome::Healthy) => {}
             Ok(Outcome::Remounted) => {
@@ -354,46 +387,126 @@ pub async fn watch<H: MountHost + ?Sized>(
             }
         }
         rounds += 1;
-        if max_rounds == Some(rounds) {
-            return Ok(());
+        if max_rounds != Some(rounds) {
+            tokio::time::sleep(interval).await;
         }
-        tokio::time::sleep(interval).await;
+    }
+    Ok(())
+}
+
+/// What the mount table says about a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableEntry {
+    /// Nothing is mounted at the directory.
+    Absent,
+    /// A `webdav` filesystem of the expected endpoint is mounted there.
+    Expected,
+    /// Some other filesystem, or another endpoint, is mounted there.
+    Other,
+}
+
+/// A path reduced to a form that compares equal across spellings that name
+/// the same directory on a case-insensitive volume: no trailing slash, no `.`
+/// or doubled separators, lower case.
+fn folded(path: &Path) -> String {
+    path.components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+/// Read `table`, the output of `mount`, for the directory.
+///
+/// Lines look like `source on /mount/point (fstype, option, ...)`. The mount
+/// point is what lies between the first ` on ` and the last ` (`, so a path
+/// with spaces or parentheses still matches. Paths compare case-insensitively
+/// (the default volume format is case-insensitive); Unicode normalisation
+/// forms are not folded. The filesystem is `Expected` only when its type is
+/// `webdav` and its source is the endpoint URL.
+#[must_use]
+pub fn table_entry(table: &str, dir: &Path, url: &Url) -> TableEntry {
+    let wanted = folded(dir);
+    let mut entry = TableEntry::Absent;
+    for line in table.lines() {
+        let Some((source, rest)) = line.split_once(" on ") else {
+            continue;
+        };
+        let Some((target, options)) = rest.rsplit_once(" (") else {
+            continue;
+        };
+        if folded(Path::new(target)) != wanted {
+            continue;
+        }
+        let webdav = options
+            .split(',')
+            .next()
+            .is_some_and(|kind| kind.trim() == "webdav");
+        if webdav && source == url.as_str() {
+            return TableEntry::Expected;
+        }
+        entry = TableEntry::Other;
+    }
+    entry
+}
+
+/// A time limit that ran out.
+#[derive(Debug)]
+struct TimedOut {
+    what: String,
+    limit: Duration,
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} did not finish within {:?}", self.what, self.limit)
     }
 }
 
-/// Whether `table`, the output of `mount`, lists a filesystem mounted at `dir`.
-///
-/// Lines look like `source on /mount/point (fstype, option, ...)`. The mount
-/// point is what lies between the first ` on ` and the last ` (`, so a path with
-/// spaces or parentheses still matches.
-#[must_use]
-pub fn mounted_at(table: &str, dir: &Path) -> bool {
-    table.lines().any(|line| {
-        let Some((_, rest)) = line.split_once(" on ") else {
-            return false;
-        };
-        let Some((target, _)) = rest.rsplit_once(" (") else {
-            return false;
-        };
-        Path::new(target) == dir
-    })
-}
+impl std::error::Error for TimedOut {}
 
-/// The real host: reads the mount table, answers an HTTP request and runs
-/// `mount_webdav`. Supported on macOS only.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SystemHost;
+/// Run blocking work on a detached thread and wait for it for at most `limit`.
+///
+/// A detached thread, not a runtime blocking task: when the work wedges on a
+/// hung volume the thread stays parked, and the runtime can still shut down
+/// and the process exit.
+async fn bounded_blocking<T: Send + 'static>(
+    what: &str,
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("mount-watch-io".to_owned())
+        .spawn(move || {
+            // The receiver is gone only after the time limit, when nobody wants the result.
+            sender.send(work()).ok();
+        })
+        .context("could not start a worker thread")?;
+    match tokio::time::timeout(limit, receiver).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) => bail!("{what} ended without a result"),
+        Err(_) => Err(anyhow::Error::new(TimedOut {
+            what: what.to_owned(),
+            limit,
+        })),
+    }
+}
 
 /// The directory path to compare with the mount table: the parent is resolved
 /// through symbolic links and the final component is kept as given, so a
 /// mount point is never itself looked up.
-fn comparable(dir: &Path) -> PathBuf {
-    match (dir.parent(), dir.file_name()) {
-        (Some(parent), Some(name)) => parent
-            .canonicalize()
-            .map_or_else(|_| dir.to_path_buf(), |resolved| resolved.join(name)),
-        _ => dir.to_path_buf(),
-    }
+async fn comparable(dir: &Path) -> Result<PathBuf> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Ok(dir.to_path_buf());
+    };
+    let parent = parent.to_path_buf();
+    let resolved = bounded_blocking(
+        "resolving the parent directory",
+        INSPECT_TIMEOUT,
+        move || parent.canonicalize(),
+    )
+    .await?;
+    Ok(resolved.map_or_else(|_| dir.to_path_buf(), |resolved| resolved.join(name)))
 }
 
 async fn run_bounded(
@@ -405,43 +518,58 @@ async fn run_bounded(
     command.args(args).stdin(Stdio::null()).kill_on_drop(true);
     tokio::time::timeout(limit, command.output())
         .await
-        .with_context(|| format!("`{program}` did not finish within {limit:?}"))?
+        .map_err(|_| {
+            anyhow::Error::new(TimedOut {
+                what: format!("`{program}`"),
+                limit,
+            })
+        })?
         .with_context(|| format!("could not run `{program}`"))
 }
 
+/// What a plain directory holds, read on a detached thread under a time limit.
 async fn inspect_dir(dir: &Path) -> Result<DirState> {
     let path = dir.to_path_buf();
-    let work = tokio::task::spawn_blocking(move || -> std::io::Result<DirState> {
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(DirState::Missing);
+    let inspected = bounded_blocking(
+        &format!("inspecting {}", dir.display()),
+        INSPECT_TIMEOUT,
+        move || -> std::io::Result<DirState> {
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(DirState::Missing);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                    return Ok(DirState::NotADirectory);
+                }
+                Err(error) => return Err(error),
+            };
+            if !metadata.is_dir() {
+                return Ok(DirState::NotADirectory);
             }
-            Err(error) => return Err(error),
-        };
-        if !metadata.is_dir() {
-            return Ok(DirState::NotADirectory);
-        }
-        Ok(if std::fs::read_dir(&path)?.next().is_some() {
-            DirState::NonEmpty
-        } else {
-            DirState::Empty
-        })
-    });
-    tokio::time::timeout(INSPECT_TIMEOUT, work)
-        .await
-        .with_context(|| {
-            format!(
-                "inspecting {} did not finish within {INSPECT_TIMEOUT:?}",
-                dir.display()
-            )
-        })?
-        .context("the directory inspection task failed")?
-        .with_context(|| format!("could not inspect {}", dir.display()))
+            match std::fs::read_dir(&path)?.next() {
+                None => Ok(DirState::Empty),
+                Some(Ok(_)) => Ok(DirState::NonEmpty),
+                Some(Err(error)) => Err(error),
+            }
+        },
+    )
+    .await?;
+    inspected.with_context(|| format!("could not inspect {}", dir.display()))
 }
 
+/// Whether the endpoint answers an HTTP request at all.
+///
+/// Any response below 500 counts, since the point is that something is
+/// serving; a 401 or 405 is an answer. The request never leaves the machine:
+/// proxies are bypassed and redirects are not followed.
 async fn endpoint_answers(url: &Url) -> bool {
-    let Ok(client) = reqwest::Client::builder().timeout(PROBE_TIMEOUT).build() else {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(PROBE_TIMEOUT)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
         return false;
     };
     let Ok(method) = reqwest::Method::from_bytes(b"PROPFIND") else {
@@ -452,30 +580,38 @@ async fn endpoint_answers(url: &Url) -> bool {
         .header("Depth", "0")
         .send()
         .await
-        .is_ok_and(|response| response.status().is_success())
+        .is_ok_and(|response| !response.status().is_server_error())
 }
+
+/// The real host: reads the mount table, answers an HTTP request and runs
+/// `mount_webdav`. Supported on macOS only.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemHost;
 
 #[async_trait]
 impl MountHost for SystemHost {
     async fn observe(&self, spec: &WatchSpec) -> Result<Observation> {
-        if !cfg!(target_os = "macos") {
-            bail!("mount-watch supports macOS only: it drives mount_webdav");
-        }
+        ensure_supported()?;
         let table = run_bounded("/sbin/mount", &[], TABLE_TIMEOUT).await?;
         let table = String::from_utf8_lossy(&table.stdout);
-        if mounted_at(&table, &comparable(spec.dir())) {
-            return Ok(Observation::Mounted);
+        match table_entry(&table, &comparable(spec.dir()).await?, spec.url()) {
+            TableEntry::Expected => return Ok(Observation::Mounted),
+            TableEntry::Other => return Ok(Observation::OtherMount),
+            TableEntry::Absent => {}
         }
+        // The endpoint is probed first and the directory inspected last, so the
+        // window between seeing it empty and mounting over it is as short as
+        // it can be. It cannot be closed: a consumer writing into the plain
+        // directory in that window has its files hidden by the mount.
+        let endpoint_reachable = endpoint_answers(spec.url()).await;
         Ok(Observation::Unmounted {
             dir: inspect_dir(spec.dir()).await?,
-            endpoint_reachable: endpoint_answers(spec.url()).await,
+            endpoint_reachable,
         })
     }
 
     async fn mount(&self, spec: &WatchSpec) -> Result<()> {
-        if !cfg!(target_os = "macos") {
-            bail!("mount-watch supports macOS only: it drives mount_webdav");
-        }
+        ensure_supported()?;
         let dir = spec.dir().to_string_lossy();
         let output = run_bounded(
             "/sbin/mount_webdav",
@@ -483,13 +619,16 @@ impl MountHost for SystemHost {
             MOUNT_TIMEOUT,
         )
         .await
-        .with_context(|| {
-            format!(
-                "mounting {} at {} failed; if mount_webdav stalled, a keychain prompt for this host is the usual cause, so use localhost",
-                spec.url(),
-                spec.dir().display()
-            )
-        })?;
+        .map_err(|error| {
+            if error.downcast_ref::<TimedOut>().is_some() {
+                error.context(
+                    "mount_webdav stalled; a keychain prompt for this host is the usual cause, so use localhost",
+                )
+            } else {
+                error
+            }
+        })
+        .with_context(|| format!("mounting {} at {} failed", spec.url(), spec.dir().display()))?;
         if !output.status.success() {
             bail!(
                 "mount_webdav failed ({}): {}",
@@ -505,9 +644,11 @@ impl MountHost for SystemHost {
 ///
 /// # Errors
 ///
-/// Returns an error when the arguments are invalid, in check mode when the mount
-/// is missing, and in supervise mode on a refusal waiting cannot cure.
+/// Returns an error on an unsupported platform, when the arguments are
+/// invalid, in check mode when the mount is missing, and in supervise mode on a
+/// refusal waiting cannot cure.
 pub async fn run(url: &str, dir: &Path, interval_secs: u64, check: bool) -> Result<()> {
+    ensure_supported()?;
     let spec = WatchSpec::new(url, dir)?;
     if check {
         run_once(&SystemHost, &spec, Mode::Check).await?;
