@@ -121,6 +121,20 @@ If you installed via Homebrew, `brew services start cascade` works out of the bo
 
 The daemon exits cleanly with a log message when no backends are configured, so a freshly-installed service does not crash-loop before `cascade backend add` has been run.
 
+### Keeping an adopted mount in place
+
+A directory that a consumer app reads and writes can be a `WebDAV` mount of a loopback Cascade endpoint, for example one reached through an SSH tunnel. When the `webdavfs_agent` behind a macOS mount exits, the path silently becomes an empty local directory and the consumer sees no data. `cascade mount-watch` detects that and mounts the endpoint again:
+
+```bash
+cascade mount-watch http://localhost:8080/shared/ /Users/me/project            # supervise, checking every 30 seconds
+cascade mount-watch --check http://localhost:8080/shared/ /Users/me/project    # check once, exit non-zero when the mount is missing
+cascade service install --mount-watch-url http://localhost:8080/shared/ --mount-watch-dir /Users/me/project
+```
+
+The supervisor holds no privacy grant. macOS gates opening files on a network volume (Network Volumes, Full Disk Access) by the process that opens them, which is the consumer, so the supervisor only reads the mount table, asks the endpoint a liveness question over HTTP and runs `mount_webdav`; it never opens a file through the mount. It never unmounts and never signals `webdavfs_agent`, because killing the agent while its mount is being unmounted wedges the kernel mount. It never mounts over a directory that holds files, since that would hide data written while the mount was gone.
+
+Use `localhost`, not `127.0.0.1`: `webdavfs_agent` looks up a keychain internet password for the exact host string, and an unrelated item for the numeric address makes the mount block on a prompt nobody can answer. A numeric loopback address is rewritten to `localhost`. An unreachable endpoint or a failed or stalled `mount_webdav` is logged as an error and retried every interval. A directory that holds files, is not a directory or does not exist ends the supervisor with an error, so a service manager reports it instead of retrying silently. `--check` runs once and fails, without mounting, when the path is an unmounted empty directory.
+
 ## Build, test, and lint
 
 ```bash
