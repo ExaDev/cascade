@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.173](https://github.com/ExaDev/cascade/compare/cascade-v0.1.172...cascade-v0.1.173) - 2026-12-20
+
+### Fixed
+
+- *(init)* write the local backend root under the key the backend reads
+
 ## [0.1.172](https://github.com/ExaDev/cascade/compare/cascade-v0.1.171...cascade-v0.1.172) - 2026-12-20
 
 ### Added

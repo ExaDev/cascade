@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.173](https://github.com/ExaDev/cascade/compare/cascade-leasefs-v0.1.172...cascade-leasefs-v0.1.173) - 2026-12-20
+
+### Added
+
+- *(m7)* add multi-peer CAS/WAL replication over wire-mesh-tokio and APFS F_FULLFSYNC backend
+- *(m2)* add Cauchy RS, 1+m WAL, CLOCK_BOOTTIME ABD, Loop 1 & Spike S1 io_uring recall
+- *(m1)* add leasefs CasLeaseStore, presenter-vm-attach, and presenter-fuse split DAX (Spike S3)
+
+### Fixed
+
+- *(m7)* satisfy Windows clippy const fn and cfg durability test in cascade-leasefs
+- *(m7)* pin cross-OS fabric-schema/traits and cfg-gate unix cas-direct
+
+### Other
+
+- release v0.1.172 [skip ci]
+- release v0.1.171 [skip ci]
+- release v0.1.170 [skip ci]
+- release v0.1.169 [skip ci]
+
 ## [0.1.172](https://github.com/ExaDev/cascade/compare/cascade-leasefs-v0.1.171...cascade-leasefs-v0.1.172) - 2026-12-20
 
 ### Added
