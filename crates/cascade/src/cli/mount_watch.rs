@@ -73,12 +73,6 @@ impl WatchSpec {
         if parsed.query().is_some() || parsed.fragment().is_some() {
             bail!("the mount URL must not have a query or fragment");
         }
-        if parsed.port().is_none() {
-            bail!("the mount URL must name an explicit port");
-        }
-        if !parsed.path().ends_with('/') {
-            bail!("the mount URL must end with a slash");
-        }
         let host = parsed.host_str().unwrap_or_default();
         let numeric_loopback = host
             .trim_matches(['[', ']'])
@@ -90,6 +84,12 @@ impl WatchSpec {
                 .context("could not rewrite the loopback address to localhost")?;
         } else if host != "localhost" {
             bail!("the mount URL must point at a loopback address, not `{host}`");
+        }
+        if parsed.port().is_none() {
+            bail!("the mount URL must name an explicit port");
+        }
+        if !parsed.path().ends_with('/') {
+            bail!("the mount URL must end with a slash");
         }
         if !dir.is_absolute() {
             bail!("the mount directory must be an absolute path");
@@ -199,6 +199,21 @@ pub const fn decide(observation: Observation) -> Decision {
     }
 }
 
+/// Decide what to do for an observation in a given mode.
+///
+/// Check mode never mounts and reports an unmounted empty directory as not
+/// mounted whether or not the endpoint answers, so the failure names the real
+/// problem (the mount is missing) and not a side issue.
+#[must_use]
+pub const fn decide_for(mode: Mode, observation: Observation) -> Decision {
+    match (mode, decide(observation)) {
+        (Mode::Check, Decision::Mount | Decision::Refuse(Refusal::EndpointUnreachable)) => {
+            Decision::Refuse(Refusal::NotMounted)
+        }
+        (_, decision) => decision,
+    }
+}
+
 /// A refusal carried as an error, so callers can tell it from an I/O failure.
 #[derive(Debug)]
 pub struct Refused {
@@ -287,22 +302,19 @@ pub async fn run_once<H: MountHost + ?Sized>(
     spec: &WatchSpec,
     mode: Mode,
 ) -> Result<Outcome> {
-    match decide(host.observe(spec).await?) {
+    match decide_for(mode, host.observe(spec).await?) {
         Decision::Healthy => Ok(Outcome::Healthy),
         Decision::Refuse(reason) => Err(refused(reason, spec)),
-        Decision::Mount => match mode {
-            Mode::Check => Err(refused(Refusal::NotMounted, spec)),
-            Mode::Repair => {
-                host.mount(spec).await?;
-                match host.observe(spec).await? {
-                    Observation::Mounted => Ok(Outcome::Remounted),
-                    Observation::Unmounted { .. } => bail!(
-                        "mount_webdav succeeded but {} is still not a mount point",
-                        spec.dir().display()
-                    ),
-                }
+        Decision::Mount => {
+            host.mount(spec).await?;
+            match host.observe(spec).await? {
+                Observation::Mounted => Ok(Outcome::Remounted),
+                Observation::Unmounted { .. } => bail!(
+                    "mount_webdav succeeded but {} is still not a mount point",
+                    spec.dir().display()
+                ),
             }
-        },
+        }
     }
 }
 
