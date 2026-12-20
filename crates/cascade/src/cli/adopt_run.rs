@@ -70,6 +70,12 @@ pub struct RunReport {
 /// The top-level directory that holds every origin's variants; a source file under it cannot be adopted, since its path would collide with a variant.
 const RESERVED_PREFIX: &str = ".hosts/";
 
+/// How many times a path refused as taken, yet not listed, is probed again before the file is reported as failed.
+const STORE_ATTEMPTS: u32 = 6;
+
+/// The pause before the first new probe; each later pause doubles.
+const FIRST_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// The path a file takes when its own path holds different bytes.
 #[must_use]
 pub fn variant_path(origin: &str, rel: &str) -> String {
@@ -110,8 +116,9 @@ pub async fn adopt_file(
     size: u64,
     write: bool,
 ) -> Result<Outcome> {
-    // A path found absent can be taken by another adopter before the write lands, which the create-only write reports as `Exists`; probing again then classifies what that adopter stored.
-    for _ in 0..3 {
+    // A path found absent can already be taken: a peer's file reaches the create-only write's check before this node's own listing shows it. The write then answers `Exists`, and probing again after a pause classifies what the peer stored.
+    let mut pause = FIRST_RETRY_PAUSE;
+    for _ in 0..STORE_ATTEMPTS {
         match remote.probe(rel, source, size).await? {
             Probe::Same => return Ok(Outcome::Identical),
             Probe::Different => {
@@ -121,10 +128,14 @@ pub async fn adopt_file(
                 if !write || remote.put_new(rel, source, size).await? == Put::Created {
                     return Ok(Outcome::Added);
                 }
+                tokio::time::sleep(pause).await;
+                pause *= 2;
             }
         }
     }
-    bail!("{rel} kept being taken by another adopter while it was being stored")
+    bail!(
+        "{rel} is refused as already taken but is still not listed after {STORE_ATTEMPTS} attempts"
+    )
 }
 
 async fn adopt_variant(
