@@ -81,6 +81,9 @@ fn the_report_names_each_outcome_and_the_first_failures() {
         identical: 2,
         variants: 1,
         bytes_stored: 40,
+        skipped_dirs: 4,
+        skipped_files: 5,
+        symlinks: 6,
         failed: vec![("a/b".to_string(), "boom".to_string())],
     };
     let text = render_report(Path::new("/src"), &report, false);
@@ -88,6 +91,10 @@ fn the_report_names_each_outcome_and_the_first_failures() {
     assert!(text.contains("3 files were added"), "{text}");
     assert!(text.contains("same bytes: 2"), "{text}");
     assert!(text.contains("other bytes: 1"), "{text}");
+    assert!(
+        text.contains("4 directories (never entered), 5 files, and 6 symbolic links"),
+        "{text}"
+    );
     assert!(text.contains("Failed: 1"), "{text}");
     assert!(text.contains("  a/b: boom"), "{text}");
     let dry = render_report(Path::new("/src"), &report, true);
@@ -96,7 +103,7 @@ fn the_report_names_each_outcome_and_the_first_failures() {
 }
 
 #[tokio::test]
-async fn an_adoption_with_a_bad_url_fails_before_reading_the_tree() {
+async fn an_adoption_with_a_bad_url_fails() {
     let dir = tree();
     let command = AdoptCommand::Run {
         dir: dir.path().to_path_buf(),

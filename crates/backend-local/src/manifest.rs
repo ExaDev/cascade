@@ -706,6 +706,11 @@ mod tests {
         let dir = ignored_tree().await;
         let sealed = dir.path().join("node_modules");
         std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&sealed).is_ok() {
+            // Permissions are not enforced (the tests run as root), so entering the directory would succeed and this test could not tell pruning from entering.
+            std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
         let walked = walk_tree(dir.path(), &[]).await;
         std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
@@ -821,6 +826,7 @@ mod tests {
             std::os::unix::fs::PermissionsExt::from_mode(0o000),
         )
         .unwrap();
+        let permissions_enforced = std::fs::read_dir(root.join("repo/node_modules")).is_err();
         let plan = walk_plan(root, &[Preset::Secrets, Preset::Regenerable]).unwrap();
         std::fs::set_permissions(
             root.join("repo/node_modules"),
@@ -835,7 +841,12 @@ mod tests {
             "target and node_modules are pruned, not entered"
         );
         assert_eq!(plan.skipped_files, 1, "the .env file");
-        assert!(plan.unreadable.is_empty());
+        assert!(
+            plan.unreadable.is_empty(),
+            "a pruned directory must not be read: {:?}",
+            plan.unreadable
+        );
+        assert!(permissions_enforced || plan.skipped_dirs == 2);
         assert_eq!(plan.top_level["repo"], (2, 21));
         assert_eq!(plan.top_level["notes"], (1, 3));
         assert_eq!(plan.largest[0], ("repo/src/main.rs".to_string(), 12));

@@ -68,6 +68,12 @@ pub struct RunReport {
     pub variants: u64,
     /// Bytes of the files stored, at either path.
     pub bytes_stored: u64,
+    /// Directories the exclusions left out, never entered.
+    pub skipped_dirs: u64,
+    /// Files the exclusions left out.
+    pub skipped_files: u64,
+    /// Symbolic links met and not stored.
+    pub symlinks: u64,
     /// Entries the walk could not read, and files that could not be adopted, each with its reason.
     pub failed: Vec<(String, String)>,
 }
@@ -80,6 +86,11 @@ const STORE_ATTEMPTS: u32 = 6;
 
 /// The pause before the first new probe; each later pause doubles.
 const FIRST_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether a source path is the variant directory itself or lies under it, so adopting it would collide with a variant.
+fn is_reserved(rel: &str) -> bool {
+    rel == RESERVED_PREFIX.trim_end_matches('/') || rel.starts_with(RESERVED_PREFIX)
+}
 
 /// The path a file takes when its own path holds different bytes.
 #[must_use]
@@ -123,7 +134,7 @@ pub async fn adopt_file(
 ) -> Result<Outcome> {
     // A path found absent can already be taken: a peer's file reaches the create-only write's check before this node's own listing shows it. The write then answers `Exists`, and probing again after a pause classifies what the peer stored.
     let mut pause = FIRST_RETRY_PAUSE;
-    for _ in 0..STORE_ATTEMPTS {
+    for attempt in 1..=STORE_ATTEMPTS {
         match remote.probe(rel, source, size).await? {
             Probe::Same => return Ok(Outcome::Identical),
             Probe::Different => {
@@ -133,8 +144,10 @@ pub async fn adopt_file(
                 if !write || remote.put_new(rel, source, size).await? == Put::Created {
                     return Ok(Outcome::Added);
                 }
-                tokio::time::sleep(pause).await;
-                pause *= 2;
+                if attempt < STORE_ATTEMPTS {
+                    tokio::time::sleep(pause).await;
+                    pause *= 2;
+                }
             }
         }
     }
@@ -191,7 +204,7 @@ pub async fn run_adoption(
             let mut files = Vec::new();
             let mut report = RunReport::default();
             walk_visit(&root, &presets, &mut |event| match event {
-                WalkEvent::File { relative, .. } if relative.starts_with(RESERVED_PREFIX) => {
+                WalkEvent::File { relative, .. } if is_reserved(&relative) => {
                     report.failed.push((
                         relative,
                         "inside the reserved variant directory".to_string(),
@@ -199,7 +212,9 @@ pub async fn run_adoption(
                 }
                 WalkEvent::File { relative, size } => files.push((relative, size)),
                 WalkEvent::Unreadable(reason) => report.failed.push((String::new(), reason)),
-                WalkEvent::SkippedDir | WalkEvent::SkippedFile | WalkEvent::Symlink => {}
+                WalkEvent::SkippedDir => report.skipped_dirs += 1,
+                WalkEvent::SkippedFile => report.skipped_files += 1,
+                WalkEvent::Symlink => report.symlinks += 1,
             })?;
             files.sort();
             Ok((files, report))

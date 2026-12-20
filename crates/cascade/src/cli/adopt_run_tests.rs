@@ -298,3 +298,28 @@ async fn an_unready_remote_stops_the_adoption_before_any_file_is_tried() {
         .unwrap_err();
     assert!(error.to_string().contains("cannot reach"), "{error:#}");
 }
+
+#[tokio::test]
+async fn a_source_file_named_like_the_variant_directory_is_refused() {
+    let remote = Memory::holding(&[]);
+    let dir = source(&[
+        (".hosts", b"a file where the variants would go"),
+        ("ok.txt", b"ok"),
+    ]);
+    let report = adopt(&remote, "alpha", &dir, true).await;
+    assert_eq!(report.added, 1);
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, ".hosts");
+}
+
+#[tokio::test]
+async fn the_report_counts_what_the_exclusions_left_out() {
+    let remote = Memory::holding(&[]);
+    let dir = source(&[
+        ("repo/.env", b"KEY=value"),
+        ("repo/node_modules/x/index.js", b"x"),
+        ("repo/main.rs", b"fn main() {}"),
+    ]);
+    let report = adopt(&remote, "alpha", &dir, true).await;
+    assert_eq!((report.skipped_dirs, report.skipped_files), (1, 1));
+}
