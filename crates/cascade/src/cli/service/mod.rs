@@ -26,12 +26,15 @@
 //! nothing there.
 
 use std::io::IsTerminal as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use async_trait::async_trait;
+use data_encoding::HEXLOWER;
+use sha2::{Digest, Sha256};
 
 use super::CliContext;
+use super::mount_watch::WatchSpec;
 
 mod linux;
 mod macos;
@@ -43,6 +46,43 @@ mod windows;
 /// unambiguously in systemd and Task Scheduler. The same string is the launchd
 /// `Label`, the systemd unit stem, and the Scheduled Task name.
 pub const SERVICE_LABEL: &str = "io.cascade.daemon";
+
+/// The label prefix of a `mount-watch` service; a short digest of the watched
+/// directory follows it, so each supervised mount has its own registration.
+pub const MOUNT_WATCH_LABEL_PREFIX: &str = "io.cascade.mount-watch";
+
+/// What `cascade service` manages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceTarget {
+    /// The Cascade daemon (`cascade start`).
+    Daemon,
+    /// A supervisor that keeps one loopback `WebDAV` mount in place
+    /// (`cascade mount-watch`).
+    MountWatch {
+        /// The loopback endpoint to mount.
+        url: String,
+        /// The directory it is mounted at.
+        dir: PathBuf,
+    },
+}
+
+impl ServiceTarget {
+    /// Build the target from the two optional `--mount-watch-*` flags.
+    ///
+    /// Neither flag selects the daemon, both select the mount supervisor, and a
+    /// single flag is an error because the supervisor needs both.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when only one of the two flags is given.
+    pub fn from_options(url: Option<String>, dir: Option<PathBuf>) -> Result<Self> {
+        match (url, dir) {
+            (None, None) => Ok(Self::Daemon),
+            (Some(url), Some(dir)) => Ok(Self::MountWatch { url, dir }),
+            _ => anyhow::bail!("--mount-watch-url and --mount-watch-dir must be given together"),
+        }
+    }
+}
 
 /// Which OS scope a service is installed into.
 ///
@@ -118,6 +158,54 @@ impl ServiceSpec {
             args: vec!["start".to_owned()],
             stdout_log: ctx.config_dir.join("cascade.out.log"),
             stderr_log: ctx.config_dir.join("cascade.err.log"),
+            working_dir: ctx.config_dir.clone(),
+            keep_alive: true,
+            run_at_load: true,
+        })
+    }
+}
+
+impl ServiceSpec {
+    /// Build the spec for a [`ServiceTarget`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the executable path cannot be resolved or, for a
+    /// mount supervisor, the endpoint or directory is not valid.
+    pub fn for_target(ctx: &CliContext, target: &ServiceTarget) -> Result<Self> {
+        match target {
+            ServiceTarget::Daemon => Self::from_context(ctx),
+            ServiceTarget::MountWatch { url, dir } => Self::mount_watch(ctx, url, dir),
+        }
+    }
+
+    /// Build the spec that runs `cascade mount-watch` for one mount.
+    ///
+    /// The label carries a short digest of the directory, so two supervised
+    /// mounts never share a registration and one mount always maps to the same
+    /// label. Both are validated here, so an invalid pair is rejected at
+    /// install time and not on the first start.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint or directory is not valid or the
+    /// executable path cannot be resolved.
+    pub fn mount_watch(ctx: &CliContext, url: &str, dir: &Path) -> Result<Self> {
+        let watch = WatchSpec::new(url, dir)?;
+        let program = std::env::current_exe()
+            .map_err(|e| anyhow::anyhow!("could not resolve the cascade executable path: {e}"))?;
+        let digest = HEXLOWER.encode(&Sha256::digest(watch.dir().as_os_str().as_encoded_bytes()));
+        let suffix: String = digest.chars().take(8).collect();
+        Ok(Self {
+            label: format!("{MOUNT_WATCH_LABEL_PREFIX}.{suffix}"),
+            program,
+            args: vec![
+                "mount-watch".to_owned(),
+                watch.url().as_str().to_owned(),
+                watch.dir().to_string_lossy().into_owned(),
+            ],
+            stdout_log: ctx.config_dir.join(format!("mount-watch-{suffix}.out.log")),
+            stderr_log: ctx.config_dir.join(format!("mount-watch-{suffix}.err.log")),
             working_dir: ctx.config_dir.clone(),
             keep_alive: true,
             run_at_load: true,
@@ -401,7 +489,12 @@ fn prompt_desktop_scope(_session: Session) -> ServiceScope {
 /// # Errors
 ///
 /// Propagates any error from spec construction or the platform adapter.
-pub async fn run(ctx: &CliContext, action: ServiceAction, request: ScopeRequest) -> Result<()> {
+pub async fn run(
+    ctx: &CliContext,
+    action: ServiceAction,
+    request: ScopeRequest,
+    target: &ServiceTarget,
+) -> Result<()> {
     let session = Session::probe();
     let decision = resolve_scope(request, session, prompt_desktop_scope);
     println!(
@@ -410,7 +503,7 @@ pub async fn run(ctx: &CliContext, action: ServiceAction, request: ScopeRequest)
         decision.reason
     );
 
-    let spec = ServiceSpec::from_context(ctx)?;
+    let spec = ServiceSpec::for_target(ctx, target)?;
     let manager = manager_for(decision.scope);
     match action {
         ServiceAction::Install => manager.install(&spec).await,
@@ -492,6 +585,93 @@ mod tests {
         assert!(spec.run_at_load);
         // The program is the running test binary, not a guessed path.
         assert!(spec.program.is_absolute());
+    }
+
+    fn test_ctx() -> CliContext {
+        CliContext {
+            config_dir: PathBuf::from("/home/u/.config/cascade"),
+            db_path: PathBuf::from("/home/u/.config/cascade/state.db"),
+            pid_path: PathBuf::from("/home/u/.config/cascade/cascade.pid"),
+        }
+    }
+
+    #[test]
+    fn mount_watch_spec_runs_the_supervisor_for_one_directory() {
+        let ctx = test_ctx();
+        let spec = ServiceSpec::mount_watch(
+            &ctx,
+            "http://127.0.0.1:8080/shared/",
+            Path::new("/consumers/project"),
+        )
+        .unwrap();
+        assert!(
+            spec.label
+                .starts_with(&format!("{MOUNT_WATCH_LABEL_PREFIX}."))
+        );
+        // The numeric loopback host is normalised to localhost.
+        assert_eq!(
+            spec.args,
+            vec![
+                "mount-watch".to_owned(),
+                "http://localhost:8080/shared/".to_owned(),
+                "/consumers/project".to_owned(),
+            ]
+        );
+        assert!(spec.keep_alive);
+        assert!(spec.run_at_load);
+        assert_eq!(spec.working_dir, ctx.config_dir);
+        assert!(spec.stdout_log.starts_with(&ctx.config_dir));
+    }
+
+    #[test]
+    fn mount_watch_label_follows_the_directory_only() {
+        let ctx = test_ctx();
+        let label = |url: &str, dir: &str| {
+            ServiceSpec::mount_watch(&ctx, url, Path::new(dir))
+                .unwrap()
+                .label
+        };
+        let one = label("http://localhost:8080/shared/", "/consumers/one");
+        assert_eq!(one, label("http://localhost:9090/other/", "/consumers/one"));
+        assert_ne!(
+            one,
+            label("http://localhost:8080/shared/", "/consumers/two")
+        );
+        assert_ne!(one, SERVICE_LABEL);
+    }
+
+    #[test]
+    fn mount_watch_spec_rejects_an_invalid_endpoint_at_install_time() {
+        let ctx = test_ctx();
+        assert!(
+            ServiceSpec::mount_watch(&ctx, "http://example.com:80/", Path::new("/consumers/one"))
+                .is_err()
+        );
+        assert!(
+            ServiceSpec::mount_watch(&ctx, "http://localhost:8080/shared/", Path::new("relative"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn target_needs_both_mount_watch_options_or_neither() {
+        assert_eq!(
+            ServiceTarget::from_options(None, None).unwrap(),
+            ServiceTarget::Daemon
+        );
+        assert_eq!(
+            ServiceTarget::from_options(
+                Some("http://localhost:1/".to_owned()),
+                Some(PathBuf::from("/d"))
+            )
+            .unwrap(),
+            ServiceTarget::MountWatch {
+                url: "http://localhost:1/".to_owned(),
+                dir: PathBuf::from("/d")
+            }
+        );
+        assert!(ServiceTarget::from_options(Some("http://localhost:1/".to_owned()), None).is_err());
+        assert!(ServiceTarget::from_options(None, Some(PathBuf::from("/d"))).is_err());
     }
 
     #[test]

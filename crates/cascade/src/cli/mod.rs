@@ -6,6 +6,7 @@ pub mod files;
 pub mod grant;
 pub mod init;
 pub mod mount;
+pub mod mount_watch;
 /// Engine-backed `ContentProvider` for the Windows `ProjFS` presenter.
 /// Only the Windows daemon wires it up in production, so the module is
 /// Windows-gated — but it is plain cross-platform Rust, so it is also
@@ -413,6 +414,37 @@ pub enum Commands {
         /// but not yet implemented — selecting it errors with guidance.
         #[arg(long, global = true)]
         system: bool,
+
+        /// Manage the supervisor that keeps this loopback `WebDAV` endpoint
+        /// mounted (see `cascade mount-watch`) instead of the daemon. Needs
+        /// `--mount-watch-dir`.
+        #[arg(long, global = true, requires = "mount_watch_dir")]
+        mount_watch_url: Option<String>,
+
+        /// The directory the supervised endpoint is mounted at. Needs
+        /// `--mount-watch-url`.
+        #[arg(long, global = true, requires = "mount_watch_url")]
+        mount_watch_dir: Option<PathBuf>,
+    },
+
+    /// Keep a loopback `WebDAV` mount in place: mount it again when it goes missing
+    #[command(name = "mount-watch")]
+    MountWatch {
+        /// Loopback endpoint to mount, with an explicit port and a trailing slash
+        /// (for example `http://localhost:8080/shared/`)
+        url: String,
+
+        /// Absolute path of the directory the endpoint is mounted at; it must be
+        /// an empty directory whenever nothing is mounted there
+        dir: PathBuf,
+
+        /// Seconds between checks
+        #[arg(long, default_value_t = 30)]
+        interval_secs: u64,
+
+        /// Check once and fail when the mount is missing, without mounting
+        #[arg(long)]
+        check: bool,
     },
 
     /// PWA authentication: pairing codes, device codes, and shared secrets
@@ -1090,13 +1122,23 @@ impl Cli {
                 command,
                 user,
                 system,
+                mount_watch_url,
+                mount_watch_dir,
             } => {
                 // Scope resolution is owned by the service module: an explicit
                 // flag wins, otherwise the session is inferred, with a
                 // TTY-gated prompt only at the interactive-desktop boundary.
                 let request = service::ScopeRequest::from_flags(user, system);
-                service::run(ctx, command.into_action(), request).await
+                let target =
+                    service::ServiceTarget::from_options(mount_watch_url, mount_watch_dir)?;
+                service::run(ctx, command.into_action(), request, &target).await
             }
+            Commands::MountWatch {
+                url,
+                dir,
+                interval_secs,
+                check,
+            } => mount_watch::run(&url, &dir, interval_secs, check).await,
             Commands::Auth { command } => auth::pwa_auth(ctx, command).await,
             Commands::Ls { path } => files::ls(ctx, &path).await,
             Commands::Cat { path } => files::cat(ctx, &path).await,
@@ -1129,6 +1171,54 @@ mod tests {
     }
 
     #[test]
+    fn parse_mount_watch_takes_an_endpoint_and_a_directory() {
+        let cli = Cli::try_parse_from([
+            "cascade",
+            "mount-watch",
+            "http://localhost:8080/shared/",
+            "/consumers/project",
+            "--interval-secs",
+            "10",
+            "--check",
+        ])
+        .expect("mount-watch should parse");
+        let Commands::MountWatch {
+            url,
+            dir,
+            interval_secs,
+            check,
+        } = cli.command
+        else {
+            panic!("expected a mount-watch subcommand");
+        };
+        assert_eq!(url, "http://localhost:8080/shared/");
+        assert_eq!(dir, PathBuf::from("/consumers/project"));
+        assert_eq!(interval_secs, 10);
+        assert!(check);
+    }
+
+    #[test]
+    fn parse_mount_watch_defaults_to_supervising_every_thirty_seconds() {
+        let cli = Cli::try_parse_from([
+            "cascade",
+            "mount-watch",
+            "http://localhost:8080/shared/",
+            "/consumers/project",
+        ])
+        .expect("mount-watch should parse");
+        let Commands::MountWatch {
+            interval_secs,
+            check,
+            ..
+        } = cli.command
+        else {
+            panic!("expected a mount-watch subcommand");
+        };
+        assert_eq!(interval_secs, 30);
+        assert!(!check);
+    }
+
+    #[test]
     fn parse_service_install_defaults_to_user_scope() {
         let cli = Cli::try_parse_from(["cascade", "service", "install"])
             .expect("service install should parse");
@@ -1136,13 +1226,54 @@ mod tests {
             command,
             user,
             system,
+            mount_watch_url,
+            mount_watch_dir,
         } = cli.command
         else {
             panic!("expected a service subcommand");
         };
         assert!(!user, "no scope flag given");
         assert!(!system, "no scope flag given");
+        assert!(mount_watch_url.is_none() && mount_watch_dir.is_none());
         assert_eq!(command.into_action(), service::ServiceAction::Install);
+    }
+
+    #[test]
+    fn parse_service_install_for_a_mount_watch_needs_both_options() {
+        let cli = Cli::try_parse_from([
+            "cascade",
+            "service",
+            "install",
+            "--mount-watch-url",
+            "http://localhost:8080/shared/",
+            "--mount-watch-dir",
+            "/consumers/project",
+        ])
+        .expect("both options should parse");
+        let Commands::Service {
+            mount_watch_url,
+            mount_watch_dir,
+            ..
+        } = cli.command
+        else {
+            panic!("expected a service subcommand");
+        };
+        assert_eq!(
+            mount_watch_url.as_deref(),
+            Some("http://localhost:8080/shared/")
+        );
+        assert_eq!(mount_watch_dir, Some(PathBuf::from("/consumers/project")));
+
+        for lone in [
+            ["--mount-watch-url", "http://localhost:8080/shared/"],
+            ["--mount-watch-dir", "/consumers/project"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["cascade", "service", "install", lone[0], lone[1]]).is_err(),
+                "{} alone must be rejected",
+                lone[0]
+            );
+        }
     }
 
     #[test]
