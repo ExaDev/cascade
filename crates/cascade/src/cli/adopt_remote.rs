@@ -35,9 +35,9 @@ impl WebDavRemote {
     ///
     /// Returns an error when `base` is not a hierarchical `http` or `https` URL.
     pub fn new(base: &str) -> Result<Self> {
-        let base = Url::parse(base).with_context(|| format!("{base:?} is not a URL"))?;
+        let base = Url::parse(base).context("the endpoint is not a valid URL")?;
         if !matches!(base.scheme(), "http" | "https") || base.cannot_be_a_base() {
-            bail!("{base} must be an http or https URL");
+            bail!("{} must be an http or https URL", shown(&base));
         }
         let client = Client::builder()
             .no_proxy()
@@ -56,7 +56,7 @@ impl WebDavRemote {
     fn url(&self, rel: &str) -> Result<Url> {
         let mut url = self.base.clone();
         url.path_segments_mut()
-            .map_err(|()| anyhow::anyhow!("{} cannot hold a path", self.base))?
+            .map_err(|()| anyhow::anyhow!("{} cannot hold a path", shown(&self.base)))?
             .pop_if_empty()
             .extend(rel.split('/'));
         Ok(url)
@@ -90,6 +90,15 @@ impl WebDavRemote {
     }
 }
 
+/// A URL as it may be shown: without any user name or password it carries.
+fn shown(url: &Url) -> String {
+    let mut plain = url.clone();
+    // Clearing credentials only fails for a URL that cannot hold them, which holds none to show.
+    let _ = plain.set_username("");
+    let _ = plain.set_password(None);
+    plain.to_string()
+}
+
 /// The SHA-256 of a local file, read in chunks.
 async fn sha256_file(path: &Path) -> Result<[u8; 32]> {
     let mut file = tokio::fs::File::open(path)
@@ -115,18 +124,21 @@ impl Remote for WebDavRemote {
             .request(method, self.base.clone())
             .send()
             .await
-            .with_context(|| format!("cannot reach {}", self.base))?;
-        match response.status() {
-            StatusCode::UNAUTHORIZED
-            | StatusCode::FORBIDDEN
-            | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
-                bail!(
-                    "{} refused access: it answered {}",
-                    self.base,
-                    response.status()
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "cannot reach {}: {}",
+                    shown(&self.base),
+                    error.without_url()
                 )
-            }
-            _ => Ok(()),
+            })?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            bail!(
+                "{} is not usable: it answered {}",
+                shown(&self.base),
+                response.status()
+            )
         }
     }
 
@@ -168,19 +180,27 @@ impl Remote for WebDavRemote {
         let file = tokio::fs::File::open(source)
             .await
             .with_context(|| format!("cannot open {}", source.display()))?;
+        // The size came from the walk. A file that has grown since would be sent cut to that length and stored as if it were whole, so the handle's size is checked again once the upload is done.
+        let handle = file.try_clone().await?;
         let response = self
             .client
             .put(self.url(rel)?)
             .header(IF_NONE_MATCH, "*")
             .header(CONTENT_LENGTH, size)
-            .body(Body::wrap_stream(ReaderStream::new(file)))
+            .body(Body::wrap_stream(ReaderStream::new(file.take(size))))
             .send()
             .await?;
-        match response.status() {
-            StatusCode::PRECONDITION_FAILED => Ok(Put::Exists),
-            status if status.is_success() => Ok(Put::Created),
+        let put = match response.status() {
+            StatusCode::PRECONDITION_FAILED => return Ok(Put::Exists),
+            status if status.is_success() => Put::Created,
             status => bail!("PUT {rel} answered {status}"),
+        };
+        if handle.metadata().await?.len() != size {
+            bail!(
+                "{rel} changed size while it was being stored, so the stored copy may be cut short: adopt it again"
+            );
         }
+        Ok(put)
     }
 }
 

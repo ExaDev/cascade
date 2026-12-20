@@ -86,6 +86,8 @@ async fn serve(tree: Arc<std::sync::Mutex<Tree>>) -> String {
                     tree.requests.push(format!("{method} {path}"));
                     let parent_exists = parent.is_empty() || tree.dirs.contains(&parent);
                     match method.as_str() {
+                        "OPTIONS" if path.starts_with("denied") => (401, Vec::new()),
+                        "OPTIONS" => (200, Vec::new()),
                         "MKCOL" if tree.dirs.contains(&path) => (405, Vec::new()),
                         "MKCOL" | "PUT" if !parent_exists => (409, Vec::new()),
                         "MKCOL" => {
@@ -253,4 +255,37 @@ async fn a_listening_endpoint_is_ready() {
     let tree = Arc::new(std::sync::Mutex::new(Tree::default()));
     let remote = WebDavRemote::new(&serve(tree).await).unwrap();
     remote.ready().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_endpoint_that_refuses_access_is_not_ready() {
+    let tree = Arc::new(std::sync::Mutex::new(Tree::default()));
+    let base = serve(tree).await.replace("/shared/", "/denied/");
+    let error = WebDavRemote::new(&base).unwrap().ready().await.unwrap_err();
+    assert!(error.to_string().contains("401"), "{error:#}");
+}
+
+#[tokio::test]
+async fn credentials_in_the_url_are_never_shown_in_an_error() {
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = free.local_addr().unwrap();
+    drop(free);
+    let remote = WebDavRemote::new(&format!("http://user:hunter2@{address}/shared/")).unwrap();
+    let error = format!("{:#}", remote.ready().await.unwrap_err());
+    assert!(
+        !error.contains("hunter2") && !error.contains("user:"),
+        "{error}"
+    );
+    let parse_error = WebDavRemote::new("http://user:hunter2@bad host/").unwrap_err();
+    assert!(!format!("{parse_error:#}").contains("hunter2"));
+}
+
+#[tokio::test]
+async fn a_file_that_grew_since_the_walk_is_reported_not_stored_as_whole() {
+    let tree = Arc::new(std::sync::Mutex::new(Tree::default()));
+    tree.lock().unwrap().dirs.insert("shared".to_string());
+    let remote = WebDavRemote::new(&serve(Arc::clone(&tree)).await).unwrap();
+    let (_dir, path) = local(b"0123456789");
+    let error = remote.put_new("f", &path, 4).await.unwrap_err();
+    assert!(error.to_string().contains("changed size"), "{error:#}");
 }

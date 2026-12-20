@@ -140,6 +140,10 @@ pub fn render_report(root: &Path, report: &RunReport, dry_run: bool) -> String {
             report.variants
         ),
         format!("Bytes {verb} stored: {}.", report.bytes_stored),
+        format!(
+            "Left out: {} directories (never entered), {} files, and {} symbolic links not followed.",
+            report.skipped_dirs, report.skipped_files, report.symlinks
+        ),
         format!("Failed: {}.", report.failed.len()),
     ];
     lines.extend(
