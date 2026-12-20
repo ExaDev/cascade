@@ -514,7 +514,7 @@ impl Backend for LocalBackend {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        tokio::fs::write(&abs, data).await?;
+        write_atomic(&abs, data).await?;
 
         tracing::debug!(path = %relative, size = data.len(), "uploaded to local");
 
@@ -576,7 +576,7 @@ impl Backend for LocalBackend {
         if let Some(parent) = full_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        tokio::fs::write(&full_path, data).await?;
+        write_atomic(&full_path, data).await?;
 
         let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
         let metadata = tokio::fs::metadata(&full_path).await?;
@@ -726,6 +726,58 @@ impl Backend for LocalBackend {
     async fn poll_interval(&self) -> Option<Duration> {
         Some(Duration::from_secs(5))
     }
+}
+
+/// Counter that makes each temporary file name unique within the process.
+static WRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write `data` to `path` so that a reader, a crash or a full disk sees either the previous file
+/// or the complete new one, never a truncated or partial file.
+///
+/// The content goes to a temporary file in the same directory (a `.cascade` prefix keeps it out
+/// of the walk), is flushed to disk, takes the permission bits of the file it replaces and is
+/// renamed over the destination. A symbolic link at `path` is replaced, not written through. On
+/// failure the temporary file is removed and the destination is untouched.
+///
+/// # Errors
+///
+/// Returns the I/O error from creating, writing, flushing or renaming the temporary file.
+async fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let sequence = WRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = directory.join(format!(".cascade-write-{}-{sequence}", std::process::id()));
+    let permissions = tokio::fs::symlink_metadata(path)
+        .await
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|metadata| metadata.permissions());
+
+    let written = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .await?;
+        file.write_all(data).await?;
+        file.sync_all().await?;
+        drop(file);
+        if let Some(permissions) = permissions {
+            tokio::fs::set_permissions(&temporary, permissions).await?;
+        }
+        tokio::fs::rename(&temporary, path).await
+    }
+    .await;
+
+    if written.is_err()
+        && let Err(error) = tokio::fs::remove_file(&temporary).await
+        // The temporary file does not exist when it could not even be created.
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %temporary.display(), %error, "could not remove a temporary file");
+    }
+    written
 }
 
 #[cfg(test)]
@@ -1023,6 +1075,136 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(written, b"uploaded content");
+    }
+
+    /// Names of every entry directly under `dir`, sorted, without the backend's manifest cache.
+    fn entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != ".cascade-cache")
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A write replaces the file with a complete new one in a single rename. Rewriting it in
+    /// place would truncate the old content first, so a crash or a full disk mid-write would
+    /// leave an empty or partial file and lose the previous version. The inode changing is the
+    /// observable difference between the two.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_replaces_the_file_instead_of_truncating_it() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.txt");
+        std::fs::write(&path, b"old content").unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+
+        let config = make_config(dir.path().to_str().unwrap(), &[("id", "test-local")]);
+        let backend = create_backend(&config).unwrap();
+        backend
+            .update(&FileId("doc.txt".to_string()), b"new content")
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"new content");
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_over_an_existing_file_replaces_it_instead_of_truncating_it() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.txt");
+        std::fs::write(&path, b"old content").unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+
+        let config = make_config(dir.path().to_str().unwrap(), &[("id", "test-local")]);
+        let backend = create_backend(&config).unwrap();
+        backend
+            .upload(
+                Path::new("doc.txt"),
+                b"new content",
+                &FileId("/".to_string()),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"new content");
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), before);
+    }
+
+    /// Replacing a file keeps its permission bits, so an update never loosens or tightens access.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_keeps_the_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("script.sh");
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        let config = make_config(dir.path().to_str().unwrap(), &[("id", "test-local")]);
+        let backend = create_backend(&config).unwrap();
+        backend
+            .update(&FileId("script.sh".to_string()), b"#!/bin/sh\necho hi\n")
+            .await
+            .unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o750);
+    }
+
+    /// A write leaves no temporary file behind, so nothing besides the real files is ever
+    /// listed or synced.
+    #[tokio::test]
+    async fn writes_leave_no_temporary_files_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = make_config(dir.path().to_str().unwrap(), &[("id", "test-local")]);
+        let backend = create_backend(&config).unwrap();
+        let root = FileId("/".to_string());
+
+        backend
+            .upload(Path::new("a.txt"), b"one", &root)
+            .await
+            .unwrap();
+        backend
+            .update(&FileId("a.txt".to_string()), b"two")
+            .await
+            .unwrap();
+        backend
+            .upload(Path::new("sub/b.txt"), b"three", &root)
+            .await
+            .unwrap();
+
+        assert_eq!(entry_names(dir.path()), ["a.txt", "sub"]);
+        assert_eq!(entry_names(&dir.path().join("sub")), ["b.txt"]);
+    }
+
+    /// When the new content cannot be written, the previous version is still intact and no
+    /// temporary file is left. Pointing the destination at a directory makes the final rename
+    /// fail after the temporary file was written, which exercises the clean-up path.
+    #[tokio::test]
+    async fn a_failed_write_keeps_the_previous_version_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("target");
+        std::fs::create_dir(&blocker).unwrap();
+        std::fs::write(blocker.join("inside.txt"), b"keep").unwrap();
+
+        let config = make_config(dir.path().to_str().unwrap(), &[("id", "test-local")]);
+        let backend = create_backend(&config).unwrap();
+        let result = backend
+            .update(&FileId("target".to_string()), b"new content")
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(blocker.join("inside.txt")).unwrap(), b"keep");
+        assert_eq!(entry_names(dir.path()), ["target"]);
     }
 
     #[tokio::test]
