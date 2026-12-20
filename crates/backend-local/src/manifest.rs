@@ -6,8 +6,9 @@
 //! against the manifest to detect new, modified, and deleted files.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use cascade_config::ResolvedConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -180,10 +181,11 @@ pub async fn hash_file(path: &Path) -> anyhow::Result<String> {
 pub async fn walk_tree(root: &Path) -> anyhow::Result<Vec<FileState>> {
     let mut states = Vec::new();
 
+    let mut filter = WalkFilter::new(root);
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !should_skip_entry(e.path(), root))
+        .filter_entry(|e| !filter.skips(e.path(), e.file_type().is_dir()))
     {
         let entry = entry?;
         let path = entry.path();
@@ -219,6 +221,57 @@ pub async fn walk_tree(root: &Path) -> anyhow::Result<Vec<FileState>> {
     }
 
     Ok(states)
+}
+
+/// Decides which entries of a directory walk are content.
+///
+/// An entry is left out when [`should_skip_entry`] says so, or when the `.cascade`
+/// files from the walk root down to its parent directory ignore it. Ignored
+/// directories are answered during the walk, so a caller using it as a
+/// `walkdir` `filter_entry` predicate never enters them: a tree of a million
+/// ignored files costs one directory entry, not a million stats and hashes.
+/// The resolved config of each directory is kept, so the `.cascade` files above
+/// a directory are read once for the walk, not once per entry.
+#[derive(Debug)]
+pub struct WalkFilter {
+    root: PathBuf,
+    resolved: HashMap<PathBuf, ResolvedConfig>,
+}
+
+impl WalkFilter {
+    /// A filter for a walk rooted at `root`.
+    #[must_use]
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            resolved: HashMap::new(),
+        }
+    }
+
+    /// Whether `path`, a directory when `is_dir`, is left out of the walk.
+    ///
+    /// Ignore rules are matched against the path relative to the walk root, the
+    /// anchoring the sync runner uses for a backend mounted at `/`.
+    pub fn skips(&mut self, path: &Path, is_dir: bool) -> bool {
+        if should_skip_entry(path, &self.root) {
+            return true;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        if relative.as_os_str().is_empty() {
+            return false;
+        }
+        let root = &self.root;
+        let config = self
+            .resolved
+            .entry(parent.to_path_buf())
+            .or_insert_with(|| cascade_config::merge::resolve(root, parent));
+        config.is_ignored(&relative.to_string_lossy().replace('\\', "/"), is_dir)
+    }
 }
 
 /// Whether a path should be skipped during directory walking.
@@ -460,6 +513,73 @@ mod tests {
         let root = Path::new("/tmp/test");
         assert!(!should_skip_entry(&root.join("Documents/report.pdf"), root));
         assert!(!should_skip_entry(&root.join("hello.txt"), root));
+    }
+
+    /// Lay out a tree whose `.cascade` ignores `node_modules/` and `.env`, with content
+    /// inside both so a walk that ignored the rules would return it.
+    async fn ignored_tree() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        tokio::fs::write(root.join(".cascade"), b"node_modules/\n.env\n")
+            .await
+            .unwrap();
+        tokio::fs::write(root.join(".env"), b"KEY=value").await.unwrap();
+        tokio::fs::create_dir_all(root.join("src")).await.unwrap();
+        tokio::fs::write(root.join("src/a.txt"), b"a").await.unwrap();
+        tokio::fs::create_dir_all(root.join("node_modules/dep"))
+            .await
+            .unwrap();
+        tokio::fs::write(root.join("node_modules/dep/index.js"), b"x")
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(root.join("pkg/node_modules"))
+            .await
+            .unwrap();
+        tokio::fs::write(root.join("pkg/node_modules/z.js"), b"z")
+            .await
+            .unwrap();
+        tokio::fs::write(root.join("pkg/b.txt"), b"b").await.unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn walk_tree_leaves_out_what_cascade_ignores() {
+        let dir = ignored_tree().await;
+        let states = walk_tree(dir.path()).await.unwrap();
+        let mut paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["pkg/b.txt", "src/a.txt"]);
+    }
+
+    /// An ignored directory is pruned, not entered and then filtered: a directory the
+    /// walk cannot open would fail the whole scan if it were entered.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn walk_tree_does_not_enter_an_ignored_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = ignored_tree().await;
+        let sealed = dir.path().join("node_modules");
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let walked = walk_tree(dir.path()).await;
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(walked.is_ok(), "an ignored directory was entered: {walked:?}");
+    }
+
+    #[tokio::test]
+    async fn walk_filter_applies_a_nested_cascade_file_below_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        tokio::fs::create_dir_all(root.join("sub/build")).await.unwrap();
+        tokio::fs::create_dir_all(root.join("build")).await.unwrap();
+        tokio::fs::write(root.join("sub/.cascade"), b"build/\n")
+            .await
+            .unwrap();
+        tokio::fs::write(root.join("sub/build/out.bin"), b"o").await.unwrap();
+        tokio::fs::write(root.join("build/keep.bin"), b"k").await.unwrap();
+        let states = walk_tree(root).await.unwrap();
+        let mut paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["build/keep.bin"]);
     }
 
     #[tokio::test]

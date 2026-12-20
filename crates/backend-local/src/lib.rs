@@ -25,7 +25,7 @@ use cascade_engine::backend::{Backend, BackendError};
 use cascade_engine::commit::{Commit, Committed, ContentVersion, Fence};
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use commit::{CommitLock, content_version};
-use manifest::{FileState, Manifest, walk_tree};
+use manifest::{FileState, Manifest, WalkFilter, walk_tree};
 use sha2::Digest;
 use tokio::sync::RwLock;
 
@@ -306,10 +306,11 @@ impl Backend for LocalBackend {
 
         // Calculate used space by summing all files in the tree.
         let mut used: u64 = 0;
+        let mut filter = WalkFilter::new(&self.root);
         for entry in walkdir::WalkDir::new(&self.root)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !manifest::should_skip_entry(e.path(), &self.root))
+            .filter_entry(|e| !filter.skips(e.path(), e.file_type().is_dir()))
         {
             let entry = entry?;
             if entry.file_type().is_file() {
@@ -382,9 +383,10 @@ impl Backend for LocalBackend {
         let dir = self.resolve_under_root(Path::new(native_id))?.0;
         let mut entries = Vec::new();
         let mut reader = tokio::fs::read_dir(&dir).await?;
+        let mut filter = WalkFilter::new(&self.root);
         while let Some(child) = reader.next_entry().await? {
             let child_path = child.path();
-            if manifest::should_skip_entry(&child_path, &self.root) {
+            if filter.skips(&child_path, child.file_type().await?.is_dir()) {
                 continue;
             }
             let relative = child_path

@@ -13,6 +13,7 @@ cascade-engine = { path = "../engine", default-features = false, features = [
     "native",
     "p2p",
 ] }
+cascade-config = { path = "../cascade-config" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
