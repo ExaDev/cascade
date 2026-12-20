@@ -299,7 +299,15 @@ async fn inspecting_a_directory_reports_what_it_holds() {
     let file = root.path().join("file");
     std::fs::write(&file, "data").unwrap();
     assert_eq!(inspect_dir(&file).await.unwrap(), DirState::NotADirectory);
-    // A path below a file is not a directory either.
+}
+
+// Windows reports a path below a file as not found, so only Unix reports it as not a directory.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_path_below_a_file_is_not_a_directory() {
+    let root = tempfile::TempDir::new().unwrap();
+    let file = root.path().join("file");
+    std::fs::write(&file, "data").unwrap();
     assert_eq!(
         inspect_dir(&file.join("below")).await.unwrap(),
         DirState::NotADirectory
