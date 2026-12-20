@@ -17,6 +17,24 @@ use super::{CliContext, is_process_alive};
 // HTTP API (PWA) wiring
 // ---------------------------------------------------------------------------
 
+/// The `PUT` body limit named by `CASCADE_WEBDAV_MAX_PUT_BYTES`, when it is set.
+///
+/// # Errors
+///
+/// Returns an error naming the variable when its value is not a positive whole number of bytes.
+fn webdav_max_put_body_bytes(value: Option<&str>) -> Result<Option<usize>> {
+    value
+        .map(|text| {
+            text.parse::<usize>()
+                .ok()
+                .filter(|bytes| *bytes > 0)
+                .with_context(|| {
+                    format!("CASCADE_WEBDAV_MAX_PUT_BYTES must be a positive number of bytes, not {text:?}")
+                })
+        })
+        .transpose()
+}
+
 /// Default HTTP API bind — loopback only.
 const WEB_DEFAULT_BIND: &str = "127.0.0.1:7842";
 /// Default HTTP API request timeout in seconds (one hour).
@@ -1188,6 +1206,13 @@ async fn try_webdav(
     let mut presenter = WebDavPresenter::new(mount_path);
     if let Ok(bind) = std::env::var("CASCADE_WEBDAV_BIND") {
         presenter = presenter.with_bind_addr(bind);
+    }
+    if let Some(bytes) = webdav_max_put_body_bytes(
+        std::env::var("CASCADE_WEBDAV_MAX_PUT_BYTES")
+            .ok()
+            .as_deref(),
+    )? {
+        presenter = presenter.with_max_put_body_bytes(bytes);
     }
 
     // Pass the mount table (the engine's `VfsTree` children, longest-prefix

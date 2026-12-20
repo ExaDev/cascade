@@ -63,6 +63,8 @@ pub struct WebDavPresenter {
     mounts: Arc<tokio::sync::RwLock<Vec<(PathBuf, Arc<dyn Backend>)>>>,
     /// State DB for persisting expanded items.
     db: Option<Arc<StateDb>>,
+    /// Largest `PUT` body the server accepts, in bytes.
+    max_put_body_bytes: usize,
 }
 
 impl std::fmt::Debug for WebDavPresenter {
@@ -86,12 +88,22 @@ impl WebDavPresenter {
             backends: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             mounts: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             db: None,
+            max_put_body_bytes: server::DEFAULT_MAX_PUT_BODY_BYTES,
         }
     }
 
     /// Override the bind address (e.g. `0.0.0.0:8080` for containers).
     pub fn with_bind_addr(mut self, bind_addr: impl Into<String>) -> Self {
         self.bind_addr = bind_addr.into();
+        self
+    }
+
+    /// Override the largest `PUT` body the server accepts ([`server::DEFAULT_MAX_PUT_BODY_BYTES`] by default).
+    ///
+    /// The server holds each body in memory until the backend and the cache have it, so this is also the most memory one upload takes.
+    #[must_use]
+    pub const fn with_max_put_body_bytes(mut self, bytes: usize) -> Self {
+        self.max_put_body_bytes = bytes;
         self
     }
 
@@ -210,13 +222,14 @@ impl VfsPresenter for WebDavPresenter {
             mount_point = %mount_point.display(),
             "starting WebDAV presenter"
         );
-        let server = WebDavServer::start(
+        let server = WebDavServer::start_with_max_put_body(
             &self.bind_addr,
             self.items.clone(),
             self.cache_dir.clone(),
             self.backends.clone(),
             self.mounts.clone(),
             self.db.clone(),
+            self.max_put_body_bytes,
         )
         .await?;
         let port = server.port();

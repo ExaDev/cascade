@@ -695,3 +695,23 @@ async fn composite_mount_applies_the_config_root_policy_once() {
     );
     backend.close().await.unwrap();
 }
+
+#[test]
+fn the_webdav_put_limit_is_read_from_a_positive_byte_count() {
+    assert_eq!(webdav_max_put_body_bytes(None).unwrap(), None);
+    assert_eq!(
+        webdav_max_put_body_bytes(Some("4294967296")).unwrap(),
+        Some(4_294_967_296)
+    );
+}
+
+#[test]
+fn a_webdav_put_limit_that_is_not_a_positive_byte_count_names_its_variable() {
+    for bad in ["", "0", "-1", "4GiB", "1.5"] {
+        let error = webdav_max_put_body_bytes(Some(bad)).unwrap_err();
+        assert!(
+            error.to_string().contains("CASCADE_WEBDAV_MAX_PUT_BYTES"),
+            "{bad:?}: {error:#}"
+        );
+    }
+}
