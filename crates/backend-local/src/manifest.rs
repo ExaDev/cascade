@@ -523,9 +523,13 @@ mod tests {
         tokio::fs::write(root.join(".cascade"), b"node_modules/\n.env\n")
             .await
             .unwrap();
-        tokio::fs::write(root.join(".env"), b"KEY=value").await.unwrap();
+        tokio::fs::write(root.join(".env"), b"KEY=value")
+            .await
+            .unwrap();
         tokio::fs::create_dir_all(root.join("src")).await.unwrap();
-        tokio::fs::write(root.join("src/a.txt"), b"a").await.unwrap();
+        tokio::fs::write(root.join("src/a.txt"), b"a")
+            .await
+            .unwrap();
         tokio::fs::create_dir_all(root.join("node_modules/dep"))
             .await
             .unwrap();
@@ -538,7 +542,9 @@ mod tests {
         tokio::fs::write(root.join("pkg/node_modules/z.js"), b"z")
             .await
             .unwrap();
-        tokio::fs::write(root.join("pkg/b.txt"), b"b").await.unwrap();
+        tokio::fs::write(root.join("pkg/b.txt"), b"b")
+            .await
+            .unwrap();
         dir
     }
 
@@ -562,20 +568,29 @@ mod tests {
         std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
         let walked = walk_tree(dir.path()).await;
         std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(walked.is_ok(), "an ignored directory was entered: {walked:?}");
+        assert!(
+            walked.is_ok(),
+            "an ignored directory was entered: {walked:?}"
+        );
     }
 
     #[tokio::test]
     async fn walk_filter_applies_a_nested_cascade_file_below_its_directory() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        tokio::fs::create_dir_all(root.join("sub/build")).await.unwrap();
+        tokio::fs::create_dir_all(root.join("sub/build"))
+            .await
+            .unwrap();
         tokio::fs::create_dir_all(root.join("build")).await.unwrap();
         tokio::fs::write(root.join("sub/.cascade"), b"build/\n")
             .await
             .unwrap();
-        tokio::fs::write(root.join("sub/build/out.bin"), b"o").await.unwrap();
-        tokio::fs::write(root.join("build/keep.bin"), b"k").await.unwrap();
+        tokio::fs::write(root.join("sub/build/out.bin"), b"o")
+            .await
+            .unwrap();
+        tokio::fs::write(root.join("build/keep.bin"), b"k")
+            .await
+            .unwrap();
         let states = walk_tree(root).await.unwrap();
         let mut paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
         paths.sort_unstable();
