@@ -415,23 +415,31 @@ pub enum Commands {
         #[arg(long, global = true)]
         system: bool,
 
-        /// Manage the supervisor that keeps this loopback `WebDAV` endpoint
-        /// mounted (see `cascade mount-watch`) instead of the daemon. Needs
-        /// `--mount-watch-dir`.
-        #[arg(long, global = true, requires = "mount_watch_dir")]
+        #[arg(
+            long,
+            global = true,
+            requires = "mount_watch_dir",
+            help = "Manage the supervisor that keeps this loopback WebDAV endpoint mounted (see cascade mount-watch) instead of the daemon; needs --mount-watch-dir"
+        )]
         mount_watch_url: Option<String>,
 
-        /// The directory the supervised endpoint is mounted at. Needs
-        /// `--mount-watch-url`.
-        #[arg(long, global = true, requires = "mount_watch_url")]
+        #[arg(
+            long,
+            global = true,
+            requires = "mount_watch_url",
+            help = "The directory the supervised endpoint is mounted at; needs --mount-watch-url"
+        )]
         mount_watch_dir: Option<PathBuf>,
     },
 
-    /// Keep a loopback `WebDAV` mount in place: mount it again when it goes missing
-    #[command(name = "mount-watch")]
+    #[command(
+        name = "mount-watch",
+        about = "Keep a loopback WebDAV mount in place: mount it again when it goes missing"
+    )]
     MountWatch {
-        /// Loopback endpoint to mount, with an explicit port and a trailing slash
-        /// (for example `http://localhost:8080/shared/`)
+        #[arg(
+            help = "Loopback endpoint to mount, with an explicit port and a trailing slash (for example http://localhost:8080/shared/)"
+        )]
         url: String,
 
         /// Absolute path of the directory the endpoint is mounted at; it must be

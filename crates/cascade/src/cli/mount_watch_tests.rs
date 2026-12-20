@@ -10,8 +10,13 @@ use super::*;
 
 const URL: &str = "http://localhost:4321/shared/";
 
+/// An absolute directory path on every platform (`/x` is not absolute on Windows).
+fn absolute(name: &str) -> PathBuf {
+    std::env::temp_dir().join("consumers").join(name)
+}
+
 fn spec() -> WatchSpec {
-    WatchSpec::new(URL, Path::new("/consumers/project")).unwrap()
+    WatchSpec::new(URL, &absolute("project")).unwrap()
 }
 
 fn unmounted(dir: DirState, endpoint_reachable: bool) -> Observation {
@@ -112,14 +117,14 @@ fn spec_accepts_localhost_and_rewrites_numeric_loopback_to_localhost() {
         "http://127.0.0.1:4321/shared/",
         "http://[::1]:4321/shared/",
     ] {
-        let built = WatchSpec::new(url, Path::new("/consumers/project")).unwrap();
+        let built = WatchSpec::new(url, &absolute("project")).unwrap();
         assert_eq!(built.url().as_str(), URL, "{url}");
     }
 }
 
 #[test]
 fn spec_rejects_every_unsafe_input() {
-    let dir = Path::new("/consumers/project");
+    let dir = absolute("project");
     let bad_urls = [
         "https://localhost:4321/shared/",
         "http://localhost/shared/",
@@ -133,12 +138,12 @@ fn spec_rejects_every_unsafe_input() {
     ];
     for url in bad_urls {
         assert!(
-            WatchSpec::new(url, dir).is_err(),
+            WatchSpec::new(url, &dir).is_err(),
             "{url} should be rejected"
         );
     }
     assert!(WatchSpec::new(URL, Path::new("relative/project")).is_err());
-    assert!(WatchSpec::new(URL, Path::new("/consumers/../etc")).is_err());
+    assert!(WatchSpec::new(URL, &absolute("..").join("etc")).is_err());
 }
 
 #[test]
@@ -291,4 +296,23 @@ async fn the_system_host_reports_an_empty_unmounted_directory_and_a_closed_endpo
         SystemHost.observe(&spec).await.unwrap(),
         unmounted(DirState::NonEmpty, false)
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_bounded_command_that_outlives_its_limit_is_reported_not_awaited() {
+    let error = run_bounded("/bin/sleep", &["30"], Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("did not finish within"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_bounded_command_that_finishes_returns_its_output() {
+    let output = run_bounded("/bin/echo", &["mounted"], Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "mounted");
 }

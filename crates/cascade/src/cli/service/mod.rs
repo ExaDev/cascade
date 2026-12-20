@@ -587,6 +587,11 @@ mod tests {
         assert!(spec.program.is_absolute());
     }
 
+    /// An absolute directory path on every platform (`/x` is not absolute on Windows).
+    fn absolute(name: &str) -> PathBuf {
+        std::env::temp_dir().join("consumers").join(name)
+    }
+
     fn test_ctx() -> CliContext {
         CliContext {
             config_dir: PathBuf::from("/home/u/.config/cascade"),
@@ -598,12 +603,9 @@ mod tests {
     #[test]
     fn mount_watch_spec_runs_the_supervisor_for_one_directory() {
         let ctx = test_ctx();
-        let spec = ServiceSpec::mount_watch(
-            &ctx,
-            "http://127.0.0.1:8080/shared/",
-            Path::new("/consumers/project"),
-        )
-        .unwrap();
+        let spec =
+            ServiceSpec::mount_watch(&ctx, "http://127.0.0.1:8080/shared/", &absolute("project"))
+                .unwrap();
         assert!(
             spec.label
                 .starts_with(&format!("{MOUNT_WATCH_LABEL_PREFIX}."))
@@ -614,7 +616,7 @@ mod tests {
             vec![
                 "mount-watch".to_owned(),
                 "http://localhost:8080/shared/".to_owned(),
-                "/consumers/project".to_owned(),
+                absolute("project").to_string_lossy().into_owned(),
             ]
         );
         assert!(spec.keep_alive);
@@ -626,16 +628,12 @@ mod tests {
     #[test]
     fn mount_watch_label_follows_the_directory_only() {
         let ctx = test_ctx();
-        let label = |url: &str, dir: &str| {
-            ServiceSpec::mount_watch(&ctx, url, Path::new(dir))
-                .unwrap()
-                .label
-        };
-        let one = label("http://localhost:8080/shared/", "/consumers/one");
-        assert_eq!(one, label("http://localhost:9090/other/", "/consumers/one"));
+        let label = |url: &str, dir: &Path| ServiceSpec::mount_watch(&ctx, url, dir).unwrap().label;
+        let one = label("http://localhost:8080/shared/", &absolute("one"));
+        assert_eq!(one, label("http://localhost:9090/other/", &absolute("one")));
         assert_ne!(
             one,
-            label("http://localhost:8080/shared/", "/consumers/two")
+            label("http://localhost:8080/shared/", &absolute("two"))
         );
         assert_ne!(one, SERVICE_LABEL);
     }
@@ -644,8 +642,7 @@ mod tests {
     fn mount_watch_spec_rejects_an_invalid_endpoint_at_install_time() {
         let ctx = test_ctx();
         assert!(
-            ServiceSpec::mount_watch(&ctx, "http://example.com:80/", Path::new("/consumers/one"))
-                .is_err()
+            ServiceSpec::mount_watch(&ctx, "http://example.com:80/", &absolute("one")).is_err()
         );
         assert!(
             ServiceSpec::mount_watch(&ctx, "http://localhost:8080/shared/", Path::new("relative"))
