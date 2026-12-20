@@ -1696,6 +1696,10 @@ For P2P-only folders (no cloud authority), each file carries a version vector. W
 | Linux | systemd `--user` unit | `~/.config/systemd/user/io.cascade.daemon.service` |
 | Windows | logon Scheduled Task | registered under the current user via `schtasks` |
 
+### Mount supervisor
+
+`cascade service` can also manage a supervisor for a WebDAV mount of a loopback endpoint, with `--mount-watch-url` and `--mount-watch-dir` on any service action. It runs `cascade mount-watch`, which keeps that mount in place on macOS: it detects a missing mount from the mount table and mounts the endpoint again, without holding a privacy permission, unmounting anything or signalling the agent behind the mount. Each watched directory gets its own registration, labelled `io.cascade.mount-watch.` plus a short digest of the directory path. The README section "Keeping a mounted endpoint in place (macOS)" has the usage.
+
 ### Architecture
 
 Each platform module is split into two halves:
