@@ -1402,6 +1402,13 @@ Commands:
   restart                       Restart the daemon
   status                        Show mount status, cache usage, backend health
 
+  mount-watch <url> <dir>       Keep a loopback WebDAV mount in place (macOS): mount it again when it goes missing
+    --check                     Check once and fail when the mount is missing, without mounting
+    --interval-secs <n>         Seconds between checks when supervising
+
+  service <action>              Manage the daemon, or with --mount-watch-url and --mount-watch-dir a mount supervisor,
+                                as a background service (install, start, stop, status, uninstall)
+
   pin <path>                    Pin a file or directory (always available offline)
   unpin <path>                  Unpin a file or directory
   pin list                      List all pinned paths
