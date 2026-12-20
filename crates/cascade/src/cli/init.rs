@@ -330,7 +330,10 @@ fn write_provider_config(
             if root.is_empty() {
                 anyhow::bail!("--local-root must not be empty");
             }
-            backend_table.insert("root".to_string(), toml::Value::String(root.to_string()));
+            backend_table.insert(
+                "root_path".to_string(),
+                toml::Value::String(root.to_string()),
+            );
         }
         "p2p" => {
             // The `name` key is required by backend-p2p's open_from_config.
@@ -628,7 +631,7 @@ fn run_interactive(ctx: &CliContext) -> Result<()> {
 
             let mut backend_table = toml::Table::new();
             backend_table.insert("type".to_string(), toml::Value::String("local".to_string()));
-            backend_table.insert("root".to_string(), toml::Value::String(root));
+            backend_table.insert("root_path".to_string(), toml::Value::String(root));
 
             let backend_toml = toml::to_string_pretty(&backend_table)?;
             let backend_config_path = ctx.config_dir.join(format!("{name}.toml"));
@@ -1073,7 +1076,11 @@ relay_shared_secret = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
         let backend_toml = std::fs::read_to_string(dir.path().join("mylocal.toml")).unwrap();
         assert!(backend_toml.contains("type = \"local\""));
-        assert!(backend_toml.contains("root = "));
+        // The written file must be one the backend accepts, not merely one that mentions a root.
+        let parsed: toml::Value = toml::from_str(&backend_toml).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        cascade_backend_local::create_backend(&parsed)
+            .expect("the local backend must accept the config that init writes");
 
         let config_toml = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
         assert!(config_toml.contains("[backends.mylocal]"));
