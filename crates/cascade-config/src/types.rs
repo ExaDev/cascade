@@ -372,7 +372,7 @@ impl ResolvedConfig {
     pub fn is_ignored(&self, path: &str, is_dir: bool) -> bool {
         let mut ignored = false;
         for rule in &self.ignores {
-            if (!is_dir || !rule.dir_only) && glob_match(&rule.pattern, path) {
+            if (is_dir || !rule.dir_only) && glob_match(rule.pattern.trim_end_matches('/'), path) {
                 ignored = !rule.negated;
             }
         }
@@ -626,5 +626,34 @@ mod tests {
         assert!(config.is_ignored("debug.log", false));
         assert!(!config.is_ignored("keep.log", false));
         assert!(!config.is_ignored("main.rs", false));
+    }
+
+    /// A rule written with a trailing slash names directories only: it ignores a directory
+    /// of that name and never a file of that name.
+    #[test]
+    fn directory_only_rule_ignores_directories_and_not_files() {
+        let mut config = ResolvedConfig::default();
+        config.ignores.push(IgnoreRule {
+            pattern: "node_modules".to_string(),
+            negated: false,
+            dir_only: true,
+            conditions: vec![],
+        });
+
+        // The gitignore format keeps the trailing slash in the pattern, the structured
+        // formats do not: both name the same directories.
+        config.ignores.push(IgnoreRule {
+            pattern: "build/".to_string(),
+            negated: false,
+            dir_only: true,
+            conditions: vec![],
+        });
+
+        assert!(config.is_ignored("build", true));
+        assert!(!config.is_ignored("build", false));
+        assert!(config.is_ignored("node_modules", true));
+        assert!(config.is_ignored("pkg/node_modules", true));
+        assert!(!config.is_ignored("node_modules", false));
+        assert!(!config.is_ignored("pkg/node_modules", false));
     }
 }
