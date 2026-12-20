@@ -1,3 +1,4 @@
+pub mod adopt;
 pub mod auth;
 mod backends;
 pub mod cache;
@@ -454,6 +455,12 @@ pub enum Commands {
         /// Check once and fail when the mount is missing, without mounting
         #[arg(long)]
         check: bool,
+    },
+
+    /// Bring an existing directory under Cascade without changing it
+    Adopt {
+        #[command(subcommand)]
+        command: adopt::AdoptCommand,
     },
 
     /// PWA authentication: pairing codes, device codes, and shared secrets
@@ -1148,6 +1155,7 @@ impl Cli {
                 interval_secs,
                 check,
             } => mount_watch::run(&url, &dir, interval_secs, check).await,
+            Commands::Adopt { command } => adopt::run(&command),
             Commands::Auth { command } => auth::pwa_auth(ctx, command).await,
             Commands::Ls { path } => files::ls(ctx, &path).await,
             Commands::Cat { path } => files::cat(ctx, &path).await,

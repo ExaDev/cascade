@@ -284,6 +284,94 @@ impl WalkFilter {
     }
 }
 
+/// How many entries of a directory tree a walk would index, counted without reading any file's content.
+///
+/// A dry run of adoption reports this, so the cost of adopting a tree (files, bytes, what the exclusions leave out) is known before a byte is hashed or sent.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WalkPlan {
+    /// Regular files that would be indexed.
+    pub files: u64,
+    /// Their total size in bytes.
+    pub bytes: u64,
+    /// Directories left out by an exclusion; each is counted once and never entered.
+    pub skipped_dirs: u64,
+    /// Files left out by an exclusion, inside directories the walk did enter.
+    pub skipped_files: u64,
+    /// Symbolic links met; the walk never follows them and indexes none of them.
+    pub symlinks: u64,
+    /// Entries the walk could not read, with the reason.
+    pub unreadable: Vec<String>,
+    /// Files and bytes per top-level entry of the root.
+    pub top_level: std::collections::BTreeMap<String, (u64, u64)>,
+    /// The largest files, biggest first, at most [`WALK_PLAN_LARGEST`].
+    pub largest: Vec<(String, u64)>,
+}
+
+/// How many of the largest files a [`WalkPlan`] names.
+pub const WALK_PLAN_LARGEST: usize = 10;
+
+/// Count what a walk of `root` would index, by the same filter [`walk_tree`] uses, reading directory entries and file sizes only.
+///
+/// # Errors
+///
+/// Returns an error when `root` itself cannot be read; an unreadable entry below it is recorded in [`WalkPlan::unreadable`].
+pub fn walk_plan(root: &Path, presets: &[Preset]) -> anyhow::Result<WalkPlan> {
+    let mut plan = WalkPlan::default();
+    let mut filter = WalkFilter::new(root, presets);
+    let mut walker = walkdir::WalkDir::new(root).follow_links(false).into_iter();
+    while let Some(entry) = walker.next() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.depth() == 0 => return Err(error.into()),
+            Err(error) => {
+                plan.unreadable.push(error.to_string());
+                continue;
+            }
+        };
+        let is_dir = entry.file_type().is_dir();
+        if entry.depth() > 0 && filter.skips(entry.path(), is_dir) {
+            if is_dir {
+                walker.skip_current_dir();
+                plan.skipped_dirs += 1;
+            } else {
+                plan.skipped_files += 1;
+            }
+            continue;
+        }
+        if entry.file_type().is_symlink() {
+            plan.symlinks += 1;
+        } else if entry.file_type().is_file() {
+            let size = match entry.metadata() {
+                Ok(metadata) => metadata.len(),
+                Err(error) => {
+                    plan.unreadable.push(error.to_string());
+                    continue;
+                }
+            };
+            let relative = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap_or_else(|_| entry.path())
+                .to_string_lossy()
+                .into_owned();
+            plan.files += 1;
+            plan.bytes += size;
+            let top = relative
+                .split(std::path::MAIN_SEPARATOR)
+                .next()
+                .unwrap_or_default();
+            let counted = plan.top_level.entry(top.to_string()).or_insert((0, 0));
+            counted.0 += 1;
+            counted.1 += size;
+            plan.largest.push((relative, size));
+            plan.largest
+                .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            plan.largest.truncate(WALK_PLAN_LARGEST);
+        }
+    }
+    Ok(plan)
+}
+
 /// Whether a path should be skipped during directory walking.
 #[must_use]
 pub fn should_skip_entry(path: &Path, root: &Path) -> bool {
@@ -666,6 +754,47 @@ mod tests {
         std::fs::write(root.join("kept.txt"), b"k").unwrap();
         let states = walk_tree(&root, &[Preset::Regenerable]).await.unwrap();
         assert_eq!(slash_paths(&states), ["kept.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_plan_counts_what_a_walk_would_index_without_reading_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (path, body) in [
+            ("repo/Cargo.toml", "[package]"),
+            ("repo/src/main.rs", "fn main() {}"),
+            ("repo/target/debug/out", "0123456789"),
+            ("repo/.env", "KEY=value"),
+            ("repo/node_modules/dep/index.js", "x"),
+            ("notes/a.txt", "abc"),
+        ] {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), body).unwrap();
+        }
+        std::fs::set_permissions(
+            root.join("repo/node_modules"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
+        let plan = walk_plan(root, &[Preset::Secrets, Preset::Regenerable]).unwrap();
+        std::fs::set_permissions(
+            root.join("repo/node_modules"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+
+        assert_eq!(plan.files, 3);
+        assert_eq!(plan.bytes, 9 + 12 + 3);
+        assert_eq!(
+            plan.skipped_dirs, 2,
+            "target and node_modules are pruned, not entered"
+        );
+        assert_eq!(plan.skipped_files, 1, "the .env file");
+        assert!(plan.unreadable.is_empty());
+        assert_eq!(plan.top_level["repo"], (2, 21));
+        assert_eq!(plan.top_level["notes"], (1, 3));
+        assert_eq!(plan.largest[0], ("repo/src/main.rs".to_string(), 12));
     }
 
     #[tokio::test]
