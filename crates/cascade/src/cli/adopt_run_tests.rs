@@ -201,3 +201,73 @@ async fn a_source_path_inside_the_variant_directory_is_refused() {
     assert_eq!(report.failed.len(), 1);
     assert_eq!(report.failed[0].0, ".hosts/other/f");
 }
+
+/// A node whose tree has not yet received a file a peer already stored: the create-only write is refused because the path is taken, while the node's own listing still says it is absent.
+struct Lagging {
+    inner: Memory,
+    probes_before_visible: Mutex<u32>,
+}
+
+#[async_trait]
+impl Remote for Lagging {
+    async fn probe(&self, rel: &str, source: &Path, size: u64) -> Result<Probe> {
+        let hidden = {
+            let mut left = self.probes_before_visible.lock().unwrap();
+            let hidden = *left > 0;
+            *left = left.saturating_sub(1);
+            hidden
+        };
+        if hidden {
+            return Ok(Probe::Absent);
+        }
+        self.inner.probe(rel, source, size).await
+    }
+
+    async fn put_new(&self, rel: &str, source: &Path, size: u64) -> Result<Put> {
+        self.inner.put_new(rel, source, size).await
+    }
+}
+
+#[tokio::test]
+async fn a_path_that_replication_has_not_yet_shown_is_probed_again_before_giving_up() {
+    let remote = Lagging {
+        inner: Arc::try_unwrap(Memory::holding(&[("two.txt", b"theirs")]))
+            .ok()
+            .unwrap(),
+        probes_before_visible: Mutex::new(2),
+    };
+    let dir = source(&[("two.txt", b"theirs")]);
+    let outcome = adopt_file(
+        &remote,
+        "alpha",
+        "two.txt",
+        &dir.path().join("two.txt"),
+        6,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, Outcome::Identical);
+}
+
+#[tokio::test]
+async fn a_path_that_never_becomes_visible_fails_after_bounded_attempts() {
+    let remote = Lagging {
+        inner: Arc::try_unwrap(Memory::holding(&[("two.txt", b"theirs")]))
+            .ok()
+            .unwrap(),
+        probes_before_visible: Mutex::new(u32::MAX),
+    };
+    let dir = source(&[("two.txt", b"theirs")]);
+    let error = adopt_file(
+        &remote,
+        "alpha",
+        "two.txt",
+        &dir.path().join("two.txt"),
+        6,
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("two.txt"), "{error:#}");
+}
