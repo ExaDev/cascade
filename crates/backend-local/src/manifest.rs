@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::preset::Preset;
 use cascade_config::ResolvedConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -176,12 +177,12 @@ pub async fn hash_file(path: &Path) -> anyhow::Result<String> {
 }
 
 /// Walk a directory tree and collect `FileState` for every file found.
-/// Skips the `.cascade-cache` directory and any `.cascade` config files.
-/// Directories are not recorded — only files.
-pub async fn walk_tree(root: &Path) -> anyhow::Result<Vec<FileState>> {
+///
+/// Skips the `.cascade-cache` directory, any `.cascade` config files, what the `.cascade` ignore rules name and what `presets` exclude. Directories are not recorded, only files.
+pub async fn walk_tree(root: &Path, presets: &[Preset]) -> anyhow::Result<Vec<FileState>> {
     let mut states = Vec::new();
 
-    let mut filter = WalkFilter::new(root);
+    let mut filter = WalkFilter::new(root, presets);
     for entry in walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -235,15 +236,17 @@ pub async fn walk_tree(root: &Path) -> anyhow::Result<Vec<FileState>> {
 #[derive(Debug)]
 pub struct WalkFilter {
     root: PathBuf,
+    presets: Vec<Preset>,
     resolved: HashMap<PathBuf, ResolvedConfig>,
 }
 
 impl WalkFilter {
-    /// A filter for a walk rooted at `root`.
+    /// A filter for a walk rooted at `root` that also applies `presets`.
     #[must_use]
-    pub fn new(root: &Path) -> Self {
+    pub fn new(root: &Path, presets: &[Preset]) -> Self {
         Self {
             root: root.to_path_buf(),
+            presets: presets.to_vec(),
             resolved: HashMap::new(),
         }
     }
@@ -253,7 +256,12 @@ impl WalkFilter {
     /// Ignore rules are matched against the path relative to the walk root, the
     /// anchoring the sync runner uses for a backend mounted at `/`.
     pub fn skips(&mut self, path: &Path, is_dir: bool) -> bool {
-        if should_skip_entry(path, &self.root) {
+        if should_skip_entry(path, &self.root)
+            || self
+                .presets
+                .iter()
+                .any(|preset| preset.excludes(path, is_dir))
+        {
             return true;
         }
         let Some(parent) = path.parent() else {
@@ -551,7 +559,7 @@ mod tests {
     #[tokio::test]
     async fn walk_tree_leaves_out_what_cascade_ignores() {
         let dir = ignored_tree().await;
-        let states = walk_tree(dir.path()).await.unwrap();
+        let states = walk_tree(dir.path(), &[]).await.unwrap();
         let mut paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
         paths.sort_unstable();
         assert_eq!(paths, ["pkg/b.txt", "src/a.txt"]);
@@ -566,7 +574,7 @@ mod tests {
         let dir = ignored_tree().await;
         let sealed = dir.path().join("node_modules");
         std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let walked = walk_tree(dir.path()).await;
+        let walked = walk_tree(dir.path(), &[]).await;
         std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
             walked.is_ok(),
@@ -591,10 +599,43 @@ mod tests {
         tokio::fs::write(root.join("build/keep.bin"), b"k")
             .await
             .unwrap();
-        let states = walk_tree(root).await.unwrap();
+        let states = walk_tree(root, &[]).await.unwrap();
         let mut paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
         paths.sort_unstable();
         assert_eq!(paths, ["build/keep.bin"]);
+    }
+
+    #[tokio::test]
+    async fn walk_tree_applies_the_selected_presets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (path, body) in [
+            ("repo/Cargo.toml", "[package]"),
+            ("repo/src/main.rs", "fn main() {}"),
+            ("repo/target/debug/out", "o"),
+            ("repo/.env", "KEY=value"),
+            ("repo/node_modules/dep/index.js", "x"),
+            ("notes/target/keep.txt", "k"),
+        ] {
+            tokio::fs::create_dir_all(root.join(path).parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::write(root.join(path), body).await.unwrap();
+        }
+        let none = walk_tree(root, &[]).await.unwrap();
+        assert_eq!(none.len(), 6);
+        let presets = [Preset::Secrets, Preset::Regenerable];
+        let states = walk_tree(root, &presets).await.unwrap();
+        let mut paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                "notes/target/keep.txt",
+                "repo/Cargo.toml",
+                "repo/src/main.rs"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -618,7 +659,7 @@ mod tests {
             .await
             .unwrap();
 
-        let states = walk_tree(dir.path()).await.unwrap();
+        let states = walk_tree(dir.path(), &[]).await.unwrap();
         let paths: Vec<&str> = states.iter().map(|s| s.path.as_str()).collect();
 
         assert!(paths.contains(&"hello.txt"));

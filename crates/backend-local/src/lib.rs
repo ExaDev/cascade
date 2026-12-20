@@ -15,6 +15,7 @@
 
 mod commit;
 pub mod manifest;
+pub mod preset;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use cascade_engine::commit::{Commit, Committed, ContentVersion, Fence};
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use commit::{CommitLock, content_version};
 use manifest::{FileState, Manifest, WalkFilter, walk_tree};
+use preset::Preset;
 use sha2::Digest;
 use tokio::sync::RwLock;
 
@@ -57,6 +59,7 @@ pub struct LocalConfig {
 /// Expected config keys:
 /// - `root_path` — the directory to adopt (required)
 /// - `mode` — "mirror" or "upload-only" (default: "mirror")
+/// - `exclude` — array of preset names (`"secrets"`, `"regenerable"`) whose files and directories are never indexed (default: none)
 /// - `id` — backend identifier (default: "local")
 /// - `display_name` — display name (default: "Local Files (\<basename\>)")
 pub fn create_backend(config: &toml::Value) -> anyhow::Result<Box<dyn Backend>> {
@@ -102,6 +105,22 @@ pub fn create_backend(config: &toml::Value) -> anyhow::Result<Box<dyn Backend>> 
             String::from,
         );
 
+    let presets = match config.get("exclude") {
+        None => Vec::new(),
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| {
+                anyhow::anyhow!("local backend 'exclude' must be an array of preset names")
+            })?
+            .iter()
+            .map(|name| {
+                name.as_str()
+                    .ok_or_else(|| anyhow::anyhow!("local backend 'exclude' must hold strings"))
+                    .and_then(Preset::from_name)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?,
+    };
+
     let manifest_path = root_path.join(".cascade-cache").join("manifest.jsonl");
 
     Ok(Box::new(LocalBackend {
@@ -110,6 +129,7 @@ pub fn create_backend(config: &toml::Value) -> anyhow::Result<Box<dyn Backend>> 
         root: root_path,
         manifest_path,
         mode,
+        presets,
         manifest: Arc::new(RwLock::new(Manifest::default())),
     }))
 }
@@ -122,6 +142,7 @@ pub struct LocalBackend {
     root: PathBuf,
     manifest_path: PathBuf,
     mode: LocalMode,
+    presets: Vec<Preset>,
     manifest: Arc<RwLock<Manifest>>,
 }
 
@@ -306,7 +327,7 @@ impl Backend for LocalBackend {
 
         // Calculate used space by summing all files in the tree.
         let mut used: u64 = 0;
-        let mut filter = WalkFilter::new(&self.root);
+        let mut filter = WalkFilter::new(&self.root, &self.presets);
         for entry in walkdir::WalkDir::new(&self.root)
             .follow_links(false)
             .into_iter()
@@ -328,7 +349,7 @@ impl Backend for LocalBackend {
     async fn changes(&self, _cursor: Option<&Cursor>) -> anyhow::Result<(Vec<Change>, Cursor)> {
         self.ensure_manifest_loaded().await?;
 
-        let current_states = walk_tree(&self.root).await?;
+        let current_states = walk_tree(&self.root, &self.presets).await?;
 
         let manifest = self.manifest.read().await;
         let diff = manifest.diff(&current_states);
@@ -383,7 +404,7 @@ impl Backend for LocalBackend {
         let dir = self.resolve_under_root(Path::new(native_id))?.0;
         let mut entries = Vec::new();
         let mut reader = tokio::fs::read_dir(&dir).await?;
-        let mut filter = WalkFilter::new(&self.root);
+        let mut filter = WalkFilter::new(&self.root, &self.presets);
         while let Some(child) = reader.next_entry().await? {
             let child_path = child.path();
             if filter.skips(&child_path, child.file_type().await?.is_dir()) {
@@ -808,6 +829,42 @@ mod tests {
         );
         let backend = create_backend(&config).unwrap();
         assert_eq!(backend.id(), "local-test");
+    }
+
+    #[test]
+    fn create_backend_rejects_an_unknown_exclude_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = make_config(dir.path().to_str().unwrap(), &[]);
+        config.as_table_mut().unwrap().insert(
+            "exclude".to_string(),
+            toml::Value::Array(vec![toml::Value::String("everything".to_string())]),
+        );
+        let err = create_backend(&config).err().unwrap();
+        assert!(err.to_string().contains("everything"));
+    }
+
+    #[tokio::test]
+    async fn excluded_presets_hide_secrets_from_listings_and_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join(".env"), b"KEY=value")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.path().join("main.rs"), b"fn main() {}")
+            .await
+            .unwrap();
+        let mut config = make_config(dir.path().to_str().unwrap(), &[]);
+        config.as_table_mut().unwrap().insert(
+            "exclude".to_string(),
+            toml::Value::Array(vec![toml::Value::String("secrets".to_string())]),
+        );
+        let backend = create_backend(&config).unwrap();
+
+        let listed = backend.list_children("/").await.unwrap();
+        let names: Vec<&str> = listed.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["main.rs"]);
+
+        let (changes, _) = backend.changes(None).await.unwrap();
+        assert_eq!(changes.len(), 1);
     }
 
     #[test]
