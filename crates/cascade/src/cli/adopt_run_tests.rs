@@ -271,3 +271,30 @@ async fn a_path_that_never_becomes_visible_fails_after_bounded_attempts() {
     .unwrap_err();
     assert!(error.to_string().contains("two.txt"), "{error:#}");
 }
+
+struct Down;
+
+#[async_trait]
+impl Remote for Down {
+    async fn ready(&self) -> Result<()> {
+        bail!("cannot reach the shared tree")
+    }
+
+    async fn probe(&self, _rel: &str, _source: &Path, _size: u64) -> Result<Probe> {
+        unreachable!("an adoption must not probe a remote that is not ready")
+    }
+
+    async fn put_new(&self, _rel: &str, _source: &Path, _size: u64) -> Result<Put> {
+        unreachable!("an adoption must not write to a remote that is not ready")
+    }
+}
+
+#[tokio::test]
+async fn an_unready_remote_stops_the_adoption_before_any_file_is_tried() {
+    let dir = source(&[("a", b"a")]);
+    let remote: Arc<dyn Remote> = Arc::new(Down);
+    let error = run_adoption(remote, "alpha", dir.path(), &[], 2, true)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot reach"), "{error:#}");
+}

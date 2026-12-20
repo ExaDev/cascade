@@ -34,6 +34,11 @@ pub enum Put {
 /// The shared tree an adoption writes into.
 #[async_trait]
 pub trait Remote: Send + Sync {
+    /// Fail with a message naming the endpoint when the shared tree cannot be used at all, so an adoption stops before it walks a tree and reports every file failed.
+    async fn ready(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Compare what is stored at `rel` with the local file `source` of `size` bytes.
     async fn probe(&self, rel: &str, source: &Path, size: u64) -> Result<Probe>;
 
@@ -165,7 +170,7 @@ async fn adopt_variant(
 ///
 /// # Errors
 ///
-/// Returns an error when `origin` is not a plain name, `concurrency` is zero, or `root` cannot be walked.
+/// Returns an error when `origin` is not a plain name, `concurrency` is zero, the remote is not ready, or `root` cannot be walked.
 pub async fn run_adoption(
     remote: Arc<dyn Remote>,
     origin: &str,
@@ -178,6 +183,7 @@ pub async fn run_adoption(
     if concurrency == 0 {
         bail!("concurrency must be at least 1");
     }
+    remote.ready().await?;
     let (files, mut report) = {
         let root = root.to_path_buf();
         let presets = presets.to_vec();

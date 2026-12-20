@@ -234,3 +234,23 @@ fn only_http_urls_are_accepted() {
     assert!(WebDavRemote::new("mailto:someone@example.invalid").is_err());
     assert!(WebDavRemote::new("http://localhost:8080/shared/").is_ok());
 }
+
+#[tokio::test]
+async fn an_endpoint_nothing_listens_on_is_reported_with_its_address() {
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = free.local_addr().unwrap();
+    drop(free);
+    let remote = WebDavRemote::new(&format!("http://{address}/shared/")).unwrap();
+    let error = remote.ready().await.unwrap_err();
+    assert!(
+        error.to_string().contains(&address.to_string()),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_listening_endpoint_is_ready() {
+    let tree = Arc::new(std::sync::Mutex::new(Tree::default()));
+    let remote = WebDavRemote::new(&serve(tree).await).unwrap();
+    remote.ready().await.unwrap();
+}

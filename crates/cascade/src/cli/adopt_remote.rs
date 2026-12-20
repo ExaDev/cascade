@@ -108,6 +108,28 @@ async fn sha256_file(path: &Path) -> Result<[u8; 32]> {
 
 #[async_trait]
 impl Remote for WebDavRemote {
+    async fn ready(&self) -> Result<()> {
+        let method = reqwest::Method::OPTIONS;
+        let response = self
+            .client
+            .request(method, self.base.clone())
+            .send()
+            .await
+            .with_context(|| format!("cannot reach {}", self.base))?;
+        match response.status() {
+            StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+                bail!(
+                    "{} refused access: it answered {}",
+                    self.base,
+                    response.status()
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn probe(&self, rel: &str, source: &Path, size: u64) -> Result<Probe> {
         let url = self.url(rel)?;
         let head = self.client.head(url.clone()).send().await?;
