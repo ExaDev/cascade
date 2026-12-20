@@ -83,7 +83,7 @@ impl ConfigResolver {
                     }
                 });
 
-            if conditions_met && (!is_dir || !rule.dir_only) && glob_match(&rule.pattern, &name) {
+            if conditions_met && rule.matches(&name, is_dir) {
                 ignored = !rule.negated;
             }
         }
@@ -138,66 +138,6 @@ impl ConfigResolver {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.retain(|(p, _)| !p.starts_with(dir));
     }
-}
-
-/// Simple glob matching. Supports `*` (any non-slash) and `**` (any including slashes).
-fn glob_match(pattern: &str, path: &str) -> bool {
-    if pattern.contains("**") {
-        let parts: Vec<&str> = pattern.split("**").collect();
-        if parts.len() == 2 {
-            let prefix = parts.first().copied().unwrap_or("");
-            let suffix = parts.get(1).copied().unwrap_or("");
-            let prefix_ok = prefix.is_empty() || path.starts_with(prefix);
-            let suffix_ok = suffix.is_empty() || path.ends_with(suffix);
-            return prefix_ok && suffix_ok;
-        }
-    }
-    if pattern.contains('*') {
-        return star_match(pattern, path);
-    }
-    pattern == path || path.ends_with(&format!("/{pattern}"))
-}
-
-fn star_match(pattern: &str, path: &str) -> bool {
-    let segments: Vec<&str> = pattern.split('*').collect();
-    if segments.len() == 1 {
-        return pattern == path;
-    }
-    let first = segments.first().copied().unwrap_or("");
-    let last = segments.last().copied().unwrap_or("");
-    let mut idx = 0;
-    if !first.is_empty() {
-        let rest = path.get(idx..).unwrap_or("");
-        if !rest.starts_with(first) {
-            return false;
-        }
-        idx += first.len();
-    }
-    if !last.is_empty() && !path.ends_with(last) {
-        return false;
-    }
-    let end = if last.is_empty() {
-        path.len()
-    } else {
-        path.len().saturating_sub(last.len())
-    };
-    let remaining = path.get(idx..end).unwrap_or("");
-    let mut search_from = 0;
-    let middle = segments
-        .get(1..segments.len().saturating_sub(1))
-        .unwrap_or(&[]);
-    for seg in middle {
-        if seg.is_empty() {
-            continue;
-        }
-        let rest = remaining.get(search_from..).unwrap_or("");
-        if let Some(pos) = rest.find(seg) {
-            search_from += pos + seg.len();
-        } else {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]
