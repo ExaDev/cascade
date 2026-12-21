@@ -299,6 +299,7 @@ export type ErrorCode =
   | 'gone'
   | 'payload_too_large'
   | 'unprocessable'
+  | 'unsupported_media_type'
   | 'rate_limited'
   | 'internal'
   | 'unavailable'

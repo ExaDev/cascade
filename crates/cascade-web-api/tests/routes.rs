@@ -15,10 +15,12 @@
     clippy::string_slice
 )]
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
 use cascade_engine::engine::{Engine, EngineConfig};
 use cascade_engine::manage::owner_session;
@@ -38,6 +40,7 @@ struct Harness {
     router: Router,
     identity: DeviceIdentity,
     state: AppState,
+    secret: std::sync::OnceLock<String>,
 }
 
 impl Harness {
@@ -84,6 +87,7 @@ impl Harness {
             router,
             identity,
             state,
+            secret: std::sync::OnceLock::new(),
         }
     }
 
@@ -116,13 +120,13 @@ impl Harness {
 
     /// The node's shared secret, generated on first use as `cascade auth secret` does.
     fn shared_secret(&self) -> String {
-        let db = self.state.engine.db();
-        if let Some(secret) = owner_session::create_shared_secret(db, Utc::now()).unwrap() {
-            return secret;
-        }
-        owner_session::rotate_shared_secret(db, Utc::now())
-            .unwrap()
-            .secret
+        self.secret
+            .get_or_init(|| {
+                owner_session::create_shared_secret(self.state.engine.db(), Utc::now())
+                    .unwrap()
+                    .unwrap()
+            })
+            .clone()
     }
 
     /// Obtain an owner session the way the PWA does, through the shared-secret
@@ -239,10 +243,37 @@ fn anonymous_post(uri: &str, body: &Value) -> Request<Body> {
         .unwrap()
 }
 
+/// `request` as if it arrived over a connection from `peer`.
+fn from_peer(mut request: Request<Body>, peer: &str) -> Request<Body> {
+    let peer: SocketAddr = peer.parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(peer));
+    request
+}
+
+/// What a page sends with its device-code request through the engine, for tests that create codes directly.
+const fn requester(address: &str) -> owner_session::DeviceRequester<'_> {
+    owner_session::DeviceRequester {
+        address,
+        label: Some("test page"),
+        user_agent: None,
+    }
+}
+
 /// Request a device code through the API, returning the displayed code and the poll secret.
 async fn request_device_code(h: &Harness) -> (String, String) {
+    request_device_code_from(h, "192.0.2.1:40000").await
+}
+
+/// Request a device code through the API from `peer`.
+async fn request_device_code_from(h: &Harness, peer: &str) -> (String, String) {
     let (status, _, body) = h
-        .send(anonymous_post("/v1/auth/device", &Value::Null))
+        .send(from_peer(
+            anonymous_post(
+                "/v1/auth/device",
+                &serde_json::json!({ "client": "test page" }),
+            ),
+            peer,
+        ))
         .await;
     assert_eq!(status, StatusCode::CREATED, "device request: {body}");
     let code = body.get("code").and_then(Value::as_str).unwrap().to_owned();
@@ -414,7 +445,9 @@ async fn auth_device_poll_with_the_displayed_code_collects_nothing() {
 async fn auth_device_poll_expired_code_returns_gone() {
     let h = Harness::new();
     let long_ago = Utc::now() - Duration::hours(1);
-    let request = owner_session::request_device_code(h.state.engine.db(), long_ago).unwrap();
+    let request =
+        owner_session::request_device_code(h.state.engine.db(), requester("192.0.2.1"), long_ago)
+            .unwrap();
     let (status, body) = poll_device(&h, &request.poll_secret).await;
     assert_eq!(status, StatusCode::GONE, "body: {body}");
     assert_error_code(&body, "gone");
@@ -516,7 +549,9 @@ async fn auth_device_authorize_twice_returns_conflict() {
 async fn auth_device_expired_code_cannot_be_approved() {
     let h = Harness::new();
     let long_ago = Utc::now() - Duration::hours(1);
-    let request = owner_session::request_device_code(h.state.engine.db(), long_ago).unwrap();
+    let request =
+        owner_session::request_device_code(h.state.engine.db(), requester("192.0.2.1"), long_ago)
+            .unwrap();
     let (status, body) = owner_approves(&h, &request.user_code).await;
     assert_eq!(status, StatusCode::GONE, "body: {body}");
     assert_error_code(&body, "gone");
@@ -528,25 +563,144 @@ async fn auth_device_expired_code_cannot_be_approved() {
 }
 
 #[tokio::test]
-async fn auth_device_pending_codes_are_bounded() {
+async fn auth_device_pending_codes_are_bounded_per_requester_and_per_node() {
     let h = Harness::new();
-    let bound = owner_session::MAX_PENDING_DEVICE_CODES;
+    let per_requester = owner_session::MAX_PENDING_PER_REQUESTER;
     let mut codes = Vec::new();
-    for _ in 0..bound {
-        codes.push(request_device_code(&h).await.0);
+    for _ in 0..per_requester {
+        codes.push(request_device_code_from(&h, "192.0.2.1:40000").await.0);
     }
-    let (status, _, body) = h
-        .send(anonymous_post("/v1/auth/device", &Value::Null))
-        .await;
+    // The same address, from another port, is the same requester.
+    let refused = from_peer(
+        anonymous_post("/v1/auth/device", &Value::Null),
+        "192.0.2.1:40001",
+    );
+    let (status, _, body) = h.send(refused).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
     assert_error_code(&body, "rate_limited");
-    assert!(matches!(
-        owner_session::request_device_code(h.state.engine.db(), Utc::now()),
-        Err(owner_session::AuthCodeError::TooManyPending)
-    ));
+    // Another requester is not locked out by the first.
+    request_device_code_from(&h, "192.0.2.2:40000").await;
+
     // An approved code no longer counts as pending, so the bound frees a place.
     owner_session::approve_device_code(h.state.engine.db(), &codes[0], Utc::now()).unwrap();
-    request_device_code(&h).await;
+    request_device_code_from(&h, "192.0.2.1:40000").await;
+
+    // The node-wide bound holds whatever the number of requesters.
+    let db = h.state.engine.db();
+    let mut requester_index = 0u32;
+    loop {
+        requester_index += 1;
+        let address = format!("198.51.100.{requester_index}");
+        match owner_session::request_device_code(db, requester(&address), Utc::now()) {
+            Ok(_) => {}
+            Err(owner_session::AuthCodeError::TooManyPending) => break,
+            Err(other) => panic!("{other}"),
+        }
+        assert!(requester_index <= owner_session::MAX_PENDING_DEVICE_CODES);
+    }
+}
+
+#[tokio::test]
+async fn every_login_route_refuses_a_body_not_declared_as_json() {
+    let h = Harness::new();
+    let secret = h.shared_secret();
+    for (uri, body) in [
+        ("/v1/auth/pair", serde_json::json!({ "code": "AAAAAAAA" })),
+        ("/v1/auth/secret", serde_json::json!({ "secret": secret })),
+        (
+            "/v1/auth/device/poll",
+            serde_json::json!({ "poll_secret": "x" }),
+        ),
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let (status, _, response) = h.send(request).await;
+        assert_eq!(
+            status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{uri}: {response}"
+        );
+        assert_error_code(&response, "unsupported_media_type");
+    }
+    // The secret was right, but no session was issued without a JSON content type.
+    assert!(h.state.engine.db().list_tokens().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn auth_device_request_needs_a_json_content_type_and_records_nothing_without_one() {
+    let h = Harness::new();
+    // A page on another origin can send a form or plain-text POST without a preflight; it must change nothing.
+    for content_type in [
+        None,
+        Some("text/plain"),
+        Some("application/x-www-form-urlencoded"),
+    ] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/auth/device")
+            .header(header::ORIGIN, "https://attacker.example");
+        if let Some(content_type) = content_type {
+            request = request.header(header::CONTENT_TYPE, content_type);
+        }
+        let (status, _, body) = h.send(request.body(Body::empty()).unwrap()).await;
+        assert_eq!(
+            status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{content_type:?}: {body}"
+        );
+        assert_error_code(&body, "unsupported_media_type");
+    }
+    // None of them recorded a code: the same requester still has its whole per-requester share. An empty JSON-typed body is accepted, as older pages send.
+    let json_request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/auth/device")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .unwrap()
+    };
+    for _ in 0..owner_session::MAX_PENDING_PER_REQUESTER {
+        let (status, _, body) = h.send(json_request()).await;
+        assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    }
+    let (status, _, body) = h.send(json_request()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
+}
+
+#[tokio::test]
+async fn login_routes_are_rate_limited_per_requester() {
+    let h = Harness::new();
+    let attempt = |peer: &str| {
+        from_peer(
+            anonymous_post("/v1/auth/pair", &serde_json::json!({ "code": "AAAAAAAA" })),
+            peer,
+        )
+    };
+    for _ in 0..cascade_web_api::throttle::LOGIN_BURST {
+        let (status, _, body) = h.send(attempt("203.0.113.9:1000")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    }
+    let response = h
+        .router
+        .clone()
+        .oneshot(attempt("203.0.113.9:1001"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .unwrap();
+    assert!(retry_after >= 1);
+    // The bucket is the requester's own.
+    let (status, _, _) = h.send(attempt("203.0.113.10:1000")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

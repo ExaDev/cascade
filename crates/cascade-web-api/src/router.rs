@@ -95,6 +95,7 @@ fn build_cors(state: &AppState) -> CorsLayer {
             HeaderName::from_static(BEARER_DEVICE_HEADER),
             HeaderName::from_static(REQUEST_ID_HEADER),
         ])
+        .expose_headers([header::RETRY_AFTER])
         .allow_credentials(false)
         .max_age(Duration::from_secs(CORS_MAX_AGE_SECS))
 }
@@ -139,17 +140,21 @@ pub async fn serve(state: AppState) -> std::io::Result<RouterHandle> {
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let join = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                // Resolve when the shutdown flag flips to true, or when the
-                // sender is dropped.
-                while shutdown_rx.changed().await.is_ok() {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
+        // The peer address is the key the login routes are rate-limited by.
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            // Resolve when the shutdown flag flips to true, or when the
+            // sender is dropped.
+            while shutdown_rx.changed().await.is_ok() {
+                if *shutdown_rx.borrow() {
+                    break;
                 }
-            })
-            .await
+            }
+        })
+        .await
     });
 
     Ok(RouterHandle {

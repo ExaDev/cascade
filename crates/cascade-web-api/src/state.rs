@@ -16,6 +16,7 @@ use cascade_engine::manage::DeviceId;
 use cascade_p2p::identity::DeviceIdentity;
 use chrono::{DateTime, Utc};
 
+use crate::throttle::LoginThrottle;
 use crate::ticket::TicketStore;
 
 /// Default bind address — loopback only, the contract's documented default.
@@ -184,6 +185,9 @@ pub struct AppState {
     /// The versions served to and written by each caller, the base of a
     /// write that carries no `If-Match`.
     pub served: Arc<ServedByCaller>,
+    /// The per-requester rate limit of the routes that answer without a
+    /// session.
+    pub login_throttle: Arc<LoginThrottle>,
 }
 
 /// A [`ServedVersions`] per caller: each bearer's plain write is an edit of
@@ -233,6 +237,7 @@ impl AppState {
             readiness,
             exec_tickets: Arc::new(TicketStore::new()),
             served: Arc::new(ServedByCaller::default()),
+            login_throttle: Arc::new(LoginThrottle::default()),
         }
     }
 }

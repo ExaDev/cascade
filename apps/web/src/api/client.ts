@@ -96,7 +96,7 @@ const INTERNAL_ERROR: ErrorCode = 'internal';
 function isErrorCode(code: unknown): code is ErrorCode {
   const codes: readonly string[] = [
     'unauthorised', 'forbidden', 'not_found', 'conflict', 'gone',
-    'payload_too_large', 'unprocessable', 'rate_limited', 'internal',
+    'payload_too_large', 'unprocessable', 'unsupported_media_type', 'rate_limited', 'internal',
     'unavailable', 'timeout', 'bearer_mismatch', 'token_too_large',
     'chain_too_deep', 'data_verb_node_wide_forbidden',
     'delegation_exceeds_parent', 'data_plane_not_ready', 'precondition_failed',
@@ -284,6 +284,7 @@ export class ApiClient {
     return fetch(`${base}/v1/auth/device`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client: 'Cascade web UI' }),
     }).then(async (r) => {
       const raw: unknown = await r.json().catch(() => null);
       if (!r.ok) throw new ApiError(parseApiError(raw));

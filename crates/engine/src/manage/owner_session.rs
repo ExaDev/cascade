@@ -8,7 +8,10 @@ use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD, HEXLOWER};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
-use crate::db::{AuthCodeKey, AuthCodeKind, AuthCodeState, AuthCodeStatus, StateDb};
+use crate::db::{
+    AuthCodeKey, AuthCodeKind, AuthCodeState, AuthCodeStatus, DeviceCodeRefusal, NewDeviceCode,
+    StateDb,
+};
 use crate::manage::token::{CapabilityToken, derive_token_id};
 use crate::manage::{Capability, DeviceId, Scope};
 
@@ -147,8 +150,14 @@ pub const DEVICE_CODE_TTL_SECONDS: i64 = 600;
 /// How long a pairing code stays redeemable, in seconds (five minutes).
 pub const PAIRING_CODE_TTL_SECONDS: i64 = 300;
 
-/// The most device codes that may be pending at once. Requesting a code needs no session, so without this bound any process that reaches the API could grow the table without limit; past it a request is refused until a pending code expires or is approved.
-pub const MAX_PENDING_DEVICE_CODES: u32 = 16;
+/// The most device codes that may be pending at once on the node. Requesting a code needs no session, so without this bound the requesters together could grow the table without limit; past it a request is refused until a pending code expires or is approved.
+pub const MAX_PENDING_DEVICE_CODES: u32 = 64;
+
+/// The most device codes one requester address may hold pending at once, so a single address cannot take the node-wide bound and lock every other device out of device-code login. A person signs in one browser at a time; a few allow for retries. Every process on the node's own machine shares the loopback address, so a local process can still take this share, which only delays the other loopback logins.
+pub const MAX_PENDING_PER_REQUESTER: u32 = 4;
+
+/// The most characters of requester-supplied label and user agent kept with a device code and shown to the operator approving it.
+pub const MAX_CLIENT_CHARS: usize = 200;
 
 /// Random bytes in a device code's user code: 40 bits, eight base32 characters. The user code only names a request for the operator to approve and is safe to show or type; collecting the session needs the poll secret.
 const USER_CODE_BYTES: usize = 5;
@@ -187,9 +196,12 @@ pub enum AuthCodeError {
     /// The device code has not been approved yet.
     #[error("the code has not been approved yet")]
     Pending,
-    /// [`MAX_PENDING_DEVICE_CODES`] codes are already pending.
+    /// [`MAX_PENDING_DEVICE_CODES`] codes are already pending on the node.
     #[error("too many device codes are pending")]
     TooManyPending,
+    /// [`MAX_PENDING_PER_REQUESTER`] codes are already pending from this requester.
+    #[error("too many device codes are pending from this address")]
+    TooManyPendingFromRequester,
     /// Issuing or storing the session failed.
     #[error(transparent)]
     Session(#[from] OwnerSessionError),
@@ -378,28 +390,71 @@ pub fn redeem_pairing_code(
     }
 }
 
-/// Start a device-code login: record a pending code, bounded by [`MAX_PENDING_DEVICE_CODES`].
+/// What a page sent with its device-code request, kept for the operator approving it.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceRequester<'a> {
+    /// The network address the request came from, as the server keys it (see the web API's requester key).
+    pub address: &'a str,
+    /// The label the page gave itself, if any.
+    pub label: Option<&'a str>,
+    /// The `User-Agent` the request carried, if any.
+    pub user_agent: Option<&'a str>,
+}
+
+/// The label and user agent a requester sent, as one line safe to print to a terminal: control characters (which could rewrite what the operator sees) become spaces, runs of whitespace collapse, and the result is cut to [`MAX_CLIENT_CHARS`] characters.
+#[must_use]
+pub fn describe_client(label: Option<&str>, user_agent: Option<&str>) -> String {
+    let joined = match (label, user_agent) {
+        (Some(label), Some(agent)) => format!("{label} ({agent})"),
+        (Some(only), None) | (None, Some(only)) => only.to_owned(),
+        (None, None) => String::new(),
+    };
+    let cleaned: String = joined
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_CLIENT_CHARS)
+        .collect()
+}
+
+/// Start a device-code login: record a pending code with what its requester sent, bounded by [`MAX_PENDING_DEVICE_CODES`] on the node and [`MAX_PENDING_PER_REQUESTER`] per requester address.
 ///
 /// # Errors
 ///
-/// [`AuthCodeError::TooManyPending`] or [`AuthCodeError::Session`].
+/// [`AuthCodeError::TooManyPending`], [`AuthCodeError::TooManyPendingFromRequester`] or [`AuthCodeError::Session`].
 pub fn request_device_code(
     db: &StateDb,
+    requester: DeviceRequester<'_>,
     now: DateTime<Utc>,
 ) -> Result<DeviceCodeRequest, AuthCodeError> {
     db.purge_expired_auth_codes(now)?;
     let user_code = BASE32_NOPAD.encode(&random_bytes::<USER_CODE_BYTES>()?);
     let poll_secret = BASE64URL_NOPAD.encode(&random_bytes::<POLL_SECRET_BYTES>()?);
     let expires_at = now + Duration::seconds(DEVICE_CODE_TTL_SECONDS);
-    if !db.insert_device_code(
-        &code_hash(&user_code),
-        &poll_hash(&poll_secret),
+    let code_hash = code_hash(&user_code);
+    let poll_hash = poll_hash(&poll_secret);
+    let client = describe_client(requester.label, requester.user_agent);
+    db.insert_device_code(
+        NewDeviceCode {
+            code_hash: &code_hash,
+            poll_hash: &poll_hash,
+            requester: requester.address,
+            client: &client,
+        },
         now,
         expires_at,
         MAX_PENDING_DEVICE_CODES,
-    )? {
-        return Err(AuthCodeError::TooManyPending);
-    }
+        MAX_PENDING_PER_REQUESTER,
+    )?
+    .map_err(|refusal| match refusal {
+        DeviceCodeRefusal::NodeLimit => AuthCodeError::TooManyPending,
+        DeviceCodeRefusal::RequesterLimit => AuthCodeError::TooManyPendingFromRequester,
+    })?;
     Ok(DeviceCodeRequest {
         user_code,
         poll_secret,
