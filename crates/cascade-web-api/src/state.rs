@@ -83,9 +83,14 @@ pub struct BindConfig {
     /// The PWA bundle URL the daemon advertises in `/v1/bundle`. `None` renders
     /// a config-error screen in the PWA.
     pub bundle_url: Option<String>,
-    /// Operator-configured CORS origins, in addition to loopback (which is
-    /// always allowed). Never contains `*` — that is refused at construction.
+    /// Operator-configured CORS origins, in addition to the bundle's origin and
+    /// the API's own loopback origins ([`crate::origin::allowed_origins`]).
+    /// Never contains `*` — that is refused at construction.
     pub cors_origins: Vec<String>,
+    /// Host names the API answers to besides IP literals and `localhost`
+    /// ([`crate::origin::host_guard`]): the names a reverse proxy or the
+    /// network forwards to it.
+    pub allowed_hosts: Vec<String>,
     /// Server-side request timeout, bounding the streaming archive route.
     pub request_timeout_secs: u64,
     /// Maximum request body size in bytes.
@@ -106,6 +111,7 @@ impl BindConfig {
         bind: SocketAddr,
         bundle_url: Option<String>,
         cors_origins: Vec<String>,
+        allowed_hosts: Vec<String>,
         request_timeout_secs: u64,
         max_body_bytes: usize,
         version: String,
@@ -118,6 +124,7 @@ impl BindConfig {
             bind,
             bundle_url,
             cors_origins,
+            allowed_hosts,
             request_timeout_secs,
             max_body_bytes,
             version,

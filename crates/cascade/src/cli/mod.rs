@@ -255,9 +255,16 @@ pub enum Commands {
         web_bundle_url: Option<String>,
 
         /// Additional CORS origin to allow for the HTTP API (repeatable).
-        /// Loopback origins are always allowed; a wildcard `*` is refused.
+        /// The bundle's origin and the API's own loopback origins are always
+        /// allowed; a wildcard `*` is refused.
         #[arg(long)]
         web_cors_origin: Vec<String>,
+
+        /// Additional host name the HTTP API answers to (repeatable), such as
+        /// the name a reverse proxy forwards. IP addresses and `localhost` are
+        /// always accepted; requests naming any other host are refused.
+        #[arg(long)]
+        web_allowed_host: Vec<String>,
     },
 
     /// Stop the daemon and unmount
@@ -1025,6 +1032,7 @@ impl Cli {
                 web_bind,
                 web_bundle_url,
                 web_cors_origin,
+                web_allowed_host,
             } => {
                 // Tri-state override: --p2p forces on, --no-p2p forces off,
                 // neither falls through to the config-file default.
@@ -1040,6 +1048,7 @@ impl Cli {
                     bind: web_bind,
                     bundle_url: web_bundle_url,
                     cors_origins: web_cors_origin,
+                    allowed_hosts: web_allowed_host,
                 };
                 mount::start(
                     ctx,

@@ -75,10 +75,15 @@ pub struct WebConfig {
     /// The hosted PWA bundle URL the daemon advertises in `/v1/bundle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_url: Option<String>,
-    /// Operator-configured CORS origins, in addition to loopback (always
-    /// allowed). A wildcard `*` is refused at startup.
+    /// Operator-configured CORS origins, in addition to the bundle's origin
+    /// and the API's own loopback origins. A wildcard `*` is refused at startup.
     #[serde(default)]
     pub cors_origins: Vec<String>,
+    /// Host names the API answers to besides IP literals and `localhost`: the
+    /// names a reverse proxy or the network forwards to it. A request naming
+    /// any other host is refused, which stops DNS-rebinding pages.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
     /// Server-side request timeout in seconds. Absent means the default 3600.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_timeout_secs: Option<u64>,

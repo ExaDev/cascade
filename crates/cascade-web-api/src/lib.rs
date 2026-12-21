@@ -37,6 +37,7 @@
 
 pub mod auth;
 pub mod error;
+pub mod origin;
 pub mod request_id;
 pub mod router;
 pub mod routes;

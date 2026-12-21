@@ -53,6 +53,8 @@ pub struct WebFlags {
     pub bundle_url: Option<String>,
     /// `--web-cors-origin`: additional CORS origins (repeatable).
     pub cors_origins: Vec<String>,
+    /// `--web-allowed-host`: additional host names the API answers to (repeatable).
+    pub allowed_hosts: Vec<String>,
 }
 
 /// The resolved HTTP API configuration, merging `config.toml` `[web]` with the
@@ -70,6 +72,7 @@ struct WebOptions {
     bind: String,
     bundle_url: Option<String>,
     cors_origins: Vec<String>,
+    allowed_hosts: Vec<String>,
     request_timeout_secs: u64,
     max_body_bytes: usize,
 }
@@ -80,6 +83,8 @@ struct WebOptions {
 fn resolve_web_options(cfg: &WebConfig, flags: &WebFlags) -> WebOptions {
     let mut cors_origins = cfg.cors_origins.clone();
     cors_origins.extend(flags.cors_origins.iter().cloned());
+    let mut allowed_hosts = cfg.allowed_hosts.clone();
+    allowed_hosts.extend(flags.allowed_hosts.iter().cloned());
     WebOptions {
         enabled: flags.enable || cfg.enabled,
         bind: flags
@@ -89,6 +94,7 @@ fn resolve_web_options(cfg: &WebConfig, flags: &WebFlags) -> WebOptions {
             .unwrap_or_else(|| WEB_DEFAULT_BIND.to_owned()),
         bundle_url: flags.bundle_url.clone().or_else(|| cfg.bundle_url.clone()),
         cors_origins,
+        allowed_hosts,
         request_timeout_secs: cfg.request_timeout_secs.unwrap_or(WEB_DEFAULT_TIMEOUT_SECS),
         max_body_bytes: cfg.max_body_bytes.unwrap_or(WEB_DEFAULT_MAX_BODY_BYTES),
     }
@@ -136,6 +142,7 @@ fn validated_web_config(
         bind,
         web.bundle_url.clone(),
         web.cors_origins.clone(),
+        web.allowed_hosts.clone(),
         web.request_timeout_secs,
         web.max_body_bytes,
         env!("CARGO_PKG_VERSION").to_owned(),
