@@ -92,18 +92,21 @@ chain is `413 token_too_large` or `400 chain_too_deep`.
 `tower-http::cors::CorsLayer` with an allowlist built from two
 sources:
 
-1. **Loopback always.** `http://localhost:*`, `http://127.0.0.1:*`,
-   `http://[::1]:*` on every port. Always permitted; not configurable.
+1. **The API's own origins and the bundle.** `http://localhost:<port>`, `http://127.0.0.1:<port>` and `http://[::1]:<port>` on the port the API is bound to, and the origin of `bundle_url`. Other loopback ports are not allowed: the PWA is served from the bundle URL, and in development the Vite server proxies `/v1` from the same origin, so a page on another local port is not the PWA. Serving the PWA from another local origin needs that origin in the allowlist.
 2. **Operator-configured allowlist.** A `Vec<String>` from
-   `[web].cors-origins` in `config.toml` and `--web-cors-origin <url>`
+   `[web].cors_origins` in `config.toml` and `--web-cors-origin <url>`
    flags (repeatable). Wildcard `*` is rejected at config-parse time:
    a wildcard CORS allowlist combined with bearer auth is a
    credential-leak footgun.
 
 Methods: `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`. Headers:
 `Authorization`, `Content-Type`, `X-Cascade-Bearer-Device`,
-`X-Cascade-Request-Id`. `Access-Control-Allow-Credentials: false`.
+`X-Cascade-Request-Id`. Exposed: `Retry-After`. `Access-Control-Allow-Credentials: false`.
 Max age: 600 seconds.
+
+### Host
+
+A page on any domain can point its name at the node's address (DNS rebinding) and then reach the API as its own origin, which CORS does not stop. Every request whose `Host` names a domain is therefore refused with `403 forbidden` unless the name is `localhost` or listed in `[web].allowed_hosts` (or `--web-allowed-host`, repeatable); a `Host` that is an IP address is accepted. A node behind a reverse proxy that forwards its public name in `Host` must list that name.
 
 ### Logins and owner sessions
 
@@ -111,11 +114,13 @@ The PWA has no credential when it first loads, so four routes issue an owner ses
 
 - `POST /v1/auth/pair` body `{ "code": "..." }`: redeems a pairing code that `cascade auth pair` printed on the node. Codes are single-use (two concurrent submissions cannot both succeed) and expire after five minutes. `404 not_found` for an unknown code, `410 gone` once expired or used.
 - `POST /v1/auth/secret` body `{ "secret": "..." }`: presents the shared secret that `cascade auth secret` printed on the node. The node stores only a SHA-256 hash of the secret and compares hashes in constant time. `401 unauthorised` on a mismatch and when no secret is set, with the same message, so the route does not reveal whether one is set. `cascade auth secret` generates the secret on its first run and shows it only then; later runs say one is set, and `cascade auth secret --rotate` replaces it and revokes every session a shared-secret login issued.
-- `POST /v1/auth/device`: requests a device code. Response `201` `{ "code": "...", "poll_secret": "...", "expires_in": 600 }`. The page shows `code` to the operator and keeps `poll_secret` to itself. At most 16 device codes may be pending at once; past that the request is `429 rate_limited` until one expires or is approved, so a flood of requests cannot grow the table, at the cost that it can delay a device-code login (pairing and the secret still work).
+- `POST /v1/auth/device` with `Content-Type: application/json` and the body `{ "client": "<label>" }` (or `{}`, `null` or empty): requests a device code. Response `201` `{ "code": "...", "poll_secret": "...", "expires_in": 600 }`. The page shows `code` to the operator and keeps `poll_secret` to itself. The label, the `User-Agent` and the requesting address are kept with the code and shown to the operator approving it. Without a JSON content type the request is `415 unsupported_media_type` and records nothing. At most 4 device codes may be pending from one address (an IPv4 address, or an IPv6 /64) and 64 on the node; past either bound the request is `429 rate_limited` until one expires or is approved. Every process on the node's machine shares the loopback address, so a local process can still hold that address's share; pairing and the secret are unaffected.
 - `POST /v1/auth/device/poll` body `{ "poll_secret": "..." }`: collects the session. `403 authorization_pending` until the code is approved; then `200` `{ "status": "authorised", "token": { ... } }` exactly once (the session is minted at this poll and the code consumed in the same transaction); after that, or once expired, `410 gone`. The poll secret travels in a body, never a URL, and is separate from the displayed code, so a process that sees the code (in a terminal, a process list or shell history) cannot collect the session.
-- Approval is the proof of control and never comes from the requesting page. The operator runs `cascade auth device approve <code>` on the node; the CLI writes the approval through the node's state database, so it is authenticated by the node's local configuration and makes no HTTP call. To sign in a second device from one already signed in, an owner session calls `POST /v1/auth/device/{code}/authorize`: `401` without a session, `403 forbidden` for a session that is not an owner, `404 not_found` for an unknown code, `410 gone` once expired, `409 conflict` once already approved. A cross-origin page cannot drive it: it needs an owner bearer token in the `Authorization` header, which no page holds without having logged in, and a CORS preflight only answers which headers may be sent.
+- Approval is the proof of control and never comes from the requesting page. The operator runs `cascade auth device approve <code>` on the node; the CLI shows when and from which address the code was requested and how the requester describes itself (with control characters removed), and approves only after the operator confirms, or with `--yes` (required when stdin is not a terminal). It writes the approval through the node's state database, so it is authenticated by the node's local configuration and makes no HTTP call. A page or process can request a code and ask the operator to approve it, so approve only a code you requested yourself, on a page you opened. To sign in a second device from one already signed in, an owner session calls `POST /v1/auth/device/{code}/authorize`: `401` without a session, `403 forbidden` for a session that is not an owner, `404 not_found` for an unknown code, `410 gone` once expired, `409 conflict` once already approved. A cross-origin page cannot drive it: it needs an owner bearer token in the `Authorization` header, which no page holds without having logged in, and a CORS preflight only answers which headers may be sent.
 
-Every owner session is a root token the node signs for a fresh random bearer (`pwa-` and 32 hex digits): `status:read` over the node for 24 hours, recorded in the owner-session registry with the login that issued it. A token an owner mints through `POST /v1/tokens` is never itself an owner session. An owner session ends by expiry or by revoking its token id.
+Every owner session is a root token the node signs for a fresh random bearer (`pwa-` and 32 hex digits): `status:read` over the node for 24 hours, recorded in the owner-session registry with the login that issued it and, for a device code, who approved it (the CLI, or the approving owner session). A token an owner mints through `POST /v1/tokens` is never itself an owner session. An owner session ends by expiry or by revoking its token id; revoking it also revokes every session it approved and every token it minted, transitively. Issuing a session and approving a code each write a `manage_audit` row; an approval refused to a session that is not an owner's is audited as `denied`. A failed login is not audited, since anyone who reaches the port could then grow the append-only audit table; it is rate-limited instead.
+
+The four login routes are rate-limited per requester address: a burst of 30 requests, then one more each second; past that they are `429 rate_limited` with `Retry-After`. Each takes only a JSON body, so a page on another origin cannot send one without a CORS preflight, which it fails.
 
 The state database (`state.db` in the config directory) holds every issued token and the shared-secret hash. On Unix it is created readable by its owner only (mode `0600`, with its write-ahead log and shared-memory files), an existing one is narrowed to that mode when opened, and a config directory the node creates is `0700`; the device key is written `0600` likewise. On Windows the files inherit the ACL of the user's profile directory, which already limits them to that user and the administrators; a config directory placed elsewhere keeps whatever ACL it inherits there. Upgrading an existing node revokes the tokens issued before owner sessions existed; see [Upgrading](../upgrading.md).
 
@@ -161,7 +166,8 @@ HTTP status mapping:
 | `gone` | 410 | Resource existed and was removed |
 | `payload_too_large` | 413 | Body or token exceeds the size ceiling |
 | `unprocessable` | 422 | Body parsed but failed domain validation (unknown capability, bad scope, etc.) |
-| `rate_limited` | 429 | Token-bucket exhausted (`Retry-After` header carries the seconds hint), or the pending device-code bound is reached |
+| `unsupported_media_type` | 415 | A login route was sent without a JSON content type |
+| `rate_limited` | 429 | Token-bucket exhausted (`Retry-After` header carries the seconds hint), or a pending device-code bound is reached |
 | `internal` | 500 | Unexpected server error; details suppressed in production |
 | `unavailable` | 503 | Daemon shutting down, state DB unreadable, data-plane readiness bit (F3) not yet set |
 | `timeout` | 504 | Upstream backend or engine call exceeded its budget |
@@ -335,8 +341,7 @@ or `data:write` (write) over the folder. All routes under
 
 ### Tokens (portable capability credentials)
 
-- `GET /v1/tokens` — capability: any verified session. Lists every
-  token this node has issued, with `revoked: bool`.
+- `GET /v1/tokens` — capability: any verified session. An owner session sees every token this node has issued; any other session sees only the tokens issued to its own bearer and those it minted. Each with `revoked: bool`.
 - `POST /v1/tokens` — capability: the capability being conferred,
   plus grant-admin-equivalent authority for the issuing device.
   Concretely: an owner session (see [Logins and owner sessions](#logins-and-owner-sessions)) can issue any token; `NamedUser` / `Bearer` can
@@ -349,8 +354,8 @@ or `data:write` (write) over the folder. All routes under
   `422 unprocessable` and `code: "data_verb_node_wide_forbidden"`.
   Call-overreach is `422` with `code: "delegation_exceeds_parent"`.
   Response 201 carries the issued token in its JSON form so the
-  caller can carry it.
-- `POST /v1/tokens/{id}/revoke` (capability: an owner session). Response 200
+  caller can carry it. The node records which session minted the token and writes a `manage_audit` row.
+- `POST /v1/tokens/{id}/revoke` (capability: an owner session). Revokes the token with every owner session it approved and every token it minted, transitively, and writes a `manage_audit` row (a refusal of a session that is not an owner's is audited as `denied`). Response 200
   with `revoked_at`; `410 gone` if already revoked.
 
 ### Grants, audit, peers, pins, policies, backends, cache, config
@@ -439,7 +444,7 @@ max_body_bytes = 1073741824
 ```
 
 Defaults: `bind = "127.0.0.1:7842"` (loopback only); `cors_origins = []`
-(loopback always allowed); `request_timeout_secs = 3600`;
+(the bundle's origin and the API's own loopback origins always allowed); `allowed_hosts = []` (IP addresses and `localhost` always accepted, see [Host](#host)); `request_timeout_secs = 3600`;
 `max_body_bytes = 1073741824` (1 GiB).
 
 `bind = "0.0.0.0"` requires an explicit opt-in and prints a loud
@@ -453,7 +458,7 @@ Ships in v1:
 
 - All routes under `/v1/`.
 - The auth surface (one header, three classes).
-- CORS with loopback-always + operator allowlist.
+- CORS with the API's own origins, the bundle's origin and an operator allowlist; a `Host` allow-list.
 - The error envelope and status mapping.
 - The `[web]` config table and the three CLI flags.
 - The `cascade-web-api` workspace crate.
