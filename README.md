@@ -103,6 +103,19 @@ cascade pin Documents/Accounts/
 cascade stop
 ```
 
+### Keeping a real directory in sync (replicas)
+
+A replica keeps an ordinary directory, such as an Obsidian vault, in sync both ways with a folder of the shared tree, without a mount: the editor opens real files, and only the daemon talks to the network.
+
+```bash
+cascade replica add ~/Notes --folder shared/notes   # every exclusion preset by default
+cascade start                                       # replicas run with the daemon
+cascade replica status                              # tracked, pending, conflicts, last error
+cascade replica remove Notes                        # stops syncing; the directory is untouched
+```
+
+A file changed on both sides is kept twice: the shared version at its path and the local one beside it as `<name>.sync-conflict-<time>-<device>.<ext>` (`--conflicts reject` leaves both sides as they are and reports the conflict instead). Credential files are never synced, and the other presets leave out version control metadata, coding agents' session state, Obsidian's trash and its per-device layout and cache. `docs/design.md` ("Replicas") has the details.
+
 ### Running as a background service
 
 `cascade service` manages the daemon as an OS background service. The default scope is per-user and requires no administrator rights: a launchd `LaunchAgent` on macOS, a systemd `--user` unit on Linux, and a logon Scheduled Task on Windows.
@@ -203,7 +216,7 @@ crates/
   backend-local/          Local filesystem (adopt-and-sync)
   backend-p2p/            P2P-only content-addressed store (no cloud authority; blocks local, metadata in SQLite)
   backend-composite/      One tree over several children (a P2P member plus whole-object stores), placed by replication policy
-  replica/                Replica mode: an ordinary directory kept in sync both ways with a shared folder (watcher, walk, name rules)
+  replica/                Replica mode: an ordinary directory kept in sync both ways with a shared folder (watcher, three-way sync, conflicts, state)
   presenter-nfs/          NFSv3 server
   presenter-fuse/         Linux FUSE presenter
   presenter-webdav/       WebDAV server presenter (cross-platform)

@@ -483,6 +483,7 @@ dependencies = [
  "cascade-presenter-nfs",
  "cascade-presenter-projfs",
  "cascade-presenter-webdav",
+ "cascade-replica",
  "cascade-web-api",
  "chrono",
  "clap",
