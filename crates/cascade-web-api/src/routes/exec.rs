@@ -170,9 +170,10 @@ pub async fn issue_ticket(
     }
 
     let authority = TicketAuthority {
-        bearer: session.claims.bearer,
+        bearer: session.claims.bearer.clone(),
         capability: Capability::ExecPty,
         scope,
+        claims: session.claims,
     };
 
     let response = state.exec_tickets.issue(authority).map_err(|e| match e {
@@ -228,31 +229,8 @@ pub async fn exec_ws_handler(
         )));
     }
 
-    // Defence in depth: re-check the live grant set in case a grant was revoked
-    // between issue and redeem. The ticket captured the bearer; we verify that
-    // bearer still holds exec:pty over this folder.
-    let now = Utc::now();
-    let grants = state
-        .engine
-        .manage_grants()
-        .map_err(|e| ApiError::internal(format!("could not read grants: {e}")))?;
-    if !authorises(&grants, &authority.bearer, Capability::ExecPty, &scope, now) {
-        let holds_capability = grants.iter().any(|g: &Grant| {
-            g.grantee == authority.bearer
-                && g.capability == Capability::ExecPty
-                && !g.is_expired(now)
-        });
-        if holds_capability {
-            return Err(ApiError::forbidden(format!(
-                "caller holds {} but not over folder {folder}",
-                Capability::ExecPty.as_wire()
-            )));
-        }
-        return Err(ApiError::unauthorised(format!(
-            "caller's verified claims do not satisfy {} over folder {folder}",
-            Capability::ExecPty.as_wire()
-        )));
-    }
+    // Defence in depth: re-check the authority the issue step checked, in case it was withdrawn between issue and redeem.
+    recheck_ticket_authority(&state, &authority, &folder, &scope)?;
 
     let exec = state
         .engine
@@ -261,6 +239,48 @@ pub async fn exec_ws_handler(
         .clone();
 
     Ok(ws.on_upgrade(move |socket| run_terminal(socket, exec, folder)))
+}
+
+/// Re-checks, at redeem, the authority a ticket was issued on, so the issue and redeem steps cannot disagree.
+///
+/// The ticket captured the bearer and the verified claims of the token it was issued on. The token must not have been revoked since, and its grant is folded in with the on-node grants exactly as the issue step did, so authority held only by a token redeems the ticket it was issued. A ticket whose authority has been withdrawn is refused.
+pub fn recheck_ticket_authority(
+    state: &AppState,
+    authority: &TicketAuthority,
+    folder: &str,
+    scope: &Scope,
+) -> Result<(), ApiError> {
+    let now = Utc::now();
+    let revoked = state
+        .engine
+        .manage_revoked_token_ids()
+        .map_err(|e| ApiError::internal(format!("could not read token revocation list: {e}")))?;
+    if revoked.contains(&authority.claims.token_id) {
+        return Err(ApiError::unauthorised(
+            "the token this ticket was issued on has been revoked",
+        ));
+    }
+    let mut grants = state
+        .engine
+        .manage_grants()
+        .map_err(|e| ApiError::internal(format!("could not read grants: {e}")))?;
+    grants.push(authority.claims.to_grant());
+    if authorises(&grants, &authority.bearer, Capability::ExecPty, scope, now) {
+        return Ok(());
+    }
+    let holds_capability = grants.iter().any(|g: &Grant| {
+        g.grantee == authority.bearer && g.capability == Capability::ExecPty && !g.is_expired(now)
+    });
+    if holds_capability {
+        return Err(ApiError::forbidden(format!(
+            "caller holds {} but not over folder {folder}",
+            Capability::ExecPty.as_wire()
+        )));
+    }
+    Err(ApiError::unauthorised(format!(
+        "caller's verified claims do not satisfy {} over folder {folder}",
+        Capability::ExecPty.as_wire()
+    )))
 }
 
 /// Resolve a folder string to the folder path and the matching [`Scope`],

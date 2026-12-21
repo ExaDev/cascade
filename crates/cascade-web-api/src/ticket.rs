@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use cascade_engine::manage::{Capability, DeviceId, Scope};
+use cascade_engine::manage::{Capability, DeviceId, Scope, TokenClaims};
 use chrono::{DateTime, Duration, Utc};
 use data_encoding::BASE64URL_NOPAD;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -39,6 +39,8 @@ pub struct TicketAuthority {
     pub capability: Capability,
     /// The folder scope the capability was authorised over.
     pub scope: Scope,
+    /// The verified claims of the capability token the issuing session presented. The redeem step folds the grant these carry in with the on-node grants, as the issue step did, so authority held only by a token is re-checked the same way, and refuses the ticket if the token has been revoked since.
+    pub claims: TokenClaims,
 }
 
 /// The response body for `POST /v1/exec/ticket`.
@@ -167,6 +169,14 @@ mod tests {
             bearer: DeviceId::new("device-abc".to_owned()),
             capability: Capability::ExecPty,
             scope: Scope::folder("work"),
+            claims: TokenClaims {
+                token_id: "token-1".to_owned(),
+                issuer: DeviceId::new("node".to_owned()),
+                bearer: DeviceId::new("device-abc".to_owned()),
+                capability: Capability::ExecPty,
+                scope: Scope::folder("work"),
+                expires: Utc::now() + Duration::hours(1),
+            },
         }
     }
 
