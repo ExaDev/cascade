@@ -28,7 +28,7 @@ fn overrides() -> Overrides {
 /// The registry over the node whose files are at `db_path` and `pid_path`.
 pub fn dispatcher(db_path: PathBuf, pid_path: PathBuf) -> Result<Dispatcher> {
     let node = Arc::new(Node::new(db_path, pid_path, is_process_alive));
-    registry(&node, &Arc::new(Ports))
+    registry(&node, &Arc::new(Ports::new(Arc::clone(&node))))
         .map_err(|error| anyhow!("the capability registry is invalid: {error:?}"))
 }
 

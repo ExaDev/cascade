@@ -8,7 +8,7 @@ pub mod ports;
 mod schema;
 
 pub use node::{Liveness, Node};
-pub use ports::{LOCAL_OWNER, Ports};
+pub use ports::{Caller, LOCAL_OWNER, Ports};
 
 use herald::{
     CapabilityId, Contract, DispatchError, Dispatcher, Kind, Metadata, Secrets, Support,
@@ -70,7 +70,8 @@ fn query<I: JsonSchema, O: JsonSchema>(declaration: &Declaration) -> Contract {
 /// A duplicate name or an invalid schema is a defect in the declarations here, and the registry test builds them all.
 pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, DispatchError> {
     let mut dispatcher =
-        Dispatcher::new(ports.clone(), ports.clone(), ports.clone(), ports.clone());
+        Dispatcher::new(ports.clone(), ports.clone(), ports.clone(), ports.clone())
+            .with_auditor(ports.clone());
     for (contract, handler) in node::capabilities(node) {
         dispatcher.register(contract, handler)?;
     }
