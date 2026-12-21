@@ -9,8 +9,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
 use crate::db::{
-    AuthCodeKey, AuthCodeKind, AuthCodeState, AuthCodeStatus, DeviceCodeRefusal, NewDeviceCode,
-    StateDb,
+    Approver, AuthCodeKey, AuthCodeKind, AuthCodeState, AuthCodeStatus, DeviceCodeRefusal,
+    NewDeviceCode, StateDb,
 };
 use crate::manage::token::{CapabilityToken, derive_token_id};
 use crate::manage::{Capability, DeviceId, Scope};
@@ -462,7 +462,30 @@ pub fn request_device_code(
     })
 }
 
-/// Approve a pending device code.
+/// The pending device code `user_code` names, for the operator to review before approving it: when and from where it was requested and what the requester sent.
+///
+/// # Errors
+///
+/// [`AuthCodeError::NotFound`], [`AuthCodeError::Expired`], [`AuthCodeError::AlreadyUsed`], or [`AuthCodeError::Session`].
+pub fn pending_device_code(
+    db: &StateDb,
+    user_code: &str,
+    now: DateTime<Utc>,
+) -> Result<AuthCodeState, AuthCodeError> {
+    let hash = normalise_code(user_code)
+        .map(|code| code_hash(&code))
+        .ok_or(AuthCodeError::NotFound)?;
+    let state = db
+        .auth_code(AuthCodeKey::Code {
+            kind: AuthCodeKind::Device,
+            hash: &hash,
+        })?
+        .ok_or(AuthCodeError::NotFound)?;
+    check_usable(&state, AuthCodeStatus::Pending, now)?;
+    Ok(state)
+}
+
+/// Approve a pending device code, recording `approver` so the session it yields can be revoked with its approver.
 ///
 /// The caller must be an authenticated principal that controls the node: the node's own CLI (which reaches the state database only through the node's local configuration) or an owner session.
 ///
@@ -472,18 +495,14 @@ pub fn request_device_code(
 pub fn approve_device_code(
     db: &StateDb,
     user_code: &str,
+    approver: Approver<'_>,
     now: DateTime<Utc>,
 ) -> Result<(), AuthCodeError> {
+    pending_device_code(db, user_code, now)?;
     let hash = normalise_code(user_code)
         .map(|code| code_hash(&code))
         .ok_or(AuthCodeError::NotFound)?;
-    let key = AuthCodeKey::Code {
-        kind: AuthCodeKind::Device,
-        hash: &hash,
-    };
-    let state = db.auth_code(key)?.ok_or(AuthCodeError::NotFound)?;
-    check_usable(&state, AuthCodeStatus::Pending, now)?;
-    if db.transition_auth_code(key, AuthCodeStatus::Pending, AuthCodeStatus::Approved, now)? {
+    if db.approve_device_code(&hash, approver, now)? {
         Ok(())
     } else {
         Err(AuthCodeError::AlreadyUsed)
