@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.174](https://github.com/ExaDev/cascade/compare/cascade-presenter-cas-direct-v0.1.173...cascade-presenter-cas-direct-v0.1.174) - 2026-12-21
+
+### Added
+
+- *(m5)* add cascade-presenter-cas-direct with AF_UNIX SCM_RIGHTS FD handoff
+
+### Fixed
+
+- *(m7)* pin cross-OS fabric-schema/traits and cfg-gate unix cas-direct
+
+### Other
+
+- release v0.1.173 [skip ci]
+- release v0.1.172 [skip ci]
+- release v0.1.171 [skip ci]
+- release v0.1.170 [skip ci]
+- release v0.1.169 [skip ci]
+
 ## [0.1.173](https://github.com/ExaDev/cascade/compare/cascade-presenter-cas-direct-v0.1.172...cascade-presenter-cas-direct-v0.1.173) - 2026-12-20
 
 ### Added

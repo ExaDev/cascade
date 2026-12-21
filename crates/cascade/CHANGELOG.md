@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.174](https://github.com/ExaDev/cascade/compare/cascade-v0.1.173...cascade-v0.1.174) - 2026-12-21
+
+### Added
+
+- *(cascade)* add `adopt manifest` to list a directory's files with their SHA-256
+- *(cascade)* stop an adoption at once when the shared tree cannot be reached
+- *(cascade)* add `adopt run` to copy a directory into a shared tree without replacing anything
+- *(cascade)* add `adopt plan` to report what adopting a directory would index
+- *(presenter-webdav)* make the largest accepted PUT body a setting
+
+### Fixed
+
+- *(cascade)* act on review of adopt run
+- *(cascade)* probe again when a created-only write finds a path the listing does not show
+
 ## [0.1.173](https://github.com/ExaDev/cascade/compare/cascade-v0.1.172...cascade-v0.1.173) - 2026-12-20
 
 ### Fixed
