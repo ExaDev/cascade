@@ -10,9 +10,14 @@ use anyhow::{Context as _, Result};
 use cascade_backend_gdrive::auth::{
     poll_for_token, resolve_credentials, save_tokens, start_device_code, start_local_redirect,
 };
-use cascade_engine::db::{Approver, StateDb};
+use std::io::Write;
+
+use cascade_engine::db::{
+    APPROVER_CLI, AUDIT_ALLOWED, Approver, AuditEntry, AuthCodeState, StateDb,
+};
 use cascade_engine::manage::owner_session::{self, AuthCodeError};
-use chrono::Utc;
+use cascade_engine::manage::{Capability, DeviceId, Scope};
+use chrono::{DateTime, Utc};
 
 use super::CliContext;
 
@@ -108,27 +113,13 @@ pub fn pwa_auth(ctx: &super::CliContext, command: AuthCommands) -> Result<()> {
             Ok(())
         }
         AuthCommands::Device {
-            command: DeviceCommands::Approve { code },
-        } => {
-            owner_session::approve_device_code(&db, &code, Approver::Cli, Utc::now()).map_err(
-                |e| match e {
-                    AuthCodeError::NotFound => anyhow::anyhow!(
-                        "no pending device code matches; check the code the web UI shows"
-                    ),
-                    AuthCodeError::Expired => {
-                        anyhow::anyhow!(
-                            "the device code has expired; generate a new one in the web UI"
-                        )
-                    }
-                    AuthCodeError::AlreadyUsed => {
-                        anyhow::anyhow!("the device code has already been approved or used")
-                    }
-                    other => anyhow::anyhow!("could not approve the device code: {other}"),
-                },
-            )?;
-            println!("Approved. The web UI will connect automatically.");
-            Ok(())
-        }
+            command: DeviceCommands::Approve { code, yes },
+        } => approve_device(&db, &code, Utc::now(), &mut std::io::stdout(), |_| {
+            if yes {
+                return Ok(true);
+            }
+            confirm_on_terminal()
+        }),
         AuthCommands::Secret { rotate: false } => {
             if let Some(secret) = owner_session::create_shared_secret(&db, Utc::now())
                 .context("could not create the shared secret")?
@@ -161,6 +152,96 @@ pub fn pwa_auth(ctx: &super::CliContext, command: AuthCommands) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Show the pending device code `code` to the operator on `out`, ask `confirm`, and approve it on a yes, recording the approval in the audit log with the node's CLI as approver and actor.
+fn approve_device(
+    db: &StateDb,
+    code: &str,
+    now: DateTime<Utc>,
+    out: &mut impl Write,
+    confirm: impl FnOnce(&AuthCodeState) -> Result<bool>,
+) -> Result<()> {
+    let request = owner_session::pending_device_code(db, code, now).map_err(approve_error)?;
+    let age = (now - request.created_at).num_seconds().max(0);
+    writeln!(
+        out,
+        "Device code requested {} ago from {}.",
+        describe_age(age),
+        request
+            .requester
+            .as_deref()
+            .unwrap_or("an unrecorded address")
+    )?;
+    writeln!(
+        out,
+        "The requester describes itself as: {}",
+        request
+            .client
+            .as_deref()
+            .filter(|client| !client.is_empty())
+            .unwrap_or("(nothing)")
+    )?;
+    writeln!(
+        out,
+        "Approving signs that browser in as this node's owner. Approve only a code you requested yourself, on a page you opened."
+    )?;
+    if !confirm(&request)? {
+        writeln!(out, "Not approved.")?;
+        return Ok(());
+    }
+    owner_session::approve_device_code(db, code, Approver::Cli, now).map_err(approve_error)?;
+    db.append_audit(&AuditEntry {
+        timestamp: now,
+        actor_device: DeviceId::new(APPROVER_CLI.to_owned()),
+        capability: Capability::GrantAdmin,
+        scope: Scope::Node,
+        command: "device code approve by cli".to_owned(),
+        outcome: AUDIT_ALLOWED.to_owned(),
+    })
+    .context("recording the approval in the audit log")?;
+    writeln!(out, "Approved. The web UI will connect automatically.")?;
+    Ok(())
+}
+
+/// A device code's age in the largest whole unit that fits.
+fn describe_age(seconds: i64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min", seconds / 60),
+        _ => format!("{} h", seconds / 3600),
+    }
+}
+
+/// Map a device-code failure to what the operator should do.
+fn approve_error(error: AuthCodeError) -> anyhow::Error {
+    match error {
+        AuthCodeError::NotFound => {
+            anyhow::anyhow!("no pending device code matches; check the code the web UI shows")
+        }
+        AuthCodeError::Expired => {
+            anyhow::anyhow!("the device code has expired; generate a new one in the web UI")
+        }
+        AuthCodeError::AlreadyUsed => {
+            anyhow::anyhow!("the device code has already been approved or used")
+        }
+        other => anyhow::anyhow!("could not approve the device code: {other}"),
+    }
+}
+
+/// Ask on the terminal whether to approve. Without a terminal there is no one to ask, so the command refuses rather than approving: re-run it with `--yes` after checking the details.
+fn confirm_on_terminal() -> Result<bool> {
+    use std::io::IsTerminal as _;
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!(
+            "not approved: stdin is not a terminal, so there is no one to confirm; check the details above and re-run with --yes"
+        );
+    }
+    eprint!("Approve this sign-in? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES"))
 }
 
 #[cfg(test)]
@@ -199,48 +280,106 @@ mod tests {
         assert!(result.is_err());
     }
 
+    fn request_device_code(db: &StateDb) -> owner_session::DeviceCodeRequest {
+        owner_session::request_device_code(
+            db,
+            owner_session::DeviceRequester {
+                address: "192.0.2.7",
+                label: Some("Cascade web UI"),
+                // A requester can send control sequences; they must never reach the operator's terminal.
+                user_agent: Some("Agent\u{1b}[2J\u{1b}[HApproved by your administrator"),
+            },
+            Utc::now(),
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn device_approve_approves_a_pending_code_once() {
+    fn device_approve_shows_the_request_and_approves_once_on_confirmation() {
         let dir = TempDir::new().unwrap();
         let ctx = make_ctx(&dir);
-        let request = {
-            let db = StateDb::open(&ctx.db_path).unwrap();
-            owner_session::request_device_code(
-                &db,
-                owner_session::DeviceRequester {
-                    address: "192.0.2.7",
-                    label: Some("Cascade web UI"),
-                    user_agent: None,
-                },
-                Utc::now(),
-            )
-            .unwrap()
-        };
-        let approve = |code: &str| {
-            pwa_auth(
-                &ctx,
-                AuthCommands::Device {
-                    command: DeviceCommands::Approve {
-                        code: code.to_owned(),
-                    },
-                },
-            )
-        };
+        let db = StateDb::open(&ctx.db_path).unwrap();
+        let request = request_device_code(&db);
 
         // Lower case and a separator are accepted, as an operator may type them.
         let (head, tail) = request.user_code.split_at(4);
         let typed = format!("{}-{tail}", head.to_ascii_lowercase());
-        approve(&typed).unwrap();
-        let second = approve(&request.user_code).unwrap_err();
+        let mut shown = Vec::new();
+        let mut asked = None;
+        approve_device(&db, &typed, Utc::now(), &mut shown, |pending| {
+            asked = pending.requester.clone();
+            Ok(true)
+        })
+        .unwrap();
+        let shown = String::from_utf8(shown).unwrap();
+        assert_eq!(asked.as_deref(), Some("192.0.2.7"));
+        assert!(shown.contains("from 192.0.2.7"), "{shown}");
+        assert!(shown.contains("Cascade web UI (Agent"), "{shown}");
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+        assert!(shown.contains("Approved."), "{shown}");
+
+        let second = approve_device(&db, &request.user_code, Utc::now(), &mut Vec::new(), |_| {
+            Ok(true)
+        })
+        .unwrap_err();
         assert!(second.to_string().contains("already"), "{second}");
 
-        let db = StateDb::open(&ctx.db_path).unwrap();
         let identity = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
         let token =
             owner_session::poll_device_code(&db, &identity, &request.poll_secret, Utc::now())
                 .unwrap();
-        let node = cascade_engine::manage::DeviceId::new(identity.device_id);
+        let node = DeviceId::new(identity.device_id);
         assert!(owner_session::is_owner_session(&db, &token, &node).unwrap());
+        let audit: Vec<String> = db
+            .list_audit()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.entry.command)
+            .collect();
+        assert!(
+            audit.iter().any(|c| c == "device code approve by cli"),
+            "{audit:?}"
+        );
+        assert!(
+            audit.iter().any(|c| c.ends_with("approved by cli")),
+            "{audit:?}"
+        );
+    }
+
+    #[test]
+    fn device_approve_declined_approves_nothing() {
+        let dir = TempDir::new().unwrap();
+        let ctx = make_ctx(&dir);
+        let db = StateDb::open(&ctx.db_path).unwrap();
+        let request = request_device_code(&db);
+        let mut shown = Vec::new();
+        approve_device(&db, &request.user_code, Utc::now(), &mut shown, |_| {
+            Ok(false)
+        })
+        .unwrap();
+        assert!(String::from_utf8(shown).unwrap().contains("Not approved."));
+        let identity = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
+        assert!(matches!(
+            owner_session::poll_device_code(&db, &identity, &request.poll_secret, Utc::now()),
+            Err(AuthCodeError::Pending)
+        ));
+    }
+
+    #[test]
+    fn device_approve_with_yes_approves_without_asking() {
+        let dir = TempDir::new().unwrap();
+        let ctx = make_ctx(&dir);
+        let request = request_device_code(&StateDb::open(&ctx.db_path).unwrap());
+        pwa_auth(
+            &ctx,
+            AuthCommands::Device {
+                command: DeviceCommands::Approve {
+                    code: request.user_code,
+                    yes: true,
+                },
+            },
+        )
+        .unwrap();
     }
 
     #[test]
@@ -252,6 +391,7 @@ mod tests {
             AuthCommands::Device {
                 command: DeviceCommands::Approve {
                     code: "AAAAAAAA".to_owned(),
+                    yes: true,
                 },
             },
         )
