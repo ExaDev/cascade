@@ -2166,3 +2166,45 @@ async fn every_route_outside_the_allow_list_requires_a_session() {
         "routes answer a request that carries no session: {unguarded:#?}"
     );
 }
+
+/// The redeem step re-checks the authority the issue step checked: authority held only by a token redeems the ticket it was issued, and a token revoked in between is refused.
+#[tokio::test]
+async fn exec_ticket_redeem_rechecks_the_token_grant_and_its_revocation() {
+    let h = Harness::new();
+    let node = h.node_id();
+    let token = h.issue("exec", &node, Capability::ExecPty, Scope::folder("work"));
+    let ticket = |h: &Harness, token: &CapabilityToken, node: &DeviceId| {
+        authed_post(
+            "/v1/exec/ticket",
+            token,
+            node,
+            &serde_json::json!({"folder": "work"}),
+        )
+    };
+    let (status, _, body) = h.send(ticket(&h, &token, &node)).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let issued = body["ticket"].as_str().unwrap().to_owned();
+    let authority = h.state.exec_tickets.redeem(&issued).unwrap();
+    let scope = Scope::folder("work");
+
+    // No on-node grant exists: only the token carries exec:pty, and that is enough.
+    cascade_web_api::routes::exec::recheck_ticket_authority(&h.state, &authority, "work", &scope)
+        .expect("token-only authority redeems the ticket it was issued");
+
+    // Revoke the token between issue and redeem.
+    let (owner_token, owner) = h.owner_session().await;
+    let revoke = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/tokens/{}/revoke", authority.claims.token_id))
+        .header(header::AUTHORIZATION, bearer(&owner_token))
+        .header(BEARER_DEVICE_HEADER, owner.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = h.send(revoke).await;
+    assert_eq!(status, StatusCode::OK, "revoke: {body}");
+    let refused = cascade_web_api::routes::exec::recheck_ticket_authority(
+        &h.state, &authority, "work", &scope,
+    )
+    .expect_err("a revoked token no longer redeems");
+    assert_eq!(refused.code.status(), StatusCode::UNAUTHORIZED);
+}
