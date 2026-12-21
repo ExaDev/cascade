@@ -55,6 +55,26 @@ pub struct WatchSpec {
     dir: PathBuf,
 }
 
+/// Directories, relative to the home directory, that coding-agent harnesses and their servers walk looking for sessions.
+///
+/// A network mount inside one is opened by every walk of it, and a walk that waits on the mount ties up a worker of the server doing it.
+const HARNESS_SESSION_ROOTS: &[&str] = &[
+    ".claude/projects",
+    ".claude/sessions",
+    ".codex/sessions",
+    ".codex/archived_sessions",
+    ".pi/agent/sessions",
+    ".gemini/tmp",
+];
+
+/// The harness session directory `dir` is, or is inside, when it is one under `home`.
+fn harness_session_root(dir: &Path, home: &Path) -> Option<&'static str> {
+    HARNESS_SESSION_ROOTS
+        .iter()
+        .copied()
+        .find(|root| dir.starts_with(home.join(root)))
+}
+
 impl WatchSpec {
     /// Validate the endpoint and directory.
     ///
@@ -100,6 +120,13 @@ impl WatchSpec {
             .any(|part| matches!(part, Component::ParentDir))
         {
             bail!("the mount directory must not contain `..`");
+        }
+        if let Some(home) = dirs::home_dir()
+            && let Some(root) = harness_session_root(dir, &home)
+        {
+            bail!(
+                "the mount directory is inside `~/{root}`, which coding agents and their servers scan: a scan opening the mount can block every worker thread of a server that does it, so mount somewhere no tool scans (for example `~/.cascade/mounts/<name>`)"
+            );
         }
         Ok(Self {
             url: parsed,

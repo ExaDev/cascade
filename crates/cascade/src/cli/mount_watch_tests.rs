@@ -563,3 +563,43 @@ async fn the_system_host_reports_an_empty_unmounted_directory_and_a_closed_endpo
         unmounted(DirState::NonEmpty, false)
     );
 }
+
+#[test]
+fn a_mountpoint_inside_a_harness_session_directory_is_named() {
+    let home = absolute("home");
+    for root in HARNESS_SESSION_ROOTS {
+        let inside = home.join(root).join("project");
+        assert_eq!(
+            harness_session_root(&inside, &home),
+            Some(*root),
+            "{}",
+            inside.display()
+        );
+        assert_eq!(harness_session_root(&home.join(root), &home), Some(*root));
+    }
+}
+
+#[test]
+fn other_directories_are_not_harness_session_directories() {
+    let home = absolute("home");
+    for outside in [
+        home.join("Developer.cascade"),
+        home.join(".claude"),
+        home.join(".claude/projects-archive"),
+        home.join(".cascade/mounts/history"),
+        absolute("elsewhere").join(".claude/projects/project"),
+    ] {
+        assert_eq!(harness_session_root(&outside, &home), None, "{}", outside.display());
+    }
+}
+
+#[test]
+fn a_watch_over_a_harness_session_directory_is_refused_with_the_reason() {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let dir = home.join(".claude/projects/some-project");
+    let error = WatchSpec::new(URL, &dir).unwrap_err().to_string();
+    assert!(error.contains(".claude/projects"), "{error}");
+    assert!(error.contains("scans"), "{error}");
+}

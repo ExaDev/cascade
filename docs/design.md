@@ -1710,7 +1710,7 @@ For P2P-only folders (no cloud authority), each file carries a version vector. W
 
 ### Mount supervisor
 
-`cascade service` can also manage a supervisor for a WebDAV mount of a loopback endpoint, with `--mount-watch-url` and `--mount-watch-dir` on any service action. It runs `cascade mount-watch`, which keeps that mount in place on macOS: it detects a missing mount from the mount table and mounts the endpoint again, without holding a privacy permission, unmounting anything or signalling the agent behind the mount. Each watched directory gets its own registration, labelled `io.cascade.mount-watch.` plus a short digest of the directory path. The README section "Keeping a mounted endpoint in place (macOS)" has the usage.
+`cascade service` can also manage a supervisor for a WebDAV mount of a loopback endpoint, with `--mount-watch-url` and `--mount-watch-dir` on any service action. It runs `cascade mount-watch`, which keeps that mount in place on macOS: it detects a missing mount from the mount table and mounts the endpoint again, without holding a privacy permission, unmounting anything or signalling the agent behind the mount, and it refuses a directory inside one a coding agent's server scans for sessions (`~/.claude/projects` and the like), since a scan that opens the mount can block every worker of that server. Each watched directory gets its own registration, labelled `io.cascade.mount-watch.` plus a short digest of the directory path. The README section "Keeping a mounted endpoint in place (macOS)" has the usage.
 
 ### Architecture
 
