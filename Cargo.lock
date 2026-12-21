@@ -672,6 +672,7 @@ dependencies = [
  "js-sys",
  "num-traits",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

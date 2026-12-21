@@ -14,6 +14,7 @@
 use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
+use cascade_engine::manage::owner_session::is_owner_session;
 use cascade_engine::manage::token::MAX_TOKEN_JSON_BYTES;
 use cascade_engine::manage::{
     Capability, CapabilityToken, DeviceId, Grant, ManageGrantStore, Scope, TokenClaims,
@@ -30,13 +31,13 @@ use crate::state::AppState;
 /// stand-in for the device id the BEP transport authenticates by mutual TLS.
 pub const BEARER_DEVICE_HEADER: &str = "x-cascade-bearer-device";
 
-/// The session class a verified token derives. A UI signal only: the server
-/// enforces the underlying [`authorises`] check on every request, never a
-/// class-based bypass.
+/// The session class a verified token derives.
+///
+/// `NamedUser` and `Bearer` are UI signals: every request they make is decided by the underlying [`authorises`] check. `Owner` additionally lets the token routes mint and revoke tokens, so it is derived only from the owner-session registry, never from the shape of the claims.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionClass {
-    /// The token was issued directly by this node, or its bearer is this node.
+    /// The token is an owner session: a root token this node issued to a login that proved control of the node (a pairing code, the shared secret, or an approved device code), per [`cascade_engine::manage::owner_session::is_owner_session`]. The only class that may mint any token and revoke tokens.
     Owner,
     /// The bearer is a device this node already knows (a grantee or a peer).
     NamedUser,
@@ -188,20 +189,23 @@ fn verify_error_to_api(error: &TokenVerifyError) -> ApiError {
     }
 }
 
-/// Derive the session class from the verified claims and what the node knows
-/// about the bearer. A pure UI signal; it confers no authority.
-fn derive_class(state: &AppState, claims: &TokenClaims, node: &DeviceId) -> SessionClass {
-    // Owner: the token was issued directly by this node (the leaf issuer is the
-    // node), or the bearer is the node itself.
-    if claims.issuer == *node || claims.bearer == *node {
-        return SessionClass::Owner;
+/// Derive the session class of the verified `token` from the owner-session registry and what the node knows about the bearer.
+fn derive_class(
+    state: &AppState,
+    token: &CapabilityToken,
+    node: &DeviceId,
+) -> Result<SessionClass, ApiError> {
+    if is_owner_session(state.engine.db(), token, node)
+        .map_err(|e| ApiError::internal(format!("could not read owner sessions: {e}")))?
+    {
+        return Ok(SessionClass::Owner);
     }
     // NamedUser: the bearer is a device this node already knows — named in a
     // grant row (as grantee or granter) or present in the peer list.
-    if bearer_is_known(state, &claims.bearer) {
-        SessionClass::NamedUser
+    if bearer_is_known(state, &token.claims.bearer) {
+        Ok(SessionClass::NamedUser)
     } else {
-        SessionClass::Bearer
+        Ok(SessionClass::Bearer)
     }
 }
 
@@ -252,7 +256,7 @@ impl FromRequestParts<AppState> for Session {
             .map_err(|e| verify_error_to_api(&e))?
             .clone();
 
-        let class = derive_class(state, &claims, &node_device_id);
+        let class = derive_class(state, &token, &node_device_id)?;
         Ok(Self {
             class,
             claims,

@@ -308,6 +308,7 @@ export type ErrorCode =
   | 'chain_too_deep'
   | 'data_verb_node_wide_forbidden'
   | 'delegation_exceeds_parent'
+  | 'authorization_pending'
   | 'data_plane_not_ready'
   | 'precondition_failed';
 

@@ -1,0 +1,462 @@
+//! Owner sessions: the logins that prove control of this node.
+//!
+//! An owner session is the one session class that may mint any capability token and revoke any token, so it follows only from evidence that the caller controls the node: a pairing code the node's CLI printed, the shared secret the node's CLI printed, or a device code the node's CLI (or an existing owner session) approved. Each login mints a root token this node signs and records it in the owner-session registry; [`is_owner_session`] is the only test for the class. A token's claims alone never make an owner: every token the node signs names the node as its issuer, and a peer can name any bearer in a delegation.
+
+use cascade_p2p::identity::DeviceIdentity;
+use chrono::{DateTime, Duration, Utc};
+use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD, HEXLOWER};
+use ring::rand::{SecureRandom, SystemRandom};
+use sha2::{Digest, Sha256};
+
+use crate::db::{AuthCodeKey, AuthCodeKind, AuthCodeState, AuthCodeStatus, StateDb};
+use crate::manage::token::{CapabilityToken, derive_token_id};
+use crate::manage::{Capability, DeviceId, Scope};
+
+/// How long an owner session's token lasts, in seconds (one day).
+pub const OWNER_SESSION_TTL_SECONDS: i64 = 86_400;
+
+/// Random bytes in an owner session's bearer device id: 128 bits, so two sessions never share a bearer and a bearer cannot be predicted.
+const OWNER_BEARER_RANDOM_BYTES: usize = 16;
+
+/// The prefix of an owner session's bearer device id, marking it as a browser login rather than a peer device.
+const OWNER_BEARER_PREFIX: &str = "pwa-";
+
+/// How an owner session was obtained, recorded with the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerSessionSource {
+    /// A pairing code from `cascade auth pair`.
+    PairingCode,
+    /// The shared secret from `cascade auth secret`.
+    SharedSecret,
+    /// A device code approved by `cascade auth device approve` or an owner session.
+    DeviceCode,
+}
+
+impl OwnerSessionSource {
+    /// The stored string.
+    #[must_use]
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::PairingCode => "pairing_code",
+            Self::SharedSecret => "shared_secret",
+            Self::DeviceCode => "device_code",
+        }
+    }
+}
+
+/// Why an owner session could not be issued.
+#[derive(Debug, thiserror::Error)]
+pub enum OwnerSessionError {
+    /// The operating system's random source failed.
+    #[error("the system random source failed")]
+    Random,
+    /// The node's key could not sign the token.
+    #[error("could not sign the owner token: {0}")]
+    Sign(String),
+    /// The state database failed.
+    #[error("state database error: {0}")]
+    Db(#[from] anyhow::Error),
+}
+
+/// Fill `N` bytes from the operating system's random source.
+///
+/// # Errors
+///
+/// [`OwnerSessionError::Random`] when the source fails.
+pub fn random_bytes<const N: usize>() -> Result<[u8; N], OwnerSessionError> {
+    let mut bytes = [0u8; N];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| OwnerSessionError::Random)?;
+    Ok(bytes)
+}
+
+/// Mint, without recording, an owner session's token.
+///
+/// The token is `status:read` over the node for [`OWNER_SESSION_TTL_SECONDS`], signed by `identity`, for a fresh random bearer. Its own claims confer only `status:read`; the owner class comes from the registry entry [`issue_owner_session`] writes.
+///
+/// # Errors
+///
+/// [`OwnerSessionError::Random`] or [`OwnerSessionError::Sign`].
+pub fn mint_owner_token(
+    identity: &DeviceIdentity,
+    now: DateTime<Utc>,
+) -> Result<CapabilityToken, OwnerSessionError> {
+    let expires = now + Duration::seconds(OWNER_SESSION_TTL_SECONDS);
+    let random = random_bytes::<OWNER_BEARER_RANDOM_BYTES>()?;
+    let bearer = DeviceId::new(format!("{OWNER_BEARER_PREFIX}{}", HEXLOWER.encode(&random)));
+    let issuer = DeviceId::new(identity.device_id.clone());
+    let token_id = derive_token_id(
+        &issuer,
+        &bearer,
+        Capability::StatusRead,
+        &Scope::Node,
+        expires,
+        now,
+    );
+    CapabilityToken::issue(
+        token_id,
+        identity,
+        &bearer,
+        Capability::StatusRead,
+        Scope::Node,
+        expires,
+    )
+    .map_err(|e| OwnerSessionError::Sign(e.to_string()))
+}
+
+/// Mint an owner session's token and record it as issued and as an owner session.
+///
+/// The caller must already hold the evidence `source` names; this function only issues.
+///
+/// # Errors
+///
+/// Any [`OwnerSessionError`].
+pub fn issue_owner_session(
+    db: &StateDb,
+    identity: &DeviceIdentity,
+    source: OwnerSessionSource,
+    now: DateTime<Utc>,
+) -> Result<CapabilityToken, OwnerSessionError> {
+    let token = mint_owner_token(identity, now)?;
+    db.insert_owner_session(&token, source.wire(), now)?;
+    Ok(token)
+}
+
+/// Whether the verified `token` is an owner session of the node `node`: a root token (no delegation parent) that `node` issued and whose id and bearer the registry holds.
+///
+/// The caller must have verified the token's signature, expiry and revocation first.
+///
+/// # Errors
+///
+/// A state database error.
+pub fn is_owner_session(
+    db: &StateDb,
+    token: &CapabilityToken,
+    node: &DeviceId,
+) -> anyhow::Result<bool> {
+    if token.parent.is_some() || token.claims.issuer != *node {
+        return Ok(false);
+    }
+    db.is_owner_session(&token.claims.token_id, token.claims.bearer.as_str())
+}
+
+/// How long a device code stays approvable and collectable, in seconds (ten minutes).
+pub const DEVICE_CODE_TTL_SECONDS: i64 = 600;
+
+/// How long a pairing code stays redeemable, in seconds (five minutes).
+pub const PAIRING_CODE_TTL_SECONDS: i64 = 300;
+
+/// The most device codes that may be pending at once. Requesting a code needs no session, so without this bound any process that reaches the API could grow the table without limit; past it a request is refused until a pending code expires or is approved.
+pub const MAX_PENDING_DEVICE_CODES: u32 = 16;
+
+/// Random bytes in a device code's user code: 40 bits, eight base32 characters. The user code only names a request for the operator to approve and is safe to show or type; collecting the session needs the poll secret.
+const USER_CODE_BYTES: usize = 5;
+
+/// Random bytes in a pairing code: 80 bits, sixteen base32 characters, because a pairing code alone yields an owner session.
+const PAIRING_CODE_BYTES: usize = 10;
+
+/// Random bytes in a device code's poll secret: 256 bits.
+const POLL_SECRET_BYTES: usize = 32;
+
+/// The length of a poll secret on the wire: `POLL_SECRET_BYTES` random bytes in unpadded base64url.
+pub const POLL_SECRET_CHARS: usize = (POLL_SECRET_BYTES * 4).div_ceil(3);
+
+/// Random bytes in the shared secret: 128 bits, thirty-two hex characters.
+const SHARED_SECRET_BYTES: usize = 16;
+
+/// The longest code [`normalise_code`] accepts once separators are removed: a pairing code's length.
+pub const MAX_CODE_CHARS: usize = PAIRING_CODE_BYTES * 8 / 5;
+
+/// Domain tags for the stored hashes, so a code hash and a poll-secret hash can never collide.
+const CODE_HASH_DOMAIN: &[u8] = b"cascade-auth-code-v2\0";
+const POLL_HASH_DOMAIN: &[u8] = b"cascade-device-poll-v1\0";
+
+/// Why a pairing or device code could not be used.
+#[derive(Debug, thiserror::Error)]
+pub enum AuthCodeError {
+    /// No code matches: unknown, malformed, or already purged after expiry.
+    #[error("no such code")]
+    NotFound,
+    /// The code has expired.
+    #[error("the code has expired")]
+    Expired,
+    /// The code has already been approved or used.
+    #[error("the code has already been used")]
+    AlreadyUsed,
+    /// The device code has not been approved yet.
+    #[error("the code has not been approved yet")]
+    Pending,
+    /// [`MAX_PENDING_DEVICE_CODES`] codes are already pending.
+    #[error("too many device codes are pending")]
+    TooManyPending,
+    /// Issuing or storing the session failed.
+    #[error(transparent)]
+    Session(#[from] OwnerSessionError),
+}
+
+impl From<anyhow::Error> for AuthCodeError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Session(OwnerSessionError::Db(error))
+    }
+}
+
+/// A device code request: the user code to show, the poll secret only the requesting page keeps, and when both expire.
+#[derive(Debug, Clone)]
+pub struct DeviceCodeRequest {
+    /// The code the operator approves (`cascade auth device approve <code>`).
+    pub user_code: String,
+    /// The secret the requesting page presents to collect the session once the code is approved.
+    pub poll_secret: String,
+    /// When the code stops being approvable or collectable.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Normalise a code as an operator may type it (any case, with spaces or hyphens between groups) to its stored form, or `None` when it cannot be a code this node issued.
+#[must_use]
+pub fn normalise_code(input: &str) -> Option<String> {
+    if input.len() > MAX_CODE_CHARS * 4 {
+        return None;
+    }
+    let code: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let in_alphabet = code
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b));
+    (!code.is_empty() && code.len() <= MAX_CODE_CHARS && in_alphabet).then_some(code)
+}
+
+/// The stored form of a normalised code. Codes are stored and looked up only by this hash, so the lookup compares no secret byte by byte and the database never holds a usable code.
+fn code_hash(code: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(CODE_HASH_DOMAIN);
+    hasher.update(code.as_bytes());
+    HEXLOWER.encode(&hasher.finalize())
+}
+
+/// The stored form of a poll secret.
+fn poll_hash(poll_secret: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(POLL_HASH_DOMAIN);
+    hasher.update(poll_secret.as_bytes());
+    HEXLOWER.encode(&hasher.finalize())
+}
+
+/// Refuse a code that has expired or is not in `expected`.
+fn check_usable(
+    state: &AuthCodeState,
+    expected: AuthCodeStatus,
+    now: DateTime<Utc>,
+) -> Result<(), AuthCodeError> {
+    if now >= state.expires_at {
+        return Err(AuthCodeError::Expired);
+    }
+    if state.status != expected {
+        return Err(AuthCodeError::AlreadyUsed);
+    }
+    Ok(())
+}
+
+/// Generate a shared secret for `cascade auth secret` from the operating system's random source.
+///
+/// # Errors
+///
+/// [`OwnerSessionError::Random`].
+pub fn generate_shared_secret() -> Result<String, OwnerSessionError> {
+    Ok(HEXLOWER.encode(&random_bytes::<SHARED_SECRET_BYTES>()?))
+}
+
+/// Create a pairing code for `cascade auth pair`. Only the node's own CLI calls this: printing the code to the operator is what makes redeeming it proof of control.
+///
+/// # Errors
+///
+/// [`OwnerSessionError::Random`] or a state database error.
+pub fn create_pairing_code(db: &StateDb, now: DateTime<Utc>) -> Result<String, OwnerSessionError> {
+    db.purge_expired_auth_codes(now)?;
+    let code = BASE32_NOPAD.encode(&random_bytes::<PAIRING_CODE_BYTES>()?);
+    db.insert_pairing_code(
+        &code_hash(&code),
+        now,
+        now + Duration::seconds(PAIRING_CODE_TTL_SECONDS),
+    )?;
+    Ok(code)
+}
+
+/// Redeem a pairing code for an owner session. A code is used at most once, even under concurrent redemptions.
+///
+/// # Errors
+///
+/// [`AuthCodeError::NotFound`], [`AuthCodeError::Expired`], [`AuthCodeError::AlreadyUsed`], or [`AuthCodeError::Session`].
+pub fn redeem_pairing_code(
+    db: &StateDb,
+    identity: &DeviceIdentity,
+    code: &str,
+    now: DateTime<Utc>,
+) -> Result<CapabilityToken, AuthCodeError> {
+    let hash = normalise_code(code)
+        .map(|code| code_hash(&code))
+        .ok_or(AuthCodeError::NotFound)?;
+    let key = AuthCodeKey::Code {
+        kind: AuthCodeKind::Pairing,
+        hash: &hash,
+    };
+    let state = db.auth_code(key)?.ok_or(AuthCodeError::NotFound)?;
+    check_usable(&state, AuthCodeStatus::Pending, now)?;
+    let token = mint_owner_token(identity, now)?;
+    if db.redeem_auth_code(
+        key,
+        AuthCodeStatus::Pending,
+        now,
+        &token,
+        OwnerSessionSource::PairingCode.wire(),
+    )? {
+        Ok(token)
+    } else {
+        Err(AuthCodeError::AlreadyUsed)
+    }
+}
+
+/// Start a device-code login: record a pending code, bounded by [`MAX_PENDING_DEVICE_CODES`].
+///
+/// # Errors
+///
+/// [`AuthCodeError::TooManyPending`] or [`AuthCodeError::Session`].
+pub fn request_device_code(
+    db: &StateDb,
+    now: DateTime<Utc>,
+) -> Result<DeviceCodeRequest, AuthCodeError> {
+    db.purge_expired_auth_codes(now)?;
+    let user_code = BASE32_NOPAD.encode(&random_bytes::<USER_CODE_BYTES>()?);
+    let poll_secret = BASE64URL_NOPAD.encode(&random_bytes::<POLL_SECRET_BYTES>()?);
+    let expires_at = now + Duration::seconds(DEVICE_CODE_TTL_SECONDS);
+    if !db.insert_device_code(
+        &code_hash(&user_code),
+        &poll_hash(&poll_secret),
+        now,
+        expires_at,
+        MAX_PENDING_DEVICE_CODES,
+    )? {
+        return Err(AuthCodeError::TooManyPending);
+    }
+    Ok(DeviceCodeRequest {
+        user_code,
+        poll_secret,
+        expires_at,
+    })
+}
+
+/// Approve a pending device code.
+///
+/// The caller must be an authenticated principal that controls the node: the node's own CLI (which reaches the state database only through the node's local configuration) or an owner session.
+///
+/// # Errors
+///
+/// [`AuthCodeError::NotFound`], [`AuthCodeError::Expired`], [`AuthCodeError::AlreadyUsed`], or [`AuthCodeError::Session`].
+pub fn approve_device_code(
+    db: &StateDb,
+    user_code: &str,
+    now: DateTime<Utc>,
+) -> Result<(), AuthCodeError> {
+    let hash = normalise_code(user_code)
+        .map(|code| code_hash(&code))
+        .ok_or(AuthCodeError::NotFound)?;
+    let key = AuthCodeKey::Code {
+        kind: AuthCodeKind::Device,
+        hash: &hash,
+    };
+    let state = db.auth_code(key)?.ok_or(AuthCodeError::NotFound)?;
+    check_usable(&state, AuthCodeStatus::Pending, now)?;
+    if db.transition_auth_code(key, AuthCodeStatus::Pending, AuthCodeStatus::Approved, now)? {
+        Ok(())
+    } else {
+        Err(AuthCodeError::AlreadyUsed)
+    }
+}
+
+/// Collect the owner session of an approved device code with its poll secret. The session is issued at most once, at the first poll after approval.
+///
+/// # Errors
+///
+/// [`AuthCodeError::Pending`] before approval, then [`AuthCodeError::AlreadyUsed`]; [`AuthCodeError::NotFound`], [`AuthCodeError::Expired`], or [`AuthCodeError::Session`].
+pub fn poll_device_code(
+    db: &StateDb,
+    identity: &DeviceIdentity,
+    poll_secret: &str,
+    now: DateTime<Utc>,
+) -> Result<CapabilityToken, AuthCodeError> {
+    if poll_secret.len() != POLL_SECRET_CHARS {
+        return Err(AuthCodeError::NotFound);
+    }
+    let hash = poll_hash(poll_secret);
+    let key = AuthCodeKey::Poll { hash: &hash };
+    let state = db.auth_code(key)?.ok_or(AuthCodeError::NotFound)?;
+    if state.status == AuthCodeStatus::Pending && now < state.expires_at {
+        return Err(AuthCodeError::Pending);
+    }
+    check_usable(&state, AuthCodeStatus::Approved, now)?;
+    let token = mint_owner_token(identity, now)?;
+    if db.redeem_auth_code(
+        key,
+        AuthCodeStatus::Approved,
+        now,
+        &token,
+        OwnerSessionSource::DeviceCode.wire(),
+    )? {
+        Ok(token)
+    } else {
+        Err(AuthCodeError::AlreadyUsed)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn node() -> (StateDb, DeviceIdentity, DeviceId) {
+        let db = StateDb::open_in_memory().unwrap();
+        let identity = DeviceIdentity::generate().unwrap();
+        let node = DeviceId::new(identity.device_id.clone());
+        (db, identity, node)
+    }
+
+    #[test]
+    fn an_issued_owner_session_is_recognised() {
+        let (db, identity, node) = node();
+        let token =
+            issue_owner_session(&db, &identity, OwnerSessionSource::SharedSecret, Utc::now())
+                .unwrap();
+        assert!(is_owner_session(&db, &token, &node).unwrap());
+        assert_eq!(db.list_tokens().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_minted_but_unrecorded_token_is_not_an_owner_session() {
+        let (db, identity, node) = node();
+        let token = mint_owner_token(&identity, Utc::now()).unwrap();
+        assert!(!is_owner_session(&db, &token, &node).unwrap());
+    }
+
+    #[test]
+    fn a_recorded_session_of_another_node_is_not_an_owner_session_here() {
+        let (db, identity, _) = node();
+        let token =
+            issue_owner_session(&db, &identity, OwnerSessionSource::PairingCode, Utc::now())
+                .unwrap();
+        let other = DeviceId::new(DeviceIdentity::generate().unwrap().device_id);
+        assert!(!is_owner_session(&db, &token, &other).unwrap());
+    }
+
+    #[test]
+    fn owner_session_bearers_are_distinct() {
+        let (_, identity, _) = node();
+        let now = Utc::now();
+        let first = mint_owner_token(&identity, now).unwrap();
+        let second = mint_owner_token(&identity, now).unwrap();
+        assert_ne!(first.claims.bearer, second.claims.bearer);
+        assert_ne!(first.claims.token_id, second.claims.token_id);
+    }
+}

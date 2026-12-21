@@ -550,14 +550,23 @@ pub enum AuthCommands {
     /// Generate a pairing code for the web UI
     Pair,
 
-    /// Authorise a device code from the web UI
-    Authorize {
-        /// The device code shown in the web UI
-        code: String,
+    /// Approve device codes the web UI shows
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommands,
     },
 
     /// Show or generate the daemon shared secret
     Secret,
+}
+
+#[derive(Subcommand)]
+pub enum DeviceCommands {
+    /// Approve a device code shown in the web UI, signing that browser in as this node's owner
+    Approve {
+        /// The device code shown in the web UI
+        code: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1158,7 +1167,7 @@ impl Cli {
                 check,
             } => mount_watch::run(&url, &dir, interval_secs, check).await,
             Commands::Adopt { command } => adopt::run(&command).await,
-            Commands::Auth { command } => auth::pwa_auth(ctx, command).await,
+            Commands::Auth { command } => auth::pwa_auth(ctx, command),
             Commands::Ls { path } => files::ls(ctx, &path).await,
             Commands::Cat { path } => files::cat(ctx, &path).await,
             Commands::Mkdir { path } => files::mkdir(ctx, &path).await,

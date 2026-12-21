@@ -279,12 +279,25 @@ async fn missing_bearer_device_header_is_unauthorised() {
 #[tokio::test]
 async fn session_returns_owner_view() {
     let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("sess", &node, Capability::StatusRead, Scope::Node);
-    let (status, request_id, body) = h.send(authed_get("/v1/session", &token, &node)).await;
+    // Owner follows only from a login: here the shared-secret one the PWA uses.
+    h.state
+        .engine
+        .db()
+        .set_daemon_secret("contract-secret")
+        .unwrap();
+    let login = Request::builder()
+        .method("POST")
+        .uri("/v1/auth/secret")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"secret":"contract-secret"}"#))
+        .unwrap();
+    let (login_status, _, login_body) = h.send(login).await;
+    assert_eq!(login_status, StatusCode::OK, "login: {login_body}");
+    let token: CapabilityToken = serde_json::from_value(login_body).unwrap();
+    let owner = token.claims.bearer.clone();
+    let (status, request_id, body) = h.send(authed_get("/v1/session", &token, &owner)).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_request_id(request_id.as_deref());
-    // The token was issued directly by this node, so the class is owner.
     assert_eq!(
         body.pointer("/session/class").and_then(Value::as_str),
         Some("owner"),
@@ -292,7 +305,7 @@ async fn session_returns_owner_view() {
     assert_eq!(
         body.pointer("/session/verified_bearer")
             .and_then(Value::as_str),
-        Some(node.as_str()),
+        Some(owner.as_str()),
     );
     assert_eq!(
         body.pointer("/abilities/status_read")

@@ -92,7 +92,7 @@ function ConnectedLoginPage() {
       // Start polling every 3 seconds.
       pollTimer.current = setInterval(async () => {
         try {
-          const poll = await api.authDevicePoll(result.code);
+          const poll = await api.authDevicePoll(result.poll_secret);
           if (poll.status === 'authorised' && poll.token !== undefined) {
             if (pollTimer.current !== null) clearInterval(pollTimer.current);
             if (countdownTimer.current !== null) clearInterval(countdownTimer.current);
@@ -100,8 +100,14 @@ function ConnectedLoginPage() {
             saveToken(poll.token);
             window.location.reload();
           }
-        } catch {
-          // Poll errors are transient — keep trying.
+        } catch (err) {
+          // An expired, used or unknown code cannot be approved any more; anything else is transient, so keep trying.
+          if (err instanceof ApiError && (err.code === 'gone' || err.code === 'not_found')) {
+            if (pollTimer.current !== null) clearInterval(pollTimer.current);
+            if (countdownTimer.current !== null) clearInterval(countdownTimer.current);
+            setPolling(false);
+            setError('Code expired or already used. Generate a new one.');
+          }
         }
       }, 3000);
 
@@ -112,7 +118,7 @@ function ConnectedLoginPage() {
             if (pollTimer.current !== null) clearInterval(pollTimer.current);
             if (countdownTimer.current !== null) clearInterval(countdownTimer.current);
             setPolling(false);
-            setError('Code expired — generate a new one.');
+            setError('Code expired. Generate a new one.');
             return 0;
           }
           return prev - 1;
@@ -203,7 +209,7 @@ function ConnectedLoginPage() {
             </>
           ) : (
             <>
-              <p class="muted">Run <code>{`cascade auth authorize ${deviceCode}`}</code> on the daemon host.</p>
+              <p class="muted">Run <code>{`cascade auth device approve ${deviceCode}`}</code> on the daemon host.</p>
               <div class="device-code-display">{deviceCode}</div>
               <p class="muted">
                 {polling

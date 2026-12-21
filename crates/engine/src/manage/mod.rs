@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "p2p")]
 pub mod dispatch;
 #[cfg(feature = "p2p")]
+pub mod owner_session;
+#[cfg(feature = "p2p")]
 pub mod token;
 
 #[cfg(feature = "p2p")]
