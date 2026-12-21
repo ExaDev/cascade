@@ -17,6 +17,8 @@ pub mod mount_watch;
 /// compiled under `test` to keep its unit tests running on every host.
 #[cfg(any(target_os = "windows", test))]
 pub mod projfs_provider;
+#[cfg(test)]
+pub mod reference;
 pub mod remote;
 pub mod replica;
 mod replica_daemon;

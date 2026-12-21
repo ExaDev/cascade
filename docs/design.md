@@ -1395,92 +1395,9 @@ receive-only / write-only conflict semantics.
 
 ## CLI interface
 
-```
-cascade [command] [options]
+The command line is documented in [`cli-reference.md`](cli-reference.md), which is generated from the command tree and checked against it in CI, so it lists exactly the commands and options the binary has. Run `cascade --help` or `cascade <command> --help` for the same text.
 
-Commands:
-  start                         Start the daemon and mount all configured backends
-  stop                          Stop the daemon and unmount
-  restart                       Restart the daemon
-  status                        Show mount status, cache usage, backend health
-
-  mount-watch <url> <dir>       Keep a loopback WebDAV mount in place (macOS): mount it again when it goes missing
-    --check                     Check once and fail when the mount is missing, without mounting
-    --interval-secs <n>         Seconds between checks when supervising
-
-  service <action>              Manage the daemon, or with --mount-watch-url and --mount-watch-dir a mount supervisor,
-                                as a background service (install, start, stop, status, uninstall)
-
-  pin <path>                    Pin a file or directory (always available offline)
-  unpin <path>                  Unpin a file or directory
-  pin list                      List all pinned paths
-
-  cache status                  Show cache usage: pinned vs cached vs online
-  cache evict [--all]           Manually run lifecycle eviction
-  cache warm <path>             Pre-download a directory tree
-  cache clear <path>            Evict specific files from cache
-
-  adopt plan <dir>              Report what adopting a directory would index (no content read)
-    --keep-regenerable          Include node_modules, target and other recreated directories
-    --json                      Print the plan as JSON
-  adopt manifest <dir>          Print path, size, SHA-256 and mtime for each adoptable file
-  adopt run <dir>               Copy a directory into a shared tree over WebDAV, replacing nothing
-    --url <webdav>              The shared tree's WebDAV endpoint
-    --origin <name>             This host's name, for the variant path
-    --dry-run                   Report what would be stored without writing
-
-  replica add <dir>             Keep a directory in sync both ways with a shared folder (from the next start)
-    --folder <vfs path>         The shared folder, below a configured backend's mount
-    --name <name>               The replica's name (default: the directory's name)
-    --exclude <presets>         Comma-separated exclusion presets (default: all; secrets always applies)
-    --conflicts <fork|reject>   What a file changed on both sides does (default: fork)
-  replica list                  List the configured replicas
-  replica status [name]         Show tracked, pending, conflicts, exclusions and the last error
-  replica remove <name>         Stop syncing; deletes the entry and its state, not the directory
-
-  config validate               Validate all .cascade files in the tree
-  config show <path>            Show the resolved config for a directory
-
-  domain register               Register a File Provider domain (macOS)
-    --name <name>
-    --path <mount-point>
-    --backend <name>
-
-  backend list                  List configured backends
-  backend test <name>           Test connection to a backend
-  backend quota <name>          Show quota for a backend
-
-  peer list                     List known P2P peers
-  peer add <device-id>          Add a peer
-  peer remove <device-id>       Remove a peer
-
-  grant add <device-id>         Grant capabilities to a device
-    --cap <list>                Comma-separated capabilities (e.g. status:read,pin:write)
-    --scope <path|*>            Path prefix, or * for node-wide
-    --expires <rfc3339>         Optional expiry timestamp
-  grant list                    List grants held on this node
-  grant revoke <id>             Revoke a grant by ID
-  grant audit                   Print the management audit log
-
-  remote <device-id> status     Read a remote node's status
-  remote <device-id> pin <path>   Pin a path on a remote node
-  remote <device-id> unpin <path> Unpin a path on a remote node
-  remote <device-id> cache evict  Run cache eviction on a remote node
-  remote <device-id> cache warm <path>  Warm a path on a remote node
-
-  service install               Write the service definition and register it
-  service uninstall             Deregister the service and remove its definition
-  service start                 Start the registered service
-  service stop                  Stop the registered service
-  service status                Report whether the service is registered and running
-    --user                      Force the per-user scope (no elevation)
-    --system                    Force the machine-wide scope (Linux: systemd system unit, requires root; macOS/Windows: unsupported — native mounts require a user session)
-
-Global options:
-  --config <path>               Config file path (default: ~/.config/cascade/config.toml)
-  --verbose, -v                 Increase verbosity
-  --quiet, -q                   Suppress non-error output
-```
+Commands that read or change the node's state (`status`, `backend-list`, `pin-list`, `adopt plan`, and as they move over, the rest) are not defined by hand: each is derived from a capability in the registry that the MCP server and the other surfaces share, under the name the command line has always used. A test fails when a command is added by hand without being a workflow (such as `start` or `service`) or an entry waiting for its capability.
 
 ## Adopting existing directories
 
@@ -1523,17 +1440,9 @@ The local backend's `exclude` list selects named presets, each a tested set of e
 
 A replicated vault takes every preset: `exclude = ["secrets", "regenerable", "vcs", "agent-state", "trash", "obsidian-device-state"]`. Names are matched exactly as stored (`.Git` is not `.git`), except credential names, which are matched without regard to ASCII case. A file named like a credential is never walked under any preset combination that includes `secrets`, wherever it sits in the tree.
 
-### 3. Adopt-in-place — replace an existing cloud client
+### 3. Replace an existing cloud client
 
-```bash
-# macOS — File Provider domain
-cascade domain register --name personal --path "~/Google Drive" --backend gdrive-personal
-
-# Linux / NFS fallback
-cascade adopt ~/Google\ Drive/ --backend gdrive-personal --in-place --reflink
-```
-
-On macOS with File Provider, the existing directory becomes a File Provider domain. Files don't move. On Linux or NFS, files are moved (or APFS-reflinked on macOS) to Cascade's cache directory.
+There is no command that adopts a directory in place. On macOS the File Provider domain is registered by the Swift host app, not by the command line, and `cascade start --file-provider` serves the engine side of it (see [`fileprovider-smoke-test.md`](fileprovider-smoke-test.md)). Elsewhere, serve the existing directory with the local backend (mode 1) or copy it into a shared tree with `adopt run` (mode 2). An in-place adoption that moves or reflinks the files would be a new command, and this section says so when one exists.
 
 ### File provenance
 
@@ -1895,7 +1804,7 @@ cargo test -p backend-gdrive
 
 ## Node management plane
 
-Data-plane trust is flat: `trusted_device_ids` gates whether a peer may sync the folders you share with it, and nothing more, while every administrative command (`pin`, `cache evict`, `stop`) travels a local Unix socket from the CLI to the local daemon. The management plane adds a second, authenticated front-end onto the *same* command handlers the local CLI drives, so a trusted device can administer another. The constraint that keeps it honest: a manager can never do anything to a node that the node could not already do to itself, and no command logic is duplicated.
+Data-plane trust is flat: `trusted_device_ids` gates whether a peer may sync the folders you share with it, and nothing more, while every administrative command (`pin`, `cache evict`, `stop`) is run by the CLI in its own process against the node's `state.db` and the daemon's pid file; the Unix socket in `crates/engine/src/protocol.rs` is the wire between the engine and the Swift File Provider and FSKit extensions, not an administrative channel. The management plane adds a second, authenticated front-end onto the *same* command handlers the local CLI drives, so a trusted device can administer another. The constraint that keeps it honest: a manager can never do anything to a node that the node could not already do to itself, and no command logic is duplicated.
 
 The principal is the existing [device identity](#device-identity) (the TLS-certificate SHA-256), carried as a `DeviceId` newtype in `crates/engine/src/manage/`. Authority is modelled as **capabilities, not roles** — each a verb over a scope — held as grants *on the managed node*, mirroring the consent direction of the introducer relationship: you grant authority to a manager; a manager cannot assert it.
 
