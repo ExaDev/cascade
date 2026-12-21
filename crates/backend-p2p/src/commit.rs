@@ -45,7 +45,7 @@ fn content_version(entry: &IndexEntry) -> Option<ContentVersion> {
 }
 
 /// A backend-relative path in the index's form: no leading slash.
-fn index_path(path: &Path) -> Result<String> {
+pub fn index_path(path: &Path) -> Result<String> {
     Ok(path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path {}", path.display()))?
@@ -167,6 +167,62 @@ impl P2pBackend {
             entry: self.entry_to_file(&entry),
             version,
         })
+    }
+
+    /// Write a tombstone over the row at `native`, when `expected` is given only if that row holds `expected.1` (`expected.0` is the path the caller named, for the error).
+    ///
+    /// Peers receive the tombstone through their index senders and mirror the delete. The existing row is read and the tombstone written in one step, so a peer row merged in between is not overwritten, and a version merged in between fails the check rather than being deleted.
+    pub(super) fn write_tombstone(
+        &self,
+        native: &str,
+        expected: Option<(&Path, &ContentVersion)>,
+    ) -> Result<()> {
+        let short_id = self.sync.device_short_id();
+        let now = chrono::Utc::now().timestamp();
+        self.index.write_atomically(|write| {
+            let existing = write.get(native)?;
+            if let Some((path, expected)) = expected {
+                let actual = existing.as_ref().and_then(content_version);
+                if actual.as_ref() != Some(expected) {
+                    return Err(CommitError::PreconditionFailed {
+                        path: path.to_path_buf(),
+                        expected: Some(expected.clone()),
+                        actual,
+                    }
+                    .into());
+                }
+            }
+            // Bump the local device's counter so peers see this tombstone
+            // as causally newer than whatever they last received for this
+            // path. Reading the existing row gives us the prior vector to
+            // extend rather than overwrite.
+            let existing = existing.ok_or_else(|| anyhow::anyhow!("not in index: {native}"))?;
+            // `delete` is never recursive: a directory that still has live
+            // rows under it is refused, so they are never orphaned.
+            if existing.is_dir && !write.live_descendants(native)?.is_empty() {
+                return Err(cascade_engine::backend::BackendError::Conflict(format!(
+                    "directory not empty: {native}"
+                ))
+                .into());
+            }
+            let mut version = Version {
+                counters: existing.version,
+            };
+            version.bump(short_id);
+            crate::ensure_version_fits(&version, native)?;
+            Ok(vec![IndexEntry {
+                block_size: None,
+                path: existing.path,
+                is_dir: existing.is_dir,
+                size: 0,
+                modified: now,
+                block_hashes: vec![],
+                deleted: true,
+                row_version: 0,
+                version: version.counters,
+            }])
+        })?;
+        Ok(())
     }
 
     pub(super) fn committed_version_of(&self, path: &Path) -> Result<Option<ContentVersion>> {

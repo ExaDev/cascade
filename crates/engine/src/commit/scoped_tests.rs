@@ -241,6 +241,10 @@ async fn a_mount_write_in_a_lease_scope_without_a_held_lease_is_refused() {
             .create_dir(Path::new("sessions/sub"))
             .await
             .unwrap_err(),
+        backend
+            .delete_if_version(Path::new("sessions/a.jsonl"), &ContentVersion::new("1"))
+            .await
+            .unwrap_err(),
     ] {
         assert!(matches!(
             commit_error(&error),
@@ -249,6 +253,24 @@ async fn a_mount_write_in_a_lease_scope_without_a_held_lease_is_refused() {
     }
     assert!(inner.log().is_empty(), "{:?}", inner.log());
     assert_eq!(inner.body("sessions/a.jsonl").as_deref(), Some("old"));
+}
+
+#[tokio::test]
+async fn a_conditional_delete_the_scope_admits_reaches_the_backend_which_refuses_it_by_default() {
+    // The test backend does not override `delete_if_version`, so the trait's default answers: a backend that cannot check atomically refuses rather than deleting unchecked.
+    let inner = PathBackend::with(&[("notes/a.md", "body")]);
+    let error = scoped(&inner)
+        .delete_if_version(Path::new("notes/a.md"), &ContentVersion::new("1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        commit_error(&error),
+        CommitError::Unsupported {
+            operation: "conditional delete",
+            ..
+        }
+    ));
+    assert_eq!(inner.body("notes/a.md").as_deref(), Some("body"));
 }
 
 #[tokio::test]

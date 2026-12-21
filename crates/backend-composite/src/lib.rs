@@ -693,6 +693,42 @@ impl Backend for CompositeBackend {
         Ok(())
     }
 
+    /// Deleted from the authority only if it holds `expected`, checked and deleted there in one step; then from every other child that holds the path, as [`Backend::delete`] does.
+    async fn delete_if_version(&self, path: &Path, expected: &ContentVersion) -> Result<()> {
+        let authority = self.inner.authority()?;
+        let Some(own) = split_version(&authority.name, expected) else {
+            return Err(CommitError::PreconditionFailed {
+                path: path.to_path_buf(),
+                expected: Some(expected.clone()),
+                actual: self.committed_version(path).await?,
+            }
+            .into());
+        };
+        authority
+            .backend
+            .delete_if_version(path, &ContentVersion::new(own))
+            .await
+            .map_err(|error| prefix_versions(error, &authority.name))?;
+        let key = path.to_string_lossy();
+        let others = match self.inner.sources(path, Reads::Local).await {
+            Ok(others) => others,
+            // The authority held the only copy.
+            Err(error) if is_not_found(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for (child, entry) in others {
+            if child.name == authority.name {
+                continue;
+            }
+            child
+                .backend
+                .delete(&entry)
+                .await
+                .with_context(|| format!("deleting {key} from {}", child.name))?;
+        }
+        Ok(())
+    }
+
     async fn move_entry(&self, src: &Path, dst: &Path) -> Result<FileEntry> {
         let mut moved = None;
         for (child, _) in self.inner.sources(src, Reads::Local).await? {

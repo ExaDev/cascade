@@ -137,6 +137,29 @@ impl CommitLock {
     }
 }
 
+/// Remove the file at `abs` if it holds `expected`. Call it holding the root's [`CommitLock`], so no cascade commit lands between the check and the removal.
+///
+/// # Errors
+///
+/// [`CommitError::PreconditionFailed`] when the file holds another version or nothing, or any I/O error.
+pub fn remove_if_version(
+    abs: &Path,
+    relative: &str,
+    expected: &ContentVersion,
+) -> anyhow::Result<()> {
+    let actual = content_version(abs)?;
+    if actual.as_ref() != Some(expected) {
+        return Err(CommitError::PreconditionFailed {
+            path: PathBuf::from(relative),
+            expected: Some(expected.clone()),
+            actual,
+        }
+        .into());
+    }
+    std::fs::remove_file(abs)?;
+    Ok(())
+}
+
 /// The version of the file at `abs`, `None` when nothing is there.
 ///
 /// # Errors

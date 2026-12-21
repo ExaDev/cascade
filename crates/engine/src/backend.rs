@@ -171,6 +171,22 @@ pub trait Backend: Send + Sync {
         anyhow::bail!("move_by_id not implemented, use move_entry")
     }
 
+    /// Delete the file at `path` only if it holds `expected`, checking and deleting in one atomic step, so a version committed after the caller last read the file is never deleted. A deleted file counts as holding nothing.
+    ///
+    /// The default refuses with [`CommitError::Unsupported`]: a backend that cannot make the check atomic must not fall back to an unchecked delete.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitError::PreconditionFailed`] when the path holds another version or nothing, [`CommitError::Unsupported`] when the backend cannot check, or any I/O error.
+    async fn delete_if_version(
+        &self,
+        path: &Path,
+        expected: &ContentVersion,
+    ) -> anyhow::Result<()> {
+        let _ = (path, expected);
+        Err(unsupported(self.id(), "conditional delete"))
+    }
+
     /// Write `commit.data` at `commit.path` only if `commit.precondition`
     /// holds and `commit.fence` (when present) is not stale, checking both and
     /// writing in one atomic step. See [`crate::commit`].

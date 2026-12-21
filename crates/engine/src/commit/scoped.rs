@@ -573,6 +573,19 @@ impl Backend for ScopedBackend {
         self.inner.committed_version(path).await
     }
 
+    /// A conditional delete is admitted as any delete is.
+    async fn delete_if_version(
+        &self,
+        path: &Path,
+        expected: &ContentVersion,
+    ) -> anyhow::Result<()> {
+        self.admit(path).await?;
+        if is_cascade_file(path) {
+            self.policy.invalidate();
+        }
+        self.inner.delete_if_version(path, expected).await
+    }
+
     async fn advance_fence(&self, fence: &Fence) -> anyhow::Result<()> {
         self.inner.advance_fence(fence).await
     }

@@ -654,3 +654,59 @@ async fn a_file_that_cannot_be_placed_does_not_stop_the_pass() {
     let report = all.reconcile().await.unwrap();
     assert_eq!(report.failed_files, ["a.txt", "b.txt"]);
 }
+
+/// A conditional delete is checked at the authority against the composite's version, and then removes every other copy; a stale version deletes nothing anywhere.
+#[tokio::test]
+async fn a_conditional_delete_removes_every_copy_only_of_the_version_named() {
+    let (mesh_dir, vault_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let vault = local(&vault_dir, "vault");
+    let all = composite(
+        vec![
+            ("mesh".into(), p2p(&mesh_dir)),
+            ("vault".into(), vault.clone()),
+        ],
+        &["vault"],
+    );
+    let commit = Commit {
+        path: Path::new("note.md"),
+        data: b"first",
+        precondition: Precondition::CreateIfAbsent,
+        fence: None,
+        block_size: None,
+    };
+    let first = all.commit(&commit).await.unwrap();
+    let second = all
+        .commit(&Commit {
+            data: b"second",
+            precondition: Precondition::ReplaceIfVersion(first.version.clone()),
+            ..commit.clone()
+        })
+        .await
+        .unwrap();
+    let stale = all
+        .delete_if_version(Path::new("note.md"), &first.version)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        stale.downcast_ref::<CommitError>(),
+        Some(CommitError::PreconditionFailed { .. })
+    ));
+    assert!(vault.metadata(Path::new("note.md")).await.is_ok());
+    // A version that is not the composite's own is never the current one.
+    let foreign = all
+        .delete_if_version(Path::new("note.md"), &ContentVersion::new("v1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        foreign.downcast_ref::<CommitError>(),
+        Some(CommitError::PreconditionFailed { .. })
+    ));
+    all.delete_if_version(Path::new("note.md"), &second.version)
+        .await
+        .unwrap();
+    assert_eq!(
+        all.committed_version(Path::new("note.md")).await.unwrap(),
+        None
+    );
+    assert!(vault.metadata(Path::new("note.md")).await.is_err());
+}

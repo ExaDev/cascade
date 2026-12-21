@@ -1351,46 +1351,11 @@ impl Backend for P2pBackend {
     }
 
     async fn delete(&self, file: &FileEntry) -> Result<()> {
-        let native = file.id.native_id();
-        let short_id = self.sync.device_short_id();
-        let now = chrono::Utc::now().timestamp();
-        // Peers receive the tombstone through their index senders and mirror
-        // the delete. The existing row is read and the tombstone written in
-        // one step, so a peer row merged in between is not overwritten.
-        self.index.write_atomically(|write| {
-            // Bump the local device's counter so peers see this tombstone
-            // as causally newer than whatever they last received for this
-            // path. Reading the existing row gives us the prior vector to
-            // extend rather than overwrite.
-            let existing = write
-                .get(native)?
-                .ok_or_else(|| anyhow::anyhow!("not in index: {native}"))?;
-            // `delete` is never recursive: a directory that still has live
-            // rows under it is refused, so they are never orphaned.
-            if existing.is_dir && !write.live_descendants(native)?.is_empty() {
-                return Err(cascade_engine::backend::BackendError::Conflict(format!(
-                    "directory not empty: {native}"
-                ))
-                .into());
-            }
-            let mut version = Version {
-                counters: existing.version,
-            };
-            version.bump(short_id);
-            ensure_version_fits(&version, native)?;
-            Ok(vec![IndexEntry {
-                block_size: None,
-                path: existing.path,
-                is_dir: existing.is_dir,
-                size: 0,
-                modified: now,
-                block_hashes: vec![],
-                deleted: true,
-                row_version: 0,
-                version: version.counters,
-            }])
-        })?;
-        Ok(())
+        self.write_tombstone(file.id.native_id(), None)
+    }
+
+    async fn delete_if_version(&self, path: &Path, expected: &ContentVersion) -> Result<()> {
+        self.write_tombstone(&commit::index_path(path)?, Some((path, expected)))
     }
 
     async fn move_entry(&self, src: &Path, dst: &Path) -> Result<FileEntry> {

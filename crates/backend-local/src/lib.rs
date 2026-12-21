@@ -156,6 +156,14 @@ impl LocalBackend {
         Ok(())
     }
 
+    /// Apply `edit` to the manifest as it stands on disk and save it, so a write by this instance never drops the entries another instance, or this one before a restart, recorded.
+    async fn edit_manifest(&self, edit: impl FnOnce(&mut Manifest)) -> anyhow::Result<()> {
+        let mut manifest = self.manifest.write().await;
+        *manifest = Manifest::load(&self.manifest_path).await?;
+        edit(&mut manifest);
+        manifest.save(&self.manifest_path).await
+    }
+
     /// Persist the current manifest to disk.
     async fn save_manifest(&self) -> anyhow::Result<()> {
         let manifest = self.manifest.read().await;
@@ -242,10 +250,8 @@ impl LocalBackend {
             hash,
         };
 
-        let mut manifest = self.manifest.write().await;
-        manifest.update(std::slice::from_ref(&state));
-        drop(manifest);
-        self.save_manifest().await?;
+        self.edit_manifest(|manifest| manifest.update(std::slice::from_ref(&state)))
+            .await?;
         Ok(state)
     }
 
@@ -587,6 +593,28 @@ impl Backend for LocalBackend {
         Some(PathBuf::from(native_id.trim_start_matches('/')))
     }
 
+    /// Checked and removed under the root's commit lock, as a commit is.
+    async fn delete_if_version(
+        &self,
+        path: &Path,
+        expected: &ContentVersion,
+    ) -> anyhow::Result<()> {
+        if self.mode == LocalMode::UploadOnly {
+            anyhow::bail!("local backend is in upload-only mode");
+        }
+        let (abs, relative) = self.resolve_under_root(path)?;
+        let (root, target, name, expected) =
+            (self.root.clone(), abs, relative.clone(), expected.clone());
+        tokio::task::spawn_blocking(move || {
+            // Held until the removal returns, as a commit holds it until its rename.
+            let _lock = CommitLock::acquire(&root)?;
+            commit::remove_if_version(&target, &name, &expected)
+        })
+        .await??;
+        self.edit_manifest(|manifest| manifest.remove(&[relative.as_str()]))
+            .await
+    }
+
     async fn advance_fence(&self, fence: &Fence) -> anyhow::Result<()> {
         let (root, fence) = (self.root.clone(), fence.clone());
         tokio::task::spawn_blocking(move || CommitLock::acquire(&root)?.admit_fence(&fence)).await?
@@ -681,11 +709,8 @@ impl Backend for LocalBackend {
             tokio::fs::remove_file(&abs).await?;
         }
 
-        // Remove from manifest.
-        let mut manifest = self.manifest.write().await;
-        manifest.remove(&[relative]);
-        drop(manifest);
-        self.save_manifest().await?;
+        self.edit_manifest(|manifest| manifest.remove(&[relative]))
+            .await?;
 
         tracing::debug!(file = %file.id, "deleted");
         Ok(())
@@ -710,10 +735,6 @@ impl Backend for LocalBackend {
 
         tokio::fs::rename(&src_abs, &dst_abs).await?;
 
-        // Update manifest: remove old, add new.
-        let mut manifest = self.manifest.write().await;
-        manifest.remove(&[&src_relative]);
-
         // Compute state for the new path.
         let metadata = tokio::fs::metadata(&dst_abs).await?;
         let modified = metadata
@@ -737,9 +758,11 @@ impl Backend for LocalBackend {
             size: metadata.len(),
             hash,
         };
-        manifest.update(std::slice::from_ref(&new_state));
-        drop(manifest);
-        self.save_manifest().await?;
+        self.edit_manifest(|manifest| {
+            manifest.remove(&[&src_relative]);
+            manifest.update(std::slice::from_ref(&new_state));
+        })
+        .await?;
 
         tracing::debug!(src = %src_relative, dst = %dst_relative, "moved");
 
@@ -806,6 +829,7 @@ async fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cascade_engine::commit::{CommitError, Precondition};
 
     /// Build a TOML config table programmatically.
     fn make_config(root_path: &str, extra: &[(&str, &str)]) -> toml::Value {
@@ -1292,6 +1316,87 @@ mod tests {
 
         backend.delete(&entry).await.unwrap();
         assert!(!dir.path().join("to-delete.txt").exists());
+    }
+
+    fn commit_of<'a>(path: &'a str, data: &'a [u8], precondition: Precondition) -> Commit<'a> {
+        Commit {
+            path: Path::new(path),
+            data,
+            precondition,
+            fence: None,
+            block_size: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_if_version_deletes_only_the_version_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = make_config(dir.path().to_str().unwrap(), &[("id", "test-local")]);
+        let backend = create_backend(&config).unwrap();
+        let first = backend
+            .commit(&commit_of("doc.txt", b"one", Precondition::CreateIfAbsent))
+            .await
+            .unwrap();
+        let second = backend
+            .commit(&commit_of(
+                "doc.txt",
+                b"two, edited",
+                Precondition::ReplaceIfVersion(first.version.clone()),
+            ))
+            .await
+            .unwrap();
+        let error = backend
+            .delete_if_version(Path::new("doc.txt"), &first.version)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CommitError>(),
+            Some(&CommitError::PreconditionFailed {
+                path: "doc.txt".into(),
+                expected: Some(first.version.clone()),
+                actual: Some(second.version.clone()),
+            })
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("doc.txt")).unwrap(),
+            b"two, edited"
+        );
+        backend
+            .delete_if_version(Path::new("doc.txt"), &second.version)
+            .await
+            .unwrap();
+        assert!(!dir.path().join("doc.txt").exists());
+        let error = backend
+            .delete_if_version(Path::new("doc.txt"), &second.version)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<CommitError>(),
+            Some(CommitError::PreconditionFailed { actual: None, .. })
+        ));
+        let (changes, _) = backend.changes(None).await.unwrap();
+        assert!(changes.is_empty(), "{changes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_write_by_a_fresh_instance_keeps_what_another_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
+        let config = make_config(dir.path().to_str().unwrap(), &[("id", "test-local")]);
+        let first = create_backend(&config).unwrap();
+        assert_eq!(first.changes(None).await.unwrap().0.len(), 2);
+        // A second instance on the same root (a restarted daemon) writes and deletes before it has scanned.
+        let second = create_backend(&config).unwrap();
+        second
+            .commit(&commit_of("c.txt", b"c", Precondition::CreateIfAbsent))
+            .await
+            .unwrap();
+        let entry = second.metadata(Path::new("a.txt")).await.unwrap();
+        second.delete(&entry).await.unwrap();
+        // Neither write may forget b.txt, which would report it as created again.
+        let (changes, _) = second.changes(None).await.unwrap();
+        assert!(changes.is_empty(), "{changes:?}");
     }
 
     #[tokio::test]
