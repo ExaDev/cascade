@@ -9,6 +9,30 @@ fn test_open_and_migrate() {
 }
 
 #[test]
+fn reopening_a_database_records_the_current_version_and_reruns_no_migration() {
+    // A migration may change data, so it must run once per database, not on every open.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    {
+        let db = StateDb::open(&path).unwrap();
+        db.set_daemon_secret("kept").unwrap();
+        let conn = db.conn.lock().unwrap();
+        assert_eq!(
+            StateDb::get_version(&conn).unwrap(),
+            SchemaVersion::current()
+        );
+    }
+    let db = StateDb::open(&path).unwrap();
+    assert_eq!(db.get_daemon_secret().unwrap().as_deref(), Some("kept"));
+}
+
+#[test]
+fn a_fresh_database_has_version_zero_before_migrating() {
+    let conn = Connection::open_in_memory().unwrap();
+    assert_eq!(StateDb::get_version(&conn).unwrap(), SchemaVersion(0));
+}
+
+#[test]
 fn test_file_crud() {
     let db = StateDb::open_in_memory().unwrap();
 
