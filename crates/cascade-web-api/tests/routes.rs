@@ -1699,48 +1699,146 @@ async fn put_file_requires_data_plane_ready() {
 
 // ── Exec websocket route tests ────────────────────────────────────────────────
 //
-// The websocket upgrade (`WebSocketUpgrade` extractor) requires a live HTTP
-// connection with the `OnUpgrade` hyper extension, which `oneshot` testing
-// does not provide. A request through `oneshot` hits the 426
-// `ConnectionNotUpgradable` rejection before the handler body (where ticket
-// verification runs) is reached. These tests therefore verify the route is
-// registered (not 404) and that the websocket upgrade path is active.
+// The websocket upgrade (`WebSocketUpgrade`) needs a live connection's
+// `OnUpgrade` extension, which a request driven through `oneshot` lacks, so a
+// request that gets past the ticket check is answered `426` by the upgrade.
+// The handler checks the ticket first, so a request without a valid ticket is
+// `401` whether or not it is a well-formed upgrade, and a request that reaches
+// `426` has passed every authority check.
 
-#[tokio::test]
-async fn exec_ws_route_is_registered() {
-    // The route exists: a GET without any websocket headers returns a
-    // websocket-upgrade rejection (not 404), proving the route is wired.
-    let h = Harness::new();
-    let req = Request::builder()
+/// A well-formed websocket upgrade request for `uri`.
+fn upgrade_request(uri: &str) -> Request<Body> {
+    Request::builder()
         .method("GET")
-        .uri("/v1/exec/ws")
+        .uri(uri)
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "upgrade")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
         .body(Body::empty())
-        .unwrap();
-    let (status, _, _body) = h.send(req).await;
-    assert_ne!(status, StatusCode::NOT_FOUND, "route should be registered");
+        .unwrap()
 }
 
 #[tokio::test]
-async fn exec_ws_with_upgrade_headers_returns_not_404() {
-    // Even with websocket upgrade headers, the route is matched and the
-    // websocket extractor processes the request (returning 426 in oneshot
-    // because there is no real connection upgrade). This confirms the route
-    // and its extractor chain are wired correctly.
+async fn exec_ws_refuses_an_upgrade_without_a_valid_ticket() {
     let h = Harness::new();
+    for uri in [
+        "/v1/exec/ws?folder=work",
+        "/v1/exec/ws?folder=work&ticket=",
+        "/v1/exec/ws?folder=work&ticket=not-a-ticket-this-node-issued",
+    ] {
+        let (status, _, body) = h.send(upgrade_request(uri)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {body}");
+        assert_error_code(&body, "unauthorised");
+    }
+}
+
+/// A ticket for an `exec:pty` session over `work`, issued to a token that carries the capability itself (no on-node grant).
+async fn exec_ticket(h: &Harness) -> (String, CapabilityToken) {
     let node = h.node_id();
-    let token = h.issue("sr", &node, Capability::StatusRead, Scope::Node);
-    let req = Request::builder()
-        .method("GET")
-        .uri("/v1/exec/ws")
-        .header(header::AUTHORIZATION, bearer(&token))
-        .header("upgrade", "websocket")
-        .header("connection", "upgrade")
-        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-        .header("sec-websocket-version", "13")
-        .body(Body::empty())
+    let token = h.issue("exec", &node, Capability::ExecPty, Scope::folder("work"));
+    let (status, _, body) = h
+        .send(authed_post(
+            "/v1/exec/ticket",
+            &token,
+            &node,
+            &serde_json::json!({"folder": "work"}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "ticket: {body}");
+    let ticket = body
+        .get("ticket")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    (ticket, token)
+}
+
+#[tokio::test]
+async fn exec_ws_redeems_a_ticket_on_the_authority_it_was_issued_on() {
+    // The token alone carries `exec:pty`, as at issue, so the redeem passes every check and reaches the upgrade.
+    let h = Harness::new();
+    let (ticket, _) = exec_ticket(&h).await;
+    let (status, _, body) = h
+        .send(upgrade_request(&format!(
+            "/v1/exec/ws?folder=work&ticket={ticket}"
+        )))
+        .await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "body: {body}");
+    // The ticket is single-use.
+    let (status, _, _) = h
+        .send(upgrade_request(&format!(
+            "/v1/exec/ws?folder=work&ticket={ticket}"
+        )))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn exec_ws_refuses_a_ticket_whose_token_was_revoked_after_issue() {
+    let h = Harness::new();
+    let (ticket, token) = exec_ticket(&h).await;
+    h.state
+        .engine
+        .db()
+        .revoke_token(&token.claims.token_id, Utc::now())
         .unwrap();
-    let (status, _, _body) = h.send(req).await;
-    assert_ne!(status, StatusCode::NOT_FOUND, "route should be registered");
+    let (status, _, body) = h
+        .send(upgrade_request(&format!(
+            "/v1/exec/ws?folder=work&ticket={ticket}"
+        )))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+}
+
+#[tokio::test]
+async fn exec_ws_refuses_a_ticket_once_a_token_it_was_delegated_from_is_revoked() {
+    // The session presents a delegated token; revoking its parent after issue must refuse the ticket, though the leaf itself is not revoked.
+    let h = Harness::new();
+    let delegator = DeviceIdentity::generate().unwrap();
+    let delegator_id = DeviceId::new(delegator.device_id.clone());
+    let parent = h.issue(
+        "exec-parent",
+        &delegator_id,
+        Capability::ExecPty,
+        Scope::folder("work"),
+    );
+    let leaf_bearer = DeviceId::new("leaf-device".to_owned());
+    let leaf = parent
+        .delegate(
+            "exec-leaf",
+            &delegator,
+            &leaf_bearer,
+            Capability::ExecPty,
+            Scope::folder("work"),
+            Utc::now() + Duration::days(1),
+        )
+        .unwrap();
+    let (status, _, body) = h
+        .send(authed_post(
+            "/v1/exec/ticket",
+            &leaf,
+            &leaf_bearer,
+            &serde_json::json!({"folder": "work"}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "ticket: {body}");
+    let ticket = body
+        .get("ticket")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    h.state
+        .engine
+        .db()
+        .revoke_token(&parent.claims.token_id, Utc::now())
+        .unwrap();
+    let (status, _, body) = h
+        .send(upgrade_request(&format!(
+            "/v1/exec/ws?folder=work&ticket={ticket}"
+        )))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
 }
 
 // ── Exec ticket route tests ──────────────────────────────────────────────────
