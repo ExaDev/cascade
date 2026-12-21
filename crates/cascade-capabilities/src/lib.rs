@@ -59,6 +59,7 @@ fn query<I: JsonSchema, O: JsonSchema>(declaration: &Declaration) -> Contract {
         },
         resource: None,
         secrets: Secrets::default(),
+        content: None,
     }
 }
 
