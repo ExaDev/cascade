@@ -99,3 +99,8 @@ version_group = "workspace"
 name = "cascade-presenter-projfs"
 release = false
 version_group = "workspace"
+
+[[package]]
+name = "cascade-private-fs"
+release = false
+version_group = "workspace"

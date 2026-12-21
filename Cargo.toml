@@ -20,6 +20,7 @@ members = [
     "crates/leasefs",
     "crates/cascade",
     "crates/p2p",
+    "crates/private-fs",
     "crates/presenter-webdav",
     "crates/presenter-projfs",
     "crates/relay-server",

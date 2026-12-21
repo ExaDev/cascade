@@ -60,7 +60,11 @@ impl DeviceIdentity {
     }
 
     /// Load identity from disk (certificate and key PEM files).
+    ///
+    /// Narrows the key file to the owning user first (Unix), so a key an earlier version wrote readable by other users is private from the next load on.
     pub fn load(dir: &Path) -> Result<Self> {
+        cascade_private_fs::restrict_file_if_present(&dir.join(KEY_FILE))
+            .context("restricting the device key to its owner")?;
         let cert_pem =
             std::fs::read_to_string(dir.join(CERT_FILE)).context("reading device certificate")?;
         let key_pem = std::fs::read_to_string(dir.join(KEY_FILE)).context("reading device key")?;
@@ -76,12 +80,13 @@ impl DeviceIdentity {
         })
     }
 
-    /// Save identity to disk.
+    /// Save identity to disk. The private key is written readable by the owning user only (Unix), and a directory this creates is private too.
     pub fn save(&self, dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(dir).context("creating identity directory")?;
+        cascade_private_fs::create_private_dir_all(dir).context("creating identity directory")?;
         std::fs::write(dir.join(CERT_FILE), &self.cert_pem)
             .context("writing device certificate")?;
-        std::fs::write(dir.join(KEY_FILE), &self.key_pem).context("writing device key")?;
+        cascade_private_fs::write_private_file(&dir.join(KEY_FILE), self.key_pem.as_bytes())
+            .context("writing device key")?;
         Ok(())
     }
 
@@ -319,6 +324,23 @@ mod tests {
         assert_eq!(loaded.device_id, original.device_id);
         assert_eq!(loaded.cert_pem, original.cert_pem);
         assert_eq!(loaded.key_pem, original.key_pem);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_device_key_is_private_when_saved_and_narrowed_on_load() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let identity = DeviceIdentity::generate().unwrap();
+        identity.save(dir.path()).unwrap();
+        let key = dir.path().join(KEY_FILE);
+        assert_eq!(mode(&key), 0o600);
+
+        // A key an earlier version wrote with the default mode is narrowed on the next load.
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        DeviceIdentity::load(dir.path()).unwrap();
+        assert_eq!(mode(&key), 0o600);
     }
 
     #[test]
