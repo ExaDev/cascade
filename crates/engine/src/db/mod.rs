@@ -95,7 +95,7 @@ impl StateDb {
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
 
-        let current_version = Self::get_version(&conn);
+        let current_version = Self::get_version(&conn)?;
         let target_version = SchemaVersion::current();
 
         if current_version < target_version {
@@ -106,15 +106,33 @@ impl StateDb {
         Ok(())
     }
 
-    fn get_version(conn: &Connection) -> SchemaVersion {
-        let version: i32 = conn
+    /// The schema version recorded in `schema_meta`, or 0 for a database no migration has run on.
+    ///
+    /// The version is stored as text, so it is read as text and parsed: reading it as an integer fails for every stored value, which made every open rerun every migration.
+    fn get_version(conn: &Connection) -> Result<SchemaVersion> {
+        let has_meta: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_meta {
+            return Ok(SchemaVersion(0));
+        }
+        let stored: Option<String> = conn
             .query_row(
                 "SELECT value FROM schema_meta WHERE key = 'version'",
                 [],
                 |row| row.get(0),
             )
-            .unwrap_or(0);
-        SchemaVersion(version)
+            .optional()?;
+        let version = stored
+            .map(|value| {
+                value
+                    .parse::<i32>()
+                    .map_err(|e| anyhow::anyhow!("invalid schema version `{value}`: {e}"))
+            })
+            .transpose()?;
+        Ok(SchemaVersion(version.unwrap_or(0)))
     }
 
     fn set_version(conn: &Connection, version: SchemaVersion) -> Result<()> {
