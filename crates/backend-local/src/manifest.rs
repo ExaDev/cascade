@@ -775,6 +775,114 @@ mod tests {
         );
     }
 
+    async fn write_tree(root: &Path, files: &[(&str, &str)]) {
+        for (path, body) in files {
+            let path = path
+                .split('/')
+                .fold(root.to_path_buf(), |p, part| p.join(part));
+            tokio::fs::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::write(path, body).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vault_walked_with_every_preset_keeps_only_its_notes_and_shared_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_tree(
+            root,
+            &[
+                ("Daily/2026-12-21.md", "note"),
+                (".obsidian/app.json", "{}"),
+                (".obsidian/workspaces.json", "{}"),
+                (".obsidian/plugins/sync/main.js", "js"),
+                (".obsidian/workspace.json", "{}"),
+                (".obsidian/workspace-mobile.json", "{}"),
+                (".obsidian/cache/index", "c"),
+                (".trash/old.md", "gone"),
+                (".git/HEAD", "ref"),
+                ("code/.git", "gitdir: elsewhere"),
+                ("code/.gitignore", "target"),
+                ("code/.hg/store", "s"),
+                (".claude/settings.local.json", "{}"),
+                (".pi/session.jsonl", "{}"),
+                (".playwright-mcp/page.png", "p"),
+                (".mcp.json", "{}"),
+                (".env", "KEY=value"),
+                ("CLAUDE.md", "instructions"),
+            ],
+        )
+        .await;
+        let states = walk_tree(root, &Preset::ALL).await.unwrap();
+        let mut paths = slash_paths(&states);
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                ".obsidian/app.json",
+                ".obsidian/plugins/sync/main.js",
+                ".obsidian/workspaces.json",
+                "CLAUDE.md",
+                "Daily/2026-12-21.md",
+                "code/.gitignore",
+            ]
+        );
+    }
+
+    /// Every subset of the presets that includes [`Preset::Secrets`].
+    fn preset_combinations_with_secrets() -> Vec<Vec<Preset>> {
+        let others: Vec<Preset> = Preset::ALL
+            .into_iter()
+            .filter(|preset| *preset != Preset::Secrets)
+            .collect();
+        (0..1_u32 << others.len())
+            .map(|mask| {
+                let mut combination = vec![Preset::Secrets];
+                combination.extend(
+                    others
+                        .iter()
+                        .enumerate()
+                        .filter(|(bit, _)| mask & (1 << bit) != 0)
+                        .map(|(_, preset)| *preset),
+                );
+                combination
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn no_preset_combination_with_secrets_walks_a_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Each name gets its own directories, so names differing only in case do not collide on a case-insensitive filesystem.
+        let mut files = Vec::new();
+        for (index, name) in crate::preset::CREDENTIAL_FILE_NAMES.iter().enumerate() {
+            for parent in ["", "notes/deep/", ".obsidian/", ".obsidian/plugins/x/"] {
+                files.push(format!("{parent}c{index}/{name}"));
+            }
+        }
+        let tree: Vec<(&str, &str)> = files.iter().map(|path| (path.as_str(), "secret")).collect();
+        write_tree(root, &tree).await;
+        write_tree(root, &[("notes/keep.md", "k")]).await;
+
+        let combinations = preset_combinations_with_secrets();
+        assert_eq!(combinations.len(), 1 << (Preset::ALL.len() - 1));
+        for presets in combinations {
+            let walked = slash_paths(&walk_tree(root, &presets).await.unwrap());
+            assert_eq!(walked, ["notes/keep.md"], "presets {presets:?}");
+            let mut planned = Vec::new();
+            walk_visit(root, &presets, &mut |event| {
+                if let WalkEvent::File { relative, .. } = event {
+                    planned.push(relative);
+                }
+            })
+            .unwrap();
+            assert_eq!(planned, ["notes/keep.md"], "presets {presets:?}");
+        }
+    }
+
     #[test]
     fn a_relative_path_uses_slashes_between_components_on_every_platform() {
         let root = Path::new("root");
