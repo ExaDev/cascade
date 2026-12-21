@@ -169,3 +169,20 @@ async fn only_the_local_owner_may_read_and_a_stranger_cannot_tell_a_capability_e
     let denied = call(&node, "someone-else", "node.status").await;
     assert_eq!(denied, Err(DispatchError::Denied));
 }
+
+/// Every capability a contract names is one the node's authorisation knows, so a typo cannot leave a capability that no grant can ever satisfy.
+#[tokio::test]
+async fn every_required_capability_is_one_the_node_knows() {
+    let dir = TempDir::new().unwrap();
+    let node = seeded(dir.path());
+    let dispatcher = registry(&node, &Arc::new(Ports)).unwrap();
+    for contract in dispatcher.contracts() {
+        for needed in &contract.required_capabilities {
+            assert!(
+                cascade_engine::manage::Capability::from_wire(needed).is_some(),
+                "{} requires {needed:?}, which is not a capability",
+                contract.id.name
+            );
+        }
+    }
+}
