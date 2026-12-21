@@ -26,6 +26,7 @@ members = [
     "crates/relay-server",
     "crates/cascade-announce-wire",
     "crates/cascade-web-api",
+    "crates/cascade-capabilities",
     # UniFFI bridge exposing the native engine to Swift/Kotlin mobile nodes. Built
     # without the engine's exec feature so it cross-compiles to aarch64-apple-ios;
     # verify the mobile build with:

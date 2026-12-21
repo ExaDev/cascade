@@ -11,6 +11,8 @@ path = "src/main.rs"
 # Serve the typed HTTP JSON API for the PWA. Off by default so `axum` does not
 # build when the operator never passes `--web`.
 web = ["dep:cascade-web-api"]
+# Serve the capabilities to agents as an MCP server (`cascade mcp`). Off by default so the MCP SDK does not build for a plain node.
+mcp = ["dep:herald-mcp"]
 
 [dependencies]
 cascade-engine = { path = "../engine" }
@@ -47,6 +49,10 @@ async-trait = { workspace = true }
 crossterm = "0.29.0"
 ratatui = "0.30.1"
 tokio-util = { version = "0.7", features = ["io"] }
+cascade-capabilities = { path = "../cascade-capabilities" }
+herald-mcp = { git = "https://github.com/ExaDev/herald", branch = "main", optional = true }
+herald = { git = "https://github.com/ExaDev/herald", branch = "main" }
+herald-cli = { git = "https://github.com/ExaDev/herald", branch = "main" }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["user"] }

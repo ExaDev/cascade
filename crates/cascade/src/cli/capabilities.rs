@@ -1,0 +1,312 @@
+//! The commands the capability registry derives, and the servers that run it.
+//!
+//! `cascade status`, `cascade backend-list` and `cascade pin-list` are not defined here by hand: they are the capabilities `node.status`, `backend.list` and `pin.list`, named as the command line has always called them. Their options, help and output come from the contracts, so the command line cannot disagree with the MCP server about what they accept or return.
+
+use super::{CliContext, is_process_alive};
+use anyhow::{Result, anyhow};
+use cascade_capabilities::{Node, Ports, exposure, id, node, registry};
+use herald::{Dispatcher, cancellation};
+use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
+use std::{path::PathBuf, sync::Arc};
+
+/// The names the command line has always used, for the capabilities that replace those commands.
+fn overrides() -> Overrides {
+    Overrides::new()
+        .name(id("node.status"), Naming::new(["status"]))
+        .name(id("backend.list"), Naming::new(["backend-list"]))
+        .name(id("pin.list"), Naming::new(["pin-list"]))
+        .human(id("node.status"), node::status_text)
+        .human(id("backend.list"), node::backends_text)
+        .human(id("pin.list"), node::pins_text)
+        .human(id("adopt.plan"), cascade_capabilities::adopt::human)
+}
+
+/// The registry over the node whose files are at `db_path` and `pid_path`.
+pub fn dispatcher(db_path: PathBuf, pid_path: PathBuf) -> Result<Dispatcher> {
+    let node = Arc::new(Node::new(db_path, pid_path, is_process_alive));
+    registry(&node, &Arc::new(Ports))
+        .map_err(|error| anyhow!("the capability registry is invalid: {error:?}"))
+}
+
+/// The commands derived from the registry. They do not depend on where the node's files are, so they can be built before `--config` is read.
+pub fn derived() -> Result<Derived> {
+    let dispatcher = dispatcher(PathBuf::new(), PathBuf::new())?;
+    derive(dispatcher.contracts(), &exposure(&dispatcher), &overrides())
+        .map_err(|error| anyhow!("the capability commands cannot be derived: {error}"))
+}
+
+/// Runs a derived command against the node `ctx` names, prints its result, and returns the exit code.
+pub async fn run(ctx: &CliContext, derived: &Derived, call: &Invocation) -> Result<i32> {
+    let dispatcher = dispatcher(ctx.db_path.clone(), ctx.pid_path.clone())?;
+    let result = invoke(
+        &dispatcher,
+        call,
+        cascade_capabilities::LOCAL_OWNER,
+        cancellation().1,
+    )
+    .await;
+    let rendered = derived.render(call, &result);
+    print!("{}", rendered.stdout);
+    eprint!("{}", rendered.stderr);
+    Ok(rendered.code)
+}
+
+/// Serves the registry to an MCP client over stdio, as the local owner. Stdout carries protocol traffic only, so nothing else may print to it.
+#[cfg(feature = "mcp")]
+pub async fn serve_mcp(ctx: &CliContext) -> Result<()> {
+    use herald::{
+        runtime::{MemoryOperationStore, Runtime},
+        service::{Principal, Service},
+    };
+    let dispatcher = Arc::new(dispatcher(ctx.db_path.clone(), ctx.pid_path.clone())?);
+    let exposure = exposure(&dispatcher);
+    let (runtime, _) = Runtime::open(
+        Arc::clone(&dispatcher),
+        Arc::new(MemoryOperationStore::default()),
+    )
+    .await
+    .map_err(|error| anyhow!("the operation store cannot be opened: {error:?}"))?;
+    let service = Arc::new(Service::new(Arc::new(runtime), exposure));
+    let owner = Principal::new(cascade_capabilities::LOCAL_OWNER)?;
+    herald_mcp::serve_stdio(service, owner)
+        .await
+        .map_err(|error| anyhow!("the MCP server stopped: {error}"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use cascade_engine::db::StateDb;
+    use tempfile::TempDir;
+
+    fn parse(args: &[&str]) -> Invocation {
+        let derived = derived().unwrap();
+        let matches = super::super::command(&derived)
+            .try_get_matches_from(std::iter::once("cascade").chain(args.iter().copied()))
+            .unwrap();
+        derived
+            .invocation(&matches)
+            .unwrap()
+            .expect("a derived command")
+    }
+
+    #[test]
+    fn the_commands_the_registry_replaced_keep_their_names() {
+        for (command, capability) in [
+            ("status", "node.status"),
+            ("backend-list", "backend.list"),
+            ("pin-list", "pin.list"),
+        ] {
+            assert_eq!(parse(&[command]).capability, id(capability), "{command}");
+        }
+        assert!(parse(&["pin-list", "--json"]).json);
+    }
+
+    #[tokio::test]
+    async fn a_derived_command_runs_against_the_node_the_config_names() {
+        let dir = TempDir::new().unwrap();
+        let ctx = CliContext::resolve(dir.path().to_str().unwrap()).unwrap();
+        let db = StateDb::open(&ctx.db_path).unwrap();
+        db.add_pin_rule("Photos", true, None).unwrap();
+        drop(db);
+
+        let derived = derived().unwrap();
+        let call = parse(&["pin-list"]);
+        let node = dispatcher(ctx.db_path.clone(), ctx.pid_path.clone()).unwrap();
+        let result = invoke(
+            &node,
+            &call,
+            cascade_capabilities::LOCAL_OWNER,
+            cancellation().1,
+        )
+        .await;
+        let rendered = derived.render(&call, &result);
+        assert_eq!(rendered.code, 0);
+        assert!(rendered.stdout.contains("Photos"), "{}", rendered.stdout);
+
+        // A node that has never run is not running, and a read does not create its database.
+        let empty = TempDir::new().unwrap();
+        let ctx = CliContext::resolve(empty.path().to_str().unwrap()).unwrap();
+        let node = dispatcher(ctx.db_path.clone(), ctx.pid_path.clone()).unwrap();
+        let call = parse(&["status"]);
+        let result = invoke(
+            &node,
+            &call,
+            cascade_capabilities::LOCAL_OWNER,
+            cancellation().1,
+        )
+        .await;
+        let rendered = derived.render(&call, &result);
+        assert_eq!(rendered.code, 0);
+        assert!(
+            rendered.stdout.contains("not running"),
+            "{}",
+            rendered.stdout
+        );
+        assert!(!ctx.db_path.exists());
+    }
+}
+
+/// The parity check between the command line and the capability registry. A leaf command of the command line is either one the registry derives, a workflow that is not a capability, or a command waiting for its capability, so a command added by hand without a decision fails here, and so does a stale entry.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod parity {
+    use std::collections::BTreeSet;
+
+    /// Commands that are not capabilities, and why: supervising a host process, interactive setup, credential bootstrap, and streams.
+    const WORKFLOWS: &[(&str, &str)] = &[
+        ("init", "interactive setup wizard"),
+        ("start", "starts the daemon process"),
+        ("mcp", "serves the registry; it is not in it"),
+        ("tui", "interactive terminal interface"),
+        (
+            "service install",
+            "installs the daemon with the host's service manager",
+        ),
+        (
+            "service uninstall",
+            "removes the daemon from the host's service manager",
+        ),
+        (
+            "service start",
+            "starts the daemon through the host's service manager",
+        ),
+        (
+            "service stop",
+            "stops the daemon through the host's service manager",
+        ),
+        ("service status", "reads the host's service manager"),
+        ("mount-watch", "supervises a mount for the host"),
+        ("backend-auth", "an OAuth flow in the browser"),
+        (
+            "auth pair",
+            "mints the credential the boundary later verifies",
+        ),
+        (
+            "auth device approve",
+            "approves a device on the local owner's say",
+        ),
+        ("auth secret", "reads or sets a credential on this host"),
+        ("adopt manifest", "unbounded text for piping, not a result"),
+        (
+            "p2p-identity",
+            "reads and creates this host's identity files",
+        ),
+    ];
+
+    /// Commands that will be capabilities, and the item in the plan that makes each one. Each leaves this table when its capability lands and the command is derived.
+    const PENDING: &[(&str, &str)] = &[
+        ("stop", "O07 daemon.stop"),
+        ("restart", "O07 daemon.restart"),
+        ("pin", "O01 pin.add"),
+        ("unpin", "O01 pin.remove"),
+        ("cache status", "Q08 cache.stats"),
+        ("cache evict", "O02 cache.evict"),
+        ("cache warm", "O02 cache.warm"),
+        ("cache clear", "O02 cache.clear"),
+        ("config-show", "Q11 config.show"),
+        ("config-validate", "Q11 config.validate"),
+        ("backend-add", "O05 backend.add"),
+        ("backend-remove", "O05 backend.remove"),
+        ("share add", "O06 share.add"),
+        ("share list", "Q09 share.list"),
+        ("share revoke", "O06 share.revoke"),
+        ("grant add", "O06 grant.add"),
+        ("grant list", "Q09 grant.list"),
+        ("grant revoke", "O06 grant.revoke"),
+        ("grant audit", "Q09 audit.list"),
+        ("token issue", "O06 token.issue"),
+        ("token revoke", "O06 token.revoke"),
+        ("token list", "Q09 token.list"),
+        ("adopt run", "O09 adopt.run"),
+        ("ls", "Q03 folder.children"),
+        ("cat", "W3 file content"),
+        ("mkdir", "O08 file.mkdir"),
+        ("cp", "W3 file content"),
+        ("mv", "O08 file.move"),
+        ("rm", "O08 file.remove"),
+        ("remote status", "M08 any capability on a peer"),
+        ("remote pin", "M08 any capability on a peer"),
+        ("remote unpin", "M08 any capability on a peer"),
+        ("remote cache evict", "M08 any capability on a peer"),
+        ("remote cache warm", "M08 any capability on a peer"),
+        ("remote config push", "M08 any capability on a peer"),
+        ("remote policy set", "M08 any capability on a peer"),
+        ("remote backend add", "M08 any capability on a peer"),
+        ("remote backend remove", "M08 any capability on a peer"),
+        ("remote restart", "M08 any capability on a peer"),
+        ("remote stop", "M08 any capability on a peer"),
+        ("remote grant add", "M08 any capability on a peer"),
+        ("remote grant revoke", "M08 any capability on a peer"),
+        ("remote exec", "W5 exec sessions"),
+        ("remote shell", "W5 exec sessions"),
+    ];
+
+    fn leaves(command: &clap::Command) -> BTreeSet<String> {
+        fn walk(command: &clap::Command, path: &mut Vec<String>, out: &mut BTreeSet<String>) {
+            let subs: Vec<_> = command
+                .get_subcommands()
+                .filter(|c| c.get_name() != "help")
+                .collect();
+            if subs.is_empty() {
+                out.insert(path.join(" "));
+                return;
+            }
+            for sub in subs {
+                path.push(sub.get_name().to_owned());
+                walk(sub, path, out);
+                path.pop();
+            }
+        }
+        let mut out = BTreeSet::new();
+        let mut path = Vec::new();
+        for sub in command.get_subcommands().filter(|c| c.get_name() != "help") {
+            path.push(sub.get_name().to_owned());
+            walk(sub, &mut path, &mut out);
+            path.pop();
+        }
+        out
+    }
+
+    #[test]
+    fn every_command_is_derived_a_workflow_or_waiting_for_its_capability() {
+        let derived = super::derived().unwrap();
+        let whole = leaves(&super::super::command(&derived));
+        let capability_commands = {
+            let holder = derived
+                .commands()
+                .iter()
+                .fold(clap::Command::new("x"), |c, d| c.subcommand(d.clone()));
+            leaves(&holder)
+        };
+        let accounted: BTreeSet<String> = WORKFLOWS
+            .iter()
+            .chain(PENDING)
+            .map(|(leaf, _)| (*leaf).to_owned())
+            .collect();
+        assert_eq!(
+            accounted.len(),
+            WORKFLOWS.len() + PENDING.len(),
+            "a command is listed twice"
+        );
+        assert!(
+            capability_commands.is_disjoint(&accounted),
+            "derived and still listed: {:?}",
+            capability_commands
+                .intersection(&accounted)
+                .collect::<Vec<_>>()
+        );
+        let by_hand: BTreeSet<String> = whole.difference(&capability_commands).cloned().collect();
+        let unlisted: Vec<_> = by_hand.difference(&accounted).collect();
+        let stale: Vec<_> = accounted.difference(&by_hand).collect();
+        assert!(
+            unlisted.is_empty(),
+            "commands defined by hand with no capability, no workflow entry and no pending entry: {unlisted:?}"
+        );
+        assert!(
+            stale.is_empty(),
+            "listed but no longer a command: {stale:?}"
+        );
+    }
+}
