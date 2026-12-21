@@ -143,7 +143,10 @@ mod tests {
         if std::env::var_os("UPDATE_CLI_REFERENCE").is_some() {
             std::fs::write(document(), &rendered).unwrap();
         }
-        let on_disk = std::fs::read_to_string(document()).unwrap_or_default();
+        // A Windows checkout may have converted the line endings.
+        let on_disk = std::fs::read_to_string(document())
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
         assert!(
             on_disk == rendered,
             "docs/cli-reference.md is out of date: run `UPDATE_CLI_REFERENCE=1 cargo test -p cascade cli::reference` and commit the result"
