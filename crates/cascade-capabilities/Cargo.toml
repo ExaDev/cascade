@@ -1,0 +1,24 @@
+[package]
+name = "cascade-capabilities"
+description = "Cascade's management capabilities declared once as Herald contracts, with the handlers and ports every surface shares."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cascade-backend-local = { path = "../backend-local" }
+cascade-engine = { path = "../engine" }
+herald = { git = "https://github.com/ExaDev/herald", branch = "main" }
+schemars = "1"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+herald-boundary = { git = "https://github.com/ExaDev/herald", branch = "main" }
+herald-conformance = { git = "https://github.com/ExaDev/herald", branch = "main" }
+tempfile = "3.27.0"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

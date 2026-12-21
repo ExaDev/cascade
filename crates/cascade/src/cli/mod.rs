@@ -4,6 +4,7 @@ pub mod adopt_run;
 pub mod auth;
 mod backends;
 pub mod cache;
+pub mod capabilities;
 pub mod config;
 pub mod files;
 pub mod grant;
@@ -21,7 +22,6 @@ pub mod replica;
 mod replica_daemon;
 pub mod service;
 pub mod share;
-pub mod status;
 pub mod token;
 pub mod tui;
 
@@ -118,6 +118,13 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
 
+    #[command(flatten)]
+    pub global: GlobalArgs,
+}
+
+/// The options every command takes, kept apart from the subcommands so they can be read from a command line that chose a derived capability command, which `Commands` does not know.
+#[derive(Debug, clap::Args)]
+pub struct GlobalArgs {
     /// Config directory path (or path to config.toml)
     #[arg(long, global = true, default_value = "~/.config/cascade")]
     pub config: String,
@@ -129,6 +136,26 @@ pub struct Cli {
     /// Suppress non-error output
     #[arg(long, short, global = true)]
     pub quiet: bool,
+}
+
+/// The whole command line: the commands defined here, then those the capability registry derives.
+pub fn command(derived: &herald_cli::Derived) -> clap::Command {
+    use clap::CommandFactory as _;
+    // A derived command that shares its first word with a command defined here, as `adopt plan` does with `adopt`, joins that command instead of replacing it.
+    derived
+        .commands()
+        .iter()
+        .fold(Cli::command(), |command, derived| {
+            if command.find_subcommand(derived.get_name()).is_some() {
+                command.mut_subcommand(derived.get_name(), |existing| {
+                    derived
+                        .get_subcommands()
+                        .fold(existing, |existing, sub| existing.subcommand(sub.clone()))
+                })
+            } else {
+                command.subcommand(derived.clone())
+            }
+        })
 }
 
 /// Arguments for the `cascade init` sub-command.
@@ -262,14 +289,15 @@ pub enum Commands {
         web_cors_origin: Vec<String>,
     },
 
+    /// Serve the node's capabilities to an MCP client over stdio (stdout carries protocol traffic only)
+    #[cfg(feature = "mcp")]
+    Mcp,
+
     /// Stop the daemon and unmount
     Stop,
 
     /// Restart the daemon
     Restart,
-
-    /// Show mount status, cache usage, backend health
-    Status,
 
     /// Open an interactive terminal UI (status + file browser + pin)
     Tui,
@@ -285,10 +313,6 @@ pub enum Commands {
         /// Path to unpin
         path: String,
     },
-
-    /// List all pinned paths
-    #[command(name = "pin-list")]
-    PinList,
 
     /// Cache management commands
     Cache {
@@ -306,10 +330,6 @@ pub enum Commands {
     /// Validate all .cascade files in the tree
     #[command(name = "config-validate")]
     ConfigValidate,
-
-    /// List configured backends
-    #[command(name = "backend-list")]
-    BackendList,
 
     /// Add a backend
     #[command(name = "backend-add")]
@@ -1059,16 +1079,16 @@ impl Cli {
                 )
                 .await
             }
+            #[cfg(feature = "mcp")]
+            Commands::Mcp => capabilities::serve_mcp(ctx).await,
             Commands::Stop => mount::stop(ctx),
             Commands::Restart => {
                 mount::stop(ctx)?;
                 mount::start(ctx, None, false, None, false, mount::WebFlags::default()).await
             }
-            Commands::Status => status::show(ctx),
             Commands::Tui => tui::run(ctx).await,
             Commands::Pin { path } => cache::pin(ctx, &path).await,
             Commands::Unpin { path } => cache::unpin(ctx, &path).await,
-            Commands::PinList => cache::pin_list(ctx).await,
             Commands::Cache { command } => match command {
                 CacheCommands::Status => cache::cache_status(ctx).await,
                 CacheCommands::Evict { all } => cache::evict(ctx, all).await,
@@ -1077,7 +1097,6 @@ impl Cli {
             },
             Commands::ConfigShow { path } => config::show(&path),
             Commands::ConfigValidate => config::validate(),
-            Commands::BackendList => status::backend_list(ctx),
             Commands::BackendAdd {
                 backend_type,
                 name,

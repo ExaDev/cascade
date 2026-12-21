@@ -58,25 +58,6 @@ pub async fn unpin(ctx: &CliContext, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// List all pinned paths.
-pub async fn pin_list(ctx: &CliContext) -> Result<()> {
-    let db = open_db(ctx)?;
-    let db = Arc::new(db);
-    let manager = make_manager(db);
-
-    let rules = manager.list_pins().await?;
-    if rules.is_empty() {
-        println!("No pinned paths.");
-    } else {
-        println!("Pinned paths:");
-        for rule in &rules {
-            let scope = if rule.recursive { "recursive" } else { "exact" };
-            println!("  {} ({})", rule.path_glob, scope);
-        }
-    }
-    Ok(())
-}
-
 /// Pre-warm a path by pinning it so files are downloaded on the next sync.
 pub async fn warm(ctx: &CliContext, path: &str) -> Result<()> {
     let db = open_db(ctx)?;
@@ -630,7 +611,7 @@ mod tests {
         db.update_cache_state(&file_id, state).unwrap();
     }
 
-    // ── pin / unpin / pin_list ──
+    // ── pin / unpin ──
 
     #[tokio::test]
     async fn pin_adds_rule_to_db() {
@@ -669,27 +650,6 @@ mod tests {
         // Unpinning a path that was never pinned should succeed (prints
         // "Not pinned: ...").
         unpin(&ctx, "no/such/path").await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn pin_list_empty() {
-        let dir = TempDir::new().unwrap();
-        let ctx = make_ctx(&dir);
-        seed_backend(&ctx);
-
-        pin_list(&ctx).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn pin_list_shows_rules() {
-        let dir = TempDir::new().unwrap();
-        let ctx = make_ctx(&dir);
-        seed_backend(&ctx);
-
-        pin(&ctx, "Docs").await.unwrap();
-        pin(&ctx, "Photos").await.unwrap();
-
-        pin_list(&ctx).await.unwrap();
     }
 
     // ── cache_status ──
