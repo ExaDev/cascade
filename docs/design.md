@@ -1418,12 +1418,14 @@ Commands:
   cache warm <path>             Pre-download a directory tree
   cache clear <path>            Evict specific files from cache
 
-  adopt <path>                  Adopt a local directory
-    --backend <name>            Cloud backend to sync with
-    --remote-path <path>        Remote path in the backend
-    --mode mirror|upload-only   Sync mode
-    --in-place                  Replace existing cloud client at this path
-    --reflink                   Use APFS copy-on-write (macOS)
+  adopt plan <dir>              Report what adopting a directory would index (no content read)
+    --keep-regenerable          Include node_modules, target and other recreated directories
+    --json                      Print the plan as JSON
+  adopt manifest <dir>          Print path, size, SHA-256 and mtime for each adoptable file
+  adopt run <dir>               Copy a directory into a shared tree over WebDAV, replacing nothing
+    --url <webdav>              The shared tree's WebDAV endpoint
+    --origin <name>             This host's name, for the variant path
+    --dry-run                   Report what would be stored without writing
 
   config validate               Validate all .cascade files in the tree
   config show <path>            Show the resolved config for a directory
@@ -1486,13 +1488,16 @@ writable = true
 
 Files stay at `~/Projects/`. Cascade reads them directly. `.cascade` rules still apply.
 
-### 2. Adopt-and-sync — bidirectional sync in place
+### 2. Adopt into a shared tree: merge without replacing
 
 ```bash
-cascade adopt ~/Projects/ --backend gdrive-personal --remote-path Projects --mode mirror
+cascade adopt plan ~/Projects
+cascade adopt run ~/Projects --url http://localhost:8080/shared/ --origin laptop
 ```
 
-Cascade indexes the directory, reconciles with the cloud backend (uploads new local files, downloads new cloud files), then watches for changes using [`notify`](https://crates.io/crates/notify) (FSEvents on macOS, inotify on Linux). `.cascade` rules filter what gets synced.
+`adopt plan` walks the directory reading entries and sizes only and reports what would be indexed and what the exclusions leave out. `adopt run` offers each file to the shared tree with a create-only write (`PUT` with `If-None-Match: *`): a path holding the same bytes is skipped, and a path holding other bytes keeps them while the new file is stored under `.hosts/<origin>/<path>`, so every host's bytes stay readable and an adoption can never replace another's. Running it again changes nothing. The directory itself is only read.
+
+The walk leaves out credential files always and, unless `--keep-regenerable` is given, directories a build or a package manager recreates (`node_modules`, `target` beside a `Cargo.toml`, virtual environments, caches) and desktop litter (`.DS_Store`, `._*`, `Thumbs.db`). Symbolic links are never followed or stored. The local backend takes the same exclusions as `exclude = ["secrets", "regenerable"]` in its config, in addition to the `.cascade` ignore rules, which are applied during the walk so an ignored directory is never entered.
 
 ### 3. Adopt-in-place — replace an existing cloud client
 
