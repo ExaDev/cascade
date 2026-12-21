@@ -1,11 +1,121 @@
-//! Opening the state database: the files are readable by their owner only.
+//! Opening and upgrading the state database: the migration runs once and atomically, never reruns a destructive step, refuses a newer schema, and leaves the files readable by their owner only.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
+
+use chrono::{Duration, Utc};
+use rusqlite::Connection;
+
+use super::StateDb;
+use super::schema::{self, SchemaVersion};
+
+/// A database file at schema v9, the last version released before owner sessions, as a released binary leaves it.
+fn v9_database(dir: &Path) -> PathBuf {
+    let path = dir.join("state.db");
+    let conn = Connection::open(&path).unwrap();
+    schema::migrate(&conn, SchemaVersion(0), SchemaVersion(9)).unwrap();
+    StateDb::set_version(&conn, SchemaVersion(9)).unwrap();
+    path
+}
+
+fn version(db: &StateDb) -> SchemaVersion {
+    StateDb::get_version(&db.conn.lock().unwrap()).unwrap()
+}
+
+/// Write `version` as the stored schema version, as a binary from before schema v10 does after rerunning its migrations on every open.
+fn rewrite_version(path: &Path, version: SchemaVersion) {
+    let conn = Connection::open(path).unwrap();
+    StateDb::set_version(&conn, version).unwrap();
+}
+
+fn auth_codes(db: &StateDb) -> i64 {
+    db.conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM auth_codes", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn an_old_binary_rewriting_its_version_does_not_rerun_destructive_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    {
+        let db = StateDb::open(&path).unwrap();
+        // State the operator created after upgrading: a regenerated secret and a pending login code.
+        db.set_daemon_secret("regenerated").unwrap();
+        db.insert_pairing_code("code-hash", Utc::now(), Utc::now() + Duration::minutes(5))
+            .unwrap();
+    }
+    rewrite_version(&path, SchemaVersion(9));
+
+    let db = StateDb::open(&path).unwrap();
+    assert_eq!(version(&db), SchemaVersion::current());
+    assert_eq!(db.get_daemon_secret().unwrap().as_deref(), Some("regenerated"));
+    assert_eq!(auth_codes(&db), 1);
+}
+
+#[test]
+fn a_database_v11_migrated_before_markers_existed_is_not_rebuilt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        schema::migrate(&conn, SchemaVersion(0), SchemaVersion(11)).unwrap();
+        conn.execute("DELETE FROM schema_meta WHERE key LIKE 'applied:%'", [])
+            .unwrap();
+        StateDb::set_version(&conn, SchemaVersion(9)).unwrap();
+        conn.execute(
+            "INSERT INTO auth_codes (code_hash, kind, poll_hash, status, created_at, expires_at)
+             VALUES ('in-flight', 'pairing', NULL, 'pending', 1, 4102444800)",
+            [],
+        )
+        .unwrap();
+    }
+    let db = StateDb::open(&path).unwrap();
+    assert_eq!(auth_codes(&db), 1);
+}
+
+#[test]
+fn a_database_newer_than_the_binary_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    drop(StateDb::open(&path).unwrap());
+    rewrite_version(&path, SchemaVersion(SchemaVersion::current().0 + 1));
+    let error = StateDb::open(&path).unwrap_err();
+    assert!(error.to_string().contains("newer"), "{error}");
+}
+
+#[test]
+fn concurrent_opens_of_a_v9_database_all_succeed_and_migrate_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = v9_database(dir.path());
+
+    let openers = 4;
+    let barrier = Arc::new(Barrier::new(openers));
+    let handles: Vec<_> = (0..openers)
+        .map(|_| {
+            let barrier = Arc::clone(&barrier);
+            let path = path.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                StateDb::open(&path).map(drop)
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap().unwrap();
+    }
+
+    let db = StateDb::open(&path).unwrap();
+    assert_eq!(version(&db), SchemaVersion::current());
+}
 
 #[cfg(unix)]
 mod permissions {
     use std::os::unix::fs::PermissionsExt as _;
-    use std::path::{Path, PathBuf};
 
-    use super::super::StateDb;
+    use super::*;
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777

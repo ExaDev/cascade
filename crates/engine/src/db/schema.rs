@@ -5,6 +5,12 @@ use rusqlite::Connection;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SchemaVersion(pub i32);
 
+impl std::fmt::Display for SchemaVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 impl SchemaVersion {
     /// Current schema version.
     #[must_use]
@@ -13,43 +19,70 @@ impl SchemaVersion {
     }
 }
 
-/// Run all migrations from `from` to `to`.
-pub fn migrate(conn: &Connection, from: SchemaVersion, _to: SchemaVersion) -> Result<()> {
-    if from < SchemaVersion(1) {
-        v1_init(conn)?;
-    }
-    if from < SchemaVersion(2) {
-        v2_manage_plane(conn)?;
-    }
-    if from < SchemaVersion(3) {
-        v3_capability_tokens(conn)?;
-    }
-    if from < SchemaVersion(4) {
-        v4_data_receive_quarantine(conn)?;
-    }
-    if from < SchemaVersion(5) {
-        v5_data_explicit_control(conn)?;
-    }
-    if from < SchemaVersion(6) {
-        v6_auth_codes(conn)?;
-    }
-    if from < SchemaVersion(7) {
-        v7_max_file_length_rules(conn)?;
-    }
-    if from < SchemaVersion(8) {
-        v8_exec_sessions(conn)?;
-    }
-    if from < SchemaVersion(9) {
-        v9_parked_changes(conn)?;
-    }
-    if from < SchemaVersion(10) {
-        v10_owner_sessions(conn)?;
-    }
-    if from < SchemaVersion(11) {
-        v11_hashed_auth_codes(conn)?;
-    }
+/// One migration step: the version it brings the schema to, and the function that applies it.
+type Step = (i32, fn(&Connection) -> Result<()>);
 
+/// Every migration step, in order.
+const STEPS: [Step; 11] = [
+    (1, v1_init),
+    (2, v2_manage_plane),
+    (3, v3_capability_tokens),
+    (4, v4_data_receive_quarantine),
+    (5, v5_data_explicit_control),
+    (6, v6_auth_codes),
+    (7, v7_max_file_length_rules),
+    (8, v8_exec_sessions),
+    (9, v9_parked_changes),
+    (10, v10_owner_sessions),
+    (11, v11_hashed_auth_codes),
+];
+
+/// Run the migration steps after `from` up to and including `to`, on `conn`, which the caller runs inside one transaction that also records `to` as the version.
+///
+/// Released binaries before schema v10 rerun every step on every open and then write their own (older) version back, so a step after v9 can run again on a database it has already migrated. Each such step is therefore idempotent: it creates only what is missing, and a step that deletes or revokes runs at most once, guarded by a marker it records in `schema_meta` in the same transaction (`run_once`).
+pub fn migrate(conn: &Connection, from: SchemaVersion, to: SchemaVersion) -> Result<()> {
+    for (version, step) in STEPS {
+        if from.0 < version && version <= to.0 {
+            step(conn)?;
+        }
+    }
     Ok(())
+}
+
+/// Run `step` unless the marker `applied:<name>` is in `schema_meta`, then record the marker. The caller holds the migration transaction, so the step and its marker commit together or not at all.
+fn run_once(
+    conn: &Connection,
+    name: &str,
+    step: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        [],
+    )?;
+    let key = format!("applied:{name}");
+    let applied: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM schema_meta WHERE key = ?1)",
+        [&key],
+        |row| row.get(0),
+    )?;
+    if applied {
+        return Ok(());
+    }
+    step(conn)?;
+    conn.execute(
+        "INSERT INTO schema_meta (key, value) VALUES (?1, '1')",
+        [&key],
+    )?;
+    Ok(())
+}
+
+/// Whether `table` has a column named `column`.
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        (table, column),
+        |row| row.get(0),
+    )?)
 }
 
 /// Initial schema — all tables for Phase 1.
@@ -435,26 +468,32 @@ fn v10_owner_sessions(conn: &Connection) -> Result<()> {
 /// Schema v11: login codes stored by hash, and the shared secret reset.
 ///
 /// `auth_codes` is rebuilt to hold only SHA-256 hashes: `code_hash` of the pairing or device code, and for a device code `poll_hash` of the separate poll secret its requesting page collects the session with, so the database never holds a usable code and lookups never compare a secret byte by byte. Times are Unix seconds. Statuses are `pending`, `approved` (a device code an authenticated principal approved) and `consumed`. The old rows are short-lived and dropped. The shared secret is deleted because earlier versions derived it from the time it was generated rather than from a random source; `cascade auth secret` generates a random one on its next run.
+///
+/// It runs once ([`run_once`]), and not at all on a database whose `auth_codes` already has the hashed shape, which covers a database this step migrated before steps recorded markers: rerunning it would delete the codes in flight and the secret the operator generated since.
 fn v11_hashed_auth_codes(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "
-        DROP TABLE IF EXISTS auth_codes;
+    run_once(conn, "v11", |conn| {
+        if has_column(conn, "auth_codes", "code_hash")? {
+            return Ok(());
+        }
+        conn.execute_batch(
+            "
+            DROP TABLE IF EXISTS auth_codes;
 
-        CREATE TABLE auth_codes (
-            code_hash     TEXT PRIMARY KEY,
-            kind          TEXT NOT NULL,
-            poll_hash     TEXT UNIQUE,
-            status        TEXT NOT NULL,
-            created_at    INTEGER NOT NULL,
-            expires_at    INTEGER NOT NULL
-        );
+            CREATE TABLE auth_codes (
+                code_hash     TEXT PRIMARY KEY,
+                kind          TEXT NOT NULL,
+                poll_hash     TEXT UNIQUE,
+                status        TEXT NOT NULL,
+                created_at    INTEGER NOT NULL,
+                expires_at    INTEGER NOT NULL
+            );
 
-        CREATE INDEX IF NOT EXISTS idx_auth_codes_kind_status
-            ON auth_codes(kind, status);
+            CREATE INDEX IF NOT EXISTS idx_auth_codes_kind_status
+                ON auth_codes(kind, status);
 
-        DELETE FROM daemon_secret;
-        ",
-    )?;
-
-    Ok(())
+            DELETE FROM daemon_secret;
+            ",
+        )?;
+        Ok(())
+    })
 }

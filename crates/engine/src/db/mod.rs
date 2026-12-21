@@ -21,6 +21,33 @@ use std::sync::Mutex;
 
 // ───────────── Native-only: StateDb (rusqlite-backed) ─────────────
 
+/// How long opening the database waits for another connection's write transaction (the daemon's or another CLI command's) before failing with "database is locked". Migrating a large database inside that transaction is the longest such wait.
+#[cfg(feature = "native")]
+const OPEN_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// How long to wait before retrying a switch to write-ahead-log mode that `SQLite` refused as busy.
+#[cfg(feature = "native")]
+const WAL_SWITCH_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Put the database in write-ahead-log mode, retrying while another connection holds it.
+///
+/// Switching a database from its rollback journal to write-ahead-log mode takes a shared lock and then an exclusive one. When two connections do that at once (the daemon and a CLI command opening a new database, or one an old binary left in rollback mode), `SQLite` detects the possible deadlock and refuses one of them with `SQLITE_BUSY` without calling the busy handler, and its documented response is to retry. Retries stop after [`OPEN_BUSY_TIMEOUT`], the busy handler's own limit.
+#[cfg(feature = "native")]
+fn enable_wal(conn: &Connection) -> Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        match conn.execute_batch("PRAGMA journal_mode=WAL;") {
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy
+                    && started.elapsed() < OPEN_BUSY_TIMEOUT =>
+            {
+                std::thread::sleep(WAL_SWITCH_RETRY);
+            }
+            other => return other.map_err(Into::into),
+        }
+    }
+}
+
 /// The files `SQLite` keeps beside a database in write-ahead-log mode (and the rollback journal before the switch), which hold copies of its pages.
 #[cfg(feature = "native")]
 const SQLITE_SIDE_FILE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -68,7 +95,7 @@ impl StateDb {
     ///
     /// # Errors
     ///
-    /// An error creating or narrowing the files, opening the database, or migrating it.
+    /// An error creating or narrowing the files, opening the database, or migrating it, including a database whose schema version is newer than this binary knows.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             cascade_private_fs::create_private_dir_all(parent)?;
@@ -81,7 +108,9 @@ impl StateDb {
         }
 
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        conn.busy_timeout(OPEN_BUSY_TIMEOUT)?;
+        enable_wal(&conn)?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
 
         let db = Self {
             conn: Mutex::new(conn),
@@ -104,20 +133,29 @@ impl StateDb {
         Ok(db)
     }
 
-    /// Run schema migrations.
+    /// Run schema migrations, once, atomically.
+    ///
+    /// The daemon and a CLI command may open the same database at once, so the version is read and the migrations and the new version written inside one `BEGIN IMMEDIATE` transaction: the second opener waits for the first to commit, then reads the migrated version and runs nothing. A database whose version is newer than this binary knows is refused rather than opened, since this binary cannot know what the newer schema means.
     fn migrate(&self) -> Result<()> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
 
-        let current_version = Self::get_version(&conn)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_version = Self::get_version(&tx)?;
         let target_version = SchemaVersion::current();
 
-        if current_version < target_version {
-            schema::migrate(&conn, current_version, target_version)?;
-            Self::set_version(&conn, target_version)?;
+        if current_version > target_version {
+            anyhow::bail!(
+                "the state database has schema version {current_version}, newer than the {target_version} this cascade binary supports; upgrade cascade to open it"
+            );
         }
+        if current_version < target_version {
+            schema::migrate(&tx, current_version, target_version)?;
+            Self::set_version(&tx, target_version)?;
+        }
+        tx.commit()?;
 
         Ok(())
     }
