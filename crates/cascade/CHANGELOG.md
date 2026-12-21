@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.175](https://github.com/ExaDev/cascade/compare/cascade-v0.1.174...cascade-v0.1.175) - 2026-12-21
+
+### Fixed
+
+- *(cascade)* refuse a mount-watch directory inside an agent's session directory
+
+### Other
+
+- *(cascade)* format the mount-watch guard test
+
 ## [0.1.174](https://github.com/ExaDev/cascade/compare/cascade-v0.1.173...cascade-v0.1.174) - 2026-12-21
 
 ### Added
