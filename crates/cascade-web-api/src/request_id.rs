@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{FromRequestParts, Request};
 use axum::http::request::Parts;
-use axum::http::{HeaderName, HeaderValue};
+use axum::http::{HeaderName, HeaderValue, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use data_encoding::{Encoding, Specification};
@@ -149,7 +149,14 @@ fn finalise_error_body(response: Response, request_id: &str) -> Response {
     }
     let body = serde_json::json!({ "error": error });
 
-    (payload.code.status(), axum::Json(body)).into_response()
+    // Keep the headers the handler and the inner layers set (`Retry-After`, the CORS headers), replacing only the body and the headers that describe it.
+    let mut rebuilt = (payload.code.status(), axum::Json(body)).into_response();
+    for (name, value) in response.headers() {
+        if name != header::CONTENT_TYPE && name != header::CONTENT_LENGTH {
+            rebuilt.headers_mut().append(name.clone(), value.clone());
+        }
+    }
+    rebuilt
 }
 
 #[cfg(test)]

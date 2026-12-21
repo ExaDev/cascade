@@ -146,12 +146,40 @@ impl AuthCodeKey<'_> {
 }
 
 /// The state of a stored login code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthCodeState {
     /// Where the code is in its life.
     pub status: AuthCodeStatus,
+    /// When the code was created.
+    pub created_at: DateTime<Utc>,
     /// When the code stops being usable.
     pub expires_at: DateTime<Utc>,
+    /// For a device code, the address of the page that requested it, as the server saw it.
+    pub requester: Option<String>,
+    /// For a device code, the label and user agent the requesting page sent; supplied by the requester.
+    pub client: Option<String>,
+}
+
+/// A pending device code to record: the hashes of its code and poll secret, and what the requester sent.
+#[derive(Debug, Clone, Copy)]
+pub struct NewDeviceCode<'a> {
+    /// The hash of the code the operator approves.
+    pub code_hash: &'a str,
+    /// The hash of the poll secret the requesting page keeps.
+    pub poll_hash: &'a str,
+    /// The address the request came from, the key of the per-requester bound.
+    pub requester: &'a str,
+    /// The label and user agent the requester sent, already sanitised.
+    pub client: &'a str,
+}
+
+/// Why a device code was not recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceCodeRefusal {
+    /// The node-wide bound of pending codes is reached.
+    NodeLimit,
+    /// The bound of pending codes from this requester is reached.
+    RequesterLimit,
 }
 
 impl StateDb {
@@ -186,52 +214,93 @@ impl StateDb {
         Ok(())
     }
 
-    /// Record a pending device code by the hashes of its code and poll secret, unless `max_pending` unexpired device codes are already pending. The count and the insert are one statement, so concurrent requests cannot overshoot the bound. Returns whether the code was recorded.
+    /// Record a pending device code unless `max_pending` unexpired device codes are already pending on the node or `max_per_requester` from `code.requester`. The counts and the insert run in one immediate transaction, so concurrent requests cannot overshoot either bound.
+    ///
+    /// # Errors
+    ///
+    /// A state database error.
     pub fn insert_device_code(
         &self,
-        code_hash: &str,
-        poll_hash: &str,
+        code: NewDeviceCode<'_>,
         created_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
         max_pending: u32,
-    ) -> Result<bool> {
-        let conn = self.lock()?;
-        let rows = conn.execute(
-            "INSERT INTO auth_codes (code_hash, kind, poll_hash, status, created_at, expires_at)
-             SELECT ?1, ?3, ?2, ?4, ?5, ?6
-             WHERE (SELECT COUNT(*) FROM auth_codes
-                    WHERE kind = ?3 AND status = ?4 AND expires_at > ?5) < ?7",
+        max_per_requester: u32,
+    ) -> Result<Result<(), DeviceCodeRefusal>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let pending = |requester: Option<&str>| -> Result<u32> {
+            Ok(tx.query_row(
+                "SELECT COUNT(*) FROM auth_codes
+                 WHERE kind = ?1 AND status = ?2 AND expires_at > ?3
+                   AND (?4 IS NULL OR requester = ?4)",
+                (
+                    AuthCodeKind::Device.wire(),
+                    AuthCodeStatus::Pending.wire(),
+                    created_at.timestamp(),
+                    requester,
+                ),
+                |row| row.get(0),
+            )?)
+        };
+        if pending(None)? >= max_pending {
+            return Ok(Err(DeviceCodeRefusal::NodeLimit));
+        }
+        if pending(Some(code.requester))? >= max_per_requester {
+            return Ok(Err(DeviceCodeRefusal::RequesterLimit));
+        }
+        tx.execute(
+            "INSERT INTO auth_codes
+                 (code_hash, kind, poll_hash, status, created_at, expires_at, requester, client)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             (
-                code_hash,
-                poll_hash,
+                code.code_hash,
                 AuthCodeKind::Device.wire(),
+                code.poll_hash,
                 AuthCodeStatus::Pending.wire(),
                 created_at.timestamp(),
                 expires_at.timestamp(),
-                max_pending,
+                code.requester,
+                code.client,
             ),
         )?;
-        Ok(rows == 1)
+        tx.commit()?;
+        Ok(Ok(()))
     }
 
     /// The state of the login code `key` names, if one is stored.
     pub fn auth_code(&self, key: AuthCodeKey<'_>) -> Result<Option<AuthCodeState>> {
         let (column, hash, kind) = key.parts();
         let conn = self.lock()?;
-        let row: Option<(String, i64)> = conn
+        let row: Option<(String, i64, i64, Option<String>, Option<String>)> = conn
             .query_row(
                 &format!(
-                    "SELECT status, expires_at FROM auth_codes WHERE {column} = ?1 AND kind = ?2"
+                    "SELECT status, created_at, expires_at, requester, client
+                     FROM auth_codes WHERE {column} = ?1 AND kind = ?2"
                 ),
                 (hash, kind.wire()),
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()?;
-        row.map(|(status, expires_at)| {
+        let instant = |seconds: i64| {
+            DateTime::from_timestamp(seconds, 0)
+                .ok_or_else(|| anyhow::anyhow!("invalid auth code time {seconds}"))
+        };
+        row.map(|(status, created_at, expires_at, requester, client)| {
             Ok(AuthCodeState {
                 status: AuthCodeStatus::parse(&status)?,
-                expires_at: DateTime::from_timestamp(expires_at, 0)
-                    .ok_or_else(|| anyhow::anyhow!("invalid auth code expiry {expires_at}"))?,
+                created_at: instant(created_at)?,
+                expires_at: instant(expires_at)?,
+                requester,
+                client,
             })
         })
         .transpose()

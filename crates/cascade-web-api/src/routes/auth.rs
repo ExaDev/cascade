@@ -5,23 +5,28 @@
 //! - `POST /v1/auth/device`, then `POST /v1/auth/device/poll`: request a device code, show it to the operator, and collect the session once it is approved. Approval is the proof of control and never comes from the requesting page: the operator runs `cascade auth device approve <code>` on the node, which writes the approval through the node's local state, or an existing owner session calls `POST /v1/auth/device/{code}/authorize`.
 //!
 //! The first four routes need no session; the API may be reachable by any local process (loopback) or any host on the bound network, so none of them may yield a session without a secret only the node's operator holds. Codes and secrets come from the operating system's random source, are stored only as hashes, and never appear in a log.
+//!
+//! Each of the four is rate-limited per requester address ([`LoginRequester`]) and takes only a JSON body, so a page on another origin cannot send it as a CORS simple request (one without a preflight) and cause a side effect.
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use cascade_engine::manage::owner_session::{
-    AuthCodeError, OwnerSessionSource, approve_device_code, issue_owner_session, poll_device_code,
-    redeem_pairing_code, request_device_code, verify_shared_secret,
+    AuthCodeError, DeviceRequester, OwnerSessionSource, approve_device_code, issue_owner_session,
+    poll_device_code, redeem_pairing_code, request_device_code, verify_shared_secret,
 };
 use chrono::Utc;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{Session, SessionClass};
 use crate::error::{ApiError, ErrorCode};
 use crate::state::AppState;
+use crate::throttle::LoginRequester;
 
 /// The largest request body the auth routes accept. Their bodies carry one short code or secret; the API-wide limit is sized for file uploads, so an unauthenticated caller could otherwise make the server buffer and parse a large body.
 const AUTH_BODY_LIMIT_BYTES: usize = 1024;
@@ -49,6 +54,14 @@ struct SecretRequest {
     secret: String,
 }
 
+/// The optional body of a device-code request.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceRequest {
+    /// A label the page gives itself, shown to the operator approving the code.
+    client: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct DevicePollRequest {
     poll_secret: String,
@@ -72,6 +85,41 @@ struct DevicePollResponse {
 
 // ── Helpers ──
 
+/// Whether `headers` declare a JSON body (`application/json`, or a `+json` type), with any parameters.
+fn declares_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(|mime| mime.trim().to_ascii_lowercase())
+        .is_some_and(|mime| mime == "application/json" || mime.ends_with("+json"))
+}
+
+/// A login route's body: JSON, declared as JSON. A request that does not declare `Content-Type: application/json` is refused with `415 unsupported_media_type` before the handler runs, so a page on another origin, which can send a form or plain-text body without a CORS preflight, cannot reach a login's side effects. An empty body parses as JSON `null`, so `LoginBody<Option<T>>` accepts it; malformed JSON is `422 unprocessable`.
+#[derive(Debug)]
+struct LoginBody<T>(T);
+
+impl<T: DeserializeOwned> FromRequest<AppState> for LoginBody<T> {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &AppState) -> Result<Self, Self::Rejection> {
+        if !declares_json(req.headers()) {
+            return Err(ApiError::new(
+                ErrorCode::UnsupportedMediaType,
+                "a login request must be sent with Content-Type: application/json",
+            )
+            .into_response());
+        }
+        let body = Bytes::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let json: &[u8] = if body.is_empty() { b"null" } else { &body };
+        serde_json::from_slice(json).map(Self).map_err(|e| {
+            ApiError::unprocessable(format!("invalid request body: {e}")).into_response()
+        })
+    }
+}
+
 /// Map a login-code failure to the contract's status codes. The messages name no code or secret.
 fn code_error(error: AuthCodeError) -> ApiError {
     match error {
@@ -86,6 +134,10 @@ fn code_error(error: AuthCodeError) -> ApiError {
             ErrorCode::RateLimited,
             "too many device codes are pending; wait for one to expire",
         ),
+        AuthCodeError::TooManyPendingFromRequester => ApiError::new(
+            ErrorCode::RateLimited,
+            "too many device codes are pending from this address; use one of them or wait for it to expire",
+        ),
         AuthCodeError::Session(e) => {
             ApiError::internal(format!("could not issue owner session: {e}"))
         }
@@ -96,8 +148,9 @@ fn code_error(error: AuthCodeError) -> ApiError {
 
 /// `POST /v1/auth/pair`: redeem a pairing code for an owner session (no session required). The code is single-use, even under concurrent submissions.
 async fn pair(
+    _requester: LoginRequester,
     State(state): State<AppState>,
-    Json(body): Json<PairRequest>,
+    LoginBody(body): LoginBody<PairRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let token = redeem_pairing_code(
         state.engine.db(),
@@ -111,8 +164,9 @@ async fn pair(
 
 /// `POST /v1/auth/secret`: present the shared secret for an owner session (no session required). A wrong secret and an unset one get the same `401`, so the route does not reveal whether a secret is set.
 async fn secret(
+    _requester: LoginRequester,
     State(state): State<AppState>,
-    Json(body): Json<SecretRequest>,
+    LoginBody(body): LoginBody<SecretRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let db = state.engine.db();
     if !verify_shared_secret(db, body.secret.trim())
@@ -132,10 +186,28 @@ async fn secret(
     Ok((StatusCode::OK, Json(token)))
 }
 
-/// `POST /v1/auth/device`: request a device code (no session required). Refused with `429 rate_limited` while the pending-code bound is reached.
-async fn device_request(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+/// `POST /v1/auth/device`: request a device code (no session required). The body is JSON (`{}`, `null` or `{ "client": "<label>" }`) and may be empty, but it must be declared JSON ([`LoginBody`]). The label, the `User-Agent` and the requester's address are kept with the code and shown to the operator approving it. Refused with `429 rate_limited` while the node-wide or the per-address pending-code bound is reached.
+async fn device_request(
+    requester: LoginRequester,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    LoginBody(request): LoginBody<Option<DeviceRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let request = request.unwrap_or_default();
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok());
     let now = Utc::now();
-    let request = request_device_code(state.engine.db(), now).map_err(code_error)?;
+    let request = request_device_code(
+        state.engine.db(),
+        DeviceRequester {
+            address: &requester.key,
+            label: request.client.as_deref(),
+            user_agent,
+        },
+        now,
+    )
+    .map_err(code_error)?;
     Ok((
         StatusCode::CREATED,
         Json(DeviceCodeResponse {
@@ -148,8 +220,9 @@ async fn device_request(State(state): State<AppState>) -> Result<impl IntoRespon
 
 /// `POST /v1/auth/device/poll`: collect the owner session of an approved device code with its poll secret (no session required). `403 authorization_pending` until the code is approved; the session is returned exactly once, after which the code is `410 gone`.
 async fn device_poll(
+    _requester: LoginRequester,
     State(state): State<AppState>,
-    Json(body): Json<DevicePollRequest>,
+    LoginBody(body): LoginBody<DevicePollRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let token = poll_device_code(
         state.engine.db(),

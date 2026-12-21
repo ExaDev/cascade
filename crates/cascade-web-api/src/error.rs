@@ -65,6 +65,8 @@ pub enum ErrorCode {
     /// A folder name did not resolve to a known P2P folder (the F1 bar). HTTP
     /// 422.
     UnknownFolder,
+    /// `415`: a route that changes state without a session takes only a JSON body, so a cross-origin page cannot send it as a simple request.
+    UnsupportedMediaType,
     /// The token-bucket rate limiter is exhausted. HTTP 429.
     RateLimited,
     /// An unexpected server error; details are suppressed in production. HTTP
@@ -100,6 +102,7 @@ impl ErrorCode {
             Self::DelegationExceedsParent => "delegation_exceeds_parent",
             Self::AuthorizationPending => "authorization_pending",
             Self::UnknownFolder => "unknown_folder",
+            Self::UnsupportedMediaType => "unsupported_media_type",
             Self::RateLimited => "rate_limited",
             Self::Internal => "internal",
             Self::Unavailable => "unavailable",
@@ -125,6 +128,7 @@ impl ErrorCode {
             | Self::DataVerbNodeWideForbidden
             | Self::DelegationExceedsParent
             | Self::UnknownFolder => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Unavailable | Self::DataPlaneNotReady => StatusCode::SERVICE_UNAVAILABLE,

@@ -15,7 +15,7 @@ impl SchemaVersion {
     /// Current schema version.
     #[must_use]
     pub const fn current() -> Self {
-        Self(12)
+        Self(13)
     }
 }
 
@@ -23,7 +23,7 @@ impl SchemaVersion {
 type Step = (i32, fn(&Connection) -> Result<()>);
 
 /// Every migration step, in order.
-const STEPS: [Step; 12] = [
+const STEPS: [Step; 13] = [
     (1, v1_init),
     (2, v2_manage_plane),
     (3, v3_capability_tokens),
@@ -36,6 +36,7 @@ const STEPS: [Step; 12] = [
     (10, v10_owner_sessions),
     (11, v11_hashed_auth_codes),
     (12, v12_owner_authority),
+    (13, v13_owner_provenance),
 ];
 
 /// Run the migration steps after `from` up to and including `to`, on `conn`, which the caller runs inside one transaction that also records `to` as the version.
@@ -561,4 +562,21 @@ fn v12_owner_authority(conn: &Connection) -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Schema v13: where each device-code request came from.
+///
+/// `auth_codes.requester` and `auth_codes.client` record, for a device code, the network address of the page that requested it and the label and user agent it sent, so the operator approving the code sees what they approve and the node can bound the codes pending from one address. Both are supplied by the requester and shown as such.
+fn v13_owner_provenance(conn: &Connection) -> Result<()> {
+    for (table, column) in [("auth_codes", "requester"), ("auth_codes", "client")] {
+        if !has_column(conn, table, column)? {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), [])?;
+        }
+    }
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_auth_codes_requester ON auth_codes(requester, kind, status);
+        ",
+    )?;
+    Ok(())
 }

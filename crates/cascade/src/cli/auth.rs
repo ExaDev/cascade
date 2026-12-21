@@ -201,7 +201,16 @@ mod tests {
         let ctx = make_ctx(&dir);
         let request = {
             let db = StateDb::open(&ctx.db_path).unwrap();
-            owner_session::request_device_code(&db, Utc::now()).unwrap()
+            owner_session::request_device_code(
+                &db,
+                owner_session::DeviceRequester {
+                    address: "192.0.2.7",
+                    label: Some("Cascade web UI"),
+                    user_agent: None,
+                },
+                Utc::now(),
+            )
+            .unwrap()
         };
         let approve = |code: &str| {
             pwa_auth(

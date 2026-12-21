@@ -2021,7 +2021,9 @@ mod owner_auth;
 #[cfg(feature = "p2p")]
 pub(crate) use owner_auth::SHARED_SECRET_SOURCE;
 #[cfg(feature = "p2p")]
-pub use owner_auth::{AuthCodeKey, AuthCodeKind, AuthCodeState, AuthCodeStatus};
+pub use owner_auth::{
+    AuthCodeKey, AuthCodeKind, AuthCodeState, AuthCodeStatus, DeviceCodeRefusal, NewDeviceCode,
+};
 
 #[cfg(all(test, feature = "native"))]
 mod tests;
