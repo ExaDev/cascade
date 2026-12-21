@@ -589,7 +589,12 @@ fn other_directories_are_not_harness_session_directories() {
         home.join(".cascade/mounts/history"),
         absolute("elsewhere").join(".claude/projects/project"),
     ] {
-        assert_eq!(harness_session_root(&outside, &home), None, "{}", outside.display());
+        assert_eq!(
+            harness_session_root(&outside, &home),
+            None,
+            "{}",
+            outside.display()
+        );
     }
 }
 
