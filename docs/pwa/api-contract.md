@@ -68,15 +68,11 @@ the cached abilities for a decision the server did not re-confirm.
 
 | Class | Condition | Abilities |
 |-------|-----------|-----------|
-| `owner` | Verified token's `bearer` equals this node's own device id, OR the token was issued by this node and presented back | Every capability on every scope the node has authority over |
+| `owner` | The verified token is an owner session: a root token this node signed for a login that proved control of the node (see [Logins and owner sessions](#logins-and-owner-sessions)) and recorded in its owner-session registry | Whatever the verified claims carry, plus minting any token (bar F4) and revoking tokens |
 | `named_user` | Verified token's `bearer` is a configured device id (any device id named in `config.toml`, a grant row, or a peer) | Whatever capabilities and scopes the verified claims carry |
 | `bearer` | Verified token's `bearer` is not in the configured device id set | Whatever the verified claims carry, and only those |
 
-The `named_user` / `bearer` split is a UI signal, not a security
-boundary. Both are gated solely by the verified claims. The class only
-tells the PWA what to render. `owner` is necessary (not sufficient)
-for the dangerous capabilities: the server enforces the underlying
-`authorises` check, not a class-based bypass.
+The `named_user` / `bearer` split is a UI signal, not a security boundary. Both are gated solely by the verified claims. `owner` is a security boundary: the token routes let an owner mint any token and revoke tokens, so the class is derived only from the owner-session registry, never from the shape of the claims. Every token the node signs names the node as its issuer, and a peer can name any bearer (the node included) in a delegation, so neither the issuer nor the bearer can make an owner. Every other route still runs the underlying `authorises` check for an owner, with no class-based bypass.
 
 ### Bearer-binding check
 
@@ -85,8 +81,7 @@ device id the transport authenticated. The HTTP transport does not
 authenticate a device id, so the HTTP equivalent is the
 `X-Cascade-Bearer-Device` header: the daemon compares the header to
 the verified claim. Mismatch is `401` with `code: "bearer_mismatch"`.
-The header is mandatory for every authenticated request. The only
-unauthenticated routes are `/v1/health` and `/v1/bundle`.
+The header is mandatory for every authenticated request. The only routes that need no session are `/v1/health`, `/v1/bundle`, the logins (`POST /v1/auth/pair`, `POST /v1/auth/secret`, `POST /v1/auth/device`, `POST /v1/auth/device/poll`), and the terminal websocket `/v1/exec/ws`, which a single-use ticket from the authenticated `POST /v1/exec/ticket` authorises. A test in `crates/cascade-web-api/tests/routes.rs` enumerates every route and fails when any other route answers a request that carries no session.
 
 `MAX_TOKEN_JSON_BYTES` (64 KiB) and `MAX_DELEGATION_DEPTH` (8) from
 `cascade-engine::manage::token` apply unchanged. A larger or deeper
@@ -109,6 +104,20 @@ Methods: `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`. Headers:
 `Authorization`, `Content-Type`, `X-Cascade-Bearer-Device`,
 `X-Cascade-Request-Id`. `Access-Control-Allow-Credentials: false`.
 Max age: 600 seconds.
+
+### Logins and owner sessions
+
+The PWA has no credential when it first loads, so four routes issue an owner session without one. The API is reachable by any process on the machine when bound to loopback (the default; any loopback origin also passes CORS) and by any host on the network it is bound to otherwise, so reaching the API proves nothing: each login issues an owner session only on proof of control of the node, a secret that only the node's operator can obtain or an approval only the operator can give.
+
+- `POST /v1/auth/pair` body `{ "code": "..." }`: redeems a pairing code that `cascade auth pair` printed on the node. Codes are single-use (two concurrent submissions cannot both succeed) and expire after five minutes. `404 not_found` for an unknown code, `410 gone` once expired or used.
+- `POST /v1/auth/secret` body `{ "secret": "..." }`: presents the shared secret that `cascade auth secret` printed on the node, compared in constant time. `401 unauthorised` on a mismatch; `403 forbidden` when none is configured.
+- `POST /v1/auth/device`: requests a device code. Response `201` `{ "code": "...", "poll_secret": "...", "expires_in": 600 }`. The page shows `code` to the operator and keeps `poll_secret` to itself. At most 16 device codes may be pending at once; past that the request is `429 rate_limited` until one expires or is approved, so a flood of requests cannot grow the table, at the cost that it can delay a device-code login (pairing and the secret still work).
+- `POST /v1/auth/device/poll` body `{ "poll_secret": "..." }`: collects the session. `403 authorization_pending` until the code is approved; then `200` `{ "status": "authorised", "token": { ... } }` exactly once (the session is minted at this poll and the code consumed in the same transaction); after that, or once expired, `410 gone`. The poll secret travels in a body, never a URL, and is separate from the displayed code, so a process that sees the code (in a terminal, a process list or shell history) cannot collect the session.
+- Approval is the proof of control and never comes from the requesting page. The operator runs `cascade auth device approve <code>` on the node; the CLI writes the approval through the node's state database, so it is authenticated by the node's local configuration and makes no HTTP call. To sign in a second device from one already signed in, an owner session calls `POST /v1/auth/device/{code}/authorize`: `401` without a session, `403 forbidden` for a session that is not an owner, `404 not_found` for an unknown code, `410 gone` once expired, `409 conflict` once already approved. A cross-origin page cannot drive it: it needs an owner bearer token in the `Authorization` header, which no page holds without having logged in, and a CORS preflight only answers which headers may be sent.
+
+Every owner session is a root token the node signs for a fresh random bearer (`pwa-` and 32 hex digits): `status:read` over the node for 24 hours, recorded in the owner-session registry with the login that issued it. A token an owner mints through `POST /v1/tokens` is never itself an owner session. An owner session ends by expiry or by revoking its token id.
+
+Codes and secrets come from the operating system's random source: a pairing code is 80 bits (16 base32 characters), a device code 40 bits (8 base32 characters, since it only names a request and grants nothing without the 256-bit poll secret), the shared secret 128 bits. Codes and poll secrets are stored only as SHA-256 hashes and looked up by hash, so no comparison runs over a secret byte by byte and the database holds no usable code. Neither the server nor the CLI logs a code, a poll secret, the shared secret or a token. Auth request bodies are limited to 1 KiB.
 
 ## Error envelope
 
@@ -144,12 +153,13 @@ HTTP status mapping:
 |--------|--------|------|
 | `unauthorised` | 401 | Token missing, malformed, signature bad, expired, revoked, bearer mismatch, or claims do not satisfy the route's required capability |
 | `forbidden` | 403 | Caller has the capability but not over the requested scope |
+| `authorization_pending` | 403 | A device code polled before an owner approved it (see [Logins and owner sessions](#logins-and-owner-sessions)) |
 | `not_found` | 404 | Path or resource does not exist |
 | `conflict` | 409 | Optimistic concurrency, duplicate key, already-revoked token |
 | `gone` | 410 | Resource existed and was removed |
 | `payload_too_large` | 413 | Body or token exceeds the size ceiling |
 | `unprocessable` | 422 | Body parsed but failed domain validation (unknown capability, bad scope, etc.) |
-| `rate_limited` | 429 | Token-bucket exhausted; `Retry-After` header carries the seconds hint |
+| `rate_limited` | 429 | Token-bucket exhausted (`Retry-After` header carries the seconds hint), or the pending device-code bound is reached |
 | `internal` | 500 | Unexpected server error; details suppressed in production |
 | `unavailable` | 503 | Daemon shutting down, state DB unreadable, data-plane readiness bit (F3) not yet set |
 | `timeout` | 504 | Upstream backend or engine call exceeded its budget |
@@ -327,7 +337,7 @@ or `data:write` (write) over the folder. All routes under
   token this node has issued, with `revoked: bool`.
 - `POST /v1/tokens` — capability: the capability being conferred,
   plus grant-admin-equivalent authority for the issuing device.
-  Concretely: `Owner` can issue any token; `NamedUser` / `Bearer` can
+  Concretely: an owner session (see [Logins and owner sessions](#logins-and-owner-sessions)) can issue any token; `NamedUser` / `Bearer` can
   only delegate authority they themselves hold (the same
   `claims.contains` rule `CapabilityToken::delegate` enforces).
   Body:
@@ -338,7 +348,7 @@ or `data:write` (write) over the folder. All routes under
   Call-overreach is `422` with `code: "delegation_exceeds_parent"`.
   Response 201 carries the issued token in its JSON form so the
   caller can carry it.
-- `POST /v1/tokens/{id}/revoke` — capability: `Owner`. Response 200
+- `POST /v1/tokens/{id}/revoke` (capability: an owner session). Response 200
   with `revoked_at`; `410 gone` if already revoked.
 
 ### Grants, audit, peers, pins, policies, backends, cache, config
