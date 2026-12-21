@@ -180,21 +180,28 @@ fn revoke(ctx: &CliContext, token_id: &str) -> Result<()> {
     let issuer = resolve_owner_device(ctx)?;
     let now = Utc::now();
     let db = open_db(ctx)?;
-    let newly = db
-        .revoke_token(token_id, now)
+    let revocation = db
+        .revoke_token_tree(token_id, now)
         .context("recording the token revocation")?;
+    let newly = revocation.newly_revoked;
     db.append_audit(&AuditEntry {
         timestamp: now,
         actor_device: issuer,
         capability: Capability::GrantAdmin,
         scope: Scope::Node,
-        command: format!("token revoke {token_id}"),
+        command: format!(
+            "token revoke {token_id} and {} it created",
+            revocation.descendants_revoked
+        ),
         outcome: if newly { "allowed" } else { "noop" }.to_owned(),
     })
     .context("recording the revocation in the audit log")?;
 
     if newly {
-        println!("Revoked token {token_id}.");
+        println!(
+            "Revoked token {token_id}, with {} session(s) and token(s) it approved or minted.",
+            revocation.descendants_revoked
+        );
     } else {
         println!("Token {token_id} was already revoked.");
     }

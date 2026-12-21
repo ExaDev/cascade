@@ -1055,21 +1055,7 @@ impl StateDb {
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        let (scope_kind, scope_path) = entry.scope.to_columns();
-        conn.execute(
-            "INSERT INTO manage_audit
-                 (timestamp, actor_device, capability, scope_kind, scope_path, command, outcome)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            (
-                entry.timestamp.timestamp(),
-                entry.actor_device.as_str(),
-                entry.capability.as_wire(),
-                scope_kind,
-                scope_path,
-                &entry.command,
-                &entry.outcome,
-            ),
-        )?;
+        insert_audit_row(&conn, entry)?;
         Ok(conn.last_insert_rowid())
     }
 
@@ -1277,7 +1263,22 @@ impl StateDb {
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        insert_token_row(&conn, token, issued_at)
+        insert_token_row(&conn, token, issued_at, None)
+    }
+
+    /// Record a [`CapabilityToken`] the session with token id `minted_by` minted through the web API, so revoking that session revokes this token too.
+    #[cfg(feature = "p2p")]
+    pub fn insert_minted_token(
+        &self,
+        token: &CapabilityToken,
+        issued_at: DateTime<Utc>,
+        minted_by: &str,
+    ) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+        insert_token_row(&conn, token, issued_at, Some(minted_by))
     }
 
     /// List every token this node has issued, in issuance order, validating the
@@ -1289,7 +1290,7 @@ impl StateDb {
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
         let mut stmt = conn.prepare(
-            "SELECT token_id, issued_at, token_json
+            "SELECT token_id, issued_at, token_json, minted_by
              FROM capability_tokens ORDER BY issued_at ASC, token_id ASC",
         )?;
         let rows = stmt
@@ -1297,36 +1298,58 @@ impl StateDb {
                 let token_id: String = row.get(0)?;
                 let issued_at_ts: i64 = row.get(1)?;
                 let token_json: String = row.get(2)?;
-                Ok((token_id, issued_at_ts, token_json))
+                let minted_by: Option<String> = row.get(3)?;
+                Ok((token_id, issued_at_ts, token_json, minted_by))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         rows.into_iter()
-            .map(|(token_id, issued_at_ts, token_json)| {
+            .map(|(token_id, issued_at_ts, token_json, minted_by)| {
                 let issued_at = DateTime::from_timestamp(issued_at_ts, 0).ok_or_else(|| {
                     anyhow::anyhow!("invalid issued_at timestamp for token {token_id}")
                 })?;
                 let token: CapabilityToken = serde_json::from_str(&token_json)
                     .map_err(|e| anyhow::anyhow!("invalid stored token {token_id}: {e}"))?;
-                Ok(TokenRecord { issued_at, token })
+                Ok(TokenRecord {
+                    issued_at,
+                    token,
+                    minted_by,
+                })
             })
             .collect()
     }
 
-    /// Add a token id to the append-only revocation list. Returns `true` if the
-    /// id was newly revoked, `false` if it was already on the list. `revoked_at`
-    /// is the wall clock at revocation.
+    /// Add a token id to the append-only revocation list, with every owner
+    /// session it approved and every token it minted ([`Self::revoke_token_tree`]).
+    /// Returns `true` if the id was newly revoked, `false` if it was already on
+    /// the list. `revoked_at` is the wall clock at revocation.
     #[cfg(feature = "p2p")]
     pub fn revoke_token(&self, token_id: &str, revoked_at: DateTime<Utc>) -> Result<bool> {
-        let conn = self
+        Ok(self.revoke_token_tree(token_id, revoked_at)?.newly_revoked)
+    }
+
+    /// Revoke `token_id` with every owner session it approved and every token it minted, transitively, in one transaction, so revoking a stolen session also ends what it created.
+    #[cfg(feature = "p2p")]
+    pub fn revoke_token_tree(
+        &self,
+        token_id: &str,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<Revocation> {
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        let rows = conn.execute(
-            "INSERT OR IGNORE INTO token_revocations (token_id, revoked_at)
-             VALUES (?1, ?2)",
-            (token_id, revoked_at.timestamp()),
+        let tx = conn.transaction()?;
+        let already: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM token_revocations WHERE token_id = ?1)",
+            [token_id],
+            |row| row.get(0),
         )?;
-        Ok(rows > 0)
+        let revoked = revoke_tree(&tx, token_id, revoked_at)?;
+        tx.commit()?;
+        Ok(Revocation {
+            newly_revoked: !already,
+            descendants_revoked: revoked - usize::from(!already),
+        })
     }
 
     /// Whether `token_id` is on the revocation list. Consulted by the verify
@@ -1702,6 +1725,8 @@ pub struct TokenRecord {
     pub issued_at: DateTime<Utc>,
     /// The full signed token.
     pub token: CapabilityToken,
+    /// The token id of the session that minted it through the web API; `None` for a token the node's operator issued or one recorded before schema v13.
+    pub minted_by: Option<String>,
 }
 
 /// Raw column values for a `grants` row, before validation.
@@ -1986,12 +2011,42 @@ pub struct MaxFileLengthRecord {
     pub conditions: Option<String>,
 }
 
-/// Insert one [`CapabilityToken`] row into `capability_tokens` on `conn`, which may be a transaction.
+/// The `manage_audit.outcome` of a command that was carried out.
+#[cfg(feature = "native")]
+pub const AUDIT_ALLOWED: &str = "allowed";
+
+/// The `manage_audit.outcome` of a command that was refused.
+#[cfg(feature = "native")]
+pub const AUDIT_DENIED: &str = "denied";
+
+/// Insert one `manage_audit` row on `conn`, which may be a transaction.
+#[cfg(feature = "native")]
+fn insert_audit_row(conn: &Connection, entry: &AuditEntry) -> Result<()> {
+    let (scope_kind, scope_path) = entry.scope.to_columns();
+    conn.execute(
+        "INSERT INTO manage_audit
+             (timestamp, actor_device, capability, scope_kind, scope_path, command, outcome)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (
+            entry.timestamp.timestamp(),
+            entry.actor_device.as_str(),
+            entry.capability.as_wire(),
+            scope_kind,
+            scope_path,
+            &entry.command,
+            &entry.outcome,
+        ),
+    )?;
+    Ok(())
+}
+
+/// Insert one [`CapabilityToken`] row into `capability_tokens` on `conn`, which may be a transaction. `minted_by` is the token id of the session that minted it through the web API, `None` for a token the node's operator issued.
 #[cfg(feature = "p2p")]
 fn insert_token_row(
     conn: &Connection,
     token: &CapabilityToken,
     issued_at: DateTime<Utc>,
+    minted_by: Option<&str>,
 ) -> Result<()> {
     let claims = &token.claims;
     let (scope_kind, scope_path) = claims.scope.to_columns();
@@ -1999,8 +2054,8 @@ fn insert_token_row(
     conn.execute(
         "INSERT INTO capability_tokens
              (token_id, issuer, bearer, capability, scope_kind, scope_path,
-              expires, issued_at, token_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+              expires, issued_at, token_json, minted_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         (
             &claims.token_id,
             claims.issuer.as_str(),
@@ -2011,9 +2066,41 @@ fn insert_token_row(
             claims.expires.timestamp(),
             issued_at.timestamp(),
             &token_json,
+            minted_by,
         ),
     )?;
     Ok(())
+}
+
+/// Revoke `root` and, transitively, every owner session it approved and every token it minted, on `conn`, which the caller runs inside a transaction. Returns the number of tokens newly revoked, `root` included.
+#[cfg(feature = "p2p")]
+fn revoke_tree(conn: &Connection, root: &str, revoked_at: DateTime<Utc>) -> Result<usize> {
+    Ok(conn.execute(
+        "WITH RECURSIVE
+             edges(child, parent) AS (
+                 SELECT token_id, parent FROM owner_sessions WHERE parent IS NOT NULL
+                 UNION ALL
+                 SELECT token_id, minted_by FROM capability_tokens WHERE minted_by IS NOT NULL
+             ),
+             tree(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT edges.child FROM edges JOIN tree ON edges.parent = tree.id
+             )
+         INSERT OR IGNORE INTO token_revocations (token_id, revoked_at)
+         SELECT id, ?2 FROM tree",
+        (root, revoked_at.timestamp()),
+    )?)
+}
+
+/// The result of revoking a token with everything it created.
+#[cfg(feature = "p2p")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Revocation {
+    /// Whether the token itself was newly revoked (`false` when it already was).
+    pub newly_revoked: bool,
+    /// The sessions it approved and the tokens it minted, transitively, that were newly revoked with it.
+    pub descendants_revoked: usize,
 }
 
 #[cfg(feature = "p2p")]
@@ -2022,7 +2109,8 @@ mod owner_auth;
 pub(crate) use owner_auth::SHARED_SECRET_SOURCE;
 #[cfg(feature = "p2p")]
 pub use owner_auth::{
-    AuthCodeKey, AuthCodeKind, AuthCodeState, AuthCodeStatus, DeviceCodeRefusal, NewDeviceCode,
+    APPROVER_CLI, Approver, AuthCodeKey, AuthCodeKind, AuthCodeState, AuthCodeStatus,
+    DeviceCodeRefusal, NewDeviceCode,
 };
 
 #[cfg(all(test, feature = "native"))]

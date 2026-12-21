@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result};
 use cascade_backend_gdrive::auth::{
     poll_for_token, resolve_credentials, save_tokens, start_device_code, start_local_redirect,
 };
-use cascade_engine::db::StateDb;
+use cascade_engine::db::{Approver, StateDb};
 use cascade_engine::manage::owner_session::{self, AuthCodeError};
 use chrono::Utc;
 
@@ -110,18 +110,22 @@ pub fn pwa_auth(ctx: &super::CliContext, command: AuthCommands) -> Result<()> {
         AuthCommands::Device {
             command: DeviceCommands::Approve { code },
         } => {
-            owner_session::approve_device_code(&db, &code, Utc::now()).map_err(|e| match e {
-                AuthCodeError::NotFound => anyhow::anyhow!(
-                    "no pending device code matches; check the code the web UI shows"
-                ),
-                AuthCodeError::Expired => {
-                    anyhow::anyhow!("the device code has expired; generate a new one in the web UI")
-                }
-                AuthCodeError::AlreadyUsed => {
-                    anyhow::anyhow!("the device code has already been approved or used")
-                }
-                other => anyhow::anyhow!("could not approve the device code: {other}"),
-            })?;
+            owner_session::approve_device_code(&db, &code, Approver::Cli, Utc::now()).map_err(
+                |e| match e {
+                    AuthCodeError::NotFound => anyhow::anyhow!(
+                        "no pending device code matches; check the code the web UI shows"
+                    ),
+                    AuthCodeError::Expired => {
+                        anyhow::anyhow!(
+                            "the device code has expired; generate a new one in the web UI"
+                        )
+                    }
+                    AuthCodeError::AlreadyUsed => {
+                        anyhow::anyhow!("the device code has already been approved or used")
+                    }
+                    other => anyhow::anyhow!("could not approve the device code: {other}"),
+                },
+            )?;
             println!("Approved. The web UI will connect automatically.");
             Ok(())
         }

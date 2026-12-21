@@ -564,11 +564,21 @@ fn v12_owner_authority(conn: &Connection) -> Result<()> {
     })
 }
 
-/// Schema v13: where each device-code request came from.
+/// Schema v13: where each owner session and web-minted token came from.
 ///
-/// `auth_codes.requester` and `auth_codes.client` record, for a device code, the network address of the page that requested it and the label and user agent it sent, so the operator approving the code sees what they approve and the node can bound the codes pending from one address. Both are supplied by the requester and shown as such.
+/// - `auth_codes.requester` and `auth_codes.client` record, for a device code, the network address of the page that requested it and the label and user agent it sent, so the operator approving the code sees what they approve. Both are supplied by the requester and shown as such.
+/// - `auth_codes.approved_by` and `owner_sessions.parent` record who approved a device code: the token id of the owner session that approved it, or `cli` for `cascade auth device approve`. A pairing-code or shared-secret session has no parent.
+/// - `capability_tokens.minted_by` records the token id of the session that minted a token through the web API; it is empty for a token the CLI issued.
+///
+/// Revoking a token revokes every session it approved and every token it minted, transitively, so revoking a stolen owner session also ends what it created. Rows from before this version have no parent and no minter.
 fn v13_owner_provenance(conn: &Connection) -> Result<()> {
-    for (table, column) in [("auth_codes", "requester"), ("auth_codes", "client")] {
+    for (table, column) in [
+        ("auth_codes", "requester"),
+        ("auth_codes", "client"),
+        ("auth_codes", "approved_by"),
+        ("owner_sessions", "parent"),
+        ("capability_tokens", "minted_by"),
+    ] {
         if !has_column(conn, table, column)? {
             conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), [])?;
         }
@@ -576,6 +586,8 @@ fn v13_owner_provenance(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "
         CREATE INDEX IF NOT EXISTS idx_auth_codes_requester ON auth_codes(requester, kind, status);
+        CREATE INDEX IF NOT EXISTS idx_owner_sessions_parent ON owner_sessions(parent);
+        CREATE INDEX IF NOT EXISTS idx_capability_tokens_minted_by ON capability_tokens(minted_by);
         ",
     )?;
     Ok(())

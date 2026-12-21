@@ -8,6 +8,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
+use cascade_engine::db::{AUDIT_ALLOWED, AUDIT_DENIED, AuditEntry};
 use cascade_engine::manage::{Capability, CapabilityToken, DeviceId, Scope, derive_token_id};
 use chrono::{DateTime, Utc};
 
@@ -118,22 +119,43 @@ async fn issue(
     )
     .map_err(|e| ApiError::internal(format!("could not sign capability token: {e}")))?;
 
-    state
-        .engine
-        .db()
-        .insert_token(&token, now)
+    let db = state.engine.db();
+    db.insert_minted_token(&token, now, &session.claims.token_id)
         .map_err(|e| ApiError::internal(format!("could not record issued token: {e}")))?;
+    audit(
+        &state,
+        &session,
+        token.claims.capability,
+        token.claims.scope.clone(),
+        format!(
+            "token mint {} to {} by session {}",
+            token.claims.token_id,
+            token.claims.bearer.as_str(),
+            session.claims.token_id
+        ),
+        AUDIT_ALLOWED,
+    )?;
 
     Ok((StatusCode::CREATED, Json(token)))
 }
 
-/// `POST /v1/tokens/{id}/revoke` — capability: `Owner`.
+/// `POST /v1/tokens/{id}/revoke` — capability: `Owner`. Revokes the token with
+/// every owner session it approved and every token it minted, transitively,
+/// and audits the revocation, or the refusal of a session that is not an owner.
 async fn revoke(
     State(state): State<AppState>,
     session: Session,
     Path(id): Path<String>,
 ) -> Result<Json<TokenRevokeResponse>, ApiError> {
     if session.class != SessionClass::Owner {
+        audit(
+            &state,
+            &session,
+            Capability::GrantAdmin,
+            Scope::Node,
+            format!("token revoke {id} by session {}", session.claims.token_id),
+            AUDIT_DENIED,
+        )?;
         return Err(ApiError::forbidden(
             "only an owner session may revoke a token",
         ));
@@ -149,14 +171,49 @@ async fn revoke(
         ));
     }
     let now = Utc::now();
-    let revoked = db
-        .revoke_token(&id, now)
+    let revocation = db
+        .revoke_token_tree(&id, now)
         .map_err(|e| ApiError::internal(format!("could not revoke token {id}: {e}")))?;
-    if !revoked {
+    if !revocation.newly_revoked {
         return Err(ApiError::not_found(format!("no token with id {id}")));
     }
+    audit(
+        &state,
+        &session,
+        Capability::GrantAdmin,
+        Scope::Node,
+        format!(
+            "token revoke {id} and {} it created by session {}",
+            revocation.descendants_revoked, session.claims.token_id
+        ),
+        AUDIT_ALLOWED,
+    )?;
     Ok(Json(TokenRevokeResponse {
         token_id: id,
         revoked_at: now,
     }))
+}
+
+/// Append a token-route audit row with the verified bearer as actor.
+fn audit(
+    state: &AppState,
+    session: &Session,
+    capability: Capability,
+    scope: Scope,
+    command: String,
+    outcome: &str,
+) -> Result<(), ApiError> {
+    state
+        .engine
+        .db()
+        .append_audit(&AuditEntry {
+            timestamp: Utc::now(),
+            actor_device: session.caller().clone(),
+            capability,
+            scope,
+            command,
+            outcome: outcome.to_owned(),
+        })
+        .map(drop)
+        .map_err(|e| ApiError::internal(format!("could not record audit row: {e}")))
 }

@@ -35,9 +35,9 @@ use crate::manage::token::{CapabilityToken, MAX_TOKEN_JSON_BYTES};
 use crate::manage::{Capability, DeviceId, Grant, Scope, authorises};
 
 /// Audit `outcome` column value for a command that was authorised and applied.
-const OUTCOME_ALLOWED: &str = "allowed";
+const OUTCOME_ALLOWED: &str = crate::db::AUDIT_ALLOWED;
 /// Audit `outcome` column value for a command refused by authorisation.
-const OUTCOME_DENIED: &str = "denied";
+const OUTCOME_DENIED: &str = crate::db::AUDIT_DENIED;
 /// Audit `outcome` column value for a command that was authorised but failed
 /// while running.
 const OUTCOME_FAILED: &str = "failed";

@@ -6,7 +6,7 @@
 //!
 //! The first four routes need no session; the API may be reachable by any local process (loopback) or any host on the bound network, so none of them may yield a session without a secret only the node's operator holds. Codes and secrets come from the operating system's random source, are stored only as hashes, and never appear in a log.
 //!
-//! Each of the four is rate-limited per requester address ([`LoginRequester`]) and takes only a JSON body, so a page on another origin cannot send it as a CORS simple request (one without a preflight) and cause a side effect.
+//! Each of the four is rate-limited per requester address ([`LoginRequester`]) and takes only a JSON body, so a page on another origin cannot send it as a CORS simple request (one without a preflight) and cause a side effect. A failed login is not written to the audit log, since anyone who reaches the port could then grow that append-only table; issued sessions and every approval, allowed or denied, are.
 
 use axum::Json;
 use axum::Router;
@@ -15,10 +15,12 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use cascade_engine::db::{AUDIT_ALLOWED, AUDIT_DENIED, Approver, AuditEntry};
 use cascade_engine::manage::owner_session::{
     AuthCodeError, DeviceRequester, OwnerSessionSource, approve_device_code, issue_owner_session,
     poll_device_code, redeem_pairing_code, request_device_code, verify_shared_secret,
 };
+use cascade_engine::manage::{Capability, Scope};
 use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -240,23 +242,46 @@ async fn device_poll(
     ))
 }
 
-/// `POST /v1/auth/device/{code}/authorize`: approve a pending device code from an existing owner session, for signing in another device. The session extractor rejects an unauthenticated request before the code is read, and only an owner session may approve, since approval issues an owner session. The operator on the node approves with `cascade auth device approve <code>` instead, which does not go through this API.
+/// `POST /v1/auth/device/{code}/authorize`: approve a pending device code from an existing owner session, for signing in another device. The session extractor rejects an unauthenticated request before the code is read, and only an owner session may approve, since approval issues an owner session. The approving session is recorded as the new session's parent, so revoking it revokes the session it approved, and the approval is audited whether it is allowed or denied. The operator on the node approves with `cascade auth device approve <code>` instead, which does not go through this API.
 async fn device_authorize(
     State(state): State<AppState>,
     session: Session,
     Path(code): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let audit = |outcome: &str| {
+        state
+            .engine
+            .db()
+            .append_audit(&AuditEntry {
+                timestamp: Utc::now(),
+                actor_device: session.caller().clone(),
+                capability: Capability::GrantAdmin,
+                scope: Scope::Node,
+                command: format!("device code approve by session {}", session.claims.token_id),
+                outcome: outcome.to_owned(),
+            })
+            .map(drop)
+            .map_err(|e| ApiError::internal(format!("could not record audit row: {e}")))
+    };
     if session.class != SessionClass::Owner {
+        audit(AUDIT_DENIED)?;
         return Err(ApiError::forbidden(
             "only an owner session may approve a device code",
         ));
     }
-    approve_device_code(state.engine.db(), &code, Utc::now()).map_err(|e| match e {
+    approve_device_code(
+        state.engine.db(),
+        &code,
+        Approver::Session(&session.claims.token_id),
+        Utc::now(),
+    )
+    .map_err(|e| match e {
         AuthCodeError::AlreadyUsed => {
             ApiError::new(ErrorCode::Conflict, "code is already approved or used")
         }
         other => code_error(other),
     })?;
+    audit(AUDIT_ALLOWED)?;
     Ok((
         StatusCode::OK,
         Json(serde_json::json!({ "status": "approved" })),

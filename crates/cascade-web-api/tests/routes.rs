@@ -22,6 +22,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
+use cascade_engine::db::Approver;
 use cascade_engine::engine::{Engine, EngineConfig};
 use cascade_engine::manage::owner_session;
 use cascade_engine::manage::{Capability, CapabilityToken, DeviceId, Scope};
@@ -90,6 +91,23 @@ impl Harness {
             state,
             secret: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The number of audit rows whose command and outcome satisfy `matches`.
+    fn audit_rows(&self, matches: impl Fn(&str, &str) -> bool) -> usize {
+        self.state
+            .engine
+            .db()
+            .list_audit()
+            .unwrap()
+            .iter()
+            .filter(|record| matches(&record.entry.command, &record.entry.outcome))
+            .count()
+    }
+
+    /// Whether the token `id` is revoked.
+    fn revoked(&self, id: &str) -> bool {
+        self.state.engine.db().is_token_revoked(id).unwrap()
     }
 
     fn node_id(&self) -> DeviceId {
@@ -489,6 +507,10 @@ async fn auth_device_authorize_by_a_non_owner_session_is_forbidden() {
     assert_error_code(&body, "forbidden");
     let (poll_status, _) = poll_device(&h, &poll_secret).await;
     assert_eq!(poll_status, StatusCode::FORBIDDEN);
+    let denied = h.audit_rows(|command, outcome| {
+        command.starts_with("device code approve") && outcome == "denied"
+    });
+    assert_eq!(denied, 1);
 }
 
 #[tokio::test]
@@ -558,7 +580,12 @@ async fn auth_device_expired_code_cannot_be_approved() {
     assert_error_code(&body, "gone");
     // The CLI path refuses it the same way.
     assert!(matches!(
-        owner_session::approve_device_code(h.state.engine.db(), &request.user_code, Utc::now()),
+        owner_session::approve_device_code(
+            h.state.engine.db(),
+            &request.user_code,
+            Approver::Cli,
+            Utc::now()
+        ),
         Err(owner_session::AuthCodeError::Expired)
     ));
 }
@@ -583,7 +610,8 @@ async fn auth_device_pending_codes_are_bounded_per_requester_and_per_node() {
     request_device_code_from(&h, "192.0.2.2:40000").await;
 
     // An approved code no longer counts as pending, so the bound frees a place.
-    owner_session::approve_device_code(h.state.engine.db(), &codes[0], Utc::now()).unwrap();
+    owner_session::approve_device_code(h.state.engine.db(), &codes[0], Approver::Cli, Utc::now())
+        .unwrap();
     request_device_code_from(&h, "192.0.2.1:40000").await;
 
     // The node-wide bound holds whatever the number of requesters.
@@ -785,11 +813,91 @@ async fn auth_device_approved_by_an_owner_yields_one_owner_session() {
 }
 
 #[tokio::test]
+async fn revoking_an_owner_session_revokes_the_sessions_it_approved_and_the_tokens_it_minted() {
+    let h = Harness::new();
+    let (parent, parent_device) = h.owner_session().await;
+
+    // The parent session approves a second device, which mints a long-lived token.
+    let (code, poll_secret) = request_device_code(&h).await;
+    let (status, _, body) = h
+        .send(authed_post(
+            &format!("/v1/auth/device/{code}/authorize"),
+            &parent,
+            &parent_device,
+            &Value::Null,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "approve: {body}");
+    let (status, body) = poll_device(&h, &poll_secret).await;
+    assert_eq!(status, StatusCode::OK, "poll: {body}");
+    let child: CapabilityToken =
+        serde_json::from_value(body.get("token").cloned().unwrap()).unwrap();
+    let minted = serde_json::json!({
+        "bearer": "SOME-DEVICE",
+        "capability": "pin:write",
+        "scope": { "kind": "folder", "path": "work" },
+        "expires": (Utc::now() + Duration::days(365)).to_rfc3339(),
+    });
+    let (status, _, body) = h
+        .send(authed_post(
+            "/v1/tokens",
+            &child,
+            &child.claims.bearer,
+            &minted,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "mint: {body}");
+    let minted: CapabilityToken = serde_json::from_value(body).unwrap();
+
+    // The approval, the child's issue and the mint are audited.
+    assert_eq!(
+        h.audit_rows(|command, outcome| {
+            command == format!("device code approve by session {}", parent.claims.token_id)
+                && outcome == "allowed"
+        }),
+        1
+    );
+    assert_eq!(
+        h.audit_rows(
+            |command, _| command.ends_with(&format!("approved by {}", parent.claims.token_id))
+        ),
+        1
+    );
+    assert_eq!(
+        h.audit_rows(
+            |command, _| command.starts_with(&format!("token mint {}", minted.claims.token_id))
+        ),
+        1
+    );
+
+    // Another owner revokes the parent: the child and the token it minted go with it.
+    let (other, other_device) = h.owner_session().await;
+    let (status, _, body) = h
+        .send(authed_post(
+            &format!("/v1/tokens/{}/revoke", parent.claims.token_id),
+            &other,
+            &other_device,
+            &Value::Null,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "revoke: {body}");
+    assert!(h.revoked(&parent.claims.token_id));
+    assert!(h.revoked(&child.claims.token_id));
+    assert!(h.revoked(&minted.claims.token_id));
+    assert!(!h.revoked(&other.claims.token_id));
+    let (status, _, _) = h
+        .send(authed_get("/v1/session", &child, &child.claims.bearer))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn auth_device_approved_by_the_cli_yields_an_owner_session() {
     // `cascade auth device approve` approves through the node's state database.
     let h = Harness::new();
     let (code, poll_secret) = request_device_code(&h).await;
-    owner_session::approve_device_code(h.state.engine.db(), &code, Utc::now()).unwrap();
+    owner_session::approve_device_code(h.state.engine.db(), &code, Approver::Cli, Utc::now())
+        .unwrap();
     let (status, body) = poll_device(&h, &poll_secret).await;
     assert_eq!(status, StatusCode::OK, "poll: {body}");
     let token: CapabilityToken =
