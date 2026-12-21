@@ -283,11 +283,18 @@ mod parity {
         let accounted: BTreeSet<String> = WORKFLOWS
             .iter()
             .chain(PENDING)
+            // `cascade mcp` exists only when the `mcp` feature is on.
+            .filter(|(leaf, _)| *leaf != "mcp" || cfg!(feature = "mcp"))
             .map(|(leaf, _)| (*leaf).to_owned())
             .collect();
         assert_eq!(
-            accounted.len(),
-            WORKFLOWS.len() + PENDING.len(),
+            WORKFLOWS.iter().chain(PENDING).count(),
+            WORKFLOWS
+                .iter()
+                .chain(PENDING)
+                .map(|(leaf, _)| *leaf)
+                .collect::<BTreeSet<_>>()
+                .len(),
             "a command is listed twice"
         );
         assert!(
