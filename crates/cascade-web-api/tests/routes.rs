@@ -2173,15 +2173,13 @@ async fn exec_ticket_redeem_rechecks_the_token_grant_and_its_revocation() {
     let h = Harness::new();
     let node = h.node_id();
     let token = h.issue("exec", &node, Capability::ExecPty, Scope::folder("work"));
-    let ticket = |h: &Harness, token: &CapabilityToken, node: &DeviceId| {
-        authed_post(
-            "/v1/exec/ticket",
-            token,
-            node,
-            &serde_json::json!({"folder": "work"}),
-        )
-    };
-    let (status, _, body) = h.send(ticket(&h, &token, &node)).await;
+    let request = authed_post(
+        "/v1/exec/ticket",
+        &token,
+        &node,
+        &serde_json::json!({"folder": "work"}),
+    );
+    let (status, _, body) = h.send(request).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let issued = body["ticket"].as_str().unwrap().to_owned();
     let authority = h.state.exec_tickets.redeem(&issued).unwrap();
