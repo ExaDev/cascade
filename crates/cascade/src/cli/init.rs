@@ -56,6 +56,9 @@ pub struct CascadeConfig {
     pub p2p: P2pConfig,
     #[serde(default)]
     pub web: WebConfig,
+    /// Directories kept in sync with a shared folder (`[[replica]]`).
+    #[serde(default, rename = "replica", skip_serializing_if = "Vec::is_empty")]
+    pub replicas: Vec<cascade_replica::config::ReplicaConfig>,
 }
 
 /// HTTP JSON API configuration — the front door the PWA drives.

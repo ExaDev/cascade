@@ -1429,6 +1429,15 @@ Commands:
     --origin <name>             This host's name, for the variant path
     --dry-run                   Report what would be stored without writing
 
+  replica add <dir>             Keep a directory in sync both ways with a shared folder (from the next start)
+    --folder <vfs path>         The shared folder, below a configured backend's mount
+    --name <name>               The replica's name (default: the directory's name)
+    --exclude <presets>         Comma-separated exclusion presets (default: all; secrets always applies)
+    --conflicts <fork|reject>   What a file changed on both sides does (default: fork)
+  replica list                  List the configured replicas
+  replica status [name]         Show tracked, pending, conflicts, exclusions and the last error
+  replica remove <name>         Stop syncing; deletes the entry and its state, not the directory
+
   config validate               Validate all .cascade files in the tree
   config show <path>            Show the resolved config for a directory
 
@@ -1714,6 +1723,8 @@ exclude = ["secrets", "regenerable", "vcs", "agent-state", "trash", "obsidian-de
 conflicts = "fork"             # or "reject"
 ```
 
+`cascade replica add <path> --folder <vfs path>` writes the entry (every preset by default), `cascade replica list` prints the entries, `cascade replica status [name]` prints what the daemon last reported for each, and `cascade replica remove <name>` deletes the entry and the replica's state, never the directory or the shared folder. The daemon starts each replica with `cascade start` and stops it on shutdown.
+
 The folder is resolved like any VFS path: the backend whose mount prefix is its longest prefix holds it, and the rest is the backend-relative folder. The replica talks to that backend through the same `ScopedBackend` wrapper a presenter uses, so the folder's `.cascade` policy (`writers`, `class`, `durability`) applies to its commits.
 
 `secrets` is always applied, whatever `exclude` says: a credential is never read from the directory or written into it under any combination of presets. The other presets are chosen per replica.
@@ -1765,7 +1776,7 @@ A tree path is the `/`-joined NFC form of the on-disk path, so a name created in
 
 ### Status and shutdown
 
-After each pass the runner writes `<config dir>/replicas/<name>/status.json`: files tracked, paths pending (a file still being written, a failed operation, a held conflict), conflict copies in the directory, held conflicts, entries the exclusions left out (so a note named like a credential, which `secrets` always leaves out, is visible as excluded rather than silently missing), name collisions, symbolic links and the last error. On shutdown each replica takes whatever its watcher holds without waiting for the quiet period and runs one more pass, so a commit pending at stop is flushed; a pass cut short loses nothing, since the next start begins with a full rescan.
+After each pass the daemon writes `<config dir>/replicas/<name>/status.json`: files tracked, paths pending (a file still being written, a failed operation, a held conflict), conflict copies in the directory, held conflicts, entries the exclusions left out (so a note named like a credential, which `secrets` always leaves out, is visible as excluded rather than silently missing), name collisions, symbolic links and the last error. On shutdown each replica takes whatever its watcher holds without waiting for the quiet period and runs one more pass, so a commit pending at stop is flushed; a pass cut short loses nothing, since the next start begins with a full rescan.
 
 ### Out of scope
 

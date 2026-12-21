@@ -182,7 +182,7 @@ use identity::DeviceIdentity;
 use store::BlockStore;
 
 /// Default P2P configuration directory (within the Cascade config dir).
-const P2P_DIR: &str = "p2p";
+pub const P2P_DIR: &str = "p2p";
 
 /// Default BEP listen port.
 const DEFAULT_LISTEN_PORT: u16 = 22000;

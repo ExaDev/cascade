@@ -352,6 +352,25 @@ async fn wait_for_shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
+/// Run the configured replicas on the backends the started presenter serves until the shutdown signal, then let them take their last pass before the presenter's teardown closes those backends.
+///
+/// A replica that cannot start is logged and the mount keeps running: its entry was checked before anything was mounted, so what fails here is the runtime (its state database, the device identity).
+async fn run_replicas_until_shutdown(
+    ctx: &CliContext,
+    backends: &[cascade_engine::backend::MountedBackend],
+) -> Result<()> {
+    let replicas = load_main_config(&ctx.config_dir).and_then(|config| {
+        super::replica_daemon::Replicas::spawn(&ctx.config_dir, &config, backends)
+    });
+    let signalled = wait_for_shutdown_signal().await;
+    match replicas {
+        Ok(replicas) => replicas.finish().await,
+        Err(error) => tracing::error!("replicas did not start: {error:#}"),
+    }
+    signalled?;
+    Ok(())
+}
+
 #[path = "mount_presenter_resources.rs"]
 mod presenter_resources;
 use presenter_resources::PresenterResources;
@@ -480,6 +499,9 @@ pub async fn start(
         println!("No backends configured. Run `cascade init` to set one up, then start again.");
         return Ok(());
     }
+
+    // Refuse a replica entry the daemon could not run before anything is mounted.
+    super::replica_daemon::check(&main_config)?;
 
     // Build the single long-lived pooled HTTP client on the daemon's stable
     // main runtime (the Drive TLS deadlock fix). All Drive backends share it.
@@ -722,6 +744,7 @@ async fn try_fskit(
     p2p: &ResolvedP2pConfig,
     web: &WebOptions,
 ) -> Result<()> {
+    let replica_backends = backends.clone();
     let engine_config = EngineConfig {
         db_path: ctx.db_path.clone(),
         mount_point: mount_path.to_path_buf(),
@@ -795,7 +818,7 @@ async fn try_fskit(
     let web_runtime = start_web(&engine_for_web, web).await?;
     mark_web_ready(&web_runtime);
 
-    wait_for_shutdown_signal().await?;
+    run_replicas_until_shutdown(ctx, &replica_backends).await?;
 
     // Stop the HTTP API before tearing the rest down.
     stop_web(web_runtime).await;
@@ -891,6 +914,7 @@ async fn try_fileprovider(
 ) -> Result<()> {
     use cascade_presenter_fileprovider::engine_handlers::EngineHandlers;
     use cascade_presenter_fileprovider::server::FileProviderServer;
+    let replica_backends = backends.clone();
 
     let engine_config = EngineConfig {
         db_path: ctx.db_path.clone(),
@@ -984,7 +1008,7 @@ async fn try_fileprovider(
     let web_runtime = start_web(&engine_for_web, web).await?;
     mark_web_ready(&web_runtime);
 
-    wait_for_shutdown_signal().await?;
+    run_replicas_until_shutdown(ctx, &replica_backends).await?;
 
     // Stop the HTTP API before tearing the rest down.
     stop_web(web_runtime).await;
@@ -1028,6 +1052,7 @@ async fn try_projfs(
     p2p: &ResolvedP2pConfig,
     web: &WebOptions,
 ) -> Result<()> {
+    let replica_backends = backends.clone();
     // Extract the raw backend Arc list for the content provider before the
     // MountedBackend list is consumed by EngineConfig. Cloning is cheap —
     // just Arc reference-count bumps.
@@ -1147,7 +1172,7 @@ async fn try_projfs(
     let web_runtime = start_web(&engine_for_web, web).await?;
     mark_web_ready(&web_runtime);
 
-    wait_for_shutdown_signal().await?;
+    run_replicas_until_shutdown(ctx, &replica_backends).await?;
 
     // Stop the HTTP API before tearing the rest down.
     stop_web(web_runtime).await;
@@ -1180,6 +1205,7 @@ async fn try_webdav(
     p2p: &ResolvedP2pConfig,
     web: &WebOptions,
 ) -> Result<()> {
+    let replica_backends = backends.clone();
     let engine_config = EngineConfig {
         db_path: ctx.db_path.clone(),
         mount_point: mount_path.to_path_buf(),
@@ -1294,7 +1320,7 @@ async fn try_webdav(
     let web_runtime = start_web(&engine_for_web, web).await?;
     mark_web_ready(&web_runtime);
 
-    wait_for_shutdown_signal().await?;
+    run_replicas_until_shutdown(ctx, &replica_backends).await?;
 
     // Stop the HTTP API before tearing the rest down.
     stop_web(web_runtime).await;
@@ -1331,6 +1357,7 @@ async fn try_fuse(
     p2p: &ResolvedP2pConfig,
     web: &WebOptions,
 ) -> Result<()> {
+    let replica_backends = backends.clone();
     let engine_config = EngineConfig {
         db_path: ctx.db_path.clone(),
         mount_point: mount_path.to_path_buf(),
@@ -1402,7 +1429,7 @@ async fn try_fuse(
     let web_runtime = start_web(&engine_for_web, web).await?;
     mark_web_ready(&web_runtime);
 
-    wait_for_shutdown_signal().await?;
+    run_replicas_until_shutdown(ctx, &replica_backends).await?;
 
     // Stop the HTTP API before tearing the rest down.
     stop_web(web_runtime).await;
@@ -1433,6 +1460,7 @@ async fn try_nfs(
     p2p: &ResolvedP2pConfig,
     web: &WebOptions,
 ) -> Result<()> {
+    let replica_backends = backends.clone();
     let engine_config = EngineConfig {
         db_path: ctx.db_path.clone(),
         mount_point: mount_path.to_path_buf(),
@@ -1521,7 +1549,7 @@ async fn try_nfs(
     let web_runtime = start_web(&engine_for_web, web).await?;
     mark_web_ready(&web_runtime);
 
-    wait_for_shutdown_signal().await?;
+    run_replicas_until_shutdown(ctx, &replica_backends).await?;
 
     // Stop the HTTP API before tearing the rest down.
     stop_web(web_runtime).await;
