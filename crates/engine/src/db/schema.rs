@@ -9,7 +9,7 @@ impl SchemaVersion {
     /// Current schema version.
     #[must_use]
     pub const fn current() -> Self {
-        Self(9)
+        Self(11)
     }
 }
 
@@ -41,6 +41,12 @@ pub fn migrate(conn: &Connection, from: SchemaVersion, _to: SchemaVersion) -> Re
     }
     if from < SchemaVersion(9) {
         v9_parked_changes(conn)?;
+    }
+    if from < SchemaVersion(10) {
+        v10_owner_sessions(conn)?;
+    }
+    if from < SchemaVersion(11) {
+        v11_hashed_auth_codes(conn)?;
     }
 
     Ok(())
@@ -402,6 +408,51 @@ fn v9_parked_changes(conn: &Connection) -> Result<()> {
             backend_id    TEXT PRIMARY KEY,
             changes       TEXT NOT NULL
         );
+        ",
+    )?;
+
+    Ok(())
+}
+
+/// Schema v10: owner sessions.
+///
+/// `owner_sessions` names the capability tokens a login issued: a pairing code, the shared secret, or an approved device code. A presented token is an owner session only when it is a root token this node signed and its id and bearer appear here, so the owner class follows from proof of control of the node rather than from the shape of a token's claims (every token the node signs names the node as its issuer). Rows are never deleted: an owner session ends by expiry or by revoking its token id.
+fn v10_owner_sessions(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS owner_sessions (
+            token_id      TEXT PRIMARY KEY,
+            bearer        TEXT NOT NULL,
+            source        TEXT NOT NULL,
+            issued_at     INTEGER NOT NULL
+        );
+        ",
+    )?;
+
+    Ok(())
+}
+
+/// Schema v11: login codes stored by hash, and the shared secret reset.
+///
+/// `auth_codes` is rebuilt to hold only SHA-256 hashes: `code_hash` of the pairing or device code, and for a device code `poll_hash` of the separate poll secret its requesting page collects the session with, so the database never holds a usable code and lookups never compare a secret byte by byte. Times are Unix seconds. Statuses are `pending`, `approved` (a device code an authenticated principal approved) and `consumed`. The old rows are short-lived and dropped. The shared secret is deleted because earlier versions derived it from the time it was generated rather than from a random source; `cascade auth secret` generates a random one on its next run.
+fn v11_hashed_auth_codes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        DROP TABLE IF EXISTS auth_codes;
+
+        CREATE TABLE auth_codes (
+            code_hash     TEXT PRIMARY KEY,
+            kind          TEXT NOT NULL,
+            poll_hash     TEXT UNIQUE,
+            status        TEXT NOT NULL,
+            created_at    INTEGER NOT NULL,
+            expires_at    INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_auth_codes_kind_status
+            ON auth_codes(kind, status);
+
+        DELETE FROM daemon_secret;
         ",
     )?;
 

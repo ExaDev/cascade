@@ -21,6 +21,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use cascade_engine::engine::{Engine, EngineConfig};
+use cascade_engine::manage::owner_session;
 use cascade_engine::manage::{Capability, CapabilityToken, DeviceId, Scope};
 use cascade_p2p::identity::DeviceIdentity;
 use cascade_web_api::auth::BEARER_DEVICE_HEADER;
@@ -113,6 +114,41 @@ impl Harness {
         .unwrap()
     }
 
+    /// Obtain an owner session the way the PWA does, through the shared-secret
+    /// login, and return the token with the bearer device it must be presented
+    /// as.
+    async fn owner_session(&self) -> (CapabilityToken, DeviceId) {
+        self.state
+            .engine
+            .db()
+            .set_daemon_secret("owner-test-secret")
+            .unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/auth/secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"secret":"owner-test-secret"}"#))
+            .unwrap();
+        let (status, _, body) = self.send(req).await;
+        assert_eq!(status, StatusCode::OK, "secret login: {body}");
+        let token: CapabilityToken = serde_json::from_value(body).unwrap();
+        let bearer_device = token.claims.bearer.clone();
+        (token, bearer_device)
+    }
+
+    /// The session class `/v1/session` reports for `token` presented as
+    /// `bearer_device`.
+    async fn session_class(&self, token: &CapabilityToken, bearer_device: &DeviceId) -> String {
+        let (status, _, body) = self
+            .send(authed_get("/v1/session", token, bearer_device))
+            .await;
+        assert_eq!(status, StatusCode::OK, "session: {body}");
+        body.pointer("/session/class")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned()
+    }
+
     async fn send(&self, req: Request<Body>) -> (StatusCode, Option<String>, Value) {
         let response = self.router.clone().oneshot(req).await.unwrap();
         let status = response.status();
@@ -184,71 +220,104 @@ fn assert_error_code(body: &Value, expected: &str) {
 
 // ── Auth route tests ──────────────────────────────────────────────────────────
 
+/// A JSON `POST` with no session.
+fn anonymous_post(uri: &str, body: &Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap()
+}
+
+/// Request a device code through the API, returning the displayed code and the poll secret.
+async fn request_device_code(h: &Harness) -> (String, String) {
+    let (status, _, body) = h
+        .send(anonymous_post("/v1/auth/device", &Value::Null))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "device request: {body}");
+    let code = body.get("code").and_then(Value::as_str).unwrap().to_owned();
+    let poll_secret = body
+        .get("poll_secret")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_owned();
+    (code, poll_secret)
+}
+
+/// Poll a device code with its poll secret.
+async fn poll_device(h: &Harness, poll_secret: &str) -> (StatusCode, Value) {
+    let (status, _, body) = h
+        .send(anonymous_post(
+            "/v1/auth/device/poll",
+            &serde_json::json!({ "poll_secret": poll_secret }),
+        ))
+        .await;
+    (status, body)
+}
+
+/// Approve a device code from an owner session.
+async fn owner_approves(h: &Harness, code: &str) -> (StatusCode, Value) {
+    let (owner_token, owner) = h.owner_session().await;
+    let (status, _, body) = h
+        .send(authed_post(
+            &format!("/v1/auth/device/{code}/authorize"),
+            &owner_token,
+            &owner,
+            &Value::Null,
+        ))
+        .await;
+    (status, body)
+}
+
 #[tokio::test]
 async fn auth_pair_missing_code_returns_not_found() {
-    // The code does not exist in the DB, so the handler returns 404.
     let h = Harness::new();
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/auth/pair")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"code":"DOESNOTEXIST"}"#))
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
+    let (status, _, body) = h
+        .send(anonymous_post(
+            "/v1/auth/pair",
+            &serde_json::json!({ "code": "DOESNOTEXIST" }),
+        ))
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
     assert_error_code(&body, "not_found");
 }
 
 #[tokio::test]
-async fn auth_pair_consumed_code_returns_gone() {
-    // Insert a pairing code, consume it, then try to redeem it again.
+async fn auth_pair_code_is_single_use_and_yields_an_owner_session() {
     let h = Harness::new();
-    let db = h.state.engine.db();
-    let expires = Utc::now() + Duration::seconds(300);
-    db.insert_auth_code("CONSUME1", "pairing", expires).unwrap();
-    // Mark it consumed so the handler sees status != "pending".
-    db.update_auth_code("CONSUME1", "consumed", None, None)
-        .unwrap();
+    let code = owner_session::create_pairing_code(h.state.engine.db(), Utc::now()).unwrap();
+    let pair = serde_json::json!({ "code": code });
 
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/auth/pair")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"code":"CONSUME1"}"#))
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
+    let (status, _, body) = h.send(anonymous_post("/v1/auth/pair", &pair)).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let token: CapabilityToken = serde_json::from_value(body).unwrap();
+    let bearer_device = token.claims.bearer.clone();
+    assert_eq!(h.session_class(&token, &bearer_device).await, "owner");
+
+    let (again, _, again_body) = h.send(anonymous_post("/v1/auth/pair", &pair)).await;
+    assert_eq!(again, StatusCode::GONE, "body: {again_body}");
+    assert_error_code(&again_body, "gone");
+}
+
+#[tokio::test]
+async fn auth_pair_expired_code_returns_gone() {
+    let h = Harness::new();
+    let long_ago = Utc::now() - Duration::hours(1);
+    let code = owner_session::create_pairing_code(h.state.engine.db(), long_ago).unwrap();
+    let (status, _, body) = h
+        .send(anonymous_post(
+            "/v1/auth/pair",
+            &serde_json::json!({ "code": code }),
+        ))
+        .await;
     assert_eq!(status, StatusCode::GONE, "body: {body}");
     assert_error_code(&body, "gone");
-}
-
-#[tokio::test]
-async fn auth_pair_expired_code_is_cleaned_up_and_returns_not_found() {
-    // The handler calls `delete_expired_auth_codes` before looking up the code.
-    // A code whose `expires_at` is in the past is deleted, so the lookup returns
-    // `None` — which the handler maps to 404, not 410.
-    let h = Harness::new();
-    let db = h.state.engine.db();
-    // Insert a pairing code with an expiry in the past.
-    let expires = Utc::now() - Duration::seconds(1);
-    db.insert_auth_code("EXPIREDPAIR", "pairing", expires)
-        .unwrap();
-
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/auth/pair")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"code":"EXPIREDPAIR"}"#))
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    // The code was deleted by the cleanup, so the handler sees nothing → 404.
-    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
-    assert_error_code(&body, "not_found");
+    assert!(h.state.engine.db().list_tokens().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn auth_pair_malformed_json_returns_error() {
-    // axum's `Json` extractor rejects an unparseable body with 400 Bad Request
-    // before the handler runs.
     let h = Harness::new();
     let req = Request::builder()
         .method("POST")
@@ -256,9 +325,263 @@ async fn auth_pair_malformed_json_returns_error() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from("not json"))
         .unwrap();
-    let (status, _, _body) = h.send(req).await;
-    // axum returns 400 for a structurally invalid JSON body.
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = h.send(req).await;
+    assert!(
+        status.is_client_error(),
+        "expected a client error, got {status}"
+    );
+}
+
+#[tokio::test]
+async fn auth_bodies_are_bounded() {
+    // The logins need no session, so they must not buffer an upload-sized body.
+    let h = Harness::new();
+    let huge = "A".repeat(64 * 1024);
+    let (status, _, body) = h
+        .send(anonymous_post(
+            "/v1/auth/secret",
+            &serde_json::json!({ "secret": huge }),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "body: {body}");
+}
+
+#[tokio::test]
+async fn auth_device_request_returns_a_code_and_a_separate_poll_secret() {
+    let h = Harness::new();
+    let (status, _, body) = h
+        .send(anonymous_post("/v1/auth/device", &Value::Null))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let code = body.get("code").and_then(Value::as_str).unwrap();
+    let poll_secret = body.get("poll_secret").and_then(Value::as_str).unwrap();
+    assert_ne!(code, poll_secret);
+    assert_eq!(
+        body.get("expires_in").and_then(Value::as_i64),
+        Some(owner_session::DEVICE_CODE_TTL_SECONDS)
+    );
+}
+
+#[tokio::test]
+async fn auth_device_poll_before_approval_is_pending_and_never_carries_a_token() {
+    let h = Harness::new();
+    let (_, poll_secret) = request_device_code(&h).await;
+    for _ in 0..3 {
+        let (status, body) = poll_device(&h, &poll_secret).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+        assert_error_code(&body, "authorization_pending");
+        assert!(body.get("token").is_none(), "{body}");
+    }
+    assert!(h.state.engine.db().list_tokens().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn auth_device_poll_unknown_secret_returns_not_found() {
+    let h = Harness::new();
+    let unknown = "A".repeat(owner_session::POLL_SECRET_CHARS);
+    let (status, body) = poll_device(&h, &unknown).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    assert_error_code(&body, "not_found");
+}
+
+#[tokio::test]
+async fn auth_device_poll_with_the_displayed_code_collects_nothing() {
+    // The displayed code may be seen by others (a terminal, a process list), so
+    // it must not work as the poll secret, even after approval.
+    let h = Harness::new();
+    let (code, _) = request_device_code(&h).await;
+    let (approved, approve_body) = owner_approves(&h, &code).await;
+    assert_eq!(approved, StatusCode::OK, "approve: {approve_body}");
+    let tokens_before = h.state.engine.db().list_tokens().unwrap().len();
+    let (status, body) = poll_device(&h, &code).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    assert_eq!(
+        h.state.engine.db().list_tokens().unwrap().len(),
+        tokens_before
+    );
+}
+
+#[tokio::test]
+async fn auth_device_poll_expired_code_returns_gone() {
+    let h = Harness::new();
+    let long_ago = Utc::now() - Duration::hours(1);
+    let request = owner_session::request_device_code(h.state.engine.db(), long_ago).unwrap();
+    let (status, body) = poll_device(&h, &request.poll_secret).await;
+    assert_eq!(status, StatusCode::GONE, "body: {body}");
+    assert_error_code(&body, "gone");
+}
+
+#[tokio::test]
+async fn auth_device_authorize_without_a_session_is_refused_and_issues_nothing() {
+    let h = Harness::new();
+    let (code, poll_secret) = request_device_code(&h).await;
+    let (status, _, body) = h
+        .send(anonymous_post(
+            &format!("/v1/auth/device/{code}/authorize"),
+            &Value::Null,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_error_code(&body, "unauthorised");
+    assert!(h.state.engine.db().list_tokens().unwrap().is_empty());
+    let (poll_status, poll_body) = poll_device(&h, &poll_secret).await;
+    assert_eq!(poll_status, StatusCode::FORBIDDEN, "poll: {poll_body}");
+    assert_error_code(&poll_body, "authorization_pending");
+}
+
+#[tokio::test]
+async fn auth_device_authorize_by_a_non_owner_session_is_forbidden() {
+    let h = Harness::new();
+    let (code, poll_secret) = request_device_code(&h).await;
+    let (token, peer) = node_issued_peer_token(&h);
+    let (status, _, body) = h
+        .send(authed_post(
+            &format!("/v1/auth/device/{code}/authorize"),
+            &token,
+            &peer,
+            &Value::Null,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    assert_error_code(&body, "forbidden");
+    let (poll_status, _) = poll_device(&h, &poll_secret).await;
+    assert_eq!(poll_status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn auth_device_cross_origin_requests_cannot_approve() {
+    let h = Harness::new();
+    let (code, poll_secret) = request_device_code(&h).await;
+    let uri = format!("/v1/auth/device/{code}/authorize");
+    for origin in ["https://attacker.example", "http://localhost:9999"] {
+        // A preflight is answered by the CORS layer and never reaches the handler.
+        let preflight = Request::builder()
+            .method("OPTIONS")
+            .uri(&uri)
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+            .body(Body::empty())
+            .unwrap();
+        let (preflight_status, _, _) = h.send(preflight).await;
+        assert!(
+            !preflight_status.is_server_error(),
+            "{origin}: {preflight_status}"
+        );
+        // A page's request carries no owner token, so it is refused.
+        let request = Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, body) = h.send(request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{origin}: {body}");
+    }
+    let (poll_status, poll_body) = poll_device(&h, &poll_secret).await;
+    assert_eq!(poll_status, StatusCode::FORBIDDEN, "poll: {poll_body}");
+    assert_error_code(&poll_body, "authorization_pending");
+}
+
+#[tokio::test]
+async fn auth_device_authorize_unknown_code_returns_not_found() {
+    let h = Harness::new();
+    let (status, body) = owner_approves(&h, "AAAAAAAA").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    assert_error_code(&body, "not_found");
+}
+
+#[tokio::test]
+async fn auth_device_authorize_twice_returns_conflict() {
+    let h = Harness::new();
+    let (code, _) = request_device_code(&h).await;
+    let (first, first_body) = owner_approves(&h, &code).await;
+    assert_eq!(first, StatusCode::OK, "body: {first_body}");
+    let (second, second_body) = owner_approves(&h, &code).await;
+    assert_eq!(second, StatusCode::CONFLICT, "body: {second_body}");
+    assert_error_code(&second_body, "conflict");
+}
+
+#[tokio::test]
+async fn auth_device_expired_code_cannot_be_approved() {
+    let h = Harness::new();
+    let long_ago = Utc::now() - Duration::hours(1);
+    let request = owner_session::request_device_code(h.state.engine.db(), long_ago).unwrap();
+    let (status, body) = owner_approves(&h, &request.user_code).await;
+    assert_eq!(status, StatusCode::GONE, "body: {body}");
+    assert_error_code(&body, "gone");
+    // The CLI path refuses it the same way.
+    assert!(matches!(
+        owner_session::approve_device_code(h.state.engine.db(), &request.user_code, Utc::now()),
+        Err(owner_session::AuthCodeError::Expired)
+    ));
+}
+
+#[tokio::test]
+async fn auth_device_pending_codes_are_bounded() {
+    let h = Harness::new();
+    let bound = owner_session::MAX_PENDING_DEVICE_CODES;
+    let mut codes = Vec::new();
+    for _ in 0..bound {
+        codes.push(request_device_code(&h).await.0);
+    }
+    let (status, _, body) = h
+        .send(anonymous_post("/v1/auth/device", &Value::Null))
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
+    assert_error_code(&body, "rate_limited");
+    assert!(matches!(
+        owner_session::request_device_code(h.state.engine.db(), Utc::now()),
+        Err(owner_session::AuthCodeError::TooManyPending)
+    ));
+    // An approved code no longer counts as pending, so the bound frees a place.
+    owner_session::approve_device_code(h.state.engine.db(), &codes[0], Utc::now()).unwrap();
+    request_device_code(&h).await;
+}
+
+#[tokio::test]
+async fn auth_device_approved_by_an_owner_yields_one_owner_session() {
+    let h = Harness::new();
+    let (code, poll_secret) = request_device_code(&h).await;
+    let (approved, approve_body) = owner_approves(&h, &code).await;
+    assert_eq!(approved, StatusCode::OK, "approve: {approve_body}");
+    let tokens_after_approval = h.state.engine.db().list_tokens().unwrap().len();
+
+    let (status, body) = poll_device(&h, &poll_secret).await;
+    assert_eq!(status, StatusCode::OK, "poll: {body}");
+    assert_eq!(
+        body.get("status").and_then(Value::as_str),
+        Some("authorised")
+    );
+    let token: CapabilityToken =
+        serde_json::from_value(body.get("token").cloned().unwrap()).unwrap();
+    assert_eq!(
+        h.state.engine.db().list_tokens().unwrap().len(),
+        tokens_after_approval + 1,
+        "exactly one token is issued"
+    );
+    let bearer_device = token.claims.bearer.clone();
+    assert_eq!(h.session_class(&token, &bearer_device).await, "owner");
+
+    let (again, again_body) = poll_device(&h, &poll_secret).await;
+    assert_eq!(again, StatusCode::GONE, "second poll: {again_body}");
+    assert_error_code(&again_body, "gone");
+    assert!(again_body.get("token").is_none());
+}
+
+#[tokio::test]
+async fn auth_device_approved_by_the_cli_yields_an_owner_session() {
+    // `cascade auth device approve` approves through the node's state database.
+    let h = Harness::new();
+    let (code, poll_secret) = request_device_code(&h).await;
+    owner_session::approve_device_code(h.state.engine.db(), &code, Utc::now()).unwrap();
+    let (status, body) = poll_device(&h, &poll_secret).await;
+    assert_eq!(status, StatusCode::OK, "poll: {body}");
+    let token: CapabilityToken =
+        serde_json::from_value(body.get("token").cloned().unwrap()).unwrap();
+    let bearer_device = token.claims.bearer.clone();
+    assert_eq!(h.session_class(&token, &bearer_device).await, "owner");
 }
 
 #[tokio::test]
@@ -312,169 +635,6 @@ async fn auth_secret_correct_secret_issues_token() {
     assert!(
         body.get("claims").is_some(),
         "expected token in body: {body}"
-    );
-}
-
-#[tokio::test]
-async fn auth_device_request_creates_code() {
-    let h = Harness::new();
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/auth/device")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::CREATED, "body: {body}");
-    assert!(
-        body.get("code").and_then(Value::as_str).is_some(),
-        "expected code in body: {body}"
-    );
-    assert!(
-        body.get("expires_in").and_then(Value::as_u64).is_some(),
-        "expected expires_in in body: {body}"
-    );
-}
-
-#[tokio::test]
-async fn auth_device_poll_pending_returns_202() {
-    let h = Harness::new();
-    let db = h.state.engine.db();
-    let expires = Utc::now() + Duration::seconds(300);
-    db.insert_auth_code("POLLCODE1", "device", expires).unwrap();
-
-    let req = Request::builder()
-        .method("GET")
-        .uri("/v1/auth/device/POLLCODE1")
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
-    assert_eq!(body.get("status").and_then(Value::as_str), Some("pending"),);
-    // No token field while still pending.
-    assert!(
-        body.get("token").is_none(),
-        "pending code must not carry a token"
-    );
-}
-
-#[tokio::test]
-async fn auth_device_poll_unknown_code_returns_not_found() {
-    let h = Harness::new();
-    let req = Request::builder()
-        .method("GET")
-        .uri("/v1/auth/device/NOSUCHCODE")
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
-    assert_error_code(&body, "not_found");
-}
-
-#[tokio::test]
-async fn auth_device_poll_expired_code_returns_gone() {
-    let h = Harness::new();
-    let db = h.state.engine.db();
-    let expires = Utc::now() - Duration::seconds(1);
-    db.insert_auth_code("EXPIREDDEV", "device", expires)
-        .unwrap();
-
-    let req = Request::builder()
-        .method("GET")
-        .uri("/v1/auth/device/EXPIREDDEV")
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::GONE, "body: {body}");
-    assert_error_code(&body, "gone");
-}
-
-#[tokio::test]
-async fn auth_device_authorize_unknown_code_returns_not_found() {
-    let h = Harness::new();
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/auth/device/NOSUCHCODE/authorize")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
-    assert_error_code(&body, "not_found");
-}
-
-#[tokio::test]
-async fn auth_device_authorize_already_authorised_returns_conflict() {
-    let h = Harness::new();
-    let db = h.state.engine.db();
-    let expires = Utc::now() + Duration::seconds(300);
-    db.insert_auth_code("ALREADY1", "device", expires).unwrap();
-    db.update_auth_code("ALREADY1", "authorised", None, None)
-        .unwrap();
-
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/auth/device/ALREADY1/authorize")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
-    assert_error_code(&body, "conflict");
-}
-
-#[tokio::test]
-async fn auth_device_full_flow() {
-    // request → authorize → poll; the poll must return the token.
-    let h = Harness::new();
-
-    // Step 1: request a code.
-    let (create_status, _, create_body) = h
-        .send(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/auth/device")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(create_status, StatusCode::CREATED);
-    let code = create_body.get("code").and_then(Value::as_str).unwrap();
-
-    // Step 2: authorise the code (simulates the CLI).
-    let (auth_status, _, auth_body) = h
-        .send(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/auth/device/{code}/authorize"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(auth_status, StatusCode::OK, "authorize: {auth_body}");
-    assert_eq!(
-        auth_body.get("status").and_then(Value::as_str),
-        Some("authorised"),
-    );
-
-    // Step 3: poll; must return 200 with the token.
-    let (poll_status, _, poll_body) = h
-        .send(
-            Request::builder()
-                .method("GET")
-                .uri(format!("/v1/auth/device/{code}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(poll_status, StatusCode::OK, "poll: {poll_body}");
-    assert_eq!(
-        poll_body.get("status").and_then(Value::as_str),
-        Some("authorised"),
-    );
-    assert!(
-        poll_body.get("token").is_some(),
-        "authorised poll must carry a token: {poll_body}"
     );
 }
 
@@ -951,10 +1111,9 @@ async fn tokens_issue_data_verb_node_wide_is_rejected() {
 
 #[tokio::test]
 async fn tokens_issue_owner_issues_any_capability() {
-    // An owner token can issue any capability over a folder scope.
+    // An owner session can issue any capability over a folder scope.
     let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("owner", &node, Capability::StatusRead, Scope::Node);
+    let (token, owner) = h.owner_session().await;
     let body = serde_json::json!({
         "bearer": "SOME-DEVICE",
         "capability": "data:read",
@@ -962,7 +1121,7 @@ async fn tokens_issue_owner_issues_any_capability() {
         "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
     });
     let (status, _, resp) = h
-        .send(authed_post("/v1/tokens", &token, &node, &body))
+        .send(authed_post("/v1/tokens", &token, &owner, &body))
         .await;
     assert_eq!(status, StatusCode::CREATED, "body: {resp}");
     // The body is the signed token itself.
@@ -1014,13 +1173,12 @@ async fn tokens_revoke_unknown_id_succeeds() {
     // returning 404, because `INSERT OR IGNORE` inserts the new row and reports
     // one row affected.
     let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("owner", &node, Capability::StatusRead, Scope::Node);
+    let (token, owner) = h.owner_session().await;
     let req = Request::builder()
         .method("POST")
         .uri("/v1/tokens/totally-unknown-id/revoke")
         .header(header::AUTHORIZATION, bearer(&token))
-        .header(BEARER_DEVICE_HEADER, node.as_str())
+        .header(BEARER_DEVICE_HEADER, owner.as_str())
         .body(Body::empty())
         .unwrap();
     let (status, _, body) = h.send(req).await;
@@ -1035,8 +1193,7 @@ async fn tokens_revoke_unknown_id_succeeds() {
 async fn tokens_revoke_already_revoked_returns_gone() {
     // Issue a token, revoke it, then try to revoke it again.
     let h = Harness::new();
-    let node = h.node_id();
-    let owner_token = h.issue("owner", &node, Capability::StatusRead, Scope::Node);
+    let (owner_token, owner) = h.owner_session().await;
 
     // Issue a sub-token so we have a token_id to revoke.
     let body = serde_json::json!({
@@ -1046,7 +1203,7 @@ async fn tokens_revoke_already_revoked_returns_gone() {
         "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
     });
     let (issue_status, _, issue_body) = h
-        .send(authed_post("/v1/tokens", &owner_token, &node, &body))
+        .send(authed_post("/v1/tokens", &owner_token, &owner, &body))
         .await;
     assert_eq!(issue_status, StatusCode::CREATED, "issue: {issue_body}");
     let token_id = issue_body
@@ -1061,7 +1218,7 @@ async fn tokens_revoke_already_revoked_returns_gone() {
                 .method("POST")
                 .uri(format!("/v1/tokens/{token_id}/revoke"))
                 .header(header::AUTHORIZATION, bearer(&owner_token))
-                .header(BEARER_DEVICE_HEADER, node.as_str())
+                .header(BEARER_DEVICE_HEADER, owner.as_str())
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1075,13 +1232,204 @@ async fn tokens_revoke_already_revoked_returns_gone() {
                 .method("POST")
                 .uri(format!("/v1/tokens/{token_id}/revoke"))
                 .header(header::AUTHORIZATION, bearer(&owner_token))
-                .header(BEARER_DEVICE_HEADER, node.as_str())
+                .header(BEARER_DEVICE_HEADER, owner.as_str())
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
     assert_eq!(rev2_status, StatusCode::GONE, "second revoke: {rev2_body}");
     assert_error_code(&rev2_body, "gone");
+}
+
+// ── Owner session derivation ──────────────────────────────────────────────────
+//
+// Owner is the class that may mint any token and revoke any token, so it must
+// follow only from proof of control of the node: a login through a pairing code,
+// the shared secret, or an approved device code. A token the node signed for a
+// peer, or one a peer delegated, must never reach it.
+
+/// A peer holding a narrow token the node signed for it (as `cascade token
+/// issue` and `POST /v1/tokens` both produce) together with the request that
+/// peer could make with it.
+fn node_issued_peer_token(h: &Harness) -> (CapabilityToken, DeviceId) {
+    let peer = DeviceIdentity::generate().unwrap();
+    let peer_id = DeviceId::new(peer.device_id);
+    let token = h.issue(
+        "peer-pin",
+        &peer_id,
+        Capability::PinWrite,
+        Scope::folder("p2p-shared"),
+    );
+    (token, peer_id)
+}
+
+#[tokio::test]
+async fn a_node_issued_peer_token_is_not_an_owner_session() {
+    let h = Harness::new();
+    let (token, peer) = node_issued_peer_token(&h);
+    assert_ne!(h.session_class(&token, &peer).await, "owner");
+}
+
+#[tokio::test]
+async fn a_node_issued_peer_token_cannot_mint_authority_it_does_not_hold() {
+    let h = Harness::new();
+    let (token, peer) = node_issued_peer_token(&h);
+    let body = serde_json::json!({
+        "bearer": peer.as_str(),
+        "capability": "grant:admin",
+        "scope": { "kind": "folder", "path": "p2p-shared" },
+        "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
+    });
+    let (status, _, resp) = h
+        .send(authed_post("/v1/tokens", &token, &peer, &body))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {resp}");
+    assert_error_code(&resp, "delegation_exceeds_parent");
+    assert!(
+        h.state.engine.db().list_tokens().unwrap().is_empty(),
+        "a refused issue must record no token"
+    );
+}
+
+#[tokio::test]
+async fn a_node_issued_peer_token_cannot_revoke() {
+    let h = Harness::new();
+    let (owner_token, _) = h.owner_session().await;
+    let (token, peer) = node_issued_peer_token(&h);
+    let target = owner_token.claims.token_id.clone();
+    let (status, _, body) = h
+        .send(authed_post(
+            &format!("/v1/tokens/{target}/revoke"),
+            &token,
+            &peer,
+            &Value::Null,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    assert_error_code(&body, "forbidden");
+    assert!(!h.state.engine.db().is_token_revoked(&target).unwrap());
+}
+
+#[tokio::test]
+async fn a_token_delegated_to_the_node_bearer_is_not_an_owner_session() {
+    // A peer that holds any delegatable token can name the node as the bearer
+    // of a delegation and present it with the node's device id in the header.
+    let h = Harness::new();
+    let peer = DeviceIdentity::generate().unwrap();
+    let peer_id = DeviceId::new(peer.device_id.clone());
+    let node = h.node_id();
+    let parent = h.issue("peer-status", &peer_id, Capability::StatusRead, Scope::Node);
+    let leaf = parent
+        .delegate(
+            "to-node",
+            &peer,
+            &node,
+            Capability::StatusRead,
+            Scope::Node,
+            Utc::now() + Duration::days(1),
+        )
+        .unwrap();
+    assert_ne!(h.session_class(&leaf, &node).await, "owner");
+    let (status, _, body) = h
+        .send(authed_post(
+            "/v1/tokens/any-token-id/revoke",
+            &leaf,
+            &node,
+            &Value::Null,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+}
+
+#[tokio::test]
+async fn a_token_the_node_issued_to_itself_is_not_an_owner_session() {
+    // Owner follows from a login, not from the shape of the claims: a bounded
+    // caller must not be able to obtain owner by naming the node as a bearer.
+    let h = Harness::new();
+    let node = h.node_id();
+    let token = h.issue("self", &node, Capability::StatusRead, Scope::Node);
+    assert_ne!(h.session_class(&token, &node).await, "owner");
+}
+
+#[tokio::test]
+async fn an_owner_session_from_a_login_is_an_owner() {
+    let h = Harness::new();
+    let (token, owner) = h.owner_session().await;
+    assert_eq!(h.session_class(&token, &owner).await, "owner");
+}
+
+#[tokio::test]
+async fn an_owner_session_cannot_mint_a_node_wide_data_verb() {
+    let h = Harness::new();
+    let (token, owner) = h.owner_session().await;
+    for capability in ["data:read", "data:write"] {
+        let body = serde_json::json!({
+            "bearer": "PEER",
+            "capability": capability,
+            "scope": { "kind": "node" },
+            "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
+        });
+        let (status, _, resp) = h
+            .send(authed_post("/v1/tokens", &token, &owner, &body))
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{capability}: {resp}"
+        );
+        assert_error_code(&resp, "data_verb_node_wide_forbidden");
+    }
+}
+
+#[tokio::test]
+async fn a_token_minted_by_an_owner_is_not_itself_an_owner_session() {
+    let h = Harness::new();
+    let (owner_token, owner) = h.owner_session().await;
+    let peer = DeviceIdentity::generate().unwrap();
+    let peer_id = DeviceId::new(peer.device_id);
+    let body = serde_json::json!({
+        "bearer": peer_id.as_str(),
+        "capability": "status:read",
+        "scope": { "kind": "node" },
+        "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
+    });
+    let (status, _, resp) = h
+        .send(authed_post("/v1/tokens", &owner_token, &owner, &body))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {resp}");
+    let minted: CapabilityToken = serde_json::from_value(resp).unwrap();
+    assert_ne!(h.session_class(&minted, &peer_id).await, "owner");
+}
+
+#[tokio::test]
+async fn a_token_signed_by_another_node_is_refused() {
+    let h = Harness::new();
+    let other = DeviceIdentity::generate().unwrap();
+    let node = h.node_id();
+    let token = CapabilityToken::issue(
+        "foreign".to_owned(),
+        &other,
+        &node,
+        Capability::StatusRead,
+        Scope::Node,
+        Utc::now() + Duration::days(1),
+    )
+    .unwrap();
+    let (status, _, body) = h.send(authed_get("/v1/session", &token, &node)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_error_code(&body, "unauthorised");
+}
+
+#[tokio::test]
+async fn an_owner_token_with_altered_claims_is_refused() {
+    // Widening a signed owner token's claims after the fact breaks its signature.
+    let h = Harness::new();
+    let (mut token, owner) = h.owner_session().await;
+    token.claims.capability = Capability::GrantAdmin;
+    token.claims.scope = Scope::folder("p2p-shared");
+    let (status, _, body) = h.send(authed_get("/v1/session", &token, &owner)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_error_code(&body, "unauthorised");
 }
 
 // ── Auth edge cases ───────────────────────────────────────────────────────────

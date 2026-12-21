@@ -141,9 +141,9 @@ export function isCacheActionResponse(value: unknown): value is CacheActionRespo
   return 'summary' in value;
 }
 
-export function isDeviceCodeResponse(value: unknown): value is { code: string; expires_in: number } {
+export function isDeviceCodeResponse(value: unknown): value is { code: string; poll_secret: string; expires_in: number } {
   if (!isRecord(value)) return false;
-  return isStringField(value, 'code') && typeof value.expires_in === 'number';
+  return isStringField(value, 'code') && isStringField(value, 'poll_secret') && typeof value.expires_in === 'number';
 }
 
 export function isDevicePollResponse(value: unknown): value is { status: string; token?: CapabilityToken } {

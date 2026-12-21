@@ -100,6 +100,7 @@ function isErrorCode(code: unknown): code is ErrorCode {
     'unavailable', 'timeout', 'bearer_mismatch', 'token_too_large',
     'chain_too_deep', 'data_verb_node_wide_forbidden',
     'delegation_exceeds_parent', 'data_plane_not_ready', 'precondition_failed',
+    'authorization_pending',
   ];
   return typeof code === 'string' && codes.includes(code);
 }
@@ -277,8 +278,8 @@ export class ApiClient {
     });
   }
 
-  /** Device code: request a new code. */
-  authDeviceRequest(): Promise<{ code: string; expires_in: number }> {
+  /** Device code: request a new code. `code` is shown for the operator to approve; `poll_secret` stays in this page and is the only way to collect the session. */
+  authDeviceRequest(): Promise<{ code: string; poll_secret: string; expires_in: number }> {
     const base = getBase();
     return fetch(`${base}/v1/auth/device`, {
       method: 'POST',
@@ -290,12 +291,20 @@ export class ApiClient {
     });
   }
 
-  /** Device code: poll for authorisation. */
-  authDevicePoll(code: string): Promise<{ status: string; token?: CapabilityToken }> {
+  /** Device code: poll for approval with the request's poll secret. Resolves to `pending` until the operator approves the code; throws once the code has expired, been used, or is unknown. */
+  authDevicePoll(pollSecret: string): Promise<{ status: string; token?: CapabilityToken }> {
     const base = getBase();
-    return fetch(`${base}/v1/auth/device/${encodeURIComponent(code)}`).then(async (r) => {
+    return fetch(`${base}/v1/auth/device/poll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ poll_secret: pollSecret }),
+    }).then(async (r) => {
       const raw: unknown = await r.json().catch(() => null);
-      if (!r.ok) throw new ApiError(parseApiError(raw));
+      if (!r.ok) {
+        const error = parseApiError(raw);
+        if (error.code === 'authorization_pending') return { status: 'pending' };
+        throw new ApiError(error);
+      }
       return validated(raw, isDevicePollResponse, 'device poll');
     });
   }

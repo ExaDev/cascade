@@ -4,18 +4,15 @@
 //! (full Drive scope). Pass `--device-code` to use the device code flow
 //! directly (headless environments, limited to `drive.file` scope).
 //!
-//! Also contains `cascade auth pair/authorize/secret` — PWA authentication
-//! commands that generate pairing codes, authorise device codes, and manage
-//! the daemon's shared secret.
+//! Also contains `cascade auth pair`, `cascade auth device approve` and `cascade auth secret`: the PWA logins' node-side halves, which print a pairing code, approve a device code, and manage the daemon's shared secret.
 
 use anyhow::{Context as _, Result};
 use cascade_backend_gdrive::auth::{
     poll_for_token, resolve_credentials, save_tokens, start_device_code, start_local_redirect,
 };
 use cascade_engine::db::StateDb;
-use chrono::{Duration, Utc};
-use data_encoding::{BASE32_NOPAD, HEXLOWER};
-use sha2::{Digest, Sha256};
+use cascade_engine::manage::owner_session::{self, AuthCodeError};
+use chrono::Utc;
 
 use super::CliContext;
 
@@ -91,73 +88,42 @@ pub async fn authenticate(
 
 // ── PWA authentication commands ──
 
-use super::AuthCommands;
+use super::{AuthCommands, DeviceCommands};
 
-/// Generate a short code derived from SHA-256 of timestamp + counter.
-fn generate_pairing_code() -> String {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = Utc::now();
-    let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut hasher = Sha256::new();
-    hasher.update(b"cascade-pair-code-v1");
-    hasher.update(now.timestamp_nanos_opt().map_or([0u8; 8], i64::to_be_bytes));
-    hasher.update(counter.to_be_bytes());
-    let digest = hasher.finalize();
-    let prefix: [u8; 5] = digest
-        .get(..5)
-        .and_then(|s| s.try_into().ok())
-        .unwrap_or([0u8; 5]);
-    BASE32_NOPAD.encode(&prefix)
-}
-
-/// Generate 16 random bytes from SHA-256 and return them as hex (32 chars).
-fn generate_secret() -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"cascade-daemon-secret-v1");
-    hasher.update(
-        Utc::now()
-            .timestamp_nanos_opt()
-            .map_or([0u8; 8], i64::to_be_bytes),
-    );
-    let digest = hasher.finalize();
-    HEXLOWER.encode(digest.get(..16).unwrap_or(&[0u8; 16]))
-}
-
-/// Handle `cascade auth pair/authorize/secret`.
-pub async fn pwa_auth(ctx: &super::CliContext, command: AuthCommands) -> Result<()> {
+/// Handle `cascade auth pair`, `cascade auth device approve` and `cascade auth secret`.
+///
+/// Each reaches the node's state database directly, so it is authenticated by the node's local configuration (the operator's access to the config directory), never by a call to the web API.
+pub fn pwa_auth(ctx: &super::CliContext, command: AuthCommands) -> Result<()> {
     let db = StateDb::open(&ctx.db_path).context("could not open state database")?;
 
     match command {
         AuthCommands::Pair => {
-            let code = generate_pairing_code();
-            let expires_at = Utc::now() + Duration::minutes(5);
-            db.insert_auth_code(&code, "pairing", expires_at)
-                .context("could not store pairing code")?;
+            let code = owner_session::create_pairing_code(&db, Utc::now())
+                .context("could not create a pairing code")?;
             println!("Pairing code: {code}");
-            println!("Enter this code in the Cascade web UI within 5 minutes.");
+            println!(
+                "Enter this code in the Cascade web UI within {} minutes.",
+                owner_session::PAIRING_CODE_TTL_SECONDS / 60
+            );
             Ok(())
         }
-        AuthCommands::Authorize { code } => {
-            // The daemon must be running for this to work — the PWA is polling
-            // it. Call the daemon's authorize endpoint via HTTP.
-            let client = reqwest::Client::new();
-            let url = format!("http://127.0.0.1:7842/v1/auth/device/{code}/authorize");
-            let resp = client
-                .post(&url)
-                .send()
-                .await
-                .context("could not reach the daemon — is it running?")?;
-
-            if resp.status().is_success() {
-                println!("Authorised. The web UI will connect automatically.");
-                Ok(())
-            } else {
-                let status = resp.status();
-                let body = resp.text().await.with_context(|| {
-                    format!("daemon returned {status} and its response body could not be read")
-                })?;
-                anyhow::bail!("daemon returned {status}: {body}");
-            }
+        AuthCommands::Device {
+            command: DeviceCommands::Approve { code },
+        } => {
+            owner_session::approve_device_code(&db, &code, Utc::now()).map_err(|e| match e {
+                AuthCodeError::NotFound => anyhow::anyhow!(
+                    "no pending device code matches; check the code the web UI shows"
+                ),
+                AuthCodeError::Expired => {
+                    anyhow::anyhow!("the device code has expired; generate a new one in the web UI")
+                }
+                AuthCodeError::AlreadyUsed => {
+                    anyhow::anyhow!("the device code has already been approved or used")
+                }
+                other => anyhow::anyhow!("could not approve the device code: {other}"),
+            })?;
+            println!("Approved. The web UI will connect automatically.");
+            Ok(())
         }
         AuthCommands::Secret => {
             let existing = db
@@ -166,7 +132,8 @@ pub async fn pwa_auth(ctx: &super::CliContext, command: AuthCommands) -> Result<
             let secret = if let Some(s) = existing {
                 s
             } else {
-                let generated = generate_secret();
+                let generated = owner_session::generate_shared_secret()
+                    .context("could not generate a shared secret")?;
                 db.set_daemon_secret(&generated)
                     .context("could not store daemon secret")?;
                 generated
@@ -212,6 +179,77 @@ mod tests {
 
         let result = authenticate(&ctx, "mybackup", None, None, false).await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn device_approve_approves_a_pending_code_once() {
+        let dir = TempDir::new().unwrap();
+        let ctx = make_ctx(&dir);
+        let request = {
+            let db = StateDb::open(&ctx.db_path).unwrap();
+            owner_session::request_device_code(&db, Utc::now()).unwrap()
+        };
+        let approve = |code: &str| {
+            pwa_auth(
+                &ctx,
+                AuthCommands::Device {
+                    command: DeviceCommands::Approve {
+                        code: code.to_owned(),
+                    },
+                },
+            )
+        };
+
+        // Lower case and a separator are accepted, as an operator may type them.
+        let (head, tail) = request.user_code.split_at(4);
+        let typed = format!("{}-{tail}", head.to_ascii_lowercase());
+        approve(&typed).unwrap();
+        let second = approve(&request.user_code).unwrap_err();
+        assert!(second.to_string().contains("already"), "{second}");
+
+        let db = StateDb::open(&ctx.db_path).unwrap();
+        let identity = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
+        let token =
+            owner_session::poll_device_code(&db, &identity, &request.poll_secret, Utc::now())
+                .unwrap();
+        let node = cascade_engine::manage::DeviceId::new(identity.device_id);
+        assert!(owner_session::is_owner_session(&db, &token, &node).unwrap());
+    }
+
+    #[test]
+    fn device_approve_refuses_an_unknown_code() {
+        let dir = TempDir::new().unwrap();
+        let ctx = make_ctx(&dir);
+        let error = pwa_auth(
+            &ctx,
+            AuthCommands::Device {
+                command: DeviceCommands::Approve {
+                    code: "AAAAAAAA".to_owned(),
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("no pending device code"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pairing_codes_and_secrets_are_random() {
+        let dir = TempDir::new().unwrap();
+        let ctx = make_ctx(&dir);
+        let db = StateDb::open(&ctx.db_path).unwrap();
+        let now = Utc::now();
+        // Two codes created in the same instant must differ: nothing derives them from the clock.
+        let first = owner_session::create_pairing_code(&db, now).unwrap();
+        let second = owner_session::create_pairing_code(&db, now).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.len(), owner_session::MAX_CODE_CHARS);
+        assert_ne!(
+            owner_session::generate_shared_secret().unwrap(),
+            owner_session::generate_shared_secret().unwrap()
+        );
     }
 
     #[test]

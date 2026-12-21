@@ -1,31 +1,30 @@
-//! Auth routes — PWA authentication flows that don't require an existing session.
+//! Auth routes: the PWA's logins, each of which issues an owner session only on proof of control of the node.
 //!
-//! Three endpoints allow the PWA to obtain a capability token without pasting
-//! raw JSON:
+//! - `POST /v1/auth/pair`: redeem a pairing code that `cascade auth pair` printed on the node.
+//! - `POST /v1/auth/secret`: present the shared secret that `cascade auth secret` printed on the node.
+//! - `POST /v1/auth/device`, then `POST /v1/auth/device/poll`: request a device code, show it to the operator, and collect the session once it is approved. Approval is the proof of control and never comes from the requesting page: the operator runs `cascade auth device approve <code>` on the node, which writes the approval through the node's local state, or an existing owner session calls `POST /v1/auth/device/{code}/authorize`.
 //!
-//! - `POST /v1/auth/pair` — pairing code: the CLI generates a code, the PWA
-//!   submits it.
-//! - `POST /v1/auth/secret` — shared secret: a password the operator shares
-//!   with the PWA.
-//! - `POST /v1/auth/device` + `GET /v1/auth/device/{code}` — device code:
-//!   the PWA requests a code, the CLI authorises it, the PWA polls.
+//! The first four routes need no session; the API may be reachable by any local process (loopback) or any host on the bound network, so none of them may yield a session without a secret only the node's operator holds. Codes and secrets come from the operating system's random source, are stored only as hashes, and never appear in a log.
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
-use cascade_engine::manage::token::derive_token_id;
-use cascade_engine::manage::{Capability, CapabilityToken, DeviceId, Scope};
-use chrono::{DateTime, Duration, Utc};
-use data_encoding::{BASE32_NOPAD, HEXLOWER};
+use axum::routing::post;
+use cascade_engine::manage::owner_session::{
+    AuthCodeError, OwnerSessionSource, approve_device_code, issue_owner_session, poll_device_code,
+    redeem_pairing_code, request_device_code,
+};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::error::ApiError;
+use crate::auth::{Session, SessionClass};
+use crate::error::{ApiError, ErrorCode};
 use crate::state::AppState;
+
+/// The largest request body the auth routes accept. Their bodies carry one short code or secret; the API-wide limit is sized for file uploads, so an unauthenticated caller could otherwise make the server buffer and parse a large body.
+const AUTH_BODY_LIMIT_BYTES: usize = 1024;
 
 /// Register the auth routes.
 pub fn routes() -> Router<AppState> {
@@ -33,8 +32,9 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/auth/pair", post(pair))
         .route("/v1/auth/secret", post(secret))
         .route("/v1/auth/device", post(device_request))
-        .route("/v1/auth/device/{code}", get(device_poll))
+        .route("/v1/auth/device/poll", post(device_poll))
         .route("/v1/auth/device/{code}/authorize", post(device_authorize))
+        .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES))
 }
 
 // ── Request / response schemas ──
@@ -49,43 +49,28 @@ struct SecretRequest {
     secret: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct DevicePollRequest {
+    poll_secret: String,
+}
+
 #[derive(Debug, Serialize)]
 struct DeviceCodeResponse {
+    /// The code the operator approves.
     code: String,
-    expires_in: u32,
+    /// The secret only the requesting page holds, presented to collect the session.
+    poll_secret: String,
+    /// Seconds until the code expires.
+    expires_in: i64,
 }
 
 #[derive(Debug, Serialize)]
 struct DevicePollResponse {
-    status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    token: Option<serde_json::Value>,
+    status: &'static str,
+    token: cascade_engine::manage::CapabilityToken,
 }
 
 // ── Helpers ──
-
-/// Device code TTL in seconds.
-const DEVICE_TTL_SECONDS: i64 = 600;
-
-/// Monotonic counter mixed into each code to ensure uniqueness.
-static CODE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Generate an 8-character code derived from SHA-256 of timestamp + counter.
-fn generate_code() -> String {
-    let now = Utc::now();
-    let counter = CODE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut hasher = Sha256::new();
-    hasher.update(b"cascade-auth-code-v1");
-    hasher.update(now.timestamp_nanos_opt().unwrap_or(0).to_be_bytes());
-    hasher.update(counter.to_be_bytes());
-    let digest = hasher.finalize();
-    // Take first 5 bytes → 8 base32 characters.
-    let prefix: [u8; 5] = digest
-        .get(..5)
-        .and_then(|s| s.try_into().ok())
-        .unwrap_or([0u8; 5]);
-    BASE32_NOPAD.encode(&prefix)
-}
 
 /// Constant-time comparison of two byte strings.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -101,119 +86,44 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
-/// Issue an owner-level token (all capabilities, node-wide scope, 24h expiry).
-fn issue_owner_token(state: &AppState) -> Result<(CapabilityToken, DateTime<Utc>), ApiError> {
-    let now = Utc::now();
-    let expires = now + Duration::hours(24);
-
-    // Derive a bearer device id from the node identity + timestamp.
-    let mut hasher = Sha256::new();
-    hasher.update(b"cascade-pwa-bearer-v1");
-    hasher.update(state.identity.device_id().as_str().as_bytes());
-    hasher.update(now.timestamp_nanos_opt().map_or([0u8; 8], i64::to_be_bytes));
-    let digest = hasher.finalize();
-    let bearer_id = format!(
-        "pwa-{}",
-        HEXLOWER.encode(digest.get(..10).unwrap_or(&[0u8; 10]))
-    );
-    let bearer = DeviceId::new(bearer_id);
-
-    let identity = state.identity.identity();
-    let token_id = derive_token_id(
-        state.identity.device_id(),
-        &bearer,
-        Capability::StatusRead,
-        &Scope::Node,
-        expires,
-        now,
-    );
-
-    let token = CapabilityToken::issue(
-        token_id,
-        identity,
-        &bearer,
-        Capability::StatusRead,
-        Scope::Node,
-        expires,
-    )
-    .map_err(|e| ApiError::internal(format!("could not sign capability token: {e}")))?;
-
-    Ok((token, now))
+/// Map a login-code failure to the contract's status codes. The messages name no code or secret.
+fn code_error(error: AuthCodeError) -> ApiError {
+    match error {
+        AuthCodeError::NotFound => ApiError::not_found("code not found or expired"),
+        AuthCodeError::Expired => ApiError::new(ErrorCode::Gone, "code expired"),
+        AuthCodeError::AlreadyUsed => ApiError::new(ErrorCode::Gone, "code already used"),
+        AuthCodeError::Pending => ApiError::new(
+            ErrorCode::AuthorizationPending,
+            "the code has not been approved yet",
+        ),
+        AuthCodeError::TooManyPending => ApiError::new(
+            ErrorCode::RateLimited,
+            "too many device codes are pending; wait for one to expire",
+        ),
+        AuthCodeError::Session(e) => {
+            ApiError::internal(format!("could not issue owner session: {e}"))
+        }
+    }
 }
 
 // ── Handlers ──
 
-/// `POST /v1/auth/pair` — Pairing code verification (no session required).
-///
-/// The CLI generated a code and stored it in `auth_codes` with `kind =
-/// 'pairing'`. The PWA submits that code here. If the code is valid and not
-/// expired, an owner token is issued, the code is consumed, and the token is
-/// returned.
+/// `POST /v1/auth/pair`: redeem a pairing code for an owner session (no session required). The code is single-use, even under concurrent submissions.
 async fn pair(
     State(state): State<AppState>,
     Json(body): Json<PairRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let db = state.engine.db();
-
-    // Clean up expired codes on every attempt.
-    let _ = db.delete_expired_auth_codes();
-
-    let record = db
-        .get_auth_code(body.code.trim())
-        .map_err(|e| ApiError::internal(format!("could not look up auth code: {e}")))?;
-
-    let record = record.ok_or_else(|| {
-        ApiError::not_found(
-            "code not found or expired — run `cascade auth pair` to generate a new one",
-        )
-    })?;
-
-    if record.kind != "pairing" {
-        return Err(ApiError::not_found("code not found or expired"));
-    }
-
-    let now = Utc::now();
-    let expires = DateTime::parse_from_rfc3339(&record.expires_at)
-        .map(|dt| dt.to_utc())
-        .map_err(|e| ApiError::internal(format!("could not parse expires_at: {e}")))?;
-
-    if record.status != "pending" {
-        return Err(ApiError::new(
-            crate::error::ErrorCode::Gone,
-            "code already used",
-        ));
-    }
-
-    if now >= expires {
-        return Err(ApiError::new(
-            crate::error::ErrorCode::Gone,
-            "code expired — run `cascade auth pair` to generate a new one",
-        ));
-    }
-
-    let (token, issued_at) = issue_owner_token(&state)?;
-
-    db.insert_token(&token, issued_at)
-        .map_err(|e| ApiError::internal(format!("could not store token: {e}")))?;
-
-    let token_json = serde_json::to_string(&token)
-        .map_err(|e| ApiError::internal(format!("could not serialise token: {e}")))?;
-
-    db.update_auth_code(
-        &record.code,
-        "consumed",
-        Some(&token.claims.token_id),
-        Some(&token_json),
+    let token = redeem_pairing_code(
+        state.engine.db(),
+        state.identity.identity(),
+        &body.code,
+        Utc::now(),
     )
-    .map_err(|e| ApiError::internal(format!("could not update auth code: {e}")))?;
-
+    .map_err(code_error)?;
     Ok((StatusCode::OK, Json(token)))
 }
 
-/// `POST /v1/auth/secret` — Shared secret verification (no session required).
-///
-/// The operator generated a secret via `cascade auth secret`. The PWA sends
-/// it here. If it matches, an owner token is issued.
+/// `POST /v1/auth/secret`: present the shared secret for an owner session (no session required).
 async fn secret(
     State(state): State<AppState>,
     Json(body): Json<SecretRequest>,
@@ -226,7 +136,7 @@ async fn secret(
 
     let stored = stored.ok_or_else(|| {
         ApiError::forbidden(
-            "no shared secret configured — run `cascade auth secret` on the daemon host first",
+            "no shared secret configured: run `cascade auth secret` on the daemon host first",
         )
     })?;
 
@@ -234,171 +144,71 @@ async fn secret(
         return Err(ApiError::unauthorised("invalid secret"));
     }
 
-    let (token, issued_at) = issue_owner_token(&state)?;
-
-    db.insert_token(&token, issued_at)
-        .map_err(|e| ApiError::internal(format!("could not store token: {e}")))?;
+    let token = issue_owner_session(
+        db,
+        state.identity.identity(),
+        OwnerSessionSource::SharedSecret,
+        Utc::now(),
+    )
+    .map_err(|e| ApiError::internal(format!("could not issue owner session: {e}")))?;
 
     Ok((StatusCode::OK, Json(token)))
 }
 
-/// `POST /v1/auth/device` — Device code: request a new code (no session required).
-///
-/// Generates a short-lived code the PWA displays to the user. The user runs
-/// `cascade auth authorize <code>` on the CLI to authorise it.
+/// `POST /v1/auth/device`: request a device code (no session required). Refused with `429 rate_limited` while the pending-code bound is reached.
 async fn device_request(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let db = state.engine.db();
-
-    // Clean up expired codes.
-    let _ = db.delete_expired_auth_codes();
-
-    let code = generate_code();
-    let expires_at = Utc::now() + Duration::seconds(DEVICE_TTL_SECONDS);
-
-    db.insert_auth_code(&code, "device", expires_at)
-        .map_err(|e| ApiError::internal(format!("could not store device code: {e}")))?;
-
+    let now = Utc::now();
+    let request = request_device_code(state.engine.db(), now).map_err(code_error)?;
     Ok((
         StatusCode::CREATED,
         Json(DeviceCodeResponse {
-            code,
-            expires_in: u32::try_from(DEVICE_TTL_SECONDS).unwrap_or(600),
+            code: request.user_code,
+            poll_secret: request.poll_secret,
+            expires_in: (request.expires_at - now).num_seconds(),
         }),
     ))
 }
 
-/// `GET /v1/auth/device/{code}` — Device code: poll for authorisation.
-///
-/// Returns `pending` while unauthorised, the token once authorised, or an
-/// error if the code has expired.
+/// `POST /v1/auth/device/poll`: collect the owner session of an approved device code with its poll secret (no session required). `403 authorization_pending` until the code is approved; the session is returned exactly once, after which the code is `410 gone`.
 async fn device_poll(
     State(state): State<AppState>,
-    Path(code): Path<String>,
+    Json(body): Json<DevicePollRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let db = state.engine.db();
-
-    let record = db
-        .get_auth_code(&code)
-        .map_err(|e| ApiError::internal(format!("could not look up device code: {e}")))?;
-
-    let record = record.ok_or_else(|| ApiError::not_found("device code not found"))?;
-
-    if record.kind != "device" {
-        return Err(ApiError::not_found("device code not found"));
-    }
-
-    let now = Utc::now();
-    let expires = DateTime::parse_from_rfc3339(&record.expires_at)
-        .map(|dt| dt.to_utc())
-        .map_err(|e| ApiError::internal(format!("could not parse expires_at: {e}")))?;
-
-    if now >= expires {
-        return Err(ApiError::new(
-            crate::error::ErrorCode::Gone,
-            "device code expired — request a new one",
-        ));
-    }
-
-    match record.status.as_str() {
-        "pending" => Ok((
-            StatusCode::ACCEPTED,
-            Json(DevicePollResponse {
-                status: "pending".to_owned(),
-                token: None,
-            }),
-        )),
-        "authorised" => {
-            let token_value: serde_json::Value = record
-                .token_json
-                .as_deref()
-                .and_then(|json| serde_json::from_str(json).ok())
-                .ok_or_else(|| ApiError::internal("authorised code has no token attached"))?;
-
-            // Mark consumed.
-            let _ = db.update_auth_code(&code, "consumed", None, None);
-
-            Ok((
-                StatusCode::OK,
-                Json(DevicePollResponse {
-                    status: "authorised".to_owned(),
-                    token: Some(token_value),
-                }),
-            ))
-        }
-        "consumed" => Err(ApiError::new(
-            crate::error::ErrorCode::Gone,
-            "code already consumed",
-        )),
-        _ => Err(ApiError::internal(format!(
-            "unexpected auth code status: {}",
-            record.status
-        ))),
-    }
-}
-
-/// `POST /v1/auth/device/{code}/authorize` — Device code: authorise a pending code.
-///
-/// Called by the CLI (`cascade auth authorize <code>`). Issues an owner token
-/// and stores it against the code so the PWA's poll picks it up.
-///
-/// This endpoint accepts requests from localhost without bearer auth. The
-/// daemon binds to loopback by default, so only local processes can reach it.
-async fn device_authorize(
-    State(state): State<AppState>,
-    Path(code): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    let db = state.engine.db();
-
-    let record = db
-        .get_auth_code(&code)
-        .map_err(|e| ApiError::internal(format!("could not look up device code: {e}")))?;
-
-    let record = record.ok_or_else(|| ApiError::not_found("device code not found"))?;
-
-    if record.kind != "device" {
-        return Err(ApiError::not_found("device code not found"));
-    }
-
-    let now = Utc::now();
-    let expires = DateTime::parse_from_rfc3339(&record.expires_at)
-        .map(|dt| dt.to_utc())
-        .map_err(|e| ApiError::internal(format!("could not parse expires_at: {e}")))?;
-
-    if record.status != "pending" {
-        return Err(ApiError::new(
-            crate::error::ErrorCode::Conflict,
-            format!("code is already {}", record.status),
-        ));
-    }
-
-    if now >= expires {
-        return Err(ApiError::new(
-            crate::error::ErrorCode::Gone,
-            "device code expired — request a new one",
-        ));
-    }
-
-    let (token, issued_at) = issue_owner_token(&state)?;
-
-    db.insert_token(&token, issued_at)
-        .map_err(|e| ApiError::internal(format!("could not store token: {e}")))?;
-
-    let token_json = serde_json::to_string(&token)
-        .map_err(|e| ApiError::internal(format!("could not serialise token: {e}")))?;
-
-    db.update_auth_code(
-        &code,
-        "authorised",
-        Some(&token.claims.token_id),
-        Some(&token_json),
+    let token = poll_device_code(
+        state.engine.db(),
+        state.identity.identity(),
+        &body.poll_secret,
+        Utc::now(),
     )
-    .map_err(|e| ApiError::internal(format!("could not update device code: {e}")))?;
-
+    .map_err(code_error)?;
     Ok((
         StatusCode::OK,
-        Json(serde_json::json!({
-            "status": "authorised",
-            "message": "the web UI will connect automatically"
-        })),
+        Json(DevicePollResponse {
+            status: "authorised",
+            token,
+        }),
+    ))
+}
+
+/// `POST /v1/auth/device/{code}/authorize`: approve a pending device code from an existing owner session, for signing in another device. The session extractor rejects an unauthenticated request before the code is read, and only an owner session may approve, since approval issues an owner session. The operator on the node approves with `cascade auth device approve <code>` instead, which does not go through this API.
+async fn device_authorize(
+    State(state): State<AppState>,
+    session: Session,
+    Path(code): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    if session.class != SessionClass::Owner {
+        return Err(ApiError::forbidden(
+            "only an owner session may approve a device code",
+        ));
+    }
+    approve_device_code(state.engine.db(), &code, Utc::now()).map_err(|e| match e {
+        AuthCodeError::AlreadyUsed => {
+            ApiError::new(ErrorCode::Conflict, "code is already approved or used")
+        }
+        other => code_error(other),
+    })?;
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "status": "approved" })),
     ))
 }

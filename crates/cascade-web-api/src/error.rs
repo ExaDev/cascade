@@ -40,6 +40,8 @@ pub enum ErrorCode {
     /// The caller holds the capability but not over the requested scope. HTTP
     /// 403.
     Forbidden,
+    /// A device code was polled before an owner approved it. HTTP 403.
+    AuthorizationPending,
     /// Path or resource does not exist. HTTP 404.
     NotFound,
     /// Optimistic-concurrency clash, duplicate key, or already-revoked token.
@@ -96,6 +98,7 @@ impl ErrorCode {
             Self::Unprocessable => "unprocessable",
             Self::DataVerbNodeWideForbidden => "data_verb_node_wide_forbidden",
             Self::DelegationExceedsParent => "delegation_exceeds_parent",
+            Self::AuthorizationPending => "authorization_pending",
             Self::UnknownFolder => "unknown_folder",
             Self::RateLimited => "rate_limited",
             Self::Internal => "internal",
@@ -112,7 +115,7 @@ impl ErrorCode {
         match self {
             Self::Unauthorised | Self::BearerMismatch => StatusCode::UNAUTHORIZED,
             Self::ChainTooDeep => StatusCode::BAD_REQUEST,
-            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::AuthorizationPending => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict => StatusCode::CONFLICT,
             Self::Gone => StatusCode::GONE,

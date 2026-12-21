@@ -1208,27 +1208,7 @@ impl StateDb {
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        let claims = &token.claims;
-        let (scope_kind, scope_path) = claims.scope.to_columns();
-        let token_json = serde_json::to_string(token)?;
-        conn.execute(
-            "INSERT INTO capability_tokens
-                 (token_id, issuer, bearer, capability, scope_kind, scope_path,
-                  expires, issued_at, token_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            (
-                &claims.token_id,
-                claims.issuer.as_str(),
-                claims.bearer.as_str(),
-                claims.capability.as_wire(),
-                scope_kind,
-                scope_path,
-                claims.expires.timestamp(),
-                issued_at.timestamp(),
-                &token_json,
-            ),
-        )?;
-        Ok(())
+        insert_token_row(&conn, token, issued_at)
     }
 
     /// List every token this node has issued, in issuance order, validating the
@@ -1390,84 +1370,6 @@ impl StateDb {
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
         let rows = conn.execute("DELETE FROM max_file_length_rules WHERE id = ?1", [id])?;
         Ok(rows > 0)
-    }
-
-    // ── Auth code operations (pairing + device flow) ──
-
-    /// Insert a new pending auth code.
-    pub fn insert_auth_code(
-        &self,
-        code: &str,
-        kind: &str,
-        expires_at: DateTime<Utc>,
-    ) -> Result<()> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        conn.execute(
-            "INSERT INTO auth_codes (code, kind, status, created_at, expires_at)
-             VALUES (?1, ?2, 'pending', ?3, ?4)",
-            (code, kind, Utc::now().to_rfc3339(), expires_at.to_rfc3339()),
-        )?;
-        Ok(())
-    }
-
-    /// Look up an auth code by its code string.
-    pub fn get_auth_code(&self, code: &str) -> Result<Option<AuthCodeRecord>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        let mut stmt = conn.prepare(
-            "SELECT code, kind, status, token_id, token_json, created_at, expires_at
-             FROM auth_codes WHERE code = ?1",
-        )?;
-        let row = stmt
-            .query_row([code], |row| {
-                Ok(AuthCodeRecord {
-                    code: row.get("code")?,
-                    kind: row.get("kind")?,
-                    status: row.get("status")?,
-                    token_id: row.get("token_id")?,
-                    token_json: row.get("token_json")?,
-                    created_at: row.get("created_at")?,
-                    expires_at: row.get("expires_at")?,
-                })
-            })
-            .optional()?;
-        Ok(row)
-    }
-
-    /// Update an auth code's status, optionally attaching the issued token.
-    pub fn update_auth_code(
-        &self,
-        code: &str,
-        status: &str,
-        token_id: Option<&str>,
-        token_json: Option<&str>,
-    ) -> Result<bool> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        let rows = conn.execute(
-            "UPDATE auth_codes SET status = ?2, token_id = ?3, token_json = ?4
-             WHERE code = ?1",
-            (code, status, token_id, token_json),
-        )?;
-        Ok(rows > 0)
-    }
-
-    /// Delete expired auth codes. Returns the number of rows removed.
-    pub fn delete_expired_auth_codes(&self) -> Result<u64> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        let now = Utc::now().to_rfc3339();
-        let rows = conn.execute("DELETE FROM auth_codes WHERE expires_at < ?1", [&now])?;
-        Ok(u64::try_from(rows).unwrap_or(0))
     }
 
     // ── Daemon shared secret ──
@@ -1993,25 +1895,6 @@ pub struct ExplicitControlRecord {
     pub observed_at: DateTime<Utc>,
 }
 
-/// An auth code record from the `auth_codes` table.
-#[derive(Debug, Clone)]
-pub struct AuthCodeRecord {
-    /// The short code the user enters or is shown.
-    pub code: String,
-    /// Either `pairing` or `device`.
-    pub kind: String,
-    /// `pending`, `authorised`, or `consumed`.
-    pub status: String,
-    /// The token id set when the code is authorised.
-    pub token_id: Option<String>,
-    /// The full `CapabilityToken` JSON set when authorised.
-    pub token_json: Option<String>,
-    /// When the code was created (RFC 3339).
-    pub created_at: String,
-    /// When the code expires (RFC 3339).
-    pub expires_at: String,
-}
-
 /// A max file length rule row from the database.
 #[derive(Debug, Clone)]
 pub struct MaxFileLengthRecord {
@@ -2026,6 +1909,41 @@ pub struct MaxFileLengthRecord {
     /// Optional conditional expression.
     pub conditions: Option<String>,
 }
+
+/// Insert one [`CapabilityToken`] row into `capability_tokens` on `conn`, which may be a transaction.
+#[cfg(feature = "p2p")]
+fn insert_token_row(
+    conn: &Connection,
+    token: &CapabilityToken,
+    issued_at: DateTime<Utc>,
+) -> Result<()> {
+    let claims = &token.claims;
+    let (scope_kind, scope_path) = claims.scope.to_columns();
+    let token_json = serde_json::to_string(token)?;
+    conn.execute(
+        "INSERT INTO capability_tokens
+             (token_id, issuer, bearer, capability, scope_kind, scope_path,
+              expires, issued_at, token_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        (
+            &claims.token_id,
+            claims.issuer.as_str(),
+            claims.bearer.as_str(),
+            claims.capability.as_wire(),
+            scope_kind,
+            scope_path,
+            claims.expires.timestamp(),
+            issued_at.timestamp(),
+            &token_json,
+        ),
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "p2p")]
+mod owner_auth;
+#[cfg(feature = "p2p")]
+pub use owner_auth::{AuthCodeKey, AuthCodeKind, AuthCodeState, AuthCodeStatus};
 
 #[cfg(all(test, feature = "native"))]
 mod tests;
