@@ -20,7 +20,7 @@ cascade-p2p = { path = "../p2p", optional = true }
 ring = { version = "0.17", optional = true }
 data-encoding.workspace = true
 sha2 = { workspace = true }
-cascade-exec = { version = "0.1.175", path = "../exec", optional = true }
+cascade-exec = { version = "0.1.176", path = "../exec", optional = true }
 
 [features]
 # `native` carries the host-only runtime and storage backends — tokio,
