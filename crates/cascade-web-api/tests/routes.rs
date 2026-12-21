@@ -70,6 +70,7 @@ impl Harness {
             "127.0.0.1:0".parse().unwrap(),
             Some("https://pwa.example.com".to_owned()),
             Vec::new(),
+            Vec::new(),
             3600,
             1024 * 1024,
             "test-version".to_owned(),
@@ -701,6 +702,56 @@ async fn login_routes_are_rate_limited_per_requester() {
     // The bucket is the requester's own.
     let (status, _, _) = h.send(attempt("203.0.113.10:1000")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn requests_naming_a_foreign_host_are_refused_before_any_route() {
+    let h = Harness::new();
+    let secret = h.shared_secret();
+    for (host, allowed) in [
+        ("rebind.example:7842", false),
+        ("127.0.0.1.rebind.example", false),
+        ("localhost:7842", true),
+        ("127.0.0.1:7842", true),
+        ("[::1]:7842", true),
+    ] {
+        let mut request = secret_login(&secret);
+        request
+            .headers_mut()
+            .insert(header::HOST, host.parse().unwrap());
+        let (status, _, body) = h.send(request).await;
+        if allowed {
+            assert_eq!(status, StatusCode::OK, "{host}: {body}");
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{host}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_the_bundle_origin_and_configured_origins_may_read_responses() {
+    let h = Harness::new();
+    for (origin, allowed) in [
+        ("https://pwa.example.com", true),
+        ("http://localhost:9999", false),
+        ("http://127.0.0.1:5173", false),
+        ("https://attacker.example", false),
+    ] {
+        let preflight = Request::builder()
+            .method("OPTIONS")
+            .uri("/v1/auth/pair")
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+            .body(Body::empty())
+            .unwrap();
+        let response = h.router.clone().oneshot(preflight).await.unwrap();
+        let granted = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_some_and(|value| value == origin);
+        assert_eq!(granted, allowed, "{origin}");
+    }
 }
 
 #[tokio::test]

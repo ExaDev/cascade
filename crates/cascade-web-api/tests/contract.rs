@@ -67,6 +67,7 @@ impl Harness {
             "127.0.0.1:0".parse().unwrap(),
             Some("https://pwa.example.com".to_owned()),
             Vec::new(),
+            Vec::new(),
             3600,
             1024 * 1024,
             "test-version".to_owned(),

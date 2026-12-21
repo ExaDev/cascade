@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::auth::BEARER_DEVICE_HEADER;
+use crate::origin;
 use crate::request_id::{self, REQUEST_ID_HEADER};
 use crate::routes;
 use crate::state::AppState;
@@ -46,37 +47,24 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::cache::routes())
         .merge(routes::config::routes())
         .layer(DefaultBodyLimit::max(max_body))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            origin::host_guard,
+        ))
         .layer(cors)
         .layer(axum::middleware::from_fn(request_id::middleware))
         .with_state(state)
 }
 
-/// Whether an `Origin` header value is a loopback origin on any port.
-fn is_loopback_origin(origin: &str) -> bool {
-    // Strip the scheme, then check the host (ignoring any `:port`).
-    let host_port = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"));
-    let Some(host_port) = host_port else {
-        return false;
-    };
-    // An IPv6 literal is bracketed (`[::1]:port`); split on the closing bracket.
-    if let Some(rest) = host_port.strip_prefix('[') {
-        return rest.starts_with("::1]");
-    }
-    let host = host_port.split(':').next().unwrap_or(host_port);
-    host == "localhost" || host == "127.0.0.1"
-}
-
-/// Build the CORS layer: loopback always, plus the operator allowlist (which
-/// provably contains no wildcard — that is refused at config-parse time).
+/// Build the CORS layer over [`origin::allowed_origins`]: the operator allowlist
+/// (which provably contains no wildcard; that is refused at config-parse time),
+/// the PWA bundle's origin, and the API's own loopback origins.
 fn build_cors(state: &AppState) -> CorsLayer {
-    let allowlist = state.bind.cors_origins.clone();
+    let allowed = origin::allowed_origins(&state.bind);
     let allow_origin = AllowOrigin::predicate(move |origin: &HeaderValue, _parts| {
-        let Ok(origin) = origin.to_str() else {
-            return false;
-        };
-        is_loopback_origin(origin) || allowlist.iter().any(|allowed| allowed == origin)
+        origin
+            .to_str()
+            .is_ok_and(|origin| allowed.iter().any(|allowed| allowed == origin))
     });
 
     CorsLayer::new()
