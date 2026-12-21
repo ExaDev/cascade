@@ -11,6 +11,9 @@ use rusqlite::{Connection, OptionalExtension};
 use super::{StateDb, insert_token_row};
 use crate::manage::token::CapabilityToken;
 
+/// The `owner_sessions.source` of a session a shared-secret login issued; matches `OwnerSessionSource::SharedSecret`.
+pub const SHARED_SECRET_SOURCE: &str = "shared_secret";
+
 impl StateDb {
     fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
         self.conn
@@ -30,6 +33,29 @@ impl StateDb {
         insert_owner_session_rows(&tx, token, source, issued_at)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Replace the shared secret's hash with `secret_hash` and revoke every unrevoked owner session a shared-secret login issued, in one transaction, so no session from the old secret outlives the rotation. Returns the number of sessions revoked.
+    pub fn replace_shared_secret_hash(
+        &self,
+        secret_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO shared_secret (id, secret_hash, created_at) VALUES (1, ?1, ?2)",
+            (secret_hash, now.timestamp()),
+        )?;
+        let revoked = tx.execute(
+            "INSERT INTO token_revocations (token_id, revoked_at)
+             SELECT o.token_id, ?2 FROM owner_sessions o
+             WHERE o.source = ?1
+               AND NOT EXISTS (SELECT 1 FROM token_revocations r WHERE r.token_id = o.token_id)",
+            (SHARED_SECRET_SOURCE, now.timestamp()),
+        )?;
+        tx.commit()?;
+        Ok(revoked)
     }
 
     /// Whether `token_id` names an owner session issued to `bearer`.

@@ -14,7 +14,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use cascade_engine::manage::owner_session::{
     AuthCodeError, OwnerSessionSource, approve_device_code, issue_owner_session, poll_device_code,
-    redeem_pairing_code, request_device_code,
+    redeem_pairing_code, request_device_code, verify_shared_secret,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -72,20 +72,6 @@ struct DevicePollResponse {
 
 // ── Helpers ──
 
-/// Constant-time comparison of two byte strings.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() == b.len() {
-        a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | x ^ y) == 0
-    } else {
-        // Length mismatch: still do a comparison to avoid timing leaks on length.
-        let _ = a
-            .iter()
-            .zip(b.iter().copied())
-            .fold(0u8, |acc, (x, y)| acc | x ^ y);
-        false
-    }
-}
-
 /// Map a login-code failure to the contract's status codes. The messages name no code or secret.
 fn code_error(error: AuthCodeError) -> ApiError {
     match error {
@@ -123,24 +109,15 @@ async fn pair(
     Ok((StatusCode::OK, Json(token)))
 }
 
-/// `POST /v1/auth/secret`: present the shared secret for an owner session (no session required).
+/// `POST /v1/auth/secret`: present the shared secret for an owner session (no session required). A wrong secret and an unset one get the same `401`, so the route does not reveal whether a secret is set.
 async fn secret(
     State(state): State<AppState>,
     Json(body): Json<SecretRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let db = state.engine.db();
-
-    let stored = db
-        .get_daemon_secret()
-        .map_err(|e| ApiError::internal(format!("could not read daemon secret: {e}")))?;
-
-    let stored = stored.ok_or_else(|| {
-        ApiError::forbidden(
-            "no shared secret configured: run `cascade auth secret` on the daemon host first",
-        )
-    })?;
-
-    if !constant_time_eq(body.secret.trim().as_bytes(), stored.as_bytes()) {
+    if !verify_shared_secret(db, body.secret.trim())
+        .map_err(|e| ApiError::internal(format!("could not read the shared secret: {e}")))?
+    {
         return Err(ApiError::unauthorised("invalid secret"));
     }
 

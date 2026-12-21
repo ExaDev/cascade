@@ -38,7 +38,7 @@ impl OwnerSessionSource {
     pub const fn wire(self) -> &'static str {
         match self {
             Self::PairingCode => "pairing_code",
-            Self::SharedSecret => "shared_secret",
+            Self::SharedSecret => crate::db::SHARED_SECRET_SOURCE,
             Self::DeviceCode => "device_code",
         }
     }
@@ -260,13 +260,72 @@ fn check_usable(
     Ok(())
 }
 
-/// Generate a shared secret for `cascade auth secret` from the operating system's random source.
+/// Generate a shared secret from the operating system's random source.
+fn generate_shared_secret() -> Result<String, OwnerSessionError> {
+    Ok(HEXLOWER.encode(&random_bytes::<SHARED_SECRET_BYTES>()?))
+}
+
+/// Generate and store a shared secret for `cascade auth secret`, unless one is already set.
+///
+/// Only the secret's hash is stored, so the secret is returned this once for the operator to copy; `None` means a secret was already set (by an earlier run, or by a concurrent one that won), which cannot be shown again.
 ///
 /// # Errors
 ///
-/// [`OwnerSessionError::Random`].
-pub fn generate_shared_secret() -> Result<String, OwnerSessionError> {
-    Ok(HEXLOWER.encode(&random_bytes::<SHARED_SECRET_BYTES>()?))
+/// [`OwnerSessionError::Random`] or a state database error.
+pub fn create_shared_secret(
+    db: &StateDb,
+    now: DateTime<Utc>,
+) -> Result<Option<String>, OwnerSessionError> {
+    let secret = generate_shared_secret()?;
+    Ok(db
+        .insert_shared_secret_hash(&crate::db::shared_secret_hash(&secret), now)?
+        .then_some(secret))
+}
+
+/// A rotated shared secret: the new secret, shown once, and how many sessions from the old one were revoked.
+#[derive(Debug)]
+pub struct RotatedSecret {
+    /// The new shared secret.
+    pub secret: String,
+    /// The owner sessions shared-secret logins had issued, now revoked.
+    pub revoked_sessions: usize,
+}
+
+/// Replace the shared secret for `cascade auth secret --rotate`, revoking every session a shared-secret login issued.
+///
+/// # Errors
+///
+/// [`OwnerSessionError::Random`] or a state database error.
+pub fn rotate_shared_secret(
+    db: &StateDb,
+    now: DateTime<Utc>,
+) -> Result<RotatedSecret, OwnerSessionError> {
+    let secret = generate_shared_secret()?;
+    let revoked_sessions =
+        db.replace_shared_secret_hash(&crate::db::shared_secret_hash(&secret), now)?;
+    Ok(RotatedSecret {
+        secret,
+        revoked_sessions,
+    })
+}
+
+/// Whether `presented` is the shared secret: its hash equals the stored hash, compared in constant time. `false` when no secret is set, so a caller cannot tell an unset secret from a wrong one.
+///
+/// # Errors
+///
+/// A state database error.
+pub fn verify_shared_secret(db: &StateDb, presented: &str) -> anyhow::Result<bool> {
+    let presented = crate::db::shared_secret_hash(presented);
+    let Some(stored) = db.shared_secret_hash()? else {
+        return Ok(false);
+    };
+    let differ = presented
+        .bytes()
+        .zip(stored.bytes())
+        .fold(u8::from(presented.len() != stored.len()), |acc, (a, b)| {
+            acc | (a ^ b)
+        });
+    Ok(differ == 0)
 }
 
 /// Create a pairing code for `cascade auth pair`. Only the node's own CLI calls this: printing the code to the operator is what makes redeeming it proof of control.
@@ -448,6 +507,37 @@ mod tests {
                 .unwrap();
         let other = DeviceId::new(DeviceIdentity::generate().unwrap().device_id);
         assert!(!is_owner_session(&db, &token, &other).unwrap());
+    }
+
+    #[test]
+    fn only_the_first_shared_secret_is_stored_and_it_is_shown_once() {
+        let (db, _, _) = node();
+        let now = Utc::now();
+        assert!(!verify_shared_secret(&db, "anything").unwrap());
+        let secret = create_shared_secret(&db, now).unwrap().unwrap();
+        // A second run, or a concurrent one that loses, stores nothing and gets nothing to show.
+        assert!(create_shared_secret(&db, now).unwrap().is_none());
+        assert!(verify_shared_secret(&db, &secret).unwrap());
+        assert!(!verify_shared_secret(&db, "wrong").unwrap());
+        assert_ne!(db.shared_secret_hash().unwrap().unwrap(), secret);
+    }
+
+    #[test]
+    fn rotating_the_shared_secret_revokes_the_sessions_it_issued() {
+        let (db, identity, _) = node();
+        let now = Utc::now();
+        let old = create_shared_secret(&db, now).unwrap().unwrap();
+        let by_secret =
+            issue_owner_session(&db, &identity, OwnerSessionSource::SharedSecret, now).unwrap();
+        let by_pairing =
+            issue_owner_session(&db, &identity, OwnerSessionSource::PairingCode, now).unwrap();
+
+        let rotated = rotate_shared_secret(&db, now).unwrap();
+        assert_eq!(rotated.revoked_sessions, 1);
+        assert!(!verify_shared_secret(&db, &old).unwrap());
+        assert!(verify_shared_secret(&db, &rotated.secret).unwrap());
+        assert!(db.is_token_revoked(&by_secret.claims.token_id).unwrap());
+        assert!(!db.is_token_revoked(&by_pairing.claims.token_id).unwrap());
     }
 
     #[test]

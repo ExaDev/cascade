@@ -4,7 +4,7 @@
 //! (full Drive scope). Pass `--device-code` to use the device code flow
 //! directly (headless environments, limited to `drive.file` scope).
 //!
-//! Also contains `cascade auth pair`, `cascade auth device approve` and `cascade auth secret`: the PWA logins' node-side halves, which print a pairing code, approve a device code, and manage the daemon's shared secret.
+//! Also contains `cascade auth pair`, `cascade auth device approve` and `cascade auth secret`: the PWA logins' node-side halves, which print a pairing code, approve a device code, and generate or rotate the shared secret.
 
 use anyhow::{Context as _, Result};
 use cascade_backend_gdrive::auth::{
@@ -125,21 +125,35 @@ pub fn pwa_auth(ctx: &super::CliContext, command: AuthCommands) -> Result<()> {
             println!("Approved. The web UI will connect automatically.");
             Ok(())
         }
-        AuthCommands::Secret => {
-            let existing = db
-                .get_daemon_secret()
-                .context("could not read daemon secret")?;
-            let secret = if let Some(s) = existing {
-                s
+        AuthCommands::Secret { rotate: false } => {
+            if let Some(secret) = owner_session::create_shared_secret(&db, Utc::now())
+                .context("could not create the shared secret")?
+            {
+                println!("Shared secret: {secret}");
+                println!(
+                    "Use this secret in the Cascade web UI to sign in. It is shown only now: the node stores only its hash."
+                );
             } else {
-                let generated = owner_session::generate_shared_secret()
-                    .context("could not generate a shared secret")?;
-                db.set_daemon_secret(&generated)
-                    .context("could not store daemon secret")?;
-                generated
-            };
-            println!("Daemon secret: {secret}");
-            println!("Use this secret in the Cascade web UI to authenticate.");
+                println!(
+                    "A shared secret is already set and cannot be shown again: the node stores only its hash."
+                );
+                println!(
+                    "Run `cascade auth secret --rotate` to replace it; that signs out every session that used it."
+                );
+            }
+            Ok(())
+        }
+        AuthCommands::Secret { rotate: true } => {
+            let rotated = owner_session::rotate_shared_secret(&db, Utc::now())
+                .context("could not rotate the shared secret")?;
+            println!("Shared secret: {}", rotated.secret);
+            println!(
+                "Use this secret in the Cascade web UI to sign in. It is shown only now: the node stores only its hash."
+            );
+            println!(
+                "Revoked {} session(s) signed in with the previous secret.",
+                rotated.revoked_sessions
+            );
             Ok(())
         }
     }
@@ -246,10 +260,26 @@ mod tests {
         let second = owner_session::create_pairing_code(&db, now).unwrap();
         assert_ne!(first, second);
         assert_eq!(first.len(), owner_session::MAX_CODE_CHARS);
-        assert_ne!(
-            owner_session::generate_shared_secret().unwrap(),
-            owner_session::generate_shared_secret().unwrap()
-        );
+        let secret = owner_session::create_shared_secret(&db, now)
+            .unwrap()
+            .unwrap();
+        let rotated = owner_session::rotate_shared_secret(&db, now).unwrap();
+        assert_ne!(secret, rotated.secret);
+    }
+
+    #[test]
+    fn the_shared_secret_is_shown_once_and_stored_only_as_a_hash() {
+        let dir = TempDir::new().unwrap();
+        let ctx = make_ctx(&dir);
+        let secret = |rotate| pwa_auth(&ctx, AuthCommands::Secret { rotate });
+        secret(false).unwrap();
+        secret(false).unwrap();
+        secret(true).unwrap();
+
+        let db = StateDb::open(&ctx.db_path).unwrap();
+        let stored = db.shared_secret_hash().unwrap().unwrap();
+        // The stored value is a hash, never a secret the web UI would accept.
+        assert!(!owner_session::verify_shared_secret(&db, &stored).unwrap());
     }
 
     #[test]

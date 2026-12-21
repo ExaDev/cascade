@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 
 /// Schema version tracker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -15,7 +15,7 @@ impl SchemaVersion {
     /// Current schema version.
     #[must_use]
     pub const fn current() -> Self {
-        Self(11)
+        Self(12)
     }
 }
 
@@ -23,7 +23,7 @@ impl SchemaVersion {
 type Step = (i32, fn(&Connection) -> Result<()>);
 
 /// Every migration step, in order.
-const STEPS: [Step; 11] = [
+const STEPS: [Step; 12] = [
     (1, v1_init),
     (2, v2_manage_plane),
     (3, v3_capability_tokens),
@@ -35,6 +35,7 @@ const STEPS: [Step; 11] = [
     (9, v9_parked_changes),
     (10, v10_owner_sessions),
     (11, v11_hashed_auth_codes),
+    (12, v12_owner_authority),
 ];
 
 /// Run the migration steps after `from` up to and including `to`, on `conn`, which the caller runs inside one transaction that also records `to` as the version.
@@ -494,6 +495,41 @@ fn v11_hashed_auth_codes(conn: &Connection) -> Result<()> {
             DELETE FROM daemon_secret;
             ",
         )?;
+        Ok(())
+    })
+}
+
+/// Schema v12: the shared secret stored as a hash.
+///
+/// `shared_secret` holds only the domain-tagged SHA-256 of the shared secret ([`super::shared_secret_hash`]), so the database no longer holds a credential that yields an owner session. A plaintext secret in the old `daemon_secret` table (one a schema v11 binary generated) is carried over as its hash and the plaintext row deleted; nothing writes `daemon_secret` again.
+///
+/// It runs once ([`run_once`]).
+fn v12_owner_authority(conn: &Connection) -> Result<()> {
+    run_once(conn, "v12", |conn| {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS shared_secret (
+                id            INTEGER PRIMARY KEY CHECK (id = 1),
+                secret_hash   TEXT NOT NULL,
+                created_at    INTEGER NOT NULL
+            );
+            ",
+        )?;
+        let plaintext: Option<String> = conn
+            .query_row("SELECT secret FROM daemon_secret WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if let Some(secret) = plaintext {
+            conn.execute(
+                "INSERT OR IGNORE INTO shared_secret (id, secret_hash, created_at) VALUES (1, ?1, ?2)",
+                (
+                    super::shared_secret_hash(&secret),
+                    chrono::Utc::now().timestamp(),
+                ),
+            )?;
+        }
+        conn.execute("DELETE FROM daemon_secret", [])?;
         Ok(())
     })
 }
