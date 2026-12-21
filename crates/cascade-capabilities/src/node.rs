@@ -1,7 +1,10 @@
 //! The node's state as capabilities read it, and the handlers that answer from it.
 
 use crate::{Declaration, query, schema};
-use cascade_engine::db::StateDb;
+use cascade_engine::{
+    db::{AuditEntry, StateDb},
+    manage::Grant,
+};
 use herald::{Cancellation, Contract, Handler, Outcome, PortFuture, Request};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -75,6 +78,24 @@ impl Node {
             pid_path,
             alive,
         }
+    }
+
+    /// Every grant on the node, or none when the node has never been started.
+    pub(crate) fn grants(&self) -> Result<Vec<Grant>, schema::Failure> {
+        let Some(db) = self.db()? else {
+            return Ok(vec![]);
+        };
+        db.list_grants()
+            .map(|records| records.into_iter().map(|record| record.grant).collect())
+            .map_err(|e| schema::Failure::store(&e))
+    }
+
+    /// Appends a row to the management audit log, creating the database if the node has none yet, since a record must be made before an effect whether or not anything else has run.
+    pub(crate) fn append_audit(&self, entry: &AuditEntry) -> Result<(), schema::Failure> {
+        StateDb::open(&self.db_path)
+            .and_then(|db| db.append_audit(entry))
+            .map(|_| ())
+            .map_err(|e| schema::Failure::store(&e))
     }
 
     /// The database, or `None` when the node has never been started, so a read never creates one.

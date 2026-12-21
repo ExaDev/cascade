@@ -34,7 +34,7 @@ fn seeded(dir: &Path) -> Arc<Node> {
 }
 
 async fn call(node: &Arc<Node>, who: &str, name: &str) -> Result<Outcome, DispatchError> {
-    let dispatcher = registry(node, &Arc::new(Ports)).unwrap();
+    let dispatcher = registry(node, &Arc::new(Ports::new(Arc::clone(node)))).unwrap();
     dispatcher
         .dispatch(
             Request {
@@ -62,7 +62,7 @@ fn success(outcome: Result<Outcome, DispatchError>) -> Value {
 async fn the_registry_builds_and_declares_each_read_once() {
     let dir = TempDir::new().unwrap();
     let node = seeded(dir.path());
-    let dispatcher = registry(&node, &Arc::new(Ports)).unwrap();
+    let dispatcher = registry(&node, &Arc::new(Ports::new(Arc::clone(&node)))).unwrap();
     let mut names: Vec<_> = dispatcher.contracts().map(|c| c.id.name.clone()).collect();
     names.sort();
     assert_eq!(
@@ -175,7 +175,7 @@ async fn only_the_local_owner_may_read_and_a_stranger_cannot_tell_a_capability_e
 async fn every_required_capability_is_one_the_node_knows() {
     let dir = TempDir::new().unwrap();
     let node = seeded(dir.path());
-    let dispatcher = registry(&node, &Arc::new(Ports)).unwrap();
+    let dispatcher = registry(&node, &Arc::new(Ports::new(Arc::clone(&node)))).unwrap();
     for contract in dispatcher.contracts() {
         for needed in &contract.required_capabilities {
             assert!(

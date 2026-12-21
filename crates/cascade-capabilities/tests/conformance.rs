@@ -25,7 +25,7 @@ async fn service() -> Arc<Service> {
         nowhere.join("cascade.pid"),
         dead,
     ));
-    let ports = Arc::new(Ports);
+    let ports = Arc::new(Ports::new(Arc::clone(&node)));
     let dispatcher = Arc::new(registry(&node, &ports).unwrap());
     let exposure = dispatcher
         .contracts()
