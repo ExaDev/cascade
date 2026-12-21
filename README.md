@@ -203,6 +203,7 @@ crates/
   backend-local/          Local filesystem (adopt-and-sync)
   backend-p2p/            P2P-only content-addressed store (no cloud authority; blocks local, metadata in SQLite)
   backend-composite/      One tree over several children (a P2P member plus whole-object stores), placed by replication policy
+  replica/                Replica mode: an ordinary directory kept in sync both ways with a shared folder (watcher, walk, name rules)
   presenter-nfs/          NFSv3 server
   presenter-fuse/         Linux FUSE presenter
   presenter-webdav/       WebDAV server presenter (cross-platform)

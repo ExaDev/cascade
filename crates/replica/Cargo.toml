@@ -1,0 +1,25 @@
+[package]
+name = "cascade-replica"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keeps an ordinary directory in sync both ways with a folder of a Cascade shared tree"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+cascade-backend-local = { version = "0.1.174", path = "../backend-local" }
+hex.workspace = true
+notify = "9.0.0"
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unicode-normalization = "0.1.26"
+walkdir = "2"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
