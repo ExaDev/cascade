@@ -19,3 +19,14 @@ What an operator loses and must redo:
 - `cascade auth secret` no longer reprints an existing secret, since only its hash is stored. Run `cascade auth secret --rotate` for a new one; that revokes every session the old secret signed in.
 
 To see what was revoked, run `cascade token list` (revoked tokens are marked) and `cascade grant audit`.
+
+## State database schema v13: login provenance, and the web API's request checks
+
+The node now records who approved each device code and which session minted each token through the web API, so revoking a session also revokes the sessions it approved and the tokens it minted. Sessions and tokens from before the upgrade have no recorded parent and are not affected.
+
+What an operator must check:
+
+- A node reached through a host name rather than an IP address or `localhost` (for example behind a reverse proxy that forwards its public name in `Host`) must list that name in `[web].allowed_hosts` or pass `--web-allowed-host`; requests naming any other host are refused, which stops DNS-rebinding pages.
+- Browsers may now read the API's responses only from the origin of `bundle_url`, the API's own loopback origins and `[web].cors_origins`. A PWA served from another local port needs that origin in `cors_origins`.
+- `cascade auth device approve <code>` now shows the request's details and asks for confirmation; a script that runs it without a terminal must pass `--yes`.
+- The login routes take only JSON bodies and are rate-limited per address; a client that sent `POST /v1/auth/device` without `Content-Type: application/json` must add it.
