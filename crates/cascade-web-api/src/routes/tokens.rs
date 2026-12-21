@@ -24,10 +24,13 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/tokens/{id}/revoke", post(revoke))
 }
 
-/// `GET /v1/tokens` — capability: any verified session.
+/// `GET /v1/tokens` — capability: any verified session. An owner session sees
+/// every token the node issued; any other session sees only the tokens issued
+/// to its own bearer and those it minted, so it learns nothing of the owner
+/// sessions or of other bearers.
 async fn list(
     State(state): State<AppState>,
-    _session: Session,
+    session: Session,
 ) -> Result<Json<TokensResponse>, ApiError> {
     let db = state.engine.db();
     let revoked: HashSet<String> = db
@@ -37,6 +40,11 @@ async fn list(
         .list_tokens()
         .map_err(|e| ApiError::internal(format!("could not list tokens: {e}")))?
         .into_iter()
+        .filter(|record| {
+            session.class == SessionClass::Owner
+                || record.token.claims.bearer == *session.caller()
+                || record.minted_by.as_deref() == Some(session.claims.token_id.as_str())
+        })
         .map(|record| {
             let claims = &record.token.claims;
             TokenView {

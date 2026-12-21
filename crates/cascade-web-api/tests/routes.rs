@@ -892,6 +892,42 @@ async fn revoking_an_owner_session_revokes_the_sessions_it_approved_and_the_toke
 }
 
 #[tokio::test]
+async fn a_session_that_is_not_an_owner_lists_only_its_own_tokens() {
+    let h = Harness::new();
+    let (owner, owner_device) = h.owner_session().await;
+    let (peer_token, peer) = node_issued_peer_token(&h);
+    h.state
+        .engine
+        .db()
+        .insert_token(&peer_token, Utc::now())
+        .unwrap();
+    let listed = |body: Value| -> Vec<String> {
+        let parsed: cascade_web_api::schemas::tokens::TokensResponse =
+            serde_json::from_value(body).unwrap();
+        parsed
+            .tokens
+            .into_iter()
+            .map(|view| view.token_id)
+            .collect()
+    };
+
+    let (status, _, body) = h.send(authed_get("/v1/tokens", &peer_token, &peer)).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        listed(body),
+        std::slice::from_ref(&peer_token.claims.token_id)
+    );
+
+    let (status, _, body) = h
+        .send(authed_get("/v1/tokens", &owner, &owner_device))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let all = listed(body);
+    assert!(all.contains(&owner.claims.token_id));
+    assert!(all.contains(&peer_token.claims.token_id));
+}
+
+#[tokio::test]
 async fn auth_device_approved_by_the_cli_yields_an_owner_session() {
     // `cascade auth device approve` approves through the node's state database.
     let h = Harness::new();
