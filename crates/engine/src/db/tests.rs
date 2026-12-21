@@ -15,7 +15,7 @@ fn reopening_a_database_records_the_current_version_and_reruns_no_migration() {
     let path = dir.path().join("state.db");
     {
         let db = StateDb::open(&path).unwrap();
-        db.set_daemon_secret("kept").unwrap();
+        db.insert_shared_secret_hash("kept", Utc::now()).unwrap();
         let conn = db.conn.lock().unwrap();
         assert_eq!(
             StateDb::get_version(&conn).unwrap(),
@@ -23,7 +23,7 @@ fn reopening_a_database_records_the_current_version_and_reruns_no_migration() {
         );
     }
     let db = StateDb::open(&path).unwrap();
-    assert_eq!(db.get_daemon_secret().unwrap().as_deref(), Some("kept"));
+    assert_eq!(db.shared_secret_hash().unwrap().as_deref(), Some("kept"));
 }
 
 #[test]

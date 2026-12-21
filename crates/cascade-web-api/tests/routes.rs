@@ -114,20 +114,29 @@ impl Harness {
         .unwrap()
     }
 
+    /// The node's shared secret, generated on first use as `cascade auth secret` does.
+    fn shared_secret(&self) -> String {
+        let db = self.state.engine.db();
+        if let Some(secret) = owner_session::create_shared_secret(db, Utc::now()).unwrap() {
+            return secret;
+        }
+        owner_session::rotate_shared_secret(db, Utc::now())
+            .unwrap()
+            .secret
+    }
+
     /// Obtain an owner session the way the PWA does, through the shared-secret
     /// login, and return the token with the bearer device it must be presented
     /// as.
     async fn owner_session(&self) -> (CapabilityToken, DeviceId) {
-        self.state
-            .engine
-            .db()
-            .set_daemon_secret("owner-test-secret")
-            .unwrap();
+        let secret = self.shared_secret();
         let req = Request::builder()
             .method("POST")
             .uri("/v1/auth/secret")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"secret":"owner-test-secret"}"#))
+            .body(Body::from(
+                serde_json::json!({ "secret": secret }).to_string(),
+            ))
             .unwrap();
         let (status, _, body) = self.send(req).await;
         assert_eq!(status, StatusCode::OK, "secret login: {body}");
@@ -584,58 +593,53 @@ async fn auth_device_approved_by_the_cli_yields_an_owner_session() {
     assert_eq!(h.session_class(&token, &bearer_device).await, "owner");
 }
 
-#[tokio::test]
-async fn auth_secret_no_secret_configured_returns_forbidden() {
-    let h = Harness::new();
-    let req = Request::builder()
+/// A shared-secret login with `secret`.
+fn secret_login(secret: &str) -> Request<Body> {
+    Request::builder()
         .method("POST")
         .uri("/v1/auth/secret")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"secret":"any-value"}"#))
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
-    assert_error_code(&body, "forbidden");
+        .body(Body::from(
+            serde_json::json!({ "secret": secret }).to_string(),
+        ))
+        .unwrap()
 }
 
 #[tokio::test]
-async fn auth_secret_wrong_secret_returns_401() {
+async fn auth_secret_answers_the_same_whether_or_not_a_secret_is_set() {
     let h = Harness::new();
-    h.state
-        .engine
-        .db()
-        .set_daemon_secret("correct-secret")
-        .unwrap();
-
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/auth/secret")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"secret":"wrong-secret"}"#))
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-    assert_error_code(&body, "unauthorised");
+    let (unset_status, _, unset_body) = h.send(secret_login("any-value")).await;
+    h.shared_secret();
+    let (wrong_status, _, wrong_body) = h.send(secret_login("any-value")).await;
+    assert_eq!(unset_status, StatusCode::UNAUTHORIZED, "body: {unset_body}");
+    assert_eq!(wrong_status, StatusCode::UNAUTHORIZED, "body: {wrong_body}");
+    assert_eq!(
+        unset_body.pointer("/error/message"),
+        wrong_body.pointer("/error/message")
+    );
+    assert_error_code(&unset_body, "unauthorised");
 }
 
 #[tokio::test]
 async fn auth_secret_correct_secret_issues_token() {
     let h = Harness::new();
-    h.state.engine.db().set_daemon_secret("my-secret").unwrap();
-
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/auth/secret")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"secret":"my-secret"}"#))
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
+    let secret = h.shared_secret();
+    let (status, _, body) = h.send(secret_login(&secret)).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     // The response body is a `CapabilityToken` JSON object.
     assert!(
         body.get("claims").is_some(),
         "expected token in body: {body}"
     );
+}
+
+#[tokio::test]
+async fn auth_secret_refuses_the_stored_hash() {
+    let h = Harness::new();
+    h.shared_secret();
+    let stored = h.state.engine.db().shared_secret_hash().unwrap().unwrap();
+    let (status, _, body) = h.send(secret_login(&stored)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
 }
 
 // ── Backends route tests ──────────────────────────────────────────────────────

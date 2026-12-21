@@ -52,6 +52,21 @@ fn enable_wal(conn: &Connection) -> Result<()> {
 #[cfg(feature = "native")]
 const SQLITE_SIDE_FILE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+/// The domain tag of the shared secret's stored hash, distinct from the tags of the login-code hashes.
+#[cfg(feature = "native")]
+const SHARED_SECRET_HASH_DOMAIN: &[u8] = b"cascade-shared-secret-v1\0";
+
+/// The stored form of the shared secret: the hex SHA-256 of a domain tag and the secret. The secret is 128 random bits, so a fast hash leaves nothing to guess from the stored value.
+#[cfg(feature = "native")]
+#[must_use]
+pub fn shared_secret_hash(secret: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(SHARED_SECRET_HASH_DOMAIN);
+    hasher.update(secret.as_bytes());
+    data_encoding::HEXLOWER.encode(&hasher.finalize())
+}
+
 #[cfg(feature = "native")]
 /// Cap a logical `u64` size into the `i64` range `SQLite` stores integers in,
 /// for binding via `Option::map`. A real file never exceeds `i64::MAX` bytes
@@ -91,7 +106,7 @@ impl StateDb {
     /// Open (or create) the state database at the given path.
     /// Creates the directory and initialises the schema if needed.
     ///
-    /// The database holds every issued token, so on Unix it is created readable by the owning user only, before `SQLite` opens it, and an existing database and its write-ahead log and shared-memory files are narrowed to the owner (see [`cascade_private_fs`]; `SQLite` creates the log and shared-memory files with the database file's mode). A missing directory is created private; an existing one keeps its mode.
+    /// The database holds every issued token and the shared-secret hash, so on Unix it is created readable by the owning user only, before `SQLite` opens it, and an existing database and its write-ahead log and shared-memory files are narrowed to the owner (see [`cascade_private_fs`]; `SQLite` creates the log and shared-memory files with the database file's mode). A missing directory is created private; an existing one keeps its mode.
     ///
     /// # Errors
     ///
@@ -1426,32 +1441,39 @@ impl StateDb {
         Ok(rows > 0)
     }
 
-    // ── Daemon shared secret ──
+    // ── Shared secret ──
 
-    /// Get the daemon shared secret, if one has been generated.
-    pub fn get_daemon_secret(&self) -> Result<Option<String>> {
+    /// The stored hash of the shared secret, if one has been set.
+    pub fn shared_secret_hash(&self) -> Result<Option<String>> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        let mut stmt = conn.prepare("SELECT secret FROM daemon_secret WHERE id = 1")?;
-        let row = stmt
-            .query_row([], |row| row.get::<_, String>(0))
-            .optional()?;
-        Ok(row)
+        Ok(conn
+            .query_row(
+                "SELECT secret_hash FROM shared_secret WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
-    /// Set (or replace) the daemon shared secret.
-    pub fn set_daemon_secret(&self, secret: &str) -> Result<()> {
+    /// Store `secret_hash` as the shared secret's hash unless one is already stored, in one statement, so of two concurrent callers exactly one stores its secret. Returns whether this call stored it.
+    pub fn insert_shared_secret_hash(
+        &self,
+        secret_hash: &str,
+        created_at: DateTime<Utc>,
+    ) -> Result<bool> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        conn.execute(
-            "INSERT OR REPLACE INTO daemon_secret (id, secret, created_at) VALUES (1, ?1, ?2)",
-            (secret, Utc::now().to_rfc3339()),
+        let rows = conn.execute(
+            "INSERT INTO shared_secret (id, secret_hash, created_at) VALUES (1, ?1, ?2)
+             ON CONFLICT (id) DO NOTHING",
+            (secret_hash, created_at.timestamp()),
         )?;
-        Ok(())
+        Ok(rows == 1)
     }
 
     /// Insert or replace a quarantine record. A newer proposal for the same
@@ -1996,6 +2018,8 @@ fn insert_token_row(
 
 #[cfg(feature = "p2p")]
 mod owner_auth;
+#[cfg(feature = "p2p")]
+pub(crate) use owner_auth::SHARED_SECRET_SOURCE;
 #[cfg(feature = "p2p")]
 pub use owner_auth::{AuthCodeKey, AuthCodeKind, AuthCodeState, AuthCodeStatus};
 

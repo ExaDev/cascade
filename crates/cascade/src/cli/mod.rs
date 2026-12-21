@@ -556,8 +556,12 @@ pub enum AuthCommands {
         command: DeviceCommands,
     },
 
-    /// Show or generate the daemon shared secret
-    Secret,
+    /// Generate the shared secret the web UI signs in with, shown once; only its hash is stored
+    Secret {
+        /// Replace the shared secret with a new one and revoke every session signed in with the old one
+        #[arg(long)]
+        rotate: bool,
+    },
 }
 
 #[derive(Subcommand)]

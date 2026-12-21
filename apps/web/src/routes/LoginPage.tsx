@@ -178,7 +178,7 @@ function ConnectedLoginPage() {
 
       {tab === 'secret' && (
         <form onSubmit={(ev) => { void handleSecret(ev); }}>
-          <p class="muted">Run <code>cascade auth secret</code> on the daemon host to get the secret.</p>
+          <p class="muted">Run <code>cascade auth secret</code> on the daemon host to get the secret. It is shown once; <code>cascade auth secret --rotate</code> replaces it.</p>
           <input
             type="password"
             value={secret}

@@ -19,6 +19,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use cascade_engine::engine::{Engine, EngineConfig};
+use cascade_engine::manage::owner_session;
 use cascade_engine::manage::{Capability, CapabilityToken, DeviceId, Scope};
 use cascade_p2p::identity::DeviceIdentity;
 use cascade_web_api::auth::BEARER_DEVICE_HEADER;
@@ -280,16 +281,16 @@ async fn missing_bearer_device_header_is_unauthorised() {
 async fn session_returns_owner_view() {
     let h = Harness::new();
     // Owner follows only from a login: here the shared-secret one the PWA uses.
-    h.state
-        .engine
-        .db()
-        .set_daemon_secret("contract-secret")
+    let secret = owner_session::create_shared_secret(h.state.engine.db(), Utc::now())
+        .unwrap()
         .unwrap();
     let login = Request::builder()
         .method("POST")
         .uri("/v1/auth/secret")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"secret":"contract-secret"}"#))
+        .body(Body::from(
+            serde_json::json!({ "secret": secret }).to_string(),
+        ))
         .unwrap();
     let (login_status, _, login_body) = h.send(login).await;
     assert_eq!(login_status, StatusCode::OK, "login: {login_body}");

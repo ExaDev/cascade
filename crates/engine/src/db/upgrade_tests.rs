@@ -6,8 +6,8 @@ use std::sync::{Arc, Barrier};
 use chrono::{Duration, Utc};
 use rusqlite::Connection;
 
-use super::StateDb;
 use super::schema::{self, SchemaVersion};
+use super::{StateDb, shared_secret_hash};
 
 /// A database file at schema v9, the last version released before owner sessions, as a released binary leaves it.
 fn v9_database(dir: &Path) -> PathBuf {
@@ -28,12 +28,47 @@ fn rewrite_version(path: &Path, version: SchemaVersion) {
     StateDb::set_version(&conn, version).unwrap();
 }
 
-fn auth_codes(db: &StateDb) -> i64 {
-    db.conn
+#[test]
+fn upgrading_keeps_a_plaintext_secret_only_as_its_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = v9_database(dir.path());
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO daemon_secret (id, secret, created_at) VALUES (1, 'generated-by-v11', 'then')",
+            [],
+        )
+        .unwrap();
+    }
+    // A v9 database has the old `auth_codes` shape, so v11 rebuilds it and clears the secret before v12 could carry it over.
+    let db = StateDb::open(&path).unwrap();
+    assert_eq!(db.shared_secret_hash().unwrap(), None);
+
+    // A database a v11 binary migrated has the hashed `auth_codes` and may hold a secret it generated; v12 keeps that secret, as a hash only.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        schema::migrate(&conn, SchemaVersion(0), SchemaVersion(11)).unwrap();
+        StateDb::set_version(&conn, SchemaVersion(11)).unwrap();
+        conn.execute(
+            "INSERT INTO daemon_secret (id, secret, created_at) VALUES (1, 'generated-by-v11', 'then')",
+            [],
+        )
+        .unwrap();
+    }
+    let db = StateDb::open(&path).unwrap();
+    assert_eq!(
+        db.shared_secret_hash().unwrap(),
+        Some(shared_secret_hash("generated-by-v11"))
+    );
+    let plaintext_rows: i64 = db
+        .conn
         .lock()
         .unwrap()
-        .query_row("SELECT COUNT(*) FROM auth_codes", [], |row| row.get(0))
-        .unwrap()
+        .query_row("SELECT COUNT(*) FROM daemon_secret", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(plaintext_rows, 0);
 }
 
 #[test]
@@ -43,7 +78,8 @@ fn an_old_binary_rewriting_its_version_does_not_rerun_destructive_steps() {
     {
         let db = StateDb::open(&path).unwrap();
         // State the operator created after upgrading: a regenerated secret and a pending login code.
-        db.set_daemon_secret("regenerated").unwrap();
+        db.insert_shared_secret_hash(&shared_secret_hash("regenerated"), Utc::now())
+            .unwrap();
         db.insert_pairing_code("code-hash", Utc::now(), Utc::now() + Duration::minutes(5))
             .unwrap();
     }
@@ -51,8 +87,17 @@ fn an_old_binary_rewriting_its_version_does_not_rerun_destructive_steps() {
 
     let db = StateDb::open(&path).unwrap();
     assert_eq!(version(&db), SchemaVersion::current());
-    assert_eq!(db.get_daemon_secret().unwrap().as_deref(), Some("regenerated"));
-    assert_eq!(auth_codes(&db), 1);
+    assert_eq!(
+        db.shared_secret_hash().unwrap(),
+        Some(shared_secret_hash("regenerated"))
+    );
+    let codes: i64 = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM auth_codes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(codes, 1);
 }
 
 #[test]
@@ -73,7 +118,13 @@ fn a_database_v11_migrated_before_markers_existed_is_not_rebuilt() {
         .unwrap();
     }
     let db = StateDb::open(&path).unwrap();
-    assert_eq!(auth_codes(&db), 1);
+    let codes: i64 = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM auth_codes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(codes, 1);
 }
 
 #[test]
@@ -132,7 +183,7 @@ mod permissions {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("config").join("state.db");
         let db = StateDb::open(&path).unwrap();
-        db.set_daemon_secret("written").unwrap();
+        db.insert_shared_secret_hash("hash", Utc::now()).unwrap();
         assert_eq!(mode(path.parent().unwrap()), 0o700);
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&side(&path, "-wal")), 0o600);
