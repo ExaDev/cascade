@@ -1968,3 +1968,201 @@ async fn holdings_of_an_absent_path_is_not_found() {
     assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
     assert_error_code(&body, "not_found");
 }
+
+// ── Route authentication guard ────────────────────────────────────────────────
+//
+// Every route must refuse a request that carries no session, except the routes
+// below. The router cannot list its routes, so the test reads every
+// `.route(...)` registration from the route modules and sends each method a
+// bare request. A new route that issues, widens or revokes authority, or
+// changes grants or shares, without taking a `Session` therefore fails here.
+
+/// Routes that answer without a session: health, the bundle manifest, and the
+/// logins (each of which issues an owner session only on proof of control of
+/// the node).
+const PUBLIC_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/v1/health"),
+    ("GET", "/v1/bundle"),
+    ("POST", "/v1/auth/pair"),
+    ("POST", "/v1/auth/secret"),
+    ("POST", "/v1/auth/device"),
+    ("POST", "/v1/auth/device/poll"),
+];
+
+/// Routes authorised by a credential other than a session, which must still
+/// refuse a request that carries none: the terminal websocket takes a
+/// single-use ticket from the authenticated `POST /v1/exec/ticket`.
+const TICKET_ROUTES: &[(&str, &str)] = &[("GET", "/v1/exec/ws")];
+
+/// The HTTP methods a method router can register.
+const ROUTE_METHODS: &[&str] = &["get", "head", "post", "put", "delete", "patch", "options"];
+
+/// The registrations the scan cannot see through; a route module must use
+/// `.route(path, methods)` only.
+const OPAQUE_REGISTRATIONS: &[&str] = &[
+    ".nest(",
+    ".nest_service(",
+    ".route_service(",
+    ".fallback(",
+    ".merge(",
+];
+
+/// The text of the method-router expression that starts at `rest`, up to the
+/// `)` closing the `.route(` call.
+fn method_router_expression(rest: &str) -> &str {
+    let mut depth = 0usize;
+    for (index, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth == 0 => return rest.get(..index).unwrap(),
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    panic!("unterminated .route( call");
+}
+
+/// The methods a method-router expression registers (`get(list).post(create)`,
+/// `axum::routing::delete(remove)`).
+fn methods_in(expression: &str) -> Vec<String> {
+    let mut methods = Vec::new();
+    for method in ROUTE_METHODS {
+        let call = format!("{method}(");
+        let mut from = 0;
+        while let Some(found) = expression.get(from..).and_then(|tail| tail.find(&call)) {
+            let at = from + found;
+            let preceding = expression.get(..at).and_then(|head| head.chars().last());
+            if preceding.is_none_or(|c| c == '.' || c == ':' || c.is_whitespace()) {
+                methods.push(method.to_ascii_uppercase());
+            }
+            from = at + call.len();
+        }
+    }
+    methods
+}
+
+/// Every `(method, path)` the route modules register.
+fn registered_routes() -> Vec<(String, String)> {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let router_source = std::fs::read_to_string(manifest.join("src").join("router.rs")).unwrap();
+    let merged: Vec<&str> = router_source
+        .split(".merge(routes::")
+        .skip(1)
+        .map(|tail| tail.split("::").next().unwrap())
+        .collect();
+    assert!(!merged.is_empty(), "router.rs merges no route modules");
+
+    let mut routes = Vec::new();
+    for module in merged {
+        let file = manifest
+            .join("src")
+            .join("routes")
+            .join(format!("{module}.rs"));
+        let source = std::fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", file.display()))
+            .replace("\r\n", "\n");
+        for opaque in OPAQUE_REGISTRATIONS {
+            assert!(
+                !source.contains(opaque),
+                "{module}.rs registers routes with `{opaque}`, which this guard cannot enumerate"
+            );
+        }
+        for registration in source.split(".route(").skip(1) {
+            let registration = registration.trim_start();
+            let path_and_rest = registration.strip_prefix('"').unwrap();
+            let (path, rest) = path_and_rest.split_once('"').unwrap();
+            let expression = method_router_expression(rest.trim_start().strip_prefix(',').unwrap());
+            let methods = methods_in(expression);
+            assert!(
+                !methods.is_empty(),
+                "no methods found for {path} in {module}.rs"
+            );
+            for method in methods {
+                routes.push((method, path.to_owned()));
+            }
+        }
+    }
+    routes
+}
+
+/// A concrete URI for a route path, filling each `{param}` and `{*wildcard}`.
+fn concrete_uri(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            if segment.starts_with("{*") {
+                "placeholder/nested"
+            } else if segment.starts_with('{') {
+                "placeholder"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[test]
+fn the_route_scan_reads_methods_from_every_registration_shape() {
+    assert_eq!(methods_in("get(list).post(create)"), ["GET", "POST"]);
+    assert_eq!(methods_in("axum::routing::delete(remove)"), ["DELETE"]);
+    assert_eq!(
+        methods_in("get(get_file)\n.head(head_file)\n.put(put_file)"),
+        ["GET", "HEAD", "PUT"]
+    );
+    assert!(methods_in("post(target_post)").contains(&"POST".to_owned()));
+    assert_eq!(
+        concrete_uri("/v1/files/{folder}/entries/{*path}"),
+        "/v1/files/placeholder/entries/placeholder/nested"
+    );
+}
+
+#[tokio::test]
+async fn every_route_outside_the_allow_list_requires_a_session() {
+    let h = Harness::new();
+    h.set_ready();
+    let routes = registered_routes();
+    for (method, path) in PUBLIC_ROUTES.iter().chain(TICKET_ROUTES) {
+        assert!(
+            routes.iter().any(|(m, p)| m == method && p == path),
+            "allow-listed route {method} {path} is no longer registered"
+        );
+    }
+
+    let mut unguarded = Vec::new();
+    for (method, path) in &routes {
+        let entry = (method.as_str(), path.as_str());
+        let request = Request::builder()
+            .method(method.as_str())
+            .uri(concrete_uri(path))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (status, _, _) = h.send(request).await;
+        if PUBLIC_ROUTES.contains(&entry) {
+            // A public route must really answer without a session, or the
+            // allow-list hides a gated route.
+            assert!(
+                ![
+                    StatusCode::UNAUTHORIZED,
+                    StatusCode::NOT_FOUND,
+                    StatusCode::METHOD_NOT_ALLOWED
+                ]
+                .contains(&status),
+                "allow-listed route {method} {path} -> {status}"
+            );
+            continue;
+        }
+        let refused = if TICKET_ROUTES.contains(&entry) {
+            status.is_client_error()
+        } else {
+            status == StatusCode::UNAUTHORIZED
+        };
+        if !refused {
+            unguarded.push(format!("{method} {path} -> {status}"));
+        }
+    }
+    assert!(
+        unguarded.is_empty(),
+        "routes answer a request that carries no session: {unguarded:#?}"
+    );
+}
