@@ -573,10 +573,16 @@ pub enum AuthCommands {
 
 #[derive(Subcommand)]
 pub enum DeviceCommands {
-    /// Approve a device code shown in the web UI, signing that browser in as this node's owner
+    /// Approve a device code shown in the web UI, signing that browser in as this node's owner.
+    /// Shows when and from where the code was requested and asks for confirmation.
     Approve {
         /// The device code shown in the web UI
         code: String,
+
+        /// Approve without asking, after checking the request details yourself (required when
+        /// stdin is not a terminal)
+        #[arg(long)]
+        yes: bool,
     },
 }
 
