@@ -667,6 +667,7 @@ dependencies = [
  "cascade-exec",
  "cascade-expr",
  "cascade-p2p",
+ "cascade-private-fs",
  "chrono",
  "data-encoding",
  "js-sys",

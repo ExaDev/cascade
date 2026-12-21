@@ -21,6 +21,10 @@ use std::sync::Mutex;
 
 // ───────────── Native-only: StateDb (rusqlite-backed) ─────────────
 
+/// The files `SQLite` keeps beside a database in write-ahead-log mode (and the rollback journal before the switch), which hold copies of its pages.
+#[cfg(feature = "native")]
+const SQLITE_SIDE_FILE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
 #[cfg(feature = "native")]
 /// Cap a logical `u64` size into the `i64` range `SQLite` stores integers in,
 /// for binding via `Option::map`. A real file never exceeds `i64::MAX` bytes
@@ -59,9 +63,21 @@ impl std::fmt::Debug for StateDb {
 impl StateDb {
     /// Open (or create) the state database at the given path.
     /// Creates the directory and initialises the schema if needed.
+    ///
+    /// The database holds every issued token, so on Unix it is created readable by the owning user only, before `SQLite` opens it, and an existing database and its write-ahead log and shared-memory files are narrowed to the owner (see [`cascade_private_fs`]; `SQLite` creates the log and shared-memory files with the database file's mode). A missing directory is created private; an existing one keeps its mode.
+    ///
+    /// # Errors
+    ///
+    /// An error creating or narrowing the files, opening the database, or migrating it.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            cascade_private_fs::create_private_dir_all(parent)?;
+        }
+        cascade_private_fs::ensure_private_file(path)?;
+        for suffix in SQLITE_SIDE_FILE_SUFFIXES {
+            let mut side = path.as_os_str().to_owned();
+            side.push(suffix);
+            cascade_private_fs::restrict_file_if_present(Path::new(&side))?;
         }
 
         let conn = Connection::open(path)?;
@@ -1947,3 +1963,5 @@ pub use owner_auth::{AuthCodeKey, AuthCodeKind, AuthCodeState, AuthCodeStatus};
 
 #[cfg(all(test, feature = "native"))]
 mod tests;
+#[cfg(all(test, feature = "p2p"))]
+mod upgrade_tests;
