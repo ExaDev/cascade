@@ -1,13 +1,15 @@
-//! Opening and upgrading the state database: the migration runs once and atomically, never reruns a destructive step, refuses a newer schema, and leaves the files readable by their owner only.
+//! Opening and upgrading the state database: the migration runs once and atomically, never reruns a destructive step, refuses a newer schema, revokes the tokens the old owner path could have minted, and leaves the files readable by their owner only.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
+use cascade_p2p::identity::DeviceIdentity;
 use chrono::{Duration, Utc};
 use rusqlite::Connection;
 
-use super::schema::{self, SchemaVersion};
+use super::schema::{self, SchemaVersion, UPGRADE_AUDIT_ACTOR};
 use super::{StateDb, shared_secret_hash};
+use crate::manage::{Capability, CapabilityToken, DeviceId, Scope};
 
 /// A database file at schema v9, the last version released before owner sessions, as a released binary leaves it.
 fn v9_database(dir: &Path) -> PathBuf {
@@ -18,14 +20,117 @@ fn v9_database(dir: &Path) -> PathBuf {
     path
 }
 
+fn token(identity: &DeviceIdentity, id: &str, bearer: &str) -> CapabilityToken {
+    CapabilityToken::issue(
+        id,
+        identity,
+        &DeviceId::new(bearer.to_owned()),
+        Capability::PinWrite,
+        Scope::folder("/work"),
+        Utc::now() + Duration::days(30),
+    )
+    .unwrap()
+}
+
+/// Insert `token` into a v9 `capability_tokens` table, which has no provenance column yet.
+fn insert_v9_token(conn: &Connection, token: &CapabilityToken) {
+    let claims = &token.claims;
+    let (scope_kind, scope_path) = claims.scope.to_columns();
+    conn.execute(
+        "INSERT INTO capability_tokens
+             (token_id, issuer, bearer, capability, scope_kind, scope_path, expires, issued_at, token_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        (
+            &claims.token_id,
+            claims.issuer.as_str(),
+            claims.bearer.as_str(),
+            claims.capability.as_wire(),
+            scope_kind,
+            scope_path,
+            claims.expires.timestamp(),
+            Utc::now().timestamp(),
+            serde_json::to_string(token).unwrap(),
+        ),
+    )
+    .unwrap();
+}
+
+/// Record `token` as `cascade token issue` does: the token row and its audit row, with the node as actor.
+fn record_cli_issue(conn: &Connection, token: &CapabilityToken) {
+    insert_v9_token(conn, token);
+    conn.execute(
+        "INSERT INTO manage_audit
+             (timestamp, actor_device, capability, scope_kind, scope_path, command, outcome)
+         VALUES (?1, ?2, 'pin:write', 'folder', '/work', ?3, 'allowed')",
+        (
+            Utc::now().timestamp(),
+            token.claims.issuer.as_str(),
+            format!(
+                "token issue {} to {}",
+                token.claims.token_id,
+                token.claims.bearer.as_str()
+            ),
+        ),
+    )
+    .unwrap();
+}
+
 fn version(db: &StateDb) -> SchemaVersion {
     StateDb::get_version(&db.conn.lock().unwrap()).unwrap()
+}
+
+fn upgrade_audit_rows(db: &StateDb) -> Vec<String> {
+    db.list_audit()
+        .unwrap()
+        .into_iter()
+        .filter(|record| record.entry.actor_device.as_str() == UPGRADE_AUDIT_ACTOR)
+        .map(|record| record.entry.command)
+        .collect()
 }
 
 /// Write `version` as the stored schema version, as a binary from before schema v10 does after rerunning its migrations on every open.
 fn rewrite_version(path: &Path, version: SchemaVersion) {
     let conn = Connection::open(path).unwrap();
     StateDb::set_version(&conn, version).unwrap();
+}
+
+#[test]
+fn upgrading_revokes_every_token_the_old_owner_path_could_have_minted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = v9_database(dir.path());
+    let node = DeviceIdentity::generate().unwrap();
+    let cli_issued = token(&node, "cli-issued", "peer-a");
+    let web_minted = token(&node, "web-minted", "peer-b");
+    let already_revoked = token(&node, "already-revoked", "peer-c");
+    {
+        let conn = Connection::open(&path).unwrap();
+        record_cli_issue(&conn, &cli_issued);
+        insert_v9_token(&conn, &web_minted);
+        insert_v9_token(&conn, &already_revoked);
+        conn.execute(
+            "INSERT INTO token_revocations (token_id, revoked_at) VALUES ('already-revoked', 1)",
+            [],
+        )
+        .unwrap();
+        // An audit row naming the web-minted token but written by another actor does not make it traceable.
+        conn.execute(
+            "INSERT INTO manage_audit
+                 (timestamp, actor_device, capability, scope_kind, scope_path, command, outcome)
+             VALUES (1, 'pwa-someone', 'grant:admin', 'node', NULL, 'token issue web-minted to peer-b', 'allowed')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let db = StateDb::open(&path).unwrap();
+    assert_eq!(version(&db), SchemaVersion::current());
+    assert!(!db.is_token_revoked("cli-issued").unwrap());
+    assert!(db.is_token_revoked("web-minted").unwrap());
+    assert!(db.is_token_revoked("already-revoked").unwrap());
+    assert_eq!(
+        upgrade_audit_rows(&db),
+        ["token revoke 1 tokens issued before owner sessions"]
+    );
 }
 
 #[test]
@@ -75,12 +180,15 @@ fn upgrading_keeps_a_plaintext_secret_only_as_its_hash() {
 fn an_old_binary_rewriting_its_version_does_not_rerun_destructive_steps() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
+    let node = DeviceIdentity::generate().unwrap();
     {
         let db = StateDb::open(&path).unwrap();
-        // State the operator created after upgrading: a regenerated secret and a pending login code.
+        // State the operator created after upgrading: a regenerated secret, a pending login code and a token minted through the web API.
         db.insert_shared_secret_hash(&shared_secret_hash("regenerated"), Utc::now())
             .unwrap();
         db.insert_pairing_code("code-hash", Utc::now(), Utc::now() + Duration::minutes(5))
+            .unwrap();
+        db.insert_token(&token(&node, "minted-since", "peer"), Utc::now())
             .unwrap();
     }
     rewrite_version(&path, SchemaVersion(9));
@@ -91,6 +199,7 @@ fn an_old_binary_rewriting_its_version_does_not_rerun_destructive_steps() {
         db.shared_secret_hash().unwrap(),
         Some(shared_secret_hash("regenerated"))
     );
+    assert!(!db.is_token_revoked("minted-since").unwrap());
     let codes: i64 = db
         .conn
         .lock()
@@ -138,9 +247,14 @@ fn a_database_newer_than_the_binary_is_refused() {
 }
 
 #[test]
-fn concurrent_opens_of_a_v9_database_all_succeed_and_migrate_it() {
+fn concurrent_opens_of_a_v9_database_migrate_exactly_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = v9_database(dir.path());
+    let node = DeviceIdentity::generate().unwrap();
+    {
+        let conn = Connection::open(&path).unwrap();
+        insert_v9_token(&conn, &token(&node, "untraced", "peer"));
+    }
 
     let openers = 4;
     let barrier = Arc::new(Barrier::new(openers));
@@ -160,6 +274,8 @@ fn concurrent_opens_of_a_v9_database_all_succeed_and_migrate_it() {
 
     let db = StateDb::open(&path).unwrap();
     assert_eq!(version(&db), SchemaVersion::current());
+    assert_eq!(upgrade_audit_rows(&db).len(), 1);
+    assert!(db.is_token_revoked("untraced").unwrap());
 }
 
 #[cfg(unix)]

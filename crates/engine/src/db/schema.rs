@@ -499,11 +499,16 @@ fn v11_hashed_auth_codes(conn: &Connection) -> Result<()> {
     })
 }
 
-/// Schema v12: the shared secret stored as a hash.
+/// The `manage_audit` actor recorded for the tokens the v12 step revokes: no device acted, the upgrade did.
+pub const UPGRADE_AUDIT_ACTOR: &str = "schema-upgrade-v12";
+
+/// Schema v12: the shared secret stored as a hash, and the tokens the unauthenticated owner path could have minted revoked.
 ///
 /// `shared_secret` holds only the domain-tagged SHA-256 of the shared secret ([`super::shared_secret_hash`]), so the database no longer holds a credential that yields an owner session. A plaintext secret in the old `daemon_secret` table (one a schema v11 binary generated) is carried over as its hash and the plaintext row deleted; nothing writes `daemon_secret` again.
 ///
-/// It runs once ([`run_once`]).
+/// Before schema v10 the web API treated every root token this node signed as an owner, and its logins issued one to any caller, so an owner token could be had without proof of control and could mint further tokens of any capability, scope, bearer and expiry. None of those can be told apart from a legitimate token afterwards, so this step revokes every unrevoked token that is neither an owner session from a v10 login nor one `cascade token issue` recorded in the audit log (the row `token issue <id> to <bearer>` with the node as actor, which only the CLI writes). Operators lose their browser logins from before the upgrade and any token minted through the web API, and must sign in again and reissue those; tokens issued with `cascade token issue` keep working. One audit row records how many tokens were revoked.
+///
+/// It runs once ([`run_once`]): a rerun would revoke tokens minted through the web API since the upgrade.
 fn v12_owner_authority(conn: &Connection) -> Result<()> {
     run_once(conn, "v12", |conn| {
         conn.execute_batch(
@@ -515,6 +520,7 @@ fn v12_owner_authority(conn: &Connection) -> Result<()> {
             );
             ",
         )?;
+        let now = chrono::Utc::now().timestamp();
         let plaintext: Option<String> = conn
             .query_row("SELECT secret FROM daemon_secret WHERE id = 1", [], |row| {
                 row.get(0)
@@ -523,13 +529,36 @@ fn v12_owner_authority(conn: &Connection) -> Result<()> {
         if let Some(secret) = plaintext {
             conn.execute(
                 "INSERT OR IGNORE INTO shared_secret (id, secret_hash, created_at) VALUES (1, ?1, ?2)",
-                (
-                    super::shared_secret_hash(&secret),
-                    chrono::Utc::now().timestamp(),
-                ),
+                (super::shared_secret_hash(&secret), now),
             )?;
         }
         conn.execute("DELETE FROM daemon_secret", [])?;
+
+        let revoked = conn.execute(
+            "INSERT INTO token_revocations (token_id, revoked_at)
+             SELECT t.token_id, ?1 FROM capability_tokens t
+             WHERE NOT EXISTS (SELECT 1 FROM token_revocations r WHERE r.token_id = t.token_id)
+               AND NOT EXISTS (SELECT 1 FROM owner_sessions o WHERE o.token_id = t.token_id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM manage_audit a
+                   WHERE a.actor_device = t.issuer
+                     AND a.outcome = 'allowed'
+                     AND a.command = 'token issue ' || t.token_id || ' to ' || t.bearer
+               )",
+            [now],
+        )?;
+        if revoked > 0 {
+            conn.execute(
+                "INSERT INTO manage_audit
+                     (timestamp, actor_device, capability, scope_kind, scope_path, command, outcome)
+                 VALUES (?1, ?2, 'grant:admin', 'node', NULL, ?3, 'allowed')",
+                (
+                    now,
+                    UPGRADE_AUDIT_ACTOR,
+                    format!("token revoke {revoked} tokens issued before owner sessions"),
+                ),
+            )?;
+        }
         Ok(())
     })
 }
