@@ -231,7 +231,7 @@ pub fn capabilities(node: &Arc<Node>) -> Vec<(Contract, Arc<dyn Handler>)> {
                 name: "pin.list",
                 title: "List pinned paths",
                 description: "The paths this node keeps downloaded.",
-                needed: "cache:read",
+                needed: "status:read",
             },
             query::<schema::Nothing, PinList>,
             |node, _| node.pins().map(|list| to_value(&list)),
