@@ -464,3 +464,52 @@ async fn a_block_size_over_the_frame_limit_is_refused() {
     assert!(error.to_string().contains("block size"), "{error:#}");
     assert!(!node.has("doc.txt").await);
 }
+
+#[tokio::test]
+async fn delete_if_version_deletes_only_the_version_named() {
+    let node = Node::new("a");
+    let first = node
+        .backend
+        .commit(&commit("doc.txt", b"one", Precondition::CreateIfAbsent))
+        .await
+        .unwrap();
+    let second = node
+        .backend
+        .commit(&commit(
+            "doc.txt",
+            b"two",
+            Precondition::ReplaceIfVersion(first.version.clone()),
+        ))
+        .await
+        .unwrap();
+    // A delete of the version the caller last saw is refused once another landed.
+    let error = node
+        .backend
+        .delete_if_version(Path::new("doc.txt"), &first.version)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        commit_error(&error),
+        &CommitError::PreconditionFailed {
+            path: "doc.txt".into(),
+            expected: Some(first.version.clone()),
+            actual: Some(second.version.clone()),
+        }
+    );
+    assert_eq!(node.read("doc.txt").await.as_deref(), Some("two"));
+    node.backend
+        .delete_if_version(Path::new("doc.txt"), &second.version)
+        .await
+        .unwrap();
+    assert_eq!(version(&node, "doc.txt").await, None);
+    // A deleted file holds nothing, so no version names it.
+    let error = node
+        .backend
+        .delete_if_version(Path::new("doc.txt"), &second.version)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        commit_error(&error),
+        CommitError::PreconditionFailed { actual: None, .. }
+    ));
+}
