@@ -30,9 +30,10 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use cascade_engine::manage::{Capability, Grant, ManageGrantStore, Scope, authorises};
 use chrono::Utc;
@@ -174,6 +175,7 @@ pub async fn issue_ticket(
         capability: Capability::ExecPty,
         scope,
         claims: session.claims,
+        token_ids: session.chain_token_ids,
     };
 
     let response = state.exec_tickets.issue(authority).map_err(|e| match e {
@@ -194,12 +196,16 @@ pub async fn issue_ticket(
 /// authority to open a terminal was verified at ticket-issue time (through the
 /// normal HTTP `Session` path), and the ticket is single-use and short-lived.
 /// At redeem the handler verifies the ticket is valid, that the `folder`
-/// matches the one the ticket was bound to, and that the bearer's grant has
-/// not been revoked in the window between issue and redeem.
+/// matches the one the ticket was bound to, and that the authority the ticket
+/// was issued on still holds ([`recheck_ticket_authority`]).
+///
+/// The ticket is checked before the upgrade request is: a request without a
+/// valid ticket is refused with `401` whether or not it is a well-formed
+/// upgrade, so no upgrade handling is reachable without one.
 pub async fn exec_ws_handler(
     State(state): State<AppState>,
     Query(query): Query<ExecWsQuery>,
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     let ticket_str = query
         .ticket
@@ -232,6 +238,11 @@ pub async fn exec_ws_handler(
     // Defence in depth: re-check the authority the issue step checked, in case it was withdrawn between issue and redeem.
     recheck_ticket_authority(&state, &authority, &folder, &scope)?;
 
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
+
     let exec = state
         .engine
         .exec()
@@ -243,7 +254,7 @@ pub async fn exec_ws_handler(
 
 /// Re-checks, at redeem, the authority a ticket was issued on, so the issue and redeem steps cannot disagree.
 ///
-/// The ticket captured the bearer and the verified claims of the token it was issued on. The token must not have been revoked since, and its grant is folded in with the on-node grants exactly as the issue step did, so authority held only by a token redeems the ticket it was issued. A ticket whose authority has been withdrawn is refused.
+/// The ticket captured the bearer, the verified claims of the token it was issued on and the id of every token in that token's delegation chain. None of those tokens may have been revoked since, and the token's grant is folded in with the on-node grants exactly as the issue step did, so authority held only by a token redeems the ticket it was issued. A ticket whose authority has been withdrawn is refused.
 pub fn recheck_ticket_authority(
     state: &AppState,
     authority: &TicketAuthority,
@@ -255,9 +266,9 @@ pub fn recheck_ticket_authority(
         .engine
         .manage_revoked_token_ids()
         .map_err(|e| ApiError::internal(format!("could not read token revocation list: {e}")))?;
-    if revoked.contains(&authority.claims.token_id) {
+    if authority.token_ids.iter().any(|id| revoked.contains(id)) {
         return Err(ApiError::unauthorised(
-            "the token this ticket was issued on has been revoked",
+            "the token this ticket was issued on, or one it was delegated from, has been revoked",
         ));
     }
     let mut grants = state

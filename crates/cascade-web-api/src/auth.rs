@@ -67,6 +67,9 @@ pub struct Session {
     pub claims: TokenClaims,
     /// This node's device id, for denormalising into the session response.
     pub node_device_id: DeviceId,
+    /// The ids of every token in the presented chain, leaf first, so a later
+    /// check (an exec ticket's redeem) can refuse it once any of them is revoked.
+    pub chain_token_ids: Vec<String>,
 }
 
 impl Session {
@@ -257,10 +260,14 @@ impl FromRequestParts<AppState> for Session {
             .clone();
 
         let class = derive_class(state, &token, &node_device_id)?;
+        let chain_token_ids = std::iter::successors(Some(&token), |link| link.parent.as_deref())
+            .map(|link| link.claims.token_id.clone())
+            .collect();
         Ok(Self {
             class,
             claims,
             node_device_id,
+            chain_token_ids,
         })
     }
 }

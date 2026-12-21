@@ -41,6 +41,8 @@ pub struct TicketAuthority {
     pub scope: Scope,
     /// The verified claims of the capability token the issuing session presented. The redeem step folds the grant these carry in with the on-node grants, as the issue step did, so authority held only by a token is re-checked the same way, and refuses the ticket if the token has been revoked since.
     pub claims: TokenClaims,
+    /// The ids of every token in the issuing session's delegation chain, leaf first; the ticket is refused at redeem once any of them is revoked.
+    pub token_ids: Vec<String>,
 }
 
 /// The response body for `POST /v1/exec/ticket`.
@@ -177,6 +179,7 @@ mod tests {
                 scope: Scope::folder("work"),
                 expires: Utc::now() + Duration::hours(1),
             },
+            token_ids: vec!["token-1".to_owned()],
         }
     }
 
