@@ -8,10 +8,17 @@ description = "Keeps an ordinary directory in sync both ways with a folder of a 
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-cascade-backend-local = { version = "0.1.174", path = "../backend-local" }
+cascade-backend-local = { path = "../backend-local" }
+cascade-config = { path = "../cascade-config" }
+cascade-engine = { path = "../engine", default-features = false, features = ["native"] }
+chrono.workspace = true
 hex.workspace = true
 notify = "9.0.0"
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 unicode-normalization = "0.1.26"
@@ -23,3 +30,4 @@ workspace = true
 [dev-dependencies]
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+toml.workspace = true

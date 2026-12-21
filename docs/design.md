@@ -1699,6 +1699,78 @@ The one backend-internal hazard worth recording: the refresh slow path of `Gdriv
 
 One residual caveat: the original hang was never reproduced in any harness, so the captures prove the shared client works in those runs but not that a harness would catch a regression. `Connection: close` is still forced on every WebDAV response — that addresses a separate axum keep-alive flush issue, not the Drive client, and was active throughout the passing captures.
 
+## Replicas: a real directory kept in sync with a shared folder
+
+A replica is an ordinary directory on this device, such as an Obsidian vault, that the daemon keeps in sync both ways with one folder of the shared tree. Unlike every presenter, it is not a mount: the editor opens real files on a local filesystem, nothing in the kernel waits on the network, and only the daemon talks to the backend. That makes it the shape for a directory an editor and the operating system's protected-folder rules both touch, where a mount that stalls can wedge the process that opened it.
+
+### Configuration
+
+```toml
+[[replica]]
+name = "vault"                 # unique; names the state directory and the CLI's argument
+path = "/path/to/vault"        # absolute; the directory to keep in sync
+folder = "shared/notes/vault"  # VFS path of the shared folder, under a configured backend's mount
+exclude = ["secrets", "regenerable", "vcs", "agent-state", "trash", "obsidian-device-state"]
+conflicts = "fork"             # or "reject"
+```
+
+The folder is resolved like any VFS path: the backend whose mount prefix is its longest prefix holds it, and the rest is the backend-relative folder. The replica talks to that backend through the same `ScopedBackend` wrapper a presenter uses, so the folder's `.cascade` policy (`writers`, `class`, `durability`) applies to its commits.
+
+`secrets` is always applied, whatever `exclude` says: a credential is never read from the directory or written into it under any combination of presets. The other presets are chosen per replica.
+
+### State
+
+Each replica keeps a SQLite database in `<config dir>/replicas/<name>/state.db`, outside the directory, so the editor and the vault's own sync see nothing of it. It holds one row per tree path:
+
+- **synced**: the backend's `ContentVersion` last agreed by both sides, the SHA-256 of those bytes, the file's size and modification time when they were read or written, and the backend listing's fingerprint of that version (size, modification time and hash as listed);
+- **tombstone**: the version this replica deleted, so a listing that still shows it does not bring the file back.
+
+A pass compares three things per path: the directory, the tree and that row (the base). A side has changed when it differs from the base; a file whose size and modification time match the base is unchanged without being read, and a tree entry whose listing fingerprint matches the base is unchanged without asking for its version. A steady-state pass over a directory of `n` files therefore costs `n + 1` `lstat` calls, one listing of the folder and no reads, hashes or version requests; the pass after a file is pushed asks for its version once to learn the listing's fingerprint of it. Each pass writes its rows in one transaction: every row records something already done on a side, so a pass cut short by a crash leaves rows the next pass rebuilds by finding both sides equal.
+
+A file whose content changes without its size or modification time changing (a rewrite of the same length within one tick of the filesystem's clock) is not seen until either moves; the read itself refuses a file whose stamp moves while it is read.
+
+### Local changes
+
+The directory is watched (FSEvents, inotify, `ReadDirectoryChangesW`) through a debounced source that names the paths to look at, bounded by paths and events rather than time; when it overflows, fails, or cannot start, the replica falls back to a full rescan, and to polling when no watcher can start. A file is read only when it is quiet: the read is refused, and retried on a later pass, when its size or modification time moved during the read or the bytes read disagree with its size.
+
+A changed file is committed with `Backend::commit`: `ReplaceIfVersion` with the base version, or `CreateIfAbsent` for a file the tree does not hold. A commit whose precondition fails means the tree moved on concurrently, and is handled as a conflict.
+
+### Remote changes
+
+The tree is listed on each remote pass (every `poll_secs`, default 30) and on every full rescan, by walking the folder's directories with `list_children`; a watcher's batch asks only for the versions of its own paths. A changed version is read (version, content, version again: a version that moved during the read is retried later) and written into the directory atomically: a temporary file named `.cascade-replica-<pid>-<n>` in the same directory, `sync_all`, the permissions of the file it replaces when that is a regular file, and a rename over the target. Just before the rename the target is checked again: if it was edited since the pass read it, or created since it was found absent, the write is abandoned and the next pass sees both changes as a conflict. A crash before the rename leaves only the temporary file, which no walk reports and the next full rescan removes.
+
+The replica never writes through a symbolic link: a remote path whose target, or any directory above it, is a symbolic link or not a directory in the replica is skipped and reported. Symbolic links in the directory are never followed, read or replicated.
+
+### Deletes
+
+A delete propagates only when the deleted version is the one last synced. A file missing from the directory whose base is synced is deleted from the tree only if the tree still holds the base version, and its row becomes a tombstone of that version. A file missing from the tree whose local copy still has the base's size and modification time (or, when they moved, its SHA-256) is removed from the directory and tombstoned. In every other case the edit wins: an edited file whose other side was deleted is committed again with `CreateIfAbsent`, and an edited tree version whose local copy was deleted is written back. A tree listing that still shows the tombstoned version is not downloaded; the delete is retried.
+
+The tree-side delete is `Backend::delete_if_version` (see Commits and preconditions), so a version committed elsewhere after the pass looked is never deleted. On a backend that cannot delete conditionally (S3, Google Drive) the delete stays pending and is reported on every pass, the path tombstoned so its old version is not written back, rather than being made unchecked.
+
+### Conflicts
+
+Concurrent edits of one file, both changed since the base and with different bytes, fork under `conflicts = fork`: the tree's version stays at the path and the local version moves beside it as `<stem>.sync-conflict-<YYYYMMDD-HHMMSS>-<device>.<ext>` (UTC time of the fork, the first seven characters of this device's P2P device ID, the original extension; `-2`, `-3` and so on before the extension when the name is taken), committed with `CreateIfAbsent` and kept as an ordinary file on both sides. Neither version is ever overwritten, and conflict copies are never deleted automatically. This name is the replica's own: conflict copies made by a presenter's write keep the `report (device date).conflict.ext` form, since the two coexist only in different directories and the replica's name sorts beside its original in a vault's file list.
+
+Under `conflicts = reject` nothing is written on either side: the local file stays as it is, the tree keeps its version, and the path is reported as a held conflict in `cascade replica status` until one side is changed to match the other or removed.
+
+Identical bytes on both sides are never a conflict: the base is recorded and nothing is written.
+
+### First sync
+
+The first pass of a replica with no state against a folder that already holds files is a non-destructive merge: nothing is deleted on either side, identical bytes are recorded as synced without a write, and a path that holds different bytes on each side keeps both. The local file stays at its path and the tree's version becomes a conflict copy beside it: the copy is committed to the tree with `CreateIfAbsent` and written into the directory, then the local bytes are committed at the path against the tree's version. After the first sync both sides hold the same paths with the same bytes, and every byte either side held before is at some path in both.
+
+### Names
+
+A tree path is the `/`-joined NFC form of the on-disk path, so a name created in decomposed form on macOS and in composed form on Linux is one file. Two names that a case-insensitive or normalisation-insensitive filesystem would hold as one (the same NFC form lower-cased) cannot both be replicated: the first in byte order is, and the other is reported as a name collision and left where it is. The rule is applied the same way on every platform, so a tree never holds names a peer could not.
+
+### Status and shutdown
+
+After each pass the runner writes `<config dir>/replicas/<name>/status.json`: files tracked, paths pending (a file still being written, a failed operation, a held conflict), conflict copies in the directory, held conflicts, entries the exclusions left out (so a note named like a credential, which `secrets` always leaves out, is visible as excluded rather than silently missing), name collisions, symbolic links and the last error. On shutdown each replica takes whatever its watcher holds without waiting for the quiet period and runs one more pass, so a commit pending at stop is flushed; a pass cut short loses nothing, since the next start begins with a full rescan.
+
+### Out of scope
+
+Garbage collection of tombstones and sharing them between devices (#235), replicating empty directories (#236), following the folder through `Backend::changes` rather than a listing per remote pass (#234), and conditional deletes on S3 (#233) are not part of this mode yet.
+
 ## Conflict resolution
 
 When the same file is modified in two places simultaneously:
