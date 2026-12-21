@@ -1,0 +1,910 @@
+<!-- Generated from the command tree by `cargo test -p cascade cli::reference`. Do not edit: change a command, then run the test with UPDATE_CLI_REFERENCE=1. -->
+
+# Command line reference
+
+Cross-platform cloud storage filesystem client
+
+## Global options
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--config <CONFIG>` | no | Config directory path (or path to config.toml) Default: `~/.config/cascade`. |
+| `-v, --verbose` | no | Increase verbosity (-v = debug, -vv = trace) |
+| `-q, --quiet` | no | Suppress non-error output |
+
+## Commands
+
+### `cascade init`
+
+Guided initial setup
+
+```
+cascade init [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--backend-type <BACKEND_TYPE>` | no | Backend type (gdrive, s3, local, p2p) |
+| `--name <NAME>` | no | Name for this backend instance |
+| `--mount-point <MOUNT_POINT>` | no | Mount point path |
+| `--endpoint <ENDPOINT>` | no | S3 endpoint URL (for --backend-type s3) |
+| `--bucket <BUCKET>` | no | S3 bucket name (for --backend-type s3) |
+| `--region <REGION>` | no | S3 region (for --backend-type s3) |
+| `--access-key-id <ACCESS_KEY_ID>` | no | S3 access key ID (for --backend-type s3) |
+| `--secret-access-key <SECRET_ACCESS_KEY>` | no | S3 secret access key (for --backend-type s3) |
+| `--client-id <CLIENT_ID>` | no | Google Drive `OAuth2` client ID (for --backend-type gdrive) |
+| `--client-secret <CLIENT_SECRET>` | no | Google Drive `OAuth2` client secret (for --backend-type gdrive) |
+| `--local-root <LOCAL_ROOT>` | no | Root directory for the local backend (for --backend-type local) |
+| `--p2p-data-dir <P2P_DATA_DIR>` | no | P2P block-store data directory (for --backend-type p2p) |
+| `--p2p-exposure <P2P_EXPOSURE>` | no | P2P discovery posture: lan-only, private, or public (for --backend-type p2p) |
+| `--p2p-listen-addr <P2P_LISTEN_ADDR>` | no | P2P BEP listener address, e.g. 0.0.0.0:22000 (for --backend-type p2p) |
+| `--p2p-relay-endpoint <P2P_RELAY_ENDPOINT>` | no | P2P relay endpoint host:port for WAN NAT traversal (for --backend-type p2p) |
+| `--p2p-relay-secret <P2P_RELAY_SECRET>` | no | 64-char hex HMAC secret for the relay server (for --backend-type p2p) |
+
+### `cascade start`
+
+Start the daemon and mount all configured backends
+
+```
+cascade start [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--mount-point <MOUNT_POINT>` | no | Mount point override |
+| `--no-mount` | no | Start the server without mounting the filesystem — useful for e2e testing against localhost |
+| `--p2p` | no | Enable the P2P optimisation layer (overrides config.toml `[p2p].enabled`). When set, the daemon checks LAN peers for file blocks before falling back to the cloud backend |
+| `--no-p2p` | no | Disable the P2P optimisation layer even if config.toml enables it |
+| `--file-provider` | no | Serve the macOS File Provider RPC bridge instead of `FSKit`. Stands up the File Provider Unix-socket server that the Swift extension connects to (`~/.config/cascade/fileprovider.sock`) and drives the sync runner to populate the state DB and change feed. The Swift host app must be built, codesigned, and have registered its File Provider domain separately — see `docs/fileprovider-smoke-test.md`. No effect on Linux or Windows. |
+| `--web` | no | Serve the typed HTTP JSON API for the PWA alongside the mount. Overrides `[web].enabled` in config.toml |
+| `--web-bind <WEB_BIND>` | no | Bind address for the HTTP API (default 127.0.0.1:7842, loopback only) |
+| `--web-bundle-url <WEB_BUNDLE_URL>` | no | PWA bundle URL the daemon advertises in /v1/bundle |
+| `--web-cors-origin <WEB_CORS_ORIGIN>` | no | Additional CORS origin to allow for the HTTP API (repeatable). Loopback origins are always allowed; a wildcard `*` is refused |
+
+### `cascade stop`
+
+Stop the daemon and unmount
+
+```
+cascade stop
+```
+
+### `cascade restart`
+
+Restart the daemon
+
+```
+cascade restart
+```
+
+### `cascade tui`
+
+Open an interactive terminal UI (status + file browser + pin)
+
+```
+cascade tui
+```
+
+### `cascade pin`
+
+Pin a file or directory (always available offline)
+
+```
+cascade pin <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Path to pin |
+
+### `cascade unpin`
+
+Unpin a file or directory
+
+```
+cascade unpin <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Path to unpin |
+
+### `cascade cache`
+
+Cache management commands
+
+```
+cascade cache <COMMAND>
+```
+
+#### `cascade cache status`
+
+Show cache usage: pinned vs cached vs online
+
+```
+cascade cache status
+```
+
+#### `cascade cache evict`
+
+Manually run lifecycle eviction
+
+```
+cascade cache evict [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--all` | no | Evict all non-pinned files |
+
+#### `cascade cache warm`
+
+Pre-download a directory tree
+
+```
+cascade cache warm <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Path to warm |
+
+#### `cascade cache clear`
+
+Evict specific files from cache
+
+```
+cascade cache clear <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Path to clear |
+
+### `cascade config-show`
+
+Show the resolved .cascade config for a directory
+
+```
+cascade config-show <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Directory path |
+
+### `cascade config-validate`
+
+Validate all .cascade files in the tree
+
+```
+cascade config-validate
+```
+
+### `cascade backend-add`
+
+Add a backend
+
+```
+cascade backend-add [OPTIONS] <BACKEND_TYPE>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<BACKEND_TYPE>` | yes | Backend type (gdrive, s3, p2p) |
+| `--name <NAME>` | no | Name for this backend instance |
+| `--mount-path <MOUNT_PATH>` | no | Mount path (relative path in VFS, e.g. Work/Projects) |
+| `--client-id <CLIENT_ID>` | no | OAuth client ID (gdrive only) |
+| `--client-secret <CLIENT_SECRET>` | no | OAuth client secret (gdrive only) |
+
+### `cascade backend-remove`
+
+Remove a backend
+
+```
+cascade backend-remove <NAME>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<NAME>` | yes | Backend name |
+
+### `cascade p2p-identity`
+
+Print (or generate) the P2P backend's device identity for a data dir.
+
+Used to bootstrap multi-node P2P clusters: read each node's device ID once, then write peer configs that reference them.
+
+```
+cascade p2p-identity --data-dir <DATA_DIR>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--data-dir <DATA_DIR>` | yes | Directory holding the P2P identity files. Created if missing |
+
+### `cascade backend-auth`
+
+Authenticate a backend (runs `OAuth2` flow)
+
+```
+cascade backend-auth [OPTIONS] <NAME>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<NAME>` | yes | Backend name |
+| `--client-id <CLIENT_ID>` | no | Override the OAuth client ID (takes priority over config and built-in) |
+| `--client-secret <CLIENT_SECRET>` | no | Override the OAuth client secret (takes priority over config and built-in) |
+| `--device-code` | no | Use the device code flow instead of the localhost redirect. Device code grants per-file access (drive.file scope) only |
+
+### `cascade share`
+
+Configure per-peer, per-folder directional data sharing
+
+```
+cascade share <COMMAND>
+```
+
+#### `cascade share add`
+
+Grant a peer directional access to a folder
+
+```
+cascade share add [OPTIONS] --direction <DIRECTION> <PEER_DEVICE_ID> <FOLDER>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PEER_DEVICE_ID>` | yes | Device ID of the peer to share with |
+| `<FOLDER>` | yes | Folder path to share (must be an explicit folder, not `*`) |
+| `--direction <DIRECTION>` | yes | Sharing direction: read-only, write-only, or read-write |
+| `--expires <EXPIRES>` | no | Optional RFC 3339 expiry timestamp |
+
+#### `cascade share list`
+
+List directional shares per peer
+
+```
+cascade share list [FOLDER]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<FOLDER>` | no | Restrict listing to a specific folder |
+
+#### `cascade share revoke`
+
+Revoke a peer's directional access to a folder
+
+```
+cascade share revoke [OPTIONS] <PEER_DEVICE_ID> <FOLDER>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PEER_DEVICE_ID>` | yes | Device ID of the peer |
+| `<FOLDER>` | yes | Folder path |
+| `--direction <DIRECTION>` | no | Restrict revocation to a specific direction (read-only, write-only, read-write) |
+
+### `cascade grant`
+
+Administer the capability grants this node confers on remote managers
+
+```
+cascade grant <COMMAND>
+```
+
+#### `cascade grant add`
+
+Grant capabilities to a device over a scope
+
+```
+cascade grant add [OPTIONS] --cap <CAP> --scope <SCOPE> <DEVICE_ID>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<DEVICE_ID>` | yes | Device ID of the grantee |
+| `--cap <CAP>` | yes | Comma-separated capabilities (e.g. status:read,pin:write) |
+| `--scope <SCOPE>` | yes | Scope: a path prefix, or `*` for node-wide |
+| `--expires <EXPIRES>` | no | Optional RFC 3339 expiry timestamp |
+
+#### `cascade grant list`
+
+List every grant held on this node
+
+```
+cascade grant list
+```
+
+#### `cascade grant revoke`
+
+Revoke a grant by its ID
+
+```
+cascade grant revoke <GRANT_ID>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<GRANT_ID>` | yes | Grant ID (as shown by `grant list`) |
+
+#### `cascade grant audit`
+
+Print the management audit log
+
+```
+cascade grant audit
+```
+
+### `cascade remote`
+
+Administer a remote node by its device ID
+
+```
+cascade remote [OPTIONS] <DEVICE_ID> <COMMAND>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<DEVICE_ID>` | yes | Device ID of the node to administer |
+| `--token <TOKEN>` | no | Path to a signed capability token (JSON) to present, authorising the command without a live grant row on the node. Issue one with `cascade token issue` |
+
+#### `cascade remote status`
+
+Read the remote node's status
+
+```
+cascade remote status
+```
+
+#### `cascade remote pin`
+
+Pin a path on the remote node
+
+```
+cascade remote pin <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Path to pin |
+
+#### `cascade remote unpin`
+
+Unpin a path on the remote node
+
+```
+cascade remote unpin <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Path to unpin |
+
+#### `cascade remote cache`
+
+Cache management on the remote node
+
+```
+cascade remote cache <COMMAND>
+```
+
+##### `cascade remote cache evict`
+
+Run cache eviction on the remote node
+
+```
+cascade remote cache evict
+```
+
+##### `cascade remote cache warm`
+
+Warm a path on the remote node (pins it so files download)
+
+```
+cascade remote cache warm <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Path to warm |
+
+#### `cascade remote config`
+
+Push a .cascade config fragment to the remote node
+
+```
+cascade remote config <COMMAND>
+```
+
+##### `cascade remote config push`
+
+Push a .cascade fragment file, merging it into the node's rule set
+
+```
+cascade remote config push [OPTIONS] <FILE>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<FILE>` | yes | Path to the local .cascade fragment file (its extension selects the format: .toml/.yaml/.json, else gitignore-style) |
+| `--scope <SCOPE>` | no | Folder the fragment applies to (defaults to the node root) |
+
+#### `cascade remote policy`
+
+Lifecycle policy management on the remote node
+
+```
+cascade remote policy <COMMAND>
+```
+
+##### `cascade remote policy set`
+
+Set a lifecycle policy over a path glob on the remote node
+
+```
+cascade remote policy set [OPTIONS] <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Path glob the policy applies to |
+| `--max-age-secs <MAX_AGE_SECS>` | no | Maximum file age before eviction, in seconds |
+| `--max-file-size <MAX_FILE_SIZE>` | no | Maximum file size before eviction, in bytes |
+| `--priority <PRIORITY>` | no | Priority — higher wins when policies overlap Default: `0`. |
+
+#### `cascade remote backend`
+
+Backend management on the remote node
+
+```
+cascade remote backend <COMMAND>
+```
+
+##### `cascade remote backend add`
+
+Register a backend on the remote node
+
+```
+cascade remote backend add --mount-path <MOUNT_PATH> --config-file <CONFIG_FILE> <NAME> <BACKEND_TYPE>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<NAME>` | yes | Backend name (its identifier and config file stem) |
+| `<BACKEND_TYPE>` | yes | Backend type (gdrive, s3, p2p, …) |
+| `--mount-path <MOUNT_PATH>` | yes | VFS mount path the backend is mounted at (the authorised scope) |
+| `--config-file <CONFIG_FILE>` | yes | Path to the local TOML config fragment for the backend |
+
+##### `cascade remote backend remove`
+
+Remove a registered backend from the remote node
+
+```
+cascade remote backend remove --mount-path <MOUNT_PATH> <NAME>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<NAME>` | yes | Backend name to remove |
+| `--mount-path <MOUNT_PATH>` | yes | VFS mount path the backend occupied (the authorised scope) |
+
+#### `cascade remote restart`
+
+Restart the remote node's background workers
+
+```
+cascade remote restart --scope <SCOPE>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--scope <SCOPE>` | yes | Folder scope the lifecycle:control grant covers (no wildcard — a dangerous capability needs an explicit folder) |
+
+#### `cascade remote stop`
+
+Stop the remote node's background workers
+
+```
+cascade remote stop --scope <SCOPE>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--scope <SCOPE>` | yes | Folder scope the lifecycle:control grant covers (no wildcard — a dangerous capability needs an explicit folder) |
+
+#### `cascade remote grant`
+
+Delegate or revoke grants on the remote node
+
+```
+cascade remote grant <COMMAND>
+```
+
+##### `cascade remote grant add`
+
+Delegate a grant to another device on the remote node
+
+```
+cascade remote grant add [OPTIONS] --cap <CAP> --scope <SCOPE> <GRANTEE>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<GRANTEE>` | yes | Device ID of the grantee |
+| `--cap <CAP>` | yes | Capability to confer, in its wire form (e.g. status:read) |
+| `--scope <SCOPE>` | yes | Scope: a folder path, or `*` for node-wide |
+| `--expires <EXPIRES>` | no | Optional RFC 3339 expiry timestamp |
+
+##### `cascade remote grant revoke`
+
+Revoke a grant on the remote node by its row id
+
+```
+cascade remote grant revoke --scope <SCOPE> <GRANT_ID>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<GRANT_ID>` | yes | Grant row id (as shown by the node's `grant list`) |
+| `--scope <SCOPE>` | yes | Folder scope the caller's grant:admin grant covers |
+
+#### `cascade remote exec`
+
+Run a one-shot command on the remote node (requires exec:pty grant)
+
+```
+cascade remote exec [OPTIONS] <ARGV>...
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--cwd <CWD>` | no | Working directory — the scope the exec:pty grant covers |
+| `<ARGV>` | yes | The command and its arguments (after --) |
+
+#### `cascade remote shell`
+
+Open an interactive shell on the remote node (requires exec:pty grant)
+
+```
+cascade remote shell [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--cwd <CWD>` | no | Working directory — the scope the exec:pty grant covers |
+| `--shell <SHELL>` | no | Shell to launch (absent uses the node's default) |
+
+### `cascade token`
+
+Issue, revoke, and list signed capability tokens this node confers
+
+```
+cascade token <COMMAND>
+```
+
+#### `cascade token issue`
+
+Mint a token for a bearer device and print its JSON
+
+```
+cascade token issue --cap <CAP> --scope <SCOPE> --expires <EXPIRES> <BEARER>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<BEARER>` | yes | Device ID of the bearer the token authorises |
+| `--cap <CAP>` | yes | Capability conferred (e.g. status:read, pin:write) |
+| `--scope <SCOPE>` | yes | Scope: a path prefix, or `*` for node-wide |
+| `--expires <EXPIRES>` | yes | RFC 3339 expiry timestamp (a token always expires) |
+
+#### `cascade token revoke`
+
+Revoke a token by its id
+
+```
+cascade token revoke <TOKEN_ID>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<TOKEN_ID>` | yes | Token ID (as printed by `token issue` / `token list`) |
+
+#### `cascade token list`
+
+List every token this node has issued
+
+```
+cascade token list
+```
+
+### `cascade service`
+
+Manage the Cascade daemon as an OS background service
+
+```
+cascade service [OPTIONS] <COMMAND>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--user` | no | Install into the per-user scope (no administrator rights). This is the default; the flag is accepted for explicitness |
+| `--system` | no | Install into the machine-wide scope (requires elevation). Scaffolded but not yet implemented — selecting it errors with guidance |
+| `--mount-watch-url <MOUNT_WATCH_URL>` | no | Manage the supervisor that keeps this loopback WebDAV endpoint mounted (see cascade mount-watch) instead of the daemon; needs --mount-watch-dir |
+| `--mount-watch-dir <MOUNT_WATCH_DIR>` | no | The directory the supervised endpoint is mounted at; needs --mount-watch-url |
+
+#### `cascade service install`
+
+Write the service definition and register it with the OS
+
+```
+cascade service install
+```
+
+#### `cascade service uninstall`
+
+Deregister the service and remove its definition
+
+```
+cascade service uninstall
+```
+
+#### `cascade service start`
+
+Start the registered service
+
+```
+cascade service start
+```
+
+#### `cascade service stop`
+
+Stop the registered service
+
+```
+cascade service stop
+```
+
+#### `cascade service status`
+
+Show whether the service is registered and running
+
+```
+cascade service status
+```
+
+### `cascade mount-watch`
+
+Keep a loopback WebDAV mount in place: mount it again when it goes missing
+
+```
+cascade mount-watch [OPTIONS] <URL> <DIR>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<URL>` | yes | Loopback endpoint to mount, with an explicit port and a trailing slash (for example http://localhost:8080/shared/) |
+| `<DIR>` | yes | Absolute path of the directory the endpoint is mounted at; it must be an empty directory whenever nothing is mounted there |
+| `--interval-secs <INTERVAL_SECS>` | no | Seconds between checks Default: `30`. |
+| `--check` | no | Check once and fail when the mount is missing, without mounting |
+
+### `cascade auth`
+
+PWA authentication: pairing codes, device codes, and shared secrets
+
+```
+cascade auth <COMMAND>
+```
+
+#### `cascade auth pair`
+
+Generate a pairing code for the web UI
+
+```
+cascade auth pair
+```
+
+#### `cascade auth device`
+
+Approve device codes the web UI shows
+
+```
+cascade auth device <COMMAND>
+```
+
+##### `cascade auth device approve`
+
+Approve a device code shown in the web UI, signing that browser in as this node's owner
+
+```
+cascade auth device approve <CODE>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<CODE>` | yes | The device code shown in the web UI |
+
+#### `cascade auth secret`
+
+Generate the shared secret the web UI signs in with, shown once; only its hash is stored
+
+```
+cascade auth secret [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--rotate` | no | Replace the shared secret with a new one and revoke every session signed in with the old one |
+
+### `cascade ls`
+
+List the immediate children of a directory (no mount required)
+
+```
+cascade ls <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Directory path |
+
+### `cascade cat`
+
+Print a file's contents to stdout (no mount required)
+
+```
+cascade cat <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | File path |
+
+### `cascade mkdir`
+
+Create a directory (no mount required)
+
+```
+cascade mkdir <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Directory path |
+
+### `cascade cp`
+
+Copy a file (no mount required)
+
+```
+cascade cp <SRC> <DST>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<SRC>` | yes | Source path |
+| `<DST>` | yes | Destination path |
+
+### `cascade mv`
+
+Move or rename an entry (no mount required)
+
+```
+cascade mv <SRC> <DST>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<SRC>` | yes | Source path |
+| `<DST>` | yes | Destination path |
+
+### `cascade rm`
+
+Delete a file or directory (no mount required)
+
+```
+cascade rm <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Path to delete |
+
+### `cascade adopt`
+
+Bring an existing directory under Cascade without changing it
+
+```
+cascade adopt <COMMAND>
+```
+
+#### `cascade adopt manifest`
+
+Print a manifest of a directory's files (path, size, SHA-256, modification time in nanoseconds), one tab-separated line each
+
+The walk and the exclusions are the ones `adopt run` uses, so the manifest lists exactly the files an adoption would offer. Nothing is written but standard output; a file that cannot be read or whose name holds a tab or a newline is reported on standard error and makes the exit status non-zero after every other line has been printed.
+
+```
+cascade adopt manifest [OPTIONS] <DIR>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<DIR>` | yes | The directory to list |
+| `--keep-regenerable` | no | List the directories a build or a package manager recreates instead of leaving them out; credential files are always left out |
+
+#### `cascade adopt run`
+
+Copy a directory's files into a shared tree over `WebDAV` without replacing anything already there
+
+A file whose path holds the same bytes is skipped. A file whose path holds other bytes is stored under `.hosts/<origin>/<path>`, so every host's bytes stay readable. Running it again changes nothing. The directory itself is only read.
+
+```
+cascade adopt run [OPTIONS] --url <URL> --origin <ORIGIN> <DIR>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<DIR>` | yes | The directory to adopt |
+| `--url <URL>` | yes | Base URL of the shared tree's `WebDAV` endpoint, with a trailing slash |
+| `--origin <ORIGIN>` | yes | Name of this host, used in the variant path `.hosts/<origin>/` (letters, digits, `.`, `_`, `-`) |
+| `--keep-regenerable` | no | Index the directories a build or a package manager recreates instead of leaving them out; credential files are always left out |
+| `--concurrency <CONCURRENCY>` | no | Files stored at once Default: `8`. |
+| `--dry-run` | no | Compare against the shared tree and report what would be stored, without writing anything |
+
+#### `cascade adopt plan`
+
+What adopting a directory would index, without reading content or writing anything: the files and bytes, what the exclusions leave out, and the largest files.
+
+```
+cascade adopt plan [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--dir <DIR>` | no | The directory to adopt. |
+| `--keep-regenerable <KEEP_REGENERABLE>` | no | Index the directories a build or a package manager recreates (`node_modules`, `target` beside a `Cargo.toml`, virtual environments, caches) instead of leaving them out. Credential files are always left out. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+### `cascade backend-list`
+
+The backends registered on this node. Their configuration, which can hold credentials, is not shown.
+
+```
+cascade backend-list [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+### `cascade status`
+
+Whether the Cascade daemon is running, and the backends it serves.
+
+```
+cascade status [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+### `cascade pin-list`
+
+The paths this node keeps downloaded.
+
+```
+cascade pin-list [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
