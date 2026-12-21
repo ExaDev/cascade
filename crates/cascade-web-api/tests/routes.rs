@@ -2073,41 +2073,103 @@ async fn holdings_of_an_absent_path_is_not_found() {
 
 // ── Route authentication guard ────────────────────────────────────────────────
 //
-// Every route must refuse a request that carries no session, except the routes
-// below. The router cannot list its routes, so the test reads every
-// `.route(...)` registration from the route modules and sends each method a
-// bare request. A new route that issues, widens or revokes authority, or
-// changes grants or shares, without taking a `Session` therefore fails here.
+// Every route carries one guard class in `ROUTE_GUARDS`, and the test checks
+// each route answers as its class requires. The router cannot list its routes,
+// so the test reads every `.route(...)` registration from every source file of
+// the crate, router included, checks that every `.merge(` merges a route
+// module and that every module with routes is merged, and fails on any route
+// without a class. A new route that issues, widens or revokes authority, or
+// changes grants or shares, therefore has to be classified, and fails here
+// unless it refuses a request without a session (and, for an owner route, a
+// session that is not an owner's).
 
-/// Routes that answer without a session: health, the bundle manifest, and the
-/// logins (each of which issues an owner session only on proof of control of
-/// the node).
-const PUBLIC_ROUTES: &[(&str, &str)] = &[
-    ("GET", "/v1/health"),
-    ("GET", "/v1/bundle"),
-    ("POST", "/v1/auth/pair"),
-    ("POST", "/v1/auth/secret"),
-    ("POST", "/v1/auth/device"),
-    ("POST", "/v1/auth/device/poll"),
+/// How a route is guarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Guard {
+    /// Answers without a session: health, the bundle manifest, and the logins,
+    /// each of which issues an owner session only on proof of control of the node.
+    Public,
+    /// Authorised by a single-use ticket from the authenticated
+    /// `POST /v1/exec/ticket` instead of a session.
+    Ticket,
+    /// Needs a verified session, then the capability the route names.
+    Session,
+    /// Needs an owner session: the routes that confer or end owner authority.
+    Owner,
+}
+
+/// Every route's guard class.
+const ROUTE_GUARDS: &[(&str, &str, Guard)] = &[
+    ("GET", "/v1/health", Guard::Public),
+    ("GET", "/v1/bundle", Guard::Public),
+    ("GET", "/v1/ready", Guard::Session),
+    ("POST", "/v1/auth/pair", Guard::Public),
+    ("POST", "/v1/auth/secret", Guard::Public),
+    ("POST", "/v1/auth/device", Guard::Public),
+    ("POST", "/v1/auth/device/poll", Guard::Public),
+    ("POST", "/v1/auth/device/{code}/authorize", Guard::Owner),
+    ("GET", "/v1/session", Guard::Session),
+    ("POST", "/v1/session/revoke", Guard::Session),
+    ("GET", "/v1/tokens", Guard::Session),
+    ("POST", "/v1/tokens", Guard::Session),
+    ("POST", "/v1/tokens/{id}/revoke", Guard::Owner),
+    ("GET", "/v1/grants", Guard::Session),
+    ("POST", "/v1/grants", Guard::Session),
+    ("DELETE", "/v1/grants/{id}", Guard::Session),
+    ("GET", "/v1/shares", Guard::Session),
+    ("POST", "/v1/shares", Guard::Session),
+    ("DELETE", "/v1/shares/{id}", Guard::Session),
+    ("GET", "/v1/audit", Guard::Session),
+    ("GET", "/v1/peers", Guard::Session),
+    ("GET", "/v1/backends", Guard::Session),
+    ("POST", "/v1/cache/evict", Guard::Session),
+    ("POST", "/v1/cache/warm", Guard::Session),
+    ("POST", "/v1/config/push", Guard::Session),
+    ("GET", "/v1/pins", Guard::Session),
+    ("POST", "/v1/pins", Guard::Session),
+    ("DELETE", "/v1/pins/{id}", Guard::Session),
+    ("GET", "/v1/policies", Guard::Session),
+    ("POST", "/v1/policies", Guard::Session),
+    ("DELETE", "/v1/policies/{id}", Guard::Session),
+    ("POST", "/v1/exec/ticket", Guard::Session),
+    ("GET", "/v1/exec/ws", Guard::Ticket),
+    ("GET", "/v1/folders/{folder}/children", Guard::Session),
+    (
+        "GET",
+        "/v1/folders/{folder}/entries/{*path}",
+        Guard::Session,
+    ),
+    (
+        "GET",
+        "/v1/folders/{folder}/holdings/{*path}",
+        Guard::Session,
+    ),
+    ("GET", "/v1/folders/{folder}/replication", Guard::Session),
+    ("GET", "/v1/folders/{folder}/search", Guard::Session),
+    ("GET", "/v1/folders/{folder}/archive", Guard::Session),
+    ("POST", "/v1/folders/{folder}/dirs/{*path}", Guard::Session),
+    ("POST", "/v1/folders/{folder}/move", Guard::Session),
+    ("GET", "/v1/files/{folder}/entries/{*path}", Guard::Session),
+    ("HEAD", "/v1/files/{folder}/entries/{*path}", Guard::Session),
+    ("PUT", "/v1/files/{folder}/entries/{*path}", Guard::Session),
+    (
+        "DELETE",
+        "/v1/files/{folder}/entries/{*path}",
+        Guard::Session,
+    ),
 ];
-
-/// Routes authorised by a credential other than a session, which must still
-/// refuse a request that carries none: the terminal websocket takes a
-/// single-use ticket from the authenticated `POST /v1/exec/ticket`.
-const TICKET_ROUTES: &[(&str, &str)] = &[("GET", "/v1/exec/ws")];
 
 /// The HTTP methods a method router can register.
 const ROUTE_METHODS: &[&str] = &["get", "head", "post", "put", "delete", "patch", "options"];
 
-/// The registrations the scan cannot see through; a route module must use
-/// `.route(path, methods)` only.
-const OPAQUE_REGISTRATIONS: &[&str] = &[
-    ".nest(",
-    ".nest_service(",
-    ".route_service(",
-    ".fallback(",
-    ".merge(",
-];
+/// Registrations the scan cannot see through; routes must be registered with
+/// `.route(path, methods)` and modules combined with
+/// `.merge(routes::<module>::routes())` only.
+const OPAQUE_REGISTRATIONS: &[&str] =
+    &[".nest(", ".nest_service(", ".route_service(", ".fallback("];
+
+/// The form every `.merge(` call must take.
+const MERGE_PREFIX: &str = ".merge(routes::";
 
 /// The text of the method-router expression that starts at `rest`, up to the
 /// `)` closing the `.route(` call.
@@ -2143,48 +2205,105 @@ fn methods_in(expression: &str) -> Vec<String> {
     methods
 }
 
-/// Every `(method, path)` the route modules register.
-fn registered_routes() -> Vec<(String, String)> {
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let router_source = std::fs::read_to_string(manifest.join("src").join("router.rs")).unwrap();
-    let merged: Vec<&str> = router_source
-        .split(".merge(routes::")
-        .skip(1)
-        .map(|tail| tail.split("::").next().unwrap())
-        .collect();
-    assert!(!merged.is_empty(), "router.rs merges no route modules");
+/// What the scan read from the crate's sources.
+#[derive(Debug, Default)]
+struct RouteScan {
+    /// Every `(method, path)` registered, with the module that registers it.
+    routes: Vec<(String, String, String)>,
+    /// The modules `.merge(routes::<module>::` names.
+    merged: std::collections::BTreeSet<String>,
+    /// The number of `.merge(` calls in any form.
+    merge_calls: usize,
+    /// Problems that make the scan incomplete.
+    problems: Vec<String>,
+}
 
-    let mut routes = Vec::new();
-    for module in merged {
-        let file = manifest
-            .join("src")
-            .join("routes")
-            .join(format!("{module}.rs"));
-        let source = std::fs::read_to_string(&file)
-            .unwrap_or_else(|e| panic!("reading {}: {e}", file.display()))
-            .replace("\r\n", "\n");
+/// Scan `sources`, each a module name (the file stem; `router` for the
+/// router) and its text.
+fn scan_sources(sources: &[(String, String)]) -> RouteScan {
+    let mut scan = RouteScan::default();
+    for (module, source) in sources {
+        let source = source.replace("\r\n", "\n");
         for opaque in OPAQUE_REGISTRATIONS {
-            assert!(
-                !source.contains(opaque),
-                "{module}.rs registers routes with `{opaque}`, which this guard cannot enumerate"
-            );
+            if source.contains(opaque) {
+                scan.problems.push(format!(
+                    "{module}.rs registers routes with `{opaque}`, which this guard cannot enumerate"
+                ));
+            }
+        }
+        scan.merge_calls += source.matches(".merge(").count();
+        for tail in source.split(MERGE_PREFIX).skip(1) {
+            scan.merged
+                .insert(tail.split("::").next().unwrap().to_owned());
         }
         for registration in source.split(".route(").skip(1) {
-            let registration = registration.trim_start();
-            let path_and_rest = registration.strip_prefix('"').unwrap();
-            let (path, rest) = path_and_rest.split_once('"').unwrap();
-            let expression = method_router_expression(rest.trim_start().strip_prefix(',').unwrap());
-            let methods = methods_in(expression);
-            assert!(
-                !methods.is_empty(),
-                "no methods found for {path} in {module}.rs"
-            );
+            let Some((path, rest)) = registration
+                .trim_start()
+                .strip_prefix('"')
+                .and_then(|text| text.split_once('"'))
+            else {
+                scan.problems.push(format!(
+                    "{module}.rs registers a route whose path is not a string literal"
+                ));
+                continue;
+            };
+            let Some(expression) = rest.trim_start().strip_prefix(',') else {
+                scan.problems
+                    .push(format!("{module}.rs: no method router for {path}"));
+                continue;
+            };
+            let methods = methods_in(method_router_expression(expression));
+            if methods.is_empty() {
+                scan.problems
+                    .push(format!("{module}.rs: no methods found for {path}"));
+            }
             for method in methods {
-                routes.push((method, path.to_owned()));
+                scan.routes.push((method, path.to_owned(), module.clone()));
             }
         }
     }
-    routes
+    if scan.merge_calls != scan.merged.len() {
+        scan.problems.push(format!(
+            "{} `.merge(` calls but {} distinct `{MERGE_PREFIX}<module>::` merges: merge each route module once, in that form",
+            scan.merge_calls,
+            scan.merged.len()
+        ));
+    }
+    let registering: std::collections::BTreeSet<String> = scan
+        .routes
+        .iter()
+        .map(|(_, _, module)| module.clone())
+        .filter(|module| module != "router")
+        .collect();
+    if registering != scan.merged {
+        scan.problems.push(format!(
+            "modules that register routes {registering:?} differ from the modules merged {:?}",
+            scan.merged
+        ));
+    }
+    scan
+}
+
+/// Every source file of this crate, as (module name, text).
+fn crate_sources() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let module = path.file_stem().unwrap().to_string_lossy().into_owned();
+                out.push((module, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+    let mut sources = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut sources,
+    );
+    assert!(!sources.is_empty());
+    sources
 }
 
 /// A concrete URI for a route path, filling each `{param}` and `{*wildcard}`.
@@ -2218,55 +2337,129 @@ fn the_route_scan_reads_methods_from_every_registration_shape() {
     );
 }
 
-#[tokio::test]
-async fn every_route_outside_the_allow_list_requires_a_session() {
-    let h = Harness::new();
-    h.set_ready();
-    let routes = registered_routes();
-    for (method, path) in PUBLIC_ROUTES.iter().chain(TICKET_ROUTES) {
-        assert!(
-            routes.iter().any(|(m, p)| m == method && p == path),
-            "allow-listed route {method} {path} is no longer registered"
+#[test]
+fn the_route_scan_fails_on_what_it_cannot_see() {
+    let module = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+    let routes = module("things", r#"Router::new().route("/v1/things", get(list))"#);
+
+    // The shape the crate uses scans cleanly.
+    let clean = scan_sources(&[
+        module("router", "Router::new().merge(routes::things::routes())"),
+        routes.clone(),
+    ]);
+    assert!(clean.problems.is_empty(), "{:?}", clean.problems);
+
+    // A route registered in the router itself is found, so it must be classified.
+    let in_router = scan_sources(&[
+        module(
+            "router",
+            r#"Router::new().route("/v1/direct", post(direct)).merge(routes::things::routes())"#,
+        ),
+        routes.clone(),
+    ]);
+    assert!(
+        in_router
+            .routes
+            .iter()
+            .any(|(method, path, _)| method == "POST" && path == "/v1/direct")
+    );
+
+    // A merge written another way, a module with routes that is never merged, and an opaque registration are problems.
+    for sources in [
+        vec![
+            module(
+                "router",
+                "Router::new().merge(crate::routes::things::routes())",
+            ),
+            routes.clone(),
+        ],
+        vec![module("router", "Router::new()"), routes],
+        vec![
+            module("router", "Router::new().merge(routes::things::routes())"),
+            module("things", r#"Router::new().nest("/v1", inner())"#),
+        ],
+    ] {
+        assert!(!scan_sources(&sources).problems.is_empty(), "{sources:?}");
+    }
+}
+
+#[test]
+fn every_registered_route_has_exactly_one_guard_class() {
+    let scan = scan_sources(&crate_sources());
+    assert!(scan.problems.is_empty(), "{:#?}", scan.problems);
+    for (method, path, module) in &scan.routes {
+        let classes = ROUTE_GUARDS
+            .iter()
+            .filter(|(m, p, _)| m == method && p == path)
+            .count();
+        assert_eq!(
+            classes, 1,
+            "{method} {path} ({module}.rs) must appear exactly once in ROUTE_GUARDS"
         );
     }
+    for (method, path, _) in ROUTE_GUARDS {
+        assert!(
+            scan.routes.iter().any(|(m, p, _)| m == method && p == path),
+            "ROUTE_GUARDS lists {method} {path}, which is not registered"
+        );
+    }
+}
 
-    let mut unguarded = Vec::new();
-    for (method, path) in &routes {
-        let entry = (method.as_str(), path.as_str());
-        let request = Request::builder()
-            .method(method.as_str())
+#[tokio::test]
+async fn every_route_is_guarded_as_its_class_requires() {
+    let h = Harness::new();
+    h.set_ready();
+    // A verified session that is not an owner but holds grant administration node-wide, so only the owner check can refuse it.
+    let admin = DeviceId::new(DeviceIdentity::generate().unwrap().device_id);
+    let admin_token = h.issue("admin", &admin, Capability::GrantAdmin, Scope::Node);
+    let bare = |method: &str, path: &str| {
+        Request::builder()
+            .method(method)
             .uri(concrete_uri(path))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from("{}"))
-            .unwrap();
-        let (status, _, _) = h.send(request).await;
-        if PUBLIC_ROUTES.contains(&entry) {
-            // A public route must really answer without a session, or the
-            // allow-list hides a gated route.
-            assert!(
-                ![
+            .unwrap()
+    };
+
+    let mut wrong = Vec::new();
+    for (method, path, guard) in ROUTE_GUARDS {
+        let (status, _, _) = h.send(bare(method, path)).await;
+        match guard {
+            Guard::Public => {
+                // A public route must really answer without a session, or the class hides a gated route.
+                if [
                     StatusCode::UNAUTHORIZED,
                     StatusCode::NOT_FOUND,
-                    StatusCode::METHOD_NOT_ALLOWED
+                    StatusCode::METHOD_NOT_ALLOWED,
                 ]
-                .contains(&status),
-                "allow-listed route {method} {path} -> {status}"
-            );
-            continue;
+                .contains(&status)
+                {
+                    wrong.push(format!("public {method} {path} -> {status}"));
+                }
+            }
+            Guard::Ticket | Guard::Session | Guard::Owner => {
+                if status != StatusCode::UNAUTHORIZED {
+                    wrong.push(format!("{method} {path} without a session -> {status}"));
+                }
+            }
         }
-        let refused = if TICKET_ROUTES.contains(&entry) {
-            status.is_client_error()
-        } else {
-            status == StatusCode::UNAUTHORIZED
-        };
-        if !refused {
-            unguarded.push(format!("{method} {path} -> {status}"));
+        if *guard == Guard::Owner {
+            let mut request = bare(method, path);
+            request
+                .headers_mut()
+                .insert(header::AUTHORIZATION, bearer(&admin_token).parse().unwrap());
+            request
+                .headers_mut()
+                .insert(BEARER_DEVICE_HEADER, admin.as_str().parse().unwrap());
+            let (status, _, body) = h.send(request).await;
+            if status != StatusCode::FORBIDDEN {
+                wrong.push(format!(
+                    "owner route {method} {path} with a session that is not an owner -> {status} {body}"
+                ));
+            }
         }
     }
-    assert!(
-        unguarded.is_empty(),
-        "routes answer a request that carries no session: {unguarded:#?}"
-    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The redeem step re-checks the authority the issue step checked: authority held only by a token redeems the ticket it was issued, and a token revoked in between is refused.
