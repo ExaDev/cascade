@@ -1499,6 +1499,19 @@ cascade adopt run ~/Projects --url http://localhost:8080/shared/ --origin laptop
 
 The walk leaves out credential files always and, unless `--keep-regenerable` is given, directories a build or a package manager recreates (`node_modules`, `target` beside a `Cargo.toml`, virtual environments, caches) and desktop litter (`.DS_Store`, `._*`, `Thumbs.db`). Symbolic links are never followed or stored. The local backend takes the same exclusions as `exclude = ["secrets", "regenerable"]` in its config, in addition to the `.cascade` ignore rules, which are applied during the walk so an ignored directory is never entered.
 
+The local backend's `exclude` list selects named presets, each a tested set of exclusions applied during the walk, to every listing and to the change scan:
+
+| Preset | Leaves out |
+|--------|-----------|
+| `secrets` | Credential files: `.env` and `.env.*`, `*.env`, private keys and keystores (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.p8`, `*.jks`, `*.keystore`, `*.ppk`, `id_rsa*` and the other SSH key names except `*.pub`), registry and tool auth files (`.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.pypirc`, `.netrc`, `.pgpass`, `.htpasswd`, `.git-credentials`, `.dev.vars`, `credentials`, `.mcp.json`), Terraform state and variables, and any name containing `secret` or `kubeconfig` |
+| `regenerable` | Directories a build or package manager recreates (`node_modules`, `target` beside a `Cargo.toml`, a virtual environment with a `pyvenv.cfg`, Python and Gradle caches, `DerivedData`) and desktop litter (`.DS_Store`, `._*`, `Thumbs.db`) |
+| `vcs` | Version control metadata: `.git` as a directory or as the file a linked worktree or submodule holds, and `.hg` and `.svn` directories |
+| `agent-state` | Coding agents' session directories: `.claude`, `.pi`, `.playwright-mcp` |
+| `trash` | Obsidian's `.trash` directory |
+| `obsidian-device-state` | Per-device Obsidian state directly inside `.obsidian`: the window layout (`workspace.json`, `workspace-<device>.json`) and `cache`; the Workspaces plugin's saved layouts (`workspaces.json`) are kept |
+
+A replicated vault takes every preset: `exclude = ["secrets", "regenerable", "vcs", "agent-state", "trash", "obsidian-device-state"]`. Names are matched exactly as stored (`.Git` is not `.git`), except credential names, which are matched without regard to ASCII case. A file named like a credential is never walked under any preset combination that includes `secrets`, wherever it sits in the tree.
+
 ### 3. Adopt-in-place — replace an existing cloud client
 
 ```bash

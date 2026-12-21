@@ -59,7 +59,7 @@ pub struct LocalConfig {
 /// Expected config keys:
 /// - `root_path` — the directory to adopt (required)
 /// - `mode` — "mirror" or "upload-only" (default: "mirror")
-/// - `exclude` — array of preset names (`"secrets"`, `"regenerable"`) whose files and directories are never indexed (default: none)
+/// - `exclude`: array of preset names (`"secrets"`, `"regenerable"`, `"vcs"`, `"agent-state"`, `"trash"`, `"obsidian-device-state"`; see [`preset::Preset`]) whose files and directories are never indexed (default: none)
 /// - `id` — backend identifier (default: "local")
 /// - `display_name` — display name (default: "Local Files (\<basename\>)")
 pub fn create_backend(config: &toml::Value) -> anyhow::Result<Box<dyn Backend>> {
