@@ -28,6 +28,7 @@ reqwest = { workspace = true, optional = true }
 mainline = { version = "7.0.0", default-features = false, features = ["async", "node"], optional = true }
 ed25519-dalek = { workspace = true }
 cascade-announce-wire = { version = "0.1.56", path = "../cascade-announce-wire" }
+cascade-private-fs = { path = "../private-fs" }
 ring = "0.17"
 x509-parser = "0.18"
 cascade-exec = { version = "0.1.176", path = "../exec", optional = true }

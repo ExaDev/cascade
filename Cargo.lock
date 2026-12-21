@@ -757,6 +757,7 @@ dependencies = [
  "async-trait",
  "cascade-announce-wire",
  "cascade-exec",
+ "cascade-private-fs",
  "cascade-relay-server",
  "chrono",
  "data-encoding",
@@ -936,6 +937,13 @@ dependencies = [
  "toml 1.1.2+spec-1.1.0",
  "tracing",
  "urlencoding",
+]
+
+[[package]]
+name = "cascade-private-fs"
+version = "0.1.176"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]
