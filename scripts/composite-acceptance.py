@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from pathlib import Path
 
 CHUNK = 1 << 20
@@ -107,28 +108,31 @@ class Host:
                 on_chunk(len(chunk))
         return digest.hexdigest()
 
+    def call(self, name, payload):
+        """Run capability `name` and return `(status, value)`: the HTTP status and, for a successful outcome, its value (otherwise None)."""
+        conn = self.connection()
+        body = json.dumps({"input": payload, "idempotency_key": uuid.uuid4().hex})
+        headers = {**self.headers(), "Content-Type": "application/json"}
+        conn.request("POST", f"/v1/capabilities/{name}/1/call", body=body, headers=headers)
+        response = conn.getresponse()
+        raw = response.read()
+        if response.status != 200:
+            return response.status, None
+        outcome = json.loads(raw)["outcome"]
+        return (200, outcome["Success"]) if "Success" in outcome else (500, None)
+
     def mkdir(self, path):
         """Create directory `path` in the folder (idempotent), returning the HTTP status."""
-        conn = self.connection()
-        conn.request("POST", f"/v1/folders/{self.folder}/dirs/{urllib.parse.quote(path)}", headers=self.headers())
-        response = conn.getresponse()
-        response.read()
-        return response.status
+        return self.call("file.mkdir", {"folder": self.folder, "path": path})[0]
 
     def holdings(self, path):
-        conn = self.connection()
-        conn.request("GET", f"/v1/folders/{self.folder}/holdings/{urllib.parse.quote(path)}", headers=self.headers())
-        response = conn.getresponse()
-        body = response.read()
-        return json.loads(body) if response.status == 200 else None
+        status, value = self.call("folder.holdings", {"folder": self.folder, "path": path})
+        return value if status == 200 else None
 
     def replication(self):
         """The verified replication counts of this node's last placement pass, or None before its first."""
-        conn = self.connection()
-        conn.request("GET", f"/v1/folders/{self.folder}/replication", headers=self.headers())
-        response = conn.getresponse()
-        body = response.read()
-        return json.loads(body) if response.status == 200 else None
+        status, value = self.call("folder.replication", {"folder": self.folder})
+        return value if status == 200 else None
 
     def ssh(self, key):
         command = self.spec[key]

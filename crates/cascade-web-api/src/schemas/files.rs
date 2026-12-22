@@ -29,31 +29,3 @@ pub struct FileEntry {
     /// The content etag, when known.
     pub etag: Option<String>,
 }
-
-/// `GET /v1/folders/{folder}/children` response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct FolderChildren {
-    /// The canonical BEP folder id.
-    pub folder: String,
-    /// The directory path listed.
-    pub path: String,
-    /// The entries in the directory.
-    pub entries: Vec<FileEntry>,
-    /// The cursor for the next page, or `null` when exhausted.
-    pub next_cursor: Option<String>,
-}
-
-/// `GET /v1/folders/{folder}/search` response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct SearchResponse {
-    /// The canonical BEP folder id.
-    pub folder: String,
-    /// The substring query.
-    pub query: String,
-    /// The matching entries.
-    pub entries: Vec<FileEntry>,
-    /// The cursor for the next page, or `null` when exhausted.
-    pub next_cursor: Option<String>,
-}

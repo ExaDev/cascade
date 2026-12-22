@@ -4,7 +4,7 @@
     clippy::indexing_slicing,
     clippy::string_slice
 )]
-//! The file and holdings routes serve every backend the engine mounts, by the
+//! The file routes serve every backend the engine mounts, by the
 //! type the engine registers it under: a P2P backend as `p2p-<name>`, any
 //! other backend as its name, each resolved to the prefix it is mounted at.
 
@@ -27,7 +27,7 @@ struct Api {
     engine: Arc<NativeEngine>,
     token: String,
     node: DeviceId,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 fn local_backend(dir: &std::path::Path, id: &str) -> Arc<dyn Backend> {
@@ -118,7 +118,7 @@ impl Api {
                 BASE64.encode(&serde_json::to_vec(&token).unwrap())
             ),
             node,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -140,8 +140,7 @@ impl Api {
 }
 
 /// A non-P2P backend is served under its own name, through every route the
-/// acceptance harness drives: create a directory, write a file into it, read
-/// it back and ask for its holdings.
+/// acceptance harness drives: write a file into a directory and read it back.
 #[tokio::test]
 async fn a_non_p2p_backend_is_served_under_its_name() {
     let api = Api::new(
@@ -153,8 +152,7 @@ async fn a_non_p2p_backend_is_served_under_its_name() {
         },
         &["vault", "p2p-vault"],
     );
-    let (status, _) = api.send("POST", "/v1/folders/vault/dirs/docs", "").await;
-    assert_eq!(status, StatusCode::CREATED);
+    std::fs::create_dir_all(api.dir.path().join("vault").join("docs")).unwrap();
     let (status, body) = api
         .send("PUT", "/v1/files/vault/entries/docs/a.txt", "held")
         .await;
@@ -168,10 +166,6 @@ async fn a_non_p2p_backend_is_served_under_its_name() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, b"held");
-    let (status, _) = api
-        .send("GET", "/v1/folders/vault/holdings/docs/a.txt", "")
-        .await;
-    assert_eq!(status, StatusCode::OK);
     let (status, _) = api
         .send("GET", "/v1/files/p2p-vault/entries/docs/a.txt", "")
         .await;

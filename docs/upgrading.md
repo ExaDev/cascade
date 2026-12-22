@@ -15,7 +15,7 @@ What the upgrade does:
 What an operator loses and must redo:
 
 - Every browser signed in before the upgrade is signed out: sign in again with `cascade auth pair`, the shared secret, or a device code approved with `cascade auth device approve`.
-- Every token minted through the web API (`POST /v1/tokens`) before the upgrade is revoked: reissue the ones still needed, from the web UI or with `cascade token issue`. Tokens issued with `cascade token issue` keep working.
+- Every token minted through the web API (`token.issue`) before the upgrade is revoked: reissue the ones still needed, from the web UI or with `cascade token issue`. Tokens issued with `cascade token issue` keep working.
 - `cascade auth secret` no longer reprints an existing secret, since only its hash is stored. Run `cascade auth secret --rotate` for a new one; that revokes every session the old secret signed in.
 
 To see what was revoked, run `cascade token list` (revoked tokens are marked) and `cascade grant audit`.

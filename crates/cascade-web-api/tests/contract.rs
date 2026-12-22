@@ -19,7 +19,6 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use cascade_engine::engine::{Engine, EngineConfig};
-use cascade_engine::manage::owner_session;
 use cascade_engine::manage::{Capability, CapabilityToken, DeviceId, Scope};
 use cascade_p2p::identity::DeviceIdentity;
 use cascade_web_api::auth::BEARER_DEVICE_HEADER;
@@ -157,23 +156,6 @@ fn authed_get(uri: &str, token: &CapabilityToken, bearer_device: &DeviceId) -> R
         .unwrap()
 }
 
-/// Build an authenticated POST request with a JSON body.
-fn authed_post(
-    uri: &str,
-    token: &CapabilityToken,
-    bearer_device: &DeviceId,
-    body: &Value,
-) -> Request<Body> {
-    Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header(header::AUTHORIZATION, bearer(token))
-        .header(BEARER_DEVICE_HEADER, bearer_device.as_str())
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(body).unwrap()))
-        .unwrap()
-}
-
 /// Assert an error body matches the envelope shape and carries `code`.
 fn assert_error(body: &Value, request_id: Option<&str>, code: &str) {
     let error = body.get("error").expect("error envelope");
@@ -252,75 +234,6 @@ async fn bundle_needs_no_auth() {
 }
 
 #[tokio::test]
-async fn missing_token_is_unauthorised() {
-    let h = Harness::new();
-    let req = Request::builder()
-        .uri("/v1/session")
-        .body(Body::empty())
-        .unwrap();
-    let (status, request_id, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_request_id(request_id.as_deref());
-    assert_error(&body, request_id.as_deref(), "unauthorised");
-}
-
-#[tokio::test]
-async fn missing_bearer_device_header_is_unauthorised() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("sess", &node, Capability::StatusRead, Scope::Node);
-    let req = Request::builder()
-        .uri("/v1/session")
-        .header(header::AUTHORIZATION, bearer(&token))
-        .body(Body::empty())
-        .unwrap();
-    let (status, _request_id, _body) = h.send(req).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn session_returns_owner_view() {
-    let h = Harness::new();
-    // Owner follows only from a login: here the shared-secret one the PWA uses.
-    let secret = owner_session::create_shared_secret(h.state.engine.db(), Utc::now())
-        .unwrap()
-        .unwrap();
-    let login = Request::builder()
-        .method("POST")
-        .uri("/v1/auth/secret")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            serde_json::json!({ "secret": secret }).to_string(),
-        ))
-        .unwrap();
-    let (login_status, _, login_body) = h.send(login).await;
-    assert_eq!(login_status, StatusCode::OK, "login: {login_body}");
-    let token: CapabilityToken = serde_json::from_value(login_body).unwrap();
-    let owner = token.claims.bearer.clone();
-    let (status, request_id, body) = h.send(authed_get("/v1/session", &token, &owner)).await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_request_id(request_id.as_deref());
-    assert_eq!(
-        body.pointer("/session/class").and_then(Value::as_str),
-        Some("owner"),
-    );
-    assert_eq!(
-        body.pointer("/session/verified_bearer")
-            .and_then(Value::as_str),
-        Some(owner.as_str()),
-    );
-    assert_eq!(
-        body.pointer("/abilities/status_read")
-            .and_then(Value::as_bool),
-        Some(true),
-    );
-    // The abilities view parses as the typed schema.
-    let parsed: cascade_web_api::schemas::session::SessionResponse =
-        serde_json::from_value(body).unwrap();
-    assert_eq!(parsed.token.capability, Capability::StatusRead);
-}
-
-#[tokio::test]
 async fn ready_is_unavailable_until_data_plane_up() {
     let h = Harness::new();
     let node = h.node_id();
@@ -364,139 +277,6 @@ async fn data_route_is_blocked_until_ready() {
 }
 
 #[tokio::test]
-async fn unknown_folder_is_not_found() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("sr", &node, Capability::StatusRead, Scope::Node);
-    let (status, request_id, body) = h
-        .send(authed_get("/v1/folders/p2p-nope/children", &token, &node))
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
-    assert_error(&body, request_id.as_deref(), "not_found");
-}
-
-#[tokio::test]
-async fn capability_held_over_wrong_scope_is_forbidden() {
-    // A status:read token scoped to a folder does not cover the node-wide audit
-    // route, but the caller does hold status:read — so it is 403, not 401.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "sr-folder",
-        &node,
-        Capability::StatusRead,
-        Scope::folder("/x"),
-    );
-    let (status, request_id, body) = h.send(authed_get("/v1/audit", &token, &node)).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
-    assert_error(&body, request_id.as_deref(), "forbidden");
-}
-
-#[tokio::test]
-async fn audit_with_status_read_lists_entries() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("sr", &node, Capability::StatusRead, Scope::Node);
-    let (status, request_id, body) = h.send(authed_get("/v1/audit", &token, &node)).await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_request_id(request_id.as_deref());
-    let parsed: cascade_web_api::schemas::audit::AuditResponse =
-        serde_json::from_value(body).unwrap();
-    assert!(parsed.entries.is_empty());
-}
-
-#[tokio::test]
-async fn token_data_verb_node_wide_is_forbidden() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("admin", &node, Capability::GrantAdmin, Scope::folder("/x"));
-    let body = serde_json::json!({
-        "bearer": "PEER-DEVICE",
-        "capability": "data:read",
-        "scope": { "kind": "node" },
-        "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
-    });
-    let (status, request_id, resp) = h
-        .send(authed_post("/v1/tokens", &token, &node, &body))
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {resp}");
-    assert_error(
-        &resp,
-        request_id.as_deref(),
-        "data_verb_node_wide_forbidden",
-    );
-}
-
-#[tokio::test]
-async fn grant_data_verb_node_wide_is_forbidden() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "admin",
-        &node,
-        Capability::GrantAdmin,
-        Scope::folder("p2p-shared"),
-    );
-    let body = serde_json::json!({
-        "grantee": "PEER-DEVICE",
-        "capability": "data:write",
-        "scope": { "kind": "node" },
-    });
-    let (status, request_id, resp) = h
-        .send(authed_post("/v1/grants", &token, &node, &body))
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {resp}");
-    assert_error(
-        &resp,
-        request_id.as_deref(),
-        "data_verb_node_wide_forbidden",
-    );
-}
-
-#[tokio::test]
-async fn non_owner_cannot_exceed_its_own_authority_issuing_a_token() {
-    // A delegated leaf token (issuer is the delegating device, not the node) is
-    // a non-owner session. Issuing a token beyond its claims is rejected.
-    let h = Harness::new();
-    let delegator = DeviceIdentity::generate().unwrap();
-    let delegator_id = DeviceId::new(delegator.device_id.clone());
-    let delegate = DeviceIdentity::generate().unwrap();
-    let delegate_id = DeviceId::new(delegate.device_id.clone());
-
-    // node -> delegator: data:read over p2p-shared.
-    let parent = h.issue(
-        "parent",
-        &delegator_id,
-        Capability::DataRead,
-        Scope::folder("p2p-shared"),
-    );
-    // delegator -> delegate: a subset delegation (same verb, same scope).
-    let leaf = parent
-        .delegate(
-            "leaf",
-            &delegator,
-            &delegate_id,
-            Capability::DataRead,
-            Scope::folder("p2p-shared"),
-            Utc::now() + Duration::days(30),
-        )
-        .unwrap();
-
-    // The delegate tries to issue data:read over a folder it does not hold.
-    let body = serde_json::json!({
-        "bearer": "SOMEONE",
-        "capability": "data:read",
-        "scope": { "kind": "folder", "path": "p2p-other" },
-        "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
-    });
-    let (status, request_id, resp) = h
-        .send(authed_post("/v1/tokens", &leaf, &delegate_id, &body))
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {resp}");
-    assert_error(&resp, request_id.as_deref(), "delegation_exceeds_parent");
-}
-
-#[tokio::test]
 async fn request_id_is_echoed_when_valid() {
     let h = Harness::new();
     // A valid 26-char Crockford id minted by the server's own minter.
@@ -509,4 +289,31 @@ async fn request_id_is_echoed_when_valid() {
     let (status, request_id, _body) = h.send(req).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(request_id.as_deref(), Some(supplied.as_str()));
+}
+
+#[tokio::test]
+async fn missing_token_is_unauthorised() {
+    let h = Harness::new();
+    let req = Request::builder()
+        .uri("/v1/files/p2p-shared/entries/probe")
+        .body(Body::empty())
+        .unwrap();
+    let (status, request_id, body) = h.send(req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_request_id(request_id.as_deref());
+    assert_error(&body, request_id.as_deref(), "unauthorised");
+}
+
+#[tokio::test]
+async fn missing_bearer_device_header_is_unauthorised() {
+    let h = Harness::new();
+    let node = h.node_id();
+    let token = h.issue("sess", &node, Capability::StatusRead, Scope::Node);
+    let req = Request::builder()
+        .uri("/v1/files/p2p-shared/entries/probe")
+        .header(header::AUTHORIZATION, bearer(&token))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _request_id, _body) = h.send(req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

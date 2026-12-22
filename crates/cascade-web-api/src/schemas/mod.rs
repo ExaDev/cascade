@@ -13,18 +13,6 @@
 //! [`Scope`](cascade_engine::manage::Scope) types directly, whose serde forms
 //! are already the contract's wire forms (`"status:read"`, `{ "kind": "node" }`).
 
-pub mod audit;
-pub mod backends;
-pub mod cache;
 pub mod common;
-pub mod config;
 pub mod files;
-pub mod grants;
 pub mod health;
-pub mod holdings;
-pub mod peers;
-pub mod pins;
-pub mod policies;
-pub mod session;
-pub mod shares;
-pub mod tokens;
