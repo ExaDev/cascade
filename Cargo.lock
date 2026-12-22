@@ -509,6 +509,7 @@ dependencies = [
  "cascade-config",
  "cascade-engine",
  "cascade-expr",
+ "cascade-node-config",
  "cascade-p2p",
  "cascade-presenter-fileprovider",
  "cascade-presenter-fskit",
@@ -686,7 +687,9 @@ version = "0.1.180"
 dependencies = [
  "cascade-backend-local",
  "cascade-engine",
+ "cascade-node-config",
  "cascade-p2p",
+ "cascade-replica",
  "chrono",
  "getrandom 0.4.4",
  "herald",
@@ -805,6 +808,18 @@ dependencies = [
  "tempfile",
  "tokio",
  "wire-mesh-tokio",
+]
+
+[[package]]
+name = "cascade-node-config"
+version = "0.1.179"
+dependencies = [
+ "anyhow",
+ "cascade-config",
+ "cascade-replica",
+ "serde",
+ "tempfile",
+ "toml 1.1.2+spec-1.1.0",
 ]
 
 [[package]]

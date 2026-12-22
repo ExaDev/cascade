@@ -1,0 +1,19 @@
+[package]
+name = "cascade-node-config"
+description = "The node's config.toml: its types, how it is read and written, and the edits made to it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cascade-config = { path = "../cascade-config" }
+cascade-replica = { path = "../replica" }
+serde = { workspace = true, features = ["derive"] }
+toml.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

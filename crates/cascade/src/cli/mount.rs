@@ -10,8 +10,8 @@ use cascade_presenter_nfs::nfs::server::{NfsCacheMode, NfsServer, NfsServerConfi
 use cascade_presenter_webdav::WebDavPresenter;
 
 use super::backends::{cli_backend_factory, create_backend, this_device};
-use super::init::{BackendConfig, CascadeConfig, P2pConfig, WebConfig};
 use super::{CliContext, is_process_alive};
+use cascade_node_config::{BackendConfig, CascadeConfig, P2pConfig, WebConfig};
 
 // ---------------------------------------------------------------------------
 // HTTP API (PWA) wiring

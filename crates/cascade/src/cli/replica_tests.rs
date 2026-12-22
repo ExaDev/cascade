@@ -1,4 +1,5 @@
 use super::*;
+use cascade_replica::config::every_preset;
 
 /// A config directory with one local backend mounted at `shared`, and a directory to replicate.
 fn setup() -> (tempfile::TempDir, tempfile::TempDir) {

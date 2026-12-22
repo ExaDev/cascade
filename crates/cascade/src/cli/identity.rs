@@ -5,7 +5,7 @@
 use anyhow::{Context as _, Result};
 use std::path::Path;
 
-use super::init::CascadeConfig;
+use cascade_node_config::CascadeConfig;
 
 /// The local node owner's full device identity, certificate and private key, read from the first configured P2P backend (the device-wide identity the data plane also uses) for the node whose files are in `config_dir`. A node without a P2P backend has no identity, so this fails rather than inventing one.
 pub(super) fn resolve_owner_identity(

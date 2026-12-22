@@ -21,7 +21,7 @@ use cascade_p2p::protocol::{
 };
 
 use super::CliContext;
-use super::init::CascadeConfig;
+use cascade_node_config::CascadeConfig;
 
 /// The wildcard scope token an operator may pass to mean "node-wide" — every
 /// path on the node. Mirrors the local `grant add --scope *` spelling so the

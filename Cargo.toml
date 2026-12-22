@@ -4,6 +4,7 @@ members = [
     "crates/engine",
     "crates/exec",
     "crates/cascade-config",
+    "crates/node-config",
     "crates/expr",
     "crates/backend-gdrive",
     "crates/backend-s3",

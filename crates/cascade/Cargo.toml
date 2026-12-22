@@ -17,6 +17,7 @@ mcp = ["dep:herald-mcp"]
 [dependencies]
 cascade-engine = { path = "../engine" }
 cascade-config = { path = "../cascade-config" }
+cascade-node-config = { path = "../node-config" }
 cascade-expr = { path = "../expr" }
 cascade-backend-gdrive = { path = "../backend-gdrive" }
 cascade-backend-s3 = { path = "../backend-s3" }
