@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
 use tempfile::TempDir;
 
-const fn dead(_: u32) -> bool {
+const fn dead(_: &std::path::Path, _: u32) -> bool {
     false
 }
 

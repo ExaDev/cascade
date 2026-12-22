@@ -28,7 +28,7 @@ use tower::ServiceExt;
 
 const HOST: &str = "127.0.0.1:7842";
 
-const fn alive(_: u32) -> bool {
+const fn alive(_: &std::path::Path, _: u32) -> bool {
     false
 }
 

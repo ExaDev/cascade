@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-pub const fn dead(_: u32) -> bool {
+pub const fn dead(_: &std::path::Path, _: u32) -> bool {
     false
 }
 

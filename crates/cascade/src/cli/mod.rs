@@ -3,6 +3,7 @@ pub mod auth;
 mod backends;
 pub mod cache;
 pub mod capabilities;
+pub mod daemon_lock;
 pub mod files;
 mod identity;
 pub mod init;

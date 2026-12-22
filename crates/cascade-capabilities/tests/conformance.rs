@@ -12,7 +12,7 @@ use herald_conformance::{Case, Expect, assert_conforms};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-const fn dead(_: u32) -> bool {
+const fn dead(_: &std::path::Path, _: u32) -> bool {
     false
 }
 

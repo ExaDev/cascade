@@ -11,10 +11,13 @@ use herald::{Cancellation, Contract, Handler, Outcome, PortFuture, Request};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-/// Whether the process with a pid is alive. The platform's answer is the embedding process's to give.
-pub type Liveness = fn(u32) -> bool;
+/// Whether the pid read from the pid file at a path is the running daemon's. The platform's answer is the embedding process's to give.
+pub type Liveness = fn(&Path, u32) -> bool;
 
 /// A node's local state: where its database and pid file are, and how to tell whether the daemon is alive.
 #[derive(Debug, Clone)]
@@ -317,7 +320,7 @@ impl Node {
                 message: format!("{} does not hold a process id", self.pid_path.display()),
             });
         };
-        if !(self.alive)(pid) {
+        if !(self.alive)(&self.pid_path, pid) {
             return Ok(not_running);
         }
         Ok(NodeStatus {

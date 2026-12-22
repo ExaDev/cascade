@@ -2,7 +2,7 @@
 //!
 //! `cascade status`, `cascade backend-list` and `cascade pin-list` are not defined here by hand: they are the capabilities `node.status`, `backend.list` and `pin.list`, named as the command line has always called them. Their options, help and output come from the contracts, so the command line cannot disagree with the MCP server about what they accept or return.
 
-use super::{CliContext, is_process_alive};
+use super::{CliContext, daemon_lock};
 use anyhow::{Result, anyhow};
 use cascade_capabilities::{
     EngineSource, Node, OwnerIdentity, Ports, Reach, authority, cache, config, exposure, files,
@@ -188,7 +188,7 @@ fn overrides() -> Overrides {
 pub fn dispatcher(config_dir: PathBuf) -> Result<Dispatcher> {
     let owner = config_dir.clone();
     let node = Arc::new(
-        Node::new(config_dir.clone(), is_process_alive)
+        Node::new(config_dir.clone(), daemon_lock::is_daemon)
             .with_owner(OwnerIdentity::new(move || {
                 super::identity::resolve_owner_identity(&owner)
                     .map_err(|error| format!("{error:#}"))
@@ -311,7 +311,7 @@ pub async fn daemon_registry(
     // The daemon is the device its engine runs as, which signs the tokens it issues and verifies the ones peers present. A node with no P2P backend has no identity, so those capabilities fail naming that.
     let identity = engine.device_identity().cloned();
     let node = Arc::new(
-        Node::new(ctx.config_dir.clone(), is_process_alive)
+        Node::new(ctx.config_dir.clone(), daemon_lock::is_daemon)
             .with_owner(OwnerIdentity::new(move || {
                 identity.clone().ok_or_else(|| {
                     "this node has no device identity: configure a P2P backend".to_owned()

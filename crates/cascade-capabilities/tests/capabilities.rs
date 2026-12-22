@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 const SECRET: &str = "super-secret-backend-credential";
 
-const fn alive(_: u32) -> bool {
+const fn alive(_: &std::path::Path, _: u32) -> bool {
     true
 }
 
@@ -162,7 +162,7 @@ async fn a_node_that_never_started_is_not_running_and_a_read_creates_nothing() {
 async fn a_dead_pid_is_not_running() {
     let dir = TempDir::new().unwrap();
     seeded(dir.path());
-    let node = Arc::new(Node::new(dir.path().to_path_buf(), |_| false));
+    let node = Arc::new(Node::new(dir.path().to_path_buf(), |_, _| false));
     let status = success(call(&node, LOCAL_OWNER, "node.status").await);
     assert_eq!(status["running"], false);
 }
