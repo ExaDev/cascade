@@ -5,12 +5,11 @@
 //! signing identity, the immutable bind configuration, and the F3 readiness
 //! flag.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use cascade_engine::commit::served::ServedVersions;
+pub use cascade_capabilities::served::ServedByCaller;
 use cascade_engine::engine::NativeEngine;
 use cascade_engine::manage::DeviceId;
 use cascade_p2p::identity::DeviceIdentity;
@@ -197,27 +196,6 @@ pub struct AppState {
     pub login_throttle: Arc<LoginThrottle>,
     /// The capability registry, served at `/v1/capabilities` and beside it, when the node has one.
     pub capabilities: Option<crate::capabilities::Capabilities>,
-}
-
-/// A [`ServedVersions`] per caller: each bearer's plain write is an edit of
-/// the version that bearer read, not one another caller read since.
-#[derive(Debug, Default)]
-pub struct ServedByCaller {
-    callers: Mutex<HashMap<DeviceId, Arc<ServedVersions>>>,
-}
-
-impl ServedByCaller {
-    /// The record of the versions served to and written by `caller`.
-    #[must_use]
-    pub fn of(&self, caller: &DeviceId) -> Arc<ServedVersions> {
-        Arc::clone(
-            self.callers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(caller.clone())
-                .or_default(),
-        )
-    }
 }
 
 impl std::fmt::Debug for AppState {

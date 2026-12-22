@@ -1171,7 +1171,7 @@ cascade share revoke [OPTIONS] [PEER] [FOLDER]
 
 | Argument | Required | Description |
 | --- | --- | --- |
-| `--direction <DIRECTION>` | no | Withdraw only this direction. Every data grant the peer holds over the folder is withdrawn when this is left out. |
+| `--direction <DIRECTION>` | no | Withdraw only this direction. Every data grant the peer holds over the folder is withdrawn when this is left out. One of `read-only`, `write-only`, `read-write`. |
 | `<FOLDER>` | no | The name of the peer-to-peer folder. |
 | `<PEER>` | no | The device id of the peer. |
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |

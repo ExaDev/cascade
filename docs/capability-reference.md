@@ -260,6 +260,28 @@ version 1; kind operation; needs `lifecycle:control`; scoped by `/scope`; confir
 | --- | --- | --- | --- |
 | `summary` | string | yes | What the daemon reports having done. |
 
+## `file.archive`
+
+Archive a directory. Every file under a directory of a folder, as a gzipped tar built and sent one file at a time.
+
+version 1; kind content; needs `data:read`; scoped by `/folder`; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `folder` | string | yes | The folder id `backend.list` shows. |
+| `path` | string | yes | The path within the folder. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `etag` | string or null | no | The version a conditional write names. |
+| `length` | integer or null | no | The length in bytes, when known. |
+| `location` | string or null | no | Where a write landed when that is not the path it named, because it was kept as a conflict copy. |
+| `media_type` | string | yes | The type of the bytes. |
+
 ## `file.mkdir`
 
 Make a directory. Create a directory in a folder. Its parent must exist.
@@ -309,6 +331,28 @@ version 1; kind operation; needs `data:write`; scoped by `/folder`; offered on t
 | `path` | string | yes | Its path within the folder. |
 | `size` | integer or null | no | The size in bytes. A directory has none, and neither has a file its backend records no size for. |
 
+## `file.read`
+
+Read a file. A file's bytes with its type and version. A request that names the version it holds is answered without the bytes when it is current.
+
+version 1; kind content; needs `data:read`; scoped by `/folder`; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `folder` | string | yes | The folder id `backend.list` shows. |
+| `path` | string | yes | The path within the folder. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `etag` | string or null | no | The version a conditional write names. |
+| `length` | integer or null | no | The length in bytes, when known. |
+| `location` | string or null | no | Where a write landed when that is not the path it named, because it was kept as a conflict copy. |
+| `media_type` | string | yes | The type of the bytes. |
+
 ## `file.remove`
 
 Remove a file or directory. Delete a file or a directory from a folder, in the backend itself. It asks for confirmation first.
@@ -328,6 +372,28 @@ version 1; kind operation; needs `data:write`; scoped by `/folder`; confirmation
 | --- | --- | --- | --- |
 | `folder` | string | yes |  |
 | `path` | string | yes | The path that held the entry. |
+
+## `file.write`
+
+Write a file. Replace a file's bytes or create the file. A write that names the version it replaces lands only over that version. One that names none is an edit of the version the caller last read, and a version another device wrote since is kept as a conflict copy, which the result names.
+
+version 1; kind content; needs `data:write`; scoped by `/folder`; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `folder` | string | yes | The folder id `backend.list` shows. |
+| `path` | string | yes | The path within the folder. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `etag` | string or null | no | The version a conditional write names. |
+| `length` | integer or null | no | The length in bytes, when known. |
+| `location` | string or null | no | Where a write landed when that is not the path it named, because it was kept as a conflict copy. |
+| `media_type` | string | yes | The type of the bytes. |
 
 ## `folder.children`
 

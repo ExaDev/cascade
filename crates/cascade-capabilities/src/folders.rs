@@ -219,7 +219,7 @@ pub(crate) async fn etag(
 }
 
 /// Every entry of a directory, sorted by name: what its backend lists, merged with the mounts beneath it as the mounted tree itself does.
-async fn list(
+pub(crate) async fn list(
     engine: &cascade_engine::engine::NativeEngine,
     base: &Path,
     sub_path: &str,

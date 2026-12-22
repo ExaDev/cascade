@@ -6,6 +6,7 @@ pub mod adopt;
 pub mod authority;
 pub mod cache;
 pub mod config;
+pub mod content;
 pub mod daemon;
 pub mod files;
 pub mod folders;
@@ -15,6 +16,7 @@ pub mod policy;
 pub mod ports;
 pub mod replicas;
 mod schema;
+pub mod served;
 pub mod shares;
 pub mod tokens;
 
@@ -264,6 +266,9 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
         .chain(tokens::capabilities(node))
     {
         dispatcher.register(contract, handler)?;
+    }
+    for (contract, handler) in content::capabilities(node) {
+        dispatcher.register_content(contract, handler)?;
     }
     Ok(dispatcher)
 }
