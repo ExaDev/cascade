@@ -10,6 +10,13 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
+        // Google's read-only mirror of Maven Central, tried first because CI runners share IPs that
+        // repo.maven.apache.org rate-limits with HTTP 429. Gradle still falls through to
+        // mavenCentral() for any artefact the mirror does not hold (the mirror answers 404 then).
+        maven {
+            url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+            content { excludeGroupByRegex("com\\.android.*|androidx.*|com\\.google\\.android.*") }
+        }
         mavenCentral()
     }
 }
