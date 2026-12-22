@@ -33,6 +33,8 @@ cascade-backend-local = { path = "../backend-local" }
 cascade-backend-p2p = { path = "../backend-p2p" }
 cascade-p2p = { path = "../p2p" }
 toml.workspace = true
+cascade-backend-composite = { path = "../backend-composite" }
+cascade-config = { path = "../cascade-config" }
 
 [lints]
 workspace = true
