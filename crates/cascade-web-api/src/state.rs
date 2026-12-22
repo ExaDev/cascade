@@ -99,8 +99,6 @@ pub struct BindConfig {
     pub version: String,
     /// The build commit SHA reported in `/v1/bundle`, when known.
     pub build_sha: Option<String>,
-    /// Hosts the registry's routes answer to besides the bind address, such as the name a reverse proxy forwards under. Each is lower case with an optional port.
-    pub hosts: Vec<String>,
 }
 
 impl BindConfig {
@@ -131,15 +129,7 @@ impl BindConfig {
             max_body_bytes,
             version,
             build_sha,
-            hosts: Vec::new(),
         })
-    }
-
-    /// Also answer to `hosts`, for a deployment behind a reverse proxy.
-    #[must_use]
-    pub fn with_hosts(mut self, hosts: Vec<String>) -> Self {
-        self.hosts = hosts;
-        self
     }
 }
 

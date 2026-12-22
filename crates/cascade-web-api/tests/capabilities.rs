@@ -84,6 +84,7 @@ impl Harness {
             HOST.parse().unwrap(),
             None,
             vec!["https://pwa.example.com".to_owned()],
+            vec![],
             3600,
             1024 * 1024,
             "test-version".to_owned(),

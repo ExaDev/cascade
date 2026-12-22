@@ -59,7 +59,8 @@ cascade start [OPTIONS]
 | `--web` | no | Serve the typed HTTP JSON API for the PWA alongside the mount. Overrides `[web].enabled` in config.toml |
 | `--web-bind <WEB_BIND>` | no | Bind address for the HTTP API (default 127.0.0.1:7842, loopback only) |
 | `--web-bundle-url <WEB_BUNDLE_URL>` | no | PWA bundle URL the daemon advertises in /v1/bundle |
-| `--web-cors-origin <WEB_CORS_ORIGIN>` | no | Additional CORS origin to allow for the HTTP API (repeatable). Loopback origins are always allowed; a wildcard `*` is refused |
+| `--web-cors-origin <WEB_CORS_ORIGIN>` | no | Additional CORS origin to allow for the HTTP API (repeatable). The bundle's origin and the API's own loopback origins are always allowed; a wildcard `*` is refused |
+| `--web-allowed-host <WEB_ALLOWED_HOST>` | no | Additional host name the HTTP API answers to (repeatable), such as the name a reverse proxy forwards. IP addresses and `localhost` are always accepted; requests naming any other host are refused |
 
 ### `cascade stop`
 
@@ -603,15 +604,16 @@ cascade auth device <COMMAND>
 
 ##### `cascade auth device approve`
 
-Approve a device code shown in the web UI, signing that browser in as this node's owner
+Approve a device code shown in the web UI, signing that browser in as this node's owner. Shows when and from where the code was requested and asks for confirmation
 
 ```
-cascade auth device approve <CODE>
+cascade auth device approve [OPTIONS] <CODE>
 ```
 
 | Argument | Required | Description |
 | --- | --- | --- |
 | `<CODE>` | yes | The device code shown in the web UI |
+| `--yes` | no | Approve without asking, after checking the request details yourself (required when stdin is not a terminal) |
 
 #### `cascade auth secret`
 

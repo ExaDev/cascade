@@ -89,7 +89,12 @@ pub fn mount(app: axum::Router, state: &AppState) -> Result<axum::Router, String
     if bind.ip().is_loopback() {
         hosts.push(format!("localhost:{}", bind.port()));
     }
-    hosts.extend(state.bind.hosts.iter().cloned());
+    // Herald's boundary matches the whole `Host` value, where `[web].allowed_hosts` names hosts for any port, so each name is served bare (a proxy's default port) and on the port this node listens on.
+    for name in &state.bind.allowed_hosts {
+        let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+        hosts.push(format!("{name}:{}", bind.port()));
+        hosts.push(name);
+    }
     let policy = OriginPolicy::new(hosts, state.bind.cors_origins.iter().cloned())
         .map_err(|error| format!("the served hosts and origins are not usable: {}", error.0))?
         .allowing_loopback_origins();
