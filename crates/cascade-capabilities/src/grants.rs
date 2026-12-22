@@ -64,22 +64,22 @@ pub struct Revoked {
     pub revoked: bool,
 }
 
-fn refused(code: &str, message: String) -> Failure {
+pub(crate) fn refused(code: &str, message: String) -> Failure {
     Failure {
         code: code.to_owned(),
         message,
     }
 }
 
-fn input<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Failure> {
+pub(crate) fn input<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Failure> {
     serde_json::from_value(value).map_err(|error| refused("invalid_input", error.to_string()))
 }
 
-fn out(value: &impl Serialize) -> Result<Value, Failure> {
+pub(crate) fn out(value: &impl Serialize) -> Result<Value, Failure> {
     serde_json::to_value(value).map_err(|error| refused("output", error.to_string()))
 }
 
-fn scope_of(raw: &str) -> Scope {
+pub(crate) fn scope_of(raw: &str) -> Scope {
     if raw == WILDCARD {
         Scope::Node
     } else {
@@ -87,7 +87,7 @@ fn scope_of(raw: &str) -> Scope {
     }
 }
 
-fn label(scope: &Scope) -> String {
+pub(crate) fn label(scope: &Scope) -> String {
     match scope {
         Scope::Node => WILDCARD.to_owned(),
         Scope::Folder { path } => path.clone(),
@@ -95,7 +95,7 @@ fn label(scope: &Scope) -> String {
 }
 
 /// The grants a caller's authority rests on: the node's grants for it, and the grant its token carries.
-fn backing(node: &Node, acting: &Acting) -> Result<Vec<Grant>, Failure> {
+pub(crate) fn backing(node: &Node, acting: &Acting) -> Result<Vec<Grant>, Failure> {
     let mut grants = node.grants()?;
     grants.extend(
         acting
@@ -104,6 +104,125 @@ fn backing(node: &Node, acting: &Acting) -> Result<Vec<Grant>, Failure> {
             .and_then(|caller| caller.token.clone()),
     );
     Ok(grants)
+}
+
+/// Reads capability names, failing on the first that is not one.
+pub(crate) fn parse_capabilities(names: &[String]) -> Result<Vec<Capability>, Failure> {
+    names
+        .iter()
+        .map(|name| {
+            Capability::from_wire(name.trim())
+                .ok_or_else(|| refused("invalid_input", format!("`{name}` is not a capability")))
+        })
+        .collect()
+}
+
+/// Reads an RFC 3339 timestamp.
+pub(crate) fn parse_time(raw: &str) -> Result<DateTime<Utc>, Failure> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|time| time.with_timezone(&Utc))
+        .map_err(|error| refused("invalid_input", format!("`{raw}` is not RFC 3339: {error}")))
+}
+
+/// Who a conferral is made as, and how long each capability may last: the node's own device when the node itself confers, otherwise the caller, whose authority bounds both what it may confer and for how long.
+pub(crate) struct Conferral {
+    pub(crate) issuer: DeviceId,
+    pub(crate) expiries: Vec<Option<DateTime<Utc>>>,
+}
+
+/// Settles whether `acting` may confer `capabilities` over `scope`, and until when. Refuses before anything is written.
+pub(crate) fn conferral(
+    node: &Arc<Node>,
+    acting: &Acting,
+    capabilities: &[Capability],
+    scope: &Scope,
+    requested: Option<DateTime<Utc>>,
+) -> Result<Conferral, Failure> {
+    for capability in capabilities {
+        // A dangerous capability is never satisfied by a node-wide grant, and the data verbs key on a folder id there is no node-wide form of, so such a grant could never authorise what it names. Refusing all of them first keeps the call all or nothing.
+        if scope.is_node_wide() && (capability.is_dangerous() || capability.is_data_verb()) {
+            return Err(refused(
+                "invalid_input",
+                format!(
+                    "`{}` cannot be granted over the whole node: name a folder",
+                    capability.as_wire()
+                ),
+            ));
+        }
+    }
+    if acting.is_node() {
+        return Ok(Conferral {
+            issuer: node.owner_device()?,
+            expiries: vec![requested; capabilities.len()],
+        });
+    }
+    let caller = acting
+        .caller
+        .as_ref()
+        .map(|caller| caller.device.clone())
+        .ok_or_else(|| refused("denied", "there is no caller".to_owned()))?;
+    let grants = backing(node, acting)?;
+    let now = Utc::now();
+    if !authorises(&grants, &caller, Capability::GrantAdmin, scope, now) {
+        return Err(refused(
+            "denied",
+            format!(
+                "the caller does not administer grants over {}",
+                label(scope)
+            ),
+        ));
+    }
+    let mut expiries = Vec::with_capacity(capabilities.len());
+    for capability in capabilities {
+        let bound =
+            delegation_bound(&grants, &caller, *capability, scope, now).ok_or_else(|| {
+                refused(
+                    "denied",
+                    format!(
+                        "the caller does not hold {} over {}, so it cannot confer it",
+                        capability.as_wire(),
+                        label(scope)
+                    ),
+                )
+            })?;
+        expiries.push(bound.clamp(requested));
+    }
+    Ok(Conferral {
+        issuer: caller,
+        expiries,
+    })
+}
+
+/// Writes one grant for each capability, as the conferral allows.
+pub(crate) fn confer(
+    node: &Arc<Node>,
+    acting: &Acting,
+    grantee: &str,
+    capabilities: &[Capability],
+    scope: &Scope,
+    requested: Option<DateTime<Utc>>,
+) -> Result<Vec<Conferred>, Failure> {
+    let Conferral { issuer, expiries } = conferral(node, acting, capabilities, scope, requested)?;
+    let db = node.open_db()?;
+    let mut made = Vec::with_capacity(capabilities.len());
+    for (capability, expires) in capabilities.iter().zip(expiries) {
+        let grant = Grant {
+            grantee: DeviceId::new(grantee),
+            capability: *capability,
+            scope: scope.clone(),
+            granted_by: issuer.clone(),
+            expires,
+        };
+        let id = db.insert_grant(&grant).map_err(|e| Failure::store(&e))?;
+        made.push(Conferred {
+            id,
+            capability: capability.as_wire().to_owned(),
+            grantee: grantee.to_owned(),
+            scope: label(scope),
+            expires: expires.map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        });
+    }
+    Ok(made)
 }
 
 fn conferred(node: &Arc<Node>, acting: &Acting, add: GrantAdd) -> Result<Value, Failure> {
@@ -119,80 +238,17 @@ fn conferred(node: &Arc<Node>, acting: &Acting, add: GrantAdd) -> Result<Value, 
             "a grant needs a device to confer on".to_owned(),
         ));
     }
-    let scope = scope_of(&scope);
-    let mut parsed = Vec::with_capacity(capabilities.len());
-    for name in &capabilities {
-        let capability = Capability::from_wire(name.trim())
-            .ok_or_else(|| refused("invalid_input", format!("`{name}` is not a capability")))?;
-        // A dangerous capability is never satisfied by a node-wide grant, and the data verbs key on a folder id there is no node-wide form of, so such a grant could never authorise what it names. Refusing all of them first keeps the call all or nothing.
-        if scope.is_node_wide() && (capability.is_dangerous() || capability.is_data_verb()) {
-            return Err(refused(
-                "invalid_input",
-                format!(
-                    "`{}` cannot be granted over the whole node: name a folder",
-                    capability.as_wire()
-                ),
-            ));
-        }
-        parsed.push(capability);
-    }
-    let requested = expires
-        .as_deref()
-        .map(|raw| {
-            DateTime::parse_from_rfc3339(raw)
-                .map(|time| time.with_timezone(&Utc))
-                .map_err(|error| {
-                    refused("invalid_input", format!("`{raw}` is not RFC 3339: {error}"))
-                })
-        })
-        .transpose()?;
-    let (issuer, expiries) = if acting.is_node() {
-        (node.owner_device()?, vec![requested; parsed.len()])
-    } else {
-        let caller = acting
-            .caller
-            .as_ref()
-            .map(|caller| caller.device.clone())
-            .ok_or_else(|| refused("denied", "there is no caller".to_owned()))?;
-        let grants = backing(node, acting)?;
-        let now = Utc::now();
-        let mut expiries = Vec::with_capacity(parsed.len());
-        for capability in &parsed {
-            let bound =
-                delegation_bound(&grants, &caller, *capability, &scope, now).ok_or_else(|| {
-                    refused(
-                        "denied",
-                        format!(
-                            "the caller does not hold {} over {}, so it cannot confer it",
-                            capability.as_wire(),
-                            label(&scope)
-                        ),
-                    )
-                })?;
-            expiries.push(bound.clamp(requested));
-        }
-        (caller, expiries)
-    };
-    let db = node.open_db()?;
-    let mut made = Vec::with_capacity(parsed.len());
-    for (capability, expires) in parsed.into_iter().zip(expiries) {
-        let grant = Grant {
-            grantee: DeviceId::new(grantee.clone()),
-            capability,
-            scope: scope.clone(),
-            granted_by: issuer.clone(),
-            expires,
-        };
-        let id = db.insert_grant(&grant).map_err(|e| Failure::store(&e))?;
-        made.push(Conferred {
-            id,
-            capability: capability.as_wire().to_owned(),
-            grantee: grantee.clone(),
-            scope: label(&scope),
-            expires: expires.map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        });
-    }
-    out(&ConferredGrants { grants: made })
+    let capabilities = parse_capabilities(&capabilities)?;
+    let requested = expires.as_deref().map(parse_time).transpose()?;
+    let grants = confer(
+        node,
+        acting,
+        &grantee,
+        &capabilities,
+        &scope_of(&scope),
+        requested,
+    )?;
+    out(&ConferredGrants { grants })
 }
 
 async fn grant_add(node: Arc<Node>, value: Value, acting: Acting) -> Result<Value, Failure> {

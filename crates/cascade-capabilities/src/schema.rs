@@ -4,9 +4,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The JSON Schema of `T`.
+/// The JSON Schema of `T`, with every type it uses written out where it is used rather than referenced from `$defs`: a command line that reads an option's schema, and the MCP clients that show one, take a property's own description and do not follow references.
 pub fn of<T: JsonSchema>() -> Value {
-    Value::from(schemars::schema_for!(T))
+    let generator = schemars::generate::SchemaSettings::default()
+        .with(|settings| settings.inline_subschemas = true)
+        .into_generator();
+    Value::from(generator.into_root_schema_for::<T>())
 }
 
 /// The input of a capability that takes none.

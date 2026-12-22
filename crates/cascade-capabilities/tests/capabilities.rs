@@ -81,7 +81,12 @@ async fn the_registry_builds_and_declares_each_capability_once() {
             "policy.list",
             "policy.remove",
             "policy.set",
+            "share.add",
+            "share.list",
+            "share.revoke",
+            "token.issue",
             "token.list",
+            "token.revoke",
         ]
     );
     for contract in dispatcher.contracts() {

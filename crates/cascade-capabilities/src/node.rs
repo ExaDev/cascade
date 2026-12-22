@@ -5,6 +5,7 @@ use cascade_engine::{
     db::{AuditEntry, StateDb},
     manage::{DeviceId, Grant},
 };
+use cascade_p2p::identity::DeviceIdentity;
 use herald::{Cancellation, Contract, Handler, Outcome, PortFuture, Request};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -20,23 +21,24 @@ pub struct Node {
     db_path: PathBuf,
     pid_path: PathBuf,
     alive: Liveness,
-    owner: Option<OwnerDevice>,
+    owner: Option<OwnerIdentity>,
 }
 
-/// How a node learns its own device id, the principal that issues what its owner confers. It is read from the node's identity files by whoever composes the node, since reading them needs the peer-to-peer backend's configuration.
+/// How a node learns its own identity: the device id that is the principal issuing what its owner confers, and the key that signs the tokens it issues. It is read from the node's identity files by whoever composes the node, since reading them needs the peer-to-peer backend's configuration.
 #[derive(Clone)]
-pub struct OwnerDevice(Arc<dyn Fn() -> Result<DeviceId, String> + Send + Sync>);
+pub struct OwnerIdentity(Arc<dyn Fn() -> Result<DeviceIdentity, String> + Send + Sync>);
 
-impl OwnerDevice {
-    /// Reads the device id with `read`, which fails with the reason the node has none.
-    pub fn new(read: impl Fn() -> Result<DeviceId, String> + Send + Sync + 'static) -> Self {
+impl OwnerIdentity {
+    /// Reads the identity with `read`, which fails with the reason the node has none.
+    pub fn new(read: impl Fn() -> Result<DeviceIdentity, String> + Send + Sync + 'static) -> Self {
         Self(Arc::new(read))
     }
 }
 
-impl std::fmt::Debug for OwnerDevice {
+impl std::fmt::Debug for OwnerIdentity {
+    // The identity holds a private key, so nothing of it is printed.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OwnerDevice")
+        f.write_str("OwnerIdentity")
     }
 }
 
@@ -101,15 +103,15 @@ impl Node {
         }
     }
 
-    /// The same node, able to say which device it is.
+    /// The same node, able to say which device it is and to sign for it.
     #[must_use]
-    pub fn with_owner(mut self, owner: OwnerDevice) -> Self {
+    pub fn with_owner(mut self, owner: OwnerIdentity) -> Self {
         self.owner = Some(owner);
         self
     }
 
-    /// The node's own device id, which stamps the grants its owner confers.
-    pub(crate) fn owner_device(&self) -> Result<DeviceId, schema::Failure> {
+    /// The node's own identity, whose key signs the tokens it issues.
+    pub(crate) fn owner_identity(&self) -> Result<DeviceIdentity, schema::Failure> {
         let Some(owner) = &self.owner else {
             return Err(schema::Failure {
                 code: "no_identity".to_owned(),
@@ -120,6 +122,12 @@ impl Node {
             code: "no_identity".to_owned(),
             message,
         })
+    }
+
+    /// The node's own device id, which stamps the grants its owner confers.
+    pub(crate) fn owner_device(&self) -> Result<DeviceId, schema::Failure> {
+        self.owner_identity()
+            .map(|identity| DeviceId::new(identity.device_id))
     }
 
     /// Every grant on the node, or none when the node has never been started.

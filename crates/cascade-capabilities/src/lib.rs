@@ -10,8 +10,10 @@ pub mod node;
 pub mod policy;
 pub mod ports;
 mod schema;
+pub mod shares;
+pub mod tokens;
 
-pub use node::{Liveness, Node, OwnerDevice};
+pub use node::{Liveness, Node, OwnerIdentity};
 pub use ports::{Caller, LOCAL_OWNER, Ports};
 
 use herald::{
@@ -248,6 +250,8 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
         .chain(authority::capabilities(node))
         .chain(policy::capabilities(node))
         .chain(grants::capabilities(node))
+        .chain(shares::capabilities(node))
+        .chain(tokens::capabilities(node))
     {
         dispatcher.register(contract, handler)?;
     }
