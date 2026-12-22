@@ -163,19 +163,22 @@ pub fn remove_if_version(
 }
 
 /// The [`ContentDigest`] of the file at `abs` as it is now, the SHA-256 of its
-/// bytes read in chunks; `None` when nothing is there.
+/// bytes read in chunks; `None` when nothing is there or a directory is, since
+/// a directory has no content.
 ///
 /// # Errors
 ///
-/// A directory at `abs`, or any I/O error other than the file not existing.
+/// Any I/O error other than nothing being at `abs`.
 pub fn content_digest(abs: &Path) -> anyhow::Result<Option<ContentDigest>> {
-    let mut file = match File::open(abs) {
-        Ok(file) => file,
+    match std::fs::metadata(abs) {
+        Ok(metadata) if metadata.is_dir() => return Ok(None),
+        Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(anyhow::Error::from(error).context(format!("open {}", abs.display())));
+            return Err(anyhow::Error::from(error).context(format!("stat {}", abs.display())));
         }
-    };
+    }
+    let mut file = File::open(abs).with_context(|| format!("open {}", abs.display()))?;
     let mut hasher = DigestHasher::new(DigestKind::Sha256);
     let mut chunk = vec![0_u8; DIGEST_CHUNK];
     loop {

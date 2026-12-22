@@ -2020,3 +2020,18 @@ async fn a_head_sends_the_content_digest_read_live() {
         digest_of(b"two").as_str()
     );
 }
+
+/// A `HEAD` of a directory answers as before, with no content digest: a
+/// directory has no content, and asking the local backend for one must not
+/// turn the `HEAD` into an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_of_a_directory_sends_no_content_digest() {
+    use cascade_engine::digest::HEADER;
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (state, _backend) = local_state(root.path(), cache.path());
+    assert!(handle_mkcol(&state, "/dir").await.status().is_success());
+    let head = handle_head(&state, "/dir").await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert!(head.headers().get(HEADER).is_none());
+}
