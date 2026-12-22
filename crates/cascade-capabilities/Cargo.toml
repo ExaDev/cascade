@@ -6,7 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 cascade-backend-local = { path = "../backend-local" }
+cascade-config = { path = "../cascade-config" }
 cascade-engine = { path = "../engine" }
 cascade-node-config = { path = "../node-config" }
 cascade-p2p = { path = "../p2p" }

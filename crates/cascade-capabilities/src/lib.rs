@@ -9,6 +9,7 @@ pub mod grants;
 pub mod node;
 pub mod policy;
 pub mod ports;
+pub mod replicas;
 mod schema;
 pub mod shares;
 pub mod tokens;
@@ -250,6 +251,7 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
         .chain(authority::capabilities(node))
         .chain(policy::capabilities(node))
         .chain(grants::capabilities(node))
+        .chain(replicas::capabilities(node))
         .chain(shares::capabilities(node))
         .chain(tokens::capabilities(node))
     {
@@ -258,8 +260,14 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
     Ok(dispatcher)
 }
 
-/// Capabilities that read or act on this host's own files and so are never offered to a network caller: planning an adoption walks a directory of the machine the daemon runs on.
-const LOCAL_ONLY: &[&str] = &["adopt.plan"];
+/// Capabilities that read or act on this host's own files and so are never offered to a network caller: planning an adoption walks a directory of the machine the daemon runs on, and a replica names one to keep in sync with the shared tree.
+const LOCAL_ONLY: &[&str] = &[
+    "adopt.plan",
+    "replica.add",
+    "replica.remove",
+    "replica.list",
+    "replica.status",
+];
 
 /// Who is on the other end of a surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

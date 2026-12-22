@@ -21,7 +21,6 @@ pub mod projfs_provider;
 #[cfg(test)]
 pub mod reference;
 pub mod remote;
-pub mod replica;
 mod replica_daemon;
 pub mod service;
 pub mod tui;
@@ -457,12 +456,6 @@ pub enum Commands {
     Adopt {
         #[command(subcommand)]
         command: adopt::AdoptCommand,
-    },
-
-    /// Keep an ordinary directory in sync both ways with a shared folder
-    Replica {
-        #[command(subcommand)]
-        command: replica::ReplicaCommand,
     },
 
     /// PWA authentication: pairing codes, device codes, and shared secrets
@@ -988,7 +981,6 @@ impl Cli {
                 check,
             } => mount_watch::run(&url, &dir, interval_secs, check).await,
             Commands::Adopt { command } => adopt::run(&command).await,
-            Commands::Replica { command } => replica::run(ctx, command),
             Commands::Auth { command } => auth::pwa_auth(ctx, command),
             Commands::Ls { path } => files::ls(ctx, &path).await,
             Commands::Cat { path } => files::cat(ctx, &path).await,

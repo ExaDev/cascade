@@ -6,7 +6,7 @@ use super::{CliContext, is_process_alive};
 use anyhow::{Result, anyhow};
 use cascade_capabilities::{
     Node, OwnerIdentity, Ports, Reach, authority, cache, exposure, grants, id, node, policy,
-    registry, shares, tokens,
+    registry, replicas, shares, tokens,
 };
 use herald::{Dispatcher, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
@@ -56,6 +56,20 @@ fn overrides() -> Overrides {
             id("token.revoke"),
             Naming::new(["token", "revoke"]).positional("token_id"),
         )
+        .name(
+            id("replica.add"),
+            Naming::new(["replica", "add"])
+                .positional("path")
+                .delimited("exclude", ','),
+        )
+        .name(
+            id("replica.remove"),
+            Naming::new(["replica", "remove"]).positional("name"),
+        )
+        .name(
+            id("replica.status"),
+            Naming::new(["replica", "status"]).positional("name"),
+        )
         .name(id("pin.add"), Naming::new(["pin"]).positional("path_glob"))
         .name(
             id("pin.remove"),
@@ -82,6 +96,10 @@ fn overrides() -> Overrides {
         .human(id("audit.list"), authority::audit_text)
         .human(id("grant.add"), grants::conferred_text)
         .human(id("grant.revoke"), grants::revoked_text)
+        .human(id("replica.add"), replicas::added_text)
+        .human(id("replica.remove"), replicas::removed_text)
+        .human(id("replica.list"), replicas::list_text)
+        .human(id("replica.status"), replicas::status_text)
         .human(id("share.add"), shares::shared_text)
         .human(id("share.revoke"), shares::revoked_text)
         .human(id("share.list"), shares::list_text)
@@ -396,6 +414,39 @@ mod tests {
     }
 
     #[test]
+    fn replica_commands_keep_their_arguments() {
+        let add = parse(&[
+            "replica",
+            "add",
+            "/data/vault",
+            "--folder",
+            "shared/notes",
+            "--exclude",
+            "secrets,build",
+            "--conflicts",
+            "reject",
+            "--poll-secs",
+            "30",
+        ]);
+        assert_eq!(add.capability, id("replica.add"));
+        assert_eq!(
+            add.input,
+            serde_json::json!({
+                "path": "/data/vault",
+                "folder": "shared/notes",
+                "exclude": ["secrets", "build"],
+                "conflicts": "reject",
+                "poll_secs": 30
+            })
+        );
+        assert_eq!(
+            parse(&["replica", "status", "vault"]).input,
+            serde_json::json!({"name": "vault"})
+        );
+        assert_eq!(parse(&["replica", "list"]).capability, id("replica.list"));
+    }
+
+    #[test]
     fn adopt_plan_takes_the_directory_as_it_always_has() {
         let call = parse(&[
             "adopt",
@@ -512,10 +563,6 @@ mod parity {
         ("config-validate", "Q11 config.validate"),
         ("backend-add", "O05 backend.add"),
         ("backend-remove", "O05 backend.remove"),
-        ("replica add", "O12 replica.add"),
-        ("replica list", "Q12 replica.list"),
-        ("replica status", "Q12 replica.status"),
-        ("replica remove", "O12 replica.remove"),
         ("adopt run", "O09 adopt.run"),
         ("ls", "Q03 folder.children"),
         ("cat", "W3 file content"),
