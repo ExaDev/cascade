@@ -15,6 +15,10 @@ fn overrides() -> Overrides {
         .name(id("node.status"), Naming::new(["status"]))
         .name(id("backend.list"), Naming::new(["backend-list"]))
         .name(id("pin.list"), Naming::new(["pin-list"]))
+        .name(
+            id("adopt.plan"),
+            Naming::new(["adopt", "plan"]).positional("dir"),
+        )
         .human(id("node.status"), node::status_text)
         .human(id("backend.list"), node::backends_text)
         .human(id("pin.list"), node::pins_text)
@@ -101,6 +105,17 @@ mod tests {
             assert_eq!(parse(&[command]).capability, id(capability), "{command}");
         }
         assert!(parse(&["pin-list", "--json"]).json);
+    }
+
+    #[test]
+    fn adopt_plan_takes_the_directory_as_it_always_has() {
+        let call = parse(&["adopt", "plan", "/data/photos", "--keep-regenerable", "--json"]);
+        assert_eq!(call.capability, id("adopt.plan"));
+        assert_eq!(
+            call.input,
+            serde_json::json!({"dir": "/data/photos", "keep_regenerable": true})
+        );
+        assert!(call.json);
     }
 
     #[tokio::test]
