@@ -8,7 +8,7 @@ use cascade_engine::portable::native::{SqliteStorage, TokioRuntimeHandle};
 use std::sync::Arc;
 
 use super::CliContext;
-use super::init::{BackendConfig, CascadeConfig};
+use cascade_node_config::{BackendConfig, CascadeConfig};
 
 /// Open the state database.
 fn open_db(ctx: &CliContext) -> Result<StateDb> {

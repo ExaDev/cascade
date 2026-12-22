@@ -353,7 +353,7 @@ async fn presenter_resources_shutdown_is_idempotent() {
 
 #[test]
 fn resolve_p2p_bridge_config_defaults_produce_none() {
-    use crate::cli::init::P2pConfig;
+    use cascade_node_config::P2pConfig;
     let cfg = resolve_p2p_bridge_config(&P2pConfig::default()).unwrap();
     assert!(!cfg.enable_p2p);
     assert!(cfg.posture.is_none());
@@ -363,7 +363,7 @@ fn resolve_p2p_bridge_config_defaults_produce_none() {
 
 #[test]
 fn resolve_p2p_bridge_config_parses_public_posture_and_relay() {
-    use crate::cli::init::P2pConfig;
+    use cascade_node_config::P2pConfig;
     let secret = "b".repeat(64);
     let cfg = resolve_p2p_bridge_config(&P2pConfig {
         enabled: true,
@@ -380,7 +380,7 @@ fn resolve_p2p_bridge_config_parses_public_posture_and_relay() {
 
 #[test]
 fn resolve_p2p_bridge_config_parses_lan_only_posture() {
-    use crate::cli::init::P2pConfig;
+    use cascade_node_config::P2pConfig;
     let cfg = resolve_p2p_bridge_config(&P2pConfig {
         enabled: true,
         posture: Some("lan-only".to_string()),
@@ -394,7 +394,7 @@ fn resolve_p2p_bridge_config_parses_lan_only_posture() {
 
 #[test]
 fn resolve_p2p_bridge_config_parses_private_posture() {
-    use crate::cli::init::P2pConfig;
+    use cascade_node_config::P2pConfig;
     let cfg = resolve_p2p_bridge_config(&P2pConfig {
         enabled: false,
         posture: Some("private".to_string()),
@@ -407,7 +407,7 @@ fn resolve_p2p_bridge_config_parses_private_posture() {
 
 #[test]
 fn resolve_p2p_bridge_config_rejects_unknown_posture() {
-    use crate::cli::init::P2pConfig;
+    use cascade_node_config::P2pConfig;
     let result = resolve_p2p_bridge_config(&P2pConfig {
         enabled: true,
         posture: Some("publik".to_string()),
@@ -421,7 +421,7 @@ fn resolve_p2p_bridge_config_rejects_unknown_posture() {
 
 #[test]
 fn resolve_p2p_bridge_config_rejects_malformed_relay_endpoint() {
-    use crate::cli::init::P2pConfig;
+    use cascade_node_config::P2pConfig;
     let result = resolve_p2p_bridge_config(&P2pConfig {
         enabled: true,
         posture: None,
@@ -435,7 +435,7 @@ fn resolve_p2p_bridge_config_rejects_malformed_relay_endpoint() {
 
 #[test]
 fn resolve_p2p_bridge_config_rejects_malformed_relay_secret() {
-    use crate::cli::init::P2pConfig;
+    use cascade_node_config::P2pConfig;
     let result = resolve_p2p_bridge_config(&P2pConfig {
         enabled: true,
         posture: None,
@@ -455,7 +455,7 @@ fn resolve_p2p_bridge_config_rejects_malformed_relay_secret() {
 /// A minimal `CascadeConfig` with two backends that can be used to test
 /// `rebuild_backends` without running a real engine.
 fn make_test_config(backends: &[(&str, Option<&str>)]) -> CascadeConfig {
-    use crate::cli::init::{BackendConfig, CascadeConfig, MountConfig};
+    use cascade_node_config::{BackendConfig, CascadeConfig, MountConfig};
     let mut config = CascadeConfig {
         mount: MountConfig {
             point: "/tmp/test-cloud".to_string(),

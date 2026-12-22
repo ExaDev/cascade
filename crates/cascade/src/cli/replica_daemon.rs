@@ -15,78 +15,14 @@ use cascade_replica::watch::{self, Limits};
 use tokio::sync::watch as signal;
 use tokio::task::JoinHandle;
 
-use super::init::{BackendConfig, CascadeConfig};
+use cascade_node_config::CascadeConfig;
+use cascade_node_config::mounts::{mount_of, mount_prefixes};
 
 /// How long a stopping daemon waits for its replicas' last passes before it exits anyway. A pass cut short loses nothing: the files are still on disk, and the next start rescans.
 const FLUSH_GRACE: Duration = Duration::from_secs(1);
 
 /// How many characters of the device ID name a conflict copy.
 const DEVICE_SHORT_ID: usize = 7;
-
-/// The configured backends' mount prefixes by backend name: the backend's `mount`, or its name, with `/` for the root as the empty prefix.
-///
-/// # Errors
-///
-/// When a backend's entry does not parse.
-pub(super) fn mount_prefixes(config: &CascadeConfig) -> Result<Vec<(String, String)>> {
-    config
-        .backends
-        .iter()
-        .map(|(name, value)| {
-            let backend: BackendConfig = value
-                .clone()
-                .try_into()
-                .with_context(|| format!("invalid config for backend `{name}`"))?;
-            let mount = backend.mount.as_deref().unwrap_or(name).trim();
-            let prefix = if mount == "/" {
-                String::new()
-            } else {
-                mount.trim_matches('/').to_owned()
-            };
-            Ok((name.clone(), prefix))
-        })
-        .collect()
-}
-
-/// Where a replica's folder lives: the backend whose mount prefix is the longest prefix of the folder.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FolderMount {
-    /// The backend's name.
-    pub backend: String,
-    /// The backend's mount prefix, empty for the root.
-    pub prefix: String,
-    /// The folder relative to the backend, empty for its root.
-    pub folder: String,
-}
-
-/// The mount of `folder` among `prefixes`.
-///
-/// # Errors
-///
-/// When no backend's mount holds the folder.
-pub(super) fn mount_of(prefixes: &[(String, String)], folder: &str) -> Result<FolderMount> {
-    let folder = folder.trim_matches('/');
-    prefixes
-        .iter()
-        .filter_map(|(name, prefix)| {
-            let rest = if prefix.is_empty() {
-                Some(folder)
-            } else if folder == prefix {
-                Some("")
-            } else {
-                folder
-                    .strip_prefix(prefix.as_str())
-                    .and_then(|rest| rest.strip_prefix('/'))
-            }?;
-            Some(FolderMount {
-                backend: name.clone(),
-                prefix: prefix.clone(),
-                folder: rest.to_owned(),
-            })
-        })
-        .max_by_key(|mount| mount.prefix.len())
-        .ok_or_else(|| anyhow::anyhow!("no configured backend's mount holds {folder}"))
-}
 
 /// Refuse replica entries the daemon could not run: an invalid entry, a folder under no configured backend's mount, or a name used twice.
 ///
@@ -181,7 +117,7 @@ fn start(
     device: &str,
     stopped: signal::Receiver<bool>,
 ) -> Result<JoinHandle<()>> {
-    let state_dir = super::replica::state_dir(config_dir, &entry.name);
+    let state_dir = cascade_node_config::replicas::state_dir(config_dir, &entry.name);
     let state = State::open(&state_dir.join("state.db"))?;
     let presets = entry.presets()?;
     let scanner = Scanner::new(&entry.path, &presets);

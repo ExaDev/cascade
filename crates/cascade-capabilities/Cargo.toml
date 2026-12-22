@@ -8,7 +8,9 @@ license.workspace = true
 [dependencies]
 cascade-backend-local = { path = "../backend-local" }
 cascade-engine = { path = "../engine" }
+cascade-node-config = { path = "../node-config" }
 cascade-p2p = { path = "../p2p" }
+cascade-replica = { path = "../replica" }
 chrono = { workspace = true, features = ["serde"] }
 getrandom = "0.4.4"
 herald = { workspace = true }
