@@ -649,11 +649,23 @@ mod tests {
     use super::*;
     use tokio::time::Duration;
 
+    /// A command that prints `text`. On Windows `cmd`'s own `echo`, since the
+    /// `echo.exe` that Git for Windows puts on the runner's `PATH` is an MSYS
+    /// program that can abort while initialising its mount table and print an
+    /// MSYS fatal error instead of `text`.
+    fn echo(text: &str) -> Vec<String> {
+        if cfg!(windows) {
+            vec!["cmd".to_owned(), "/C".to_owned(), format!("echo {text}")]
+        } else {
+            vec!["echo".to_owned(), text.to_owned()]
+        }
+    }
+
     #[tokio::test]
     async fn proc_spawn_echo_records_session() {
         let provider = LocalExecProvider::new();
         let spec = ProcSpec {
-            argv: vec!["echo".to_owned(), "hello exec".to_owned()],
+            argv: echo("hello exec"),
             cwd: None,
             env: vec![],
         };
@@ -740,7 +752,7 @@ mod tests {
         let provider = LocalExecProvider::new();
         let id = provider
             .proc_spawn(ProcSpec {
-                argv: vec!["echo".to_owned(), "subscribed".to_owned()],
+                argv: echo("subscribed"),
                 cwd: None,
                 env: vec![],
             })
