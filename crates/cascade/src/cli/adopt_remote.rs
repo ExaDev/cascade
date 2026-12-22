@@ -1,6 +1,8 @@
 //! A shared tree reached over `WebDAV`, the [`Remote`] an adoption writes into.
 //!
 //! Files are stored with `PUT` and `If-None-Match: *`, which the Cascade `WebDAV` server answers `412` when the path is taken, so adopting can never replace another host's file. Parent collections are made with `MKCOL`, where `405` means the collection exists. Content is streamed from disk both ways and never held whole in memory.
+//!
+//! A path that is taken is compared by the content digest the server sends on `HEAD` (see [`cascade_engine::digest`]): the local file's digest is computed in the same form and compared, so no stored content is read. Only a server that sends no digest has its content read with a `GET` and hashed.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -8,9 +10,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use cascade_engine::digest::{ContentDigest, DigestHasher, DigestKind, HEADER};
 use reqwest::header::{CONTENT_LENGTH, IF_NONE_MATCH};
 use reqwest::{Body, Client, StatusCode, Url};
-use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
@@ -90,6 +92,21 @@ impl WebDavRemote {
     }
 }
 
+impl WebDavRemote {
+    /// The SHA-256 of the content stored at `url`, read with a `GET`, for a server that sends no digest on `HEAD`.
+    async fn read_digest(&self, rel: &str, url: Url) -> Result<ContentDigest> {
+        let mut response = self.client.get(url).send().await?;
+        if !response.status().is_success() {
+            bail!("GET {rel} answered {}", response.status());
+        }
+        let mut hasher = DigestHasher::new(DigestKind::Sha256);
+        while let Some(chunk) = response.chunk().await? {
+            hasher.update(&chunk);
+        }
+        Ok(hasher.finish())
+    }
+}
+
 /// A URL as it may be shown: without any user name or password it carries.
 fn shown(url: &Url) -> String {
     let mut plain = url.clone();
@@ -99,19 +116,22 @@ fn shown(url: &Url) -> String {
     plain.to_string()
 }
 
-/// The SHA-256 of a local file, read in chunks.
-async fn sha256_file(path: &Path) -> Result<[u8; 32]> {
+/// How many bytes of a local file are read at a time to compute its digest.
+const DIGEST_CHUNK: usize = 1 << 20;
+
+/// The digest of a local file in form `kind`, read once in chunks.
+async fn digest_file(path: &Path, kind: DigestKind) -> Result<ContentDigest> {
     let mut file = tokio::fs::File::open(path)
         .await
         .with_context(|| format!("cannot open {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut chunk = vec![0_u8; 1 << 20];
+    let mut hasher = DigestHasher::new(kind);
+    let mut chunk = vec![0_u8; DIGEST_CHUNK];
     loop {
         let read = file.read(&mut chunk).await?;
-        if read == 0 {
-            return Ok(hasher.finalize().into());
-        }
-        hasher.update(chunk.get(..read).unwrap_or_default());
+        let Some(data) = chunk.get(..read).filter(|data| !data.is_empty()) else {
+            return Ok(hasher.finish());
+        };
+        hasher.update(data);
     }
 }
 
@@ -159,16 +179,19 @@ impl Remote for WebDavRemote {
         if remote_size != Some(size) {
             return Ok(Probe::Different);
         }
-        let mut response = self.client.get(url).send().await?;
-        if !response.status().is_success() {
-            bail!("GET {rel} answered {}", response.status());
-        }
-        let mut hasher = Sha256::new();
-        while let Some(chunk) = response.chunk().await? {
-            hasher.update(&chunk);
-        }
-        let remote_digest: [u8; 32] = hasher.finalize().into();
-        Ok(if remote_digest == sha256_file(source).await? {
+        let stored = match head.headers().get(HEADER) {
+            Some(value) => value
+                .to_str()
+                .ok()
+                .and_then(|text| text.parse::<ContentDigest>().ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "HEAD {rel} sent a {HEADER} that is not a content digest: {value:?}"
+                    )
+                })?,
+            None => self.read_digest(rel, url).await?,
+        };
+        Ok(if digest_file(source, stored.kind()).await? == stored {
             Probe::Same
         } else {
             Probe::Different
@@ -207,3 +230,7 @@ impl Remote for WebDavRemote {
 #[cfg(test)]
 #[path = "adopt_remote_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "adopt_remote_server_tests.rs"]
+mod server_tests;
