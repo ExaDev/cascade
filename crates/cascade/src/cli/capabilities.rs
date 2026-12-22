@@ -109,7 +109,13 @@ mod tests {
 
     #[test]
     fn adopt_plan_takes_the_directory_as_it_always_has() {
-        let call = parse(&["adopt", "plan", "/data/photos", "--keep-regenerable", "--json"]);
+        let call = parse(&[
+            "adopt",
+            "plan",
+            "/data/photos",
+            "--keep-regenerable",
+            "--json",
+        ]);
         assert_eq!(call.capability, id("adopt.plan"));
         assert_eq!(
             call.input,
