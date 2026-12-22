@@ -52,11 +52,11 @@ async fn run(node: &Arc<Node>, request: Request) -> Result<Outcome, DispatchErro
         .await
 }
 
-fn device(id: &str) -> Option<Caller> {
-    Some(Caller {
+fn device(id: &str) -> Caller {
+    Caller {
         device: DeviceId::new(id),
         token: None,
-    })
+    }
 }
 
 fn audit(dir: &Path) -> Vec<(String, String, String)> {
@@ -84,10 +84,18 @@ async fn a_device_reads_only_what_a_grant_for_it_covers() {
     drop(db);
     let node = node(dir.path());
 
-    let allowed = run(&node, request(device("phone"), "phone", "node.status")).await;
+    let allowed = run(
+        &node,
+        request(Some(device("phone")), "phone", "node.status"),
+    )
+    .await;
     assert!(matches!(allowed, Ok(Outcome::Success(_))), "{allowed:?}");
     // A device with no grant, and a grant for another capability, are both refused as an unknown capability would be.
-    let nothing = run(&node, request(device("laptop"), "laptop", "node.status")).await;
+    let nothing = run(
+        &node,
+        request(Some(device("laptop")), "laptop", "node.status"),
+    )
+    .await;
     assert_eq!(nothing, Err(DispatchError::Denied));
 }
 
@@ -101,7 +109,11 @@ async fn an_expired_grant_confers_nothing_and_a_token_grant_is_folded_in() {
     drop(db);
     let node = node(dir.path());
     assert_eq!(
-        run(&node, request(device("phone"), "phone", "node.status")).await,
+        run(
+            &node,
+            request(Some(device("phone")), "phone", "node.status")
+        )
+        .await,
         Err(DispatchError::Denied)
     );
     // The grant a verified token carries counts as one the node holds.
@@ -122,7 +134,7 @@ async fn the_local_owner_identity_confers_nothing_on_a_verified_device() {
     // A network caller that names itself the owner is still judged by its grants, since the verified device takes precedence over the identity string.
     let spoof = run(
         &node,
-        request(device("stranger"), LOCAL_OWNER, "node.status"),
+        request(Some(device("stranger")), LOCAL_OWNER, "node.status"),
     )
     .await;
     assert_eq!(spoof, Err(DispatchError::Denied));
@@ -154,10 +166,17 @@ async fn refusals_and_a_devices_reads_are_audited_and_a_local_read_is_not() {
         "a plain local read leaves no row"
     );
 
-    run(&node, request(device("phone"), "phone", "node.status"))
-        .await
-        .unwrap();
-    let _ = run(&node, request(device("laptop"), "laptop", "node.status")).await;
+    run(
+        &node,
+        request(Some(device("phone")), "phone", "node.status"),
+    )
+    .await
+    .unwrap();
+    let _ = run(
+        &node,
+        request(Some(device("laptop")), "laptop", "node.status"),
+    )
+    .await;
     assert_eq!(
         audit(dir.path()),
         [
@@ -188,7 +207,11 @@ async fn a_request_stops_when_its_audit_row_cannot_be_written() {
         dir.path().join("cascade.pid"),
         dead,
     ));
-    let result = run(&broken, request(device("phone"), "phone", "node.status")).await;
+    let result = run(
+        &broken,
+        request(Some(device("phone")), "phone", "node.status"),
+    )
+    .await;
     assert!(
         matches!(result, Err(DispatchError::Denied | DispatchError::Audit(_))),
         "{result:?}"

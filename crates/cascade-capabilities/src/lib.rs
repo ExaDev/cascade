@@ -3,6 +3,7 @@
 //! Every surface that reaches the node (the command line, the MCP server, and later the HTTP API and the peer protocol) goes through the registry [`registry`] builds, so a capability has one name, one set of schemas and one handler, whichever surface a caller used.
 
 pub mod adopt;
+pub mod cache;
 pub mod node;
 pub mod ports;
 mod schema;
@@ -11,12 +12,13 @@ pub use node::{Liveness, Node};
 pub use ports::{Caller, LOCAL_OWNER, Ports};
 
 use herald::{
-    CapabilityId, Contract, DispatchError, Dispatcher, Kind, Metadata, Secrets, Support,
+    Cancellation, CapabilityId, Contract, DispatchError, Dispatcher, Handler, Kind, Metadata,
+    Outcome, PortFuture, Request, Secrets, Support,
     exposure::{Exposure, Surface},
 };
 use schemars::JsonSchema;
 use serde_json::Value;
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 /// The version every capability declared here has.
 pub const VERSION: u32 = 1;
@@ -31,36 +33,136 @@ pub fn id(name: &str) -> CapabilityId {
 }
 
 /// What a capability declares about itself that is not its schemas.
-struct Declaration {
-    name: &'static str,
-    title: &'static str,
-    description: &'static str,
+pub(crate) struct Declaration {
+    pub(crate) name: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) description: &'static str,
     /// The Cascade capability a caller needs, as `authorises` knows it.
-    needed: &'static str,
+    pub(crate) needed: &'static str,
 }
 
-/// A read-only capability over input `I` that answers with `O` or fails with [`schema::Failure`].
-fn query<I: JsonSchema, O: JsonSchema>(declaration: &Declaration) -> Contract {
+/// What a client may rely on about a capability beyond its schemas.
+#[derive(Clone, Copy)]
+pub(crate) struct Flags {
+    /// It can destroy data or change it in a way that cannot be undone, so a client may ask before calling it.
+    pub(crate) destructive: bool,
+    /// Calling it again with the same input has no further effect.
+    pub(crate) idempotent: bool,
+    /// The product asks for consent first, whatever the surface.
+    pub(crate) confirm: bool,
+}
+
+impl Flags {
+    pub(crate) const READ: Self = Self {
+        destructive: false,
+        idempotent: true,
+        confirm: false,
+    };
+    pub(crate) const IDEMPOTENT: Self = Self::READ;
+    pub(crate) const DESTRUCTIVE: Self = Self {
+        destructive: true,
+        idempotent: false,
+        confirm: false,
+    };
+}
+
+fn contract<I: JsonSchema, O: JsonSchema>(
+    kind: Kind,
+    declaration: &Declaration,
+    flags: Flags,
+) -> Contract {
     Contract {
         id: id(declaration.name),
-        kind: Kind::Query,
+        kind,
         input_schema: schema::of::<I>(),
         output_schema: schema::of::<O>(),
         error_schema: schema::of::<schema::Failure>(),
         event_schema: Value::Bool(true),
         required_capabilities: vec![declaration.needed.to_owned()],
-        confirmation_required: false,
+        confirmation_required: flags.confirm,
         support: Support::Supported,
         metadata: Metadata {
             title: Some(declaration.title.to_owned()),
             description: Some(declaration.description.to_owned()),
-            destructive: false,
-            idempotent: true,
+            destructive: flags.destructive,
+            idempotent: flags.idempotent,
         },
         resource: None,
         secrets: Secrets::default(),
         content: None,
     }
+}
+
+/// A read-only capability over input `I` that answers with `O` or fails with [`schema::Failure`].
+pub(crate) fn query<I: JsonSchema, O: JsonSchema>(declaration: &Declaration) -> Contract {
+    contract::<I, O>(Kind::Query, declaration, Flags::READ)
+}
+
+/// Runs `run` for a request: the input is the request's JSON, the node is the one the registry serves, and a failure is the capability's error outcome.
+struct Act<F> {
+    node: Arc<Node>,
+    run: F,
+}
+
+impl<F, Fut> Handler for Act<F>
+where
+    F: Fn(Arc<Node>, Value) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Value, schema::Failure>> + Send + 'static,
+{
+    fn invoke<'a>(&'a self, request: &'a Request, _: Cancellation) -> PortFuture<'a, Outcome> {
+        let running = (self.run)(Arc::clone(&self.node), request.input.clone());
+        Box::pin(async move {
+            match running.await {
+                Ok(value) => Outcome::Success(value),
+                Err(failure) => Outcome::Error(serde_json::to_value(&failure).unwrap_or_default()),
+            }
+        })
+    }
+}
+
+/// An operation: it changes state, so it is recorded and replayed by its idempotency key wherever a durable runtime serves it.
+pub(crate) fn operation<I, O, F, Fut>(
+    node: &Arc<Node>,
+    declaration: &Declaration,
+    flags: Flags,
+    run: F,
+) -> (Contract, Arc<dyn Handler>)
+where
+    I: JsonSchema,
+    O: JsonSchema,
+    F: Fn(Arc<Node>, Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, schema::Failure>> + Send + 'static,
+{
+    let handler: Arc<dyn Handler> = Arc::new(Act {
+        node: Arc::clone(node),
+        run,
+    });
+    (
+        contract::<I, O>(Kind::Operation, declaration, flags),
+        handler,
+    )
+}
+
+/// A read that is asynchronous, for state that is read through the engine's async interfaces.
+pub(crate) fn act_query<I, O, F, Fut>(
+    node: &Arc<Node>,
+    declaration: &Declaration,
+    run: F,
+) -> (Contract, Arc<dyn Handler>)
+where
+    I: JsonSchema,
+    O: JsonSchema,
+    F: Fn(Arc<Node>, Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, schema::Failure>> + Send + 'static,
+{
+    let handler: Arc<dyn Handler> = Arc::new(Act {
+        node: Arc::clone(node),
+        run,
+    });
+    (
+        contract::<I, O>(Kind::Query, declaration, Flags::READ),
+        handler,
+    )
 }
 
 /// Every capability the node offers, with its handler.
@@ -72,7 +174,10 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
     let mut dispatcher =
         Dispatcher::new(ports.clone(), ports.clone(), ports.clone(), ports.clone())
             .with_auditor(ports.clone());
-    for (contract, handler) in node::capabilities(node) {
+    for (contract, handler) in node::capabilities(node)
+        .into_iter()
+        .chain(cache::capabilities(node))
+    {
         dispatcher.register(contract, handler)?;
     }
     Ok(dispatcher)

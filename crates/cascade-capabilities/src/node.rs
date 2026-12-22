@@ -98,6 +98,16 @@ impl Node {
             .map_err(|e| schema::Failure::store(&e))
     }
 
+    /// The database, creating it when the node has none yet: a change has to be recorded somewhere.
+    pub(crate) fn open_db(&self) -> Result<StateDb, schema::Failure> {
+        StateDb::open(&self.db_path).map_err(|e| schema::Failure::store(&e))
+    }
+
+    /// The database, or `None` when the node has never been started, so a read never creates one.
+    pub(crate) fn db_if_present(&self) -> Result<Option<StateDb>, schema::Failure> {
+        self.db()
+    }
+
     /// The database, or `None` when the node has never been started, so a read never creates one.
     fn db(&self) -> Result<Option<StateDb>, schema::Failure> {
         if !self.db_path.exists() {
