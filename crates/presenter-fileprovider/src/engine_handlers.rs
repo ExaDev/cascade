@@ -947,7 +947,12 @@ impl FileProviderHandlers for EngineHandlers {
                 // node wrote since is kept by the scope's `conflicts` policy.
                 Some(path) => match self
                     .served
-                    .write(backend.as_ref(), &path, &data, true)
+                    .write(
+                        backend.as_ref(),
+                        &path,
+                        cascade_engine::content::Content::Bytes(&data),
+                        true,
+                    )
                     .await?
                 {
                     Some(CommitOutcome::Landed(committed)) => committed.entry,
@@ -975,7 +980,12 @@ impl FileProviderHandlers for EngineHandlers {
             let created = match backend.path_of_native_id(parent.native_id()) {
                 Some(dir) => {
                     self.served
-                        .write(backend.as_ref(), &dir.join(&filename), &data, false)
+                        .write(
+                            backend.as_ref(),
+                            &dir.join(&filename),
+                            cascade_engine::content::Content::Bytes(&data),
+                            false,
+                        )
                         .await?
                 }
                 None => None,

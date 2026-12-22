@@ -5,6 +5,7 @@
 
 use super::*;
 use cascade_engine::commit::Precondition;
+use cascade_engine::content::Content;
 use tempfile::tempdir;
 
 fn make_backend() -> (tempfile::TempDir, P2pBackend) {
@@ -1166,7 +1167,7 @@ async fn a_digest_follows_a_committed_block_size() {
     backend
         .commit(&Commit {
             path: Path::new("sized.bin"),
-            data: &data,
+            content: Content::Bytes(&data),
             precondition: Precondition::CreateIfAbsent,
             fence: None,
             block_size: Some(4096),

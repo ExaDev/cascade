@@ -49,6 +49,7 @@ use cascade_config::{CascadeConfig, Reads, ScopeClass, Writers};
 use super::policy::{ScopePolicy, commit_with_policy, volume_class_disabled};
 use super::{Commit, CommitError, CommitOutcome, Committed, ContentVersion, Fence, Precondition};
 use crate::backend::{Backend, BackendError};
+use crate::content::Content;
 use crate::digest::ContentDigest;
 use crate::types::{Change, Cursor, FileEntry, FileId, Quota};
 
@@ -349,7 +350,7 @@ impl ScopedBackend {
         };
         let commit = Commit {
             path,
-            data,
+            content: Content::Bytes(data),
             precondition: current
                 .map_or(Precondition::CreateIfAbsent, Precondition::ReplaceIfVersion),
             fence,
@@ -548,7 +549,7 @@ impl Backend for ScopedBackend {
             commit.block_size = commit.block_size.or(policy.block_size);
         }
         if is_cascade_file(commit.path) {
-            refuse_volume_setting(commit.path, commit.data)?;
+            refuse_volume_setting(commit.path, &commit.content.to_bytes().await?)?;
             self.policy.invalidate();
         }
         self.inner.commit(&commit).await
@@ -560,7 +561,7 @@ impl Backend for ScopedBackend {
     async fn commit_edit(&self, commit: &Commit<'_>) -> anyhow::Result<CommitOutcome> {
         let (policy, held) = self.admit(commit.path).await?;
         if is_cascade_file(commit.path) {
-            refuse_volume_setting(commit.path, commit.data)?;
+            refuse_volume_setting(commit.path, &commit.content.to_bytes().await?)?;
             self.policy.invalidate();
         }
         let commit = Commit {

@@ -21,13 +21,14 @@ use cascade_engine::commit::policy::{ScopePolicy, commit_with_policy};
 use cascade_engine::commit::{
     Commit, CommitError, ContentVersion, Fence, FencingToken, Precondition,
 };
+use cascade_engine::content::Content;
 use p2p_harness::{Node, assert_eventually, link, trust_all};
 use tokio::sync::Barrier;
 
 fn commit<'a>(path: &'a str, data: &'a [u8], precondition: Precondition) -> Commit<'a> {
     Commit {
         path: Path::new(path),
-        data,
+        content: Content::Bytes(data),
         precondition,
         fence: None,
         block_size: None,

@@ -7,6 +7,7 @@ use cascade_config::{BlockSize, PolicyConfig};
 
 use super::*;
 use crate::commit::{Committed, ContentVersion, Fence, FencingToken};
+use crate::content::Content;
 use crate::types::{Change, Cursor, FileId, ItemId, Quota};
 
 /// A backend that commits into a map, checking preconditions the way a real
@@ -119,7 +120,7 @@ fn policy(directive: &str) -> ScopePolicy {
 fn commit_to(path: &Path, expected: u64, fence: Option<u64>) -> Commit<'_> {
     Commit {
         path,
-        data: b"new",
+        content: Content::Bytes(b"new"),
         precondition: Precondition::ReplaceIfVersion(v(expected)),
         fence: fence.map(|token| Fence {
             scope: String::new(),

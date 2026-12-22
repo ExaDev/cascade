@@ -7,6 +7,7 @@ use cascade_engine::backend::Backend;
 use cascade_engine::commit::CommitOutcome;
 use cascade_engine::commit::policy::{ScopePolicy, commit_with_policy};
 use cascade_engine::commit::{Commit, CommitError, Fence, FencingToken, Precondition};
+use cascade_engine::content::Content;
 use cascade_engine::replication::Target;
 use cascade_engine::types::{Change, FileId};
 use tempfile::TempDir;
@@ -180,7 +181,7 @@ async fn durability_targets_hold_the_commit_before_it_returns() {
     };
     let commit = Commit {
         path: Path::new("log.jsonl"),
-        data: b"first",
+        content: Content::Bytes(b"first"),
         precondition: Precondition::CreateIfAbsent,
         fence: None,
         block_size: None,
@@ -197,7 +198,7 @@ async fn durability_targets_hold_the_commit_before_it_returns() {
 
     // The next commit against the composite's version replaces both copies.
     let next = Commit {
-        data: b"second",
+        content: Content::Bytes(b"second"),
         precondition: Precondition::ReplaceIfVersion(landed.version.clone()),
         ..commit.clone()
     };
@@ -208,7 +209,7 @@ async fn durability_targets_hold_the_commit_before_it_returns() {
     // A stale version is refused with the composite's own version in the error.
     let stale = all
         .commit(&Commit {
-            data: b"late",
+            content: Content::Bytes(b"late"),
             ..next
         })
         .await
@@ -248,7 +249,7 @@ async fn a_stale_writer_is_refused_by_every_fencing_target() {
     let first = all
         .commit(&Commit {
             path,
-            data: b"holder one",
+            content: Content::Bytes(b"holder one"),
             precondition: Precondition::CreateIfAbsent,
             fence: Some(fence(1)),
             block_size: None,
@@ -259,7 +260,7 @@ async fn a_stale_writer_is_refused_by_every_fencing_target() {
 
     let late = |precondition| Commit {
         path,
-        data: b"late",
+        content: Content::Bytes(b"late"),
         precondition,
         fence: Some(fence(1)),
         block_size: None,
@@ -304,7 +305,7 @@ async fn a_stale_writer_is_refused_by_every_fencing_target() {
     // The new holder's own token still commits, to both copies.
     all.commit(&Commit {
         path,
-        data: b"holder two",
+        content: Content::Bytes(b"holder two"),
         precondition: Precondition::ReplaceIfVersion(first.version),
         fence: Some(fence(2)),
         block_size: None,
@@ -337,7 +338,7 @@ async fn a_durability_target_refuses_a_write_under_a_stale_fence() {
     let first = all
         .commit(&Commit {
             path,
-            data: b"holder one",
+            content: Content::Bytes(b"holder one"),
             precondition: Precondition::CreateIfAbsent,
             fence: Some(fence(1)),
             block_size: None,
@@ -349,7 +350,7 @@ async fn a_durability_target_refuses_a_write_under_a_stale_fence() {
     let error = all
         .commit(&Commit {
             path,
-            data: b"late",
+            content: Content::Bytes(b"late"),
             precondition: Precondition::ReplaceIfVersion(first.version),
             fence: Some(fence(2)),
             block_size: None,
@@ -669,7 +670,7 @@ async fn a_conditional_delete_removes_every_copy_only_of_the_version_named() {
     );
     let commit = Commit {
         path: Path::new("note.md"),
-        data: b"first",
+        content: Content::Bytes(b"first"),
         precondition: Precondition::CreateIfAbsent,
         fence: None,
         block_size: None,
@@ -677,7 +678,7 @@ async fn a_conditional_delete_removes_every_copy_only_of_the_version_named() {
     let first = all.commit(&commit).await.unwrap();
     let second = all
         .commit(&Commit {
-            data: b"second",
+            content: Content::Bytes(b"second"),
             precondition: Precondition::ReplaceIfVersion(first.version.clone()),
             ..commit.clone()
         })

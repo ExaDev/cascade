@@ -23,6 +23,7 @@
 //! - `COPY` — copy a resource
 
 pub mod server;
+mod spool;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

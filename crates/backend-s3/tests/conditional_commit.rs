@@ -16,6 +16,7 @@ use cascade_engine::backend::Backend;
 use cascade_engine::commit::{
     Commit, CommitError, ContentVersion, Fence, FencingToken, Precondition,
 };
+use cascade_engine::content::Content;
 
 const BUCKET: &str = "test-bucket";
 const OBJECT: &str = "/test-bucket/doc.txt";
@@ -43,7 +44,7 @@ fn backend(endpoint: &str, conditional_writes: Option<bool>) -> Box<dyn Backend>
 fn commit(precondition: Precondition) -> Commit<'static> {
     Commit {
         path: Path::new("doc.txt"),
-        data: b"body",
+        content: Content::Bytes(b"body"),
         precondition,
         fence: None,
         block_size: None,

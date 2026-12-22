@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use cascade_engine::backend::{Backend, BackendError};
 use cascade_engine::commit::{Commit, CommitError, Precondition};
+use cascade_engine::content::Content;
 use cascade_engine::types::FileId;
 
 use super::context::NfsContext;
@@ -255,7 +256,7 @@ async fn rewrite(
         match backend
             .commit(&Commit {
                 path: relative,
-                data: &buf,
+                content: Content::Bytes(&buf),
                 precondition,
                 fence: None,
                 block_size: None,
@@ -366,7 +367,7 @@ pub fn create_file(
         let created = backend
             .commit(&Commit {
                 path: &relative,
-                data: &[],
+                content: Content::Bytes(&[]),
                 precondition: Precondition::CreateIfAbsent,
                 fence: None,
                 block_size: None,

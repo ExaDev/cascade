@@ -9,6 +9,7 @@ use cascade_config::Conflicts;
 use cascade_engine::backend::Backend;
 use cascade_engine::commit::scoped::{BackendPolicySource, PolicySource as _};
 use cascade_engine::commit::{Commit, ContentVersion, Precondition};
+use cascade_engine::content::Content;
 
 /// A file the tree lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,7 +189,7 @@ impl SharedTree for BackendTree {
             .backend
             .commit(&Commit {
                 path: &full,
-                data,
+                content: Content::Bytes(data),
                 precondition,
                 fence: None,
                 block_size: None,

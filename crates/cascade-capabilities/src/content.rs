@@ -224,7 +224,7 @@ impl ContentHandler for Write {
                 let committed = backend
                     .commit(&Commit {
                         path: &relative,
-                        data: &bytes,
+                        content: cascade_engine::content::Content::Bytes(&bytes),
                         precondition: WritesIf::ReplaceIfVersion(ContentVersion::new(
                             version.to_owned(),
                         )),
@@ -271,7 +271,12 @@ impl ContentHandler for Write {
 
             // A plain write is an edit of the version this caller last read or wrote here: a version another node wrote since is kept by the scope's `conflicts` policy, and the result names the copy the write landed as.
             let edit = served
-                .write(backend.as_ref(), &relative, &bytes, existing.is_some())
+                .write(
+                    backend.as_ref(),
+                    &relative,
+                    cascade_engine::content::Content::Bytes(&bytes),
+                    existing.is_some(),
+                )
                 .await
                 .map_err(|error| commit_failure(&error, "write the file"))?;
             let (landed_path, landed_relative) = match &edit {

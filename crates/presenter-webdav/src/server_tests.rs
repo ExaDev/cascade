@@ -5,6 +5,7 @@
 
 use super::*;
 use cascade_engine::types::{CacheState, ItemId};
+use std::sync::atomic::Ordering;
 
 #[test]
 fn parse_range_full_form() {
@@ -1462,17 +1463,23 @@ async fn put_whose_backend_write_times_out_is_a_gateway_timeout() {
     }
 }
 
-/// A body without a declared length that arrives in many small frames is read
-/// whole.
+/// A body without a declared length that arrives in many small frames is
+/// spooled whole, and the spool file goes when the body does.
 #[tokio::test]
-async fn put_body_in_many_small_frames_is_read_into_one_buffer() {
+async fn put_body_in_many_small_frames_is_spooled_whole() {
     let sent: Vec<u8> = (0..=u8::MAX).cycle().take(4096).collect();
     let frames = Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
         std::io::Cursor::new(sent.clone()),
         1,
     ));
-    let content = read_put_body(frames, sent.len()).await.unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let body = crate::spool::spool_put_body(frames, sent.len(), cache.path())
+        .await
+        .unwrap();
+    let content = Content::Source(&body).to_bytes().await.unwrap();
     assert_eq!(content.as_ref(), sent.as_slice());
+    drop(body);
+    assert_eq!(file_names(cache.path()), Vec::<String>::new());
 }
 
 /// A save the backend refuses leaves the cached copy as it was, readable even

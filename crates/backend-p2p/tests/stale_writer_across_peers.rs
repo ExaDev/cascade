@@ -16,12 +16,13 @@ use std::path::Path;
 
 use cascade_engine::backend::Backend;
 use cascade_engine::commit::{Commit, CommitError, Fence, FencingToken, Precondition};
+use cascade_engine::content::Content;
 use p2p_harness::{Node, assert_eventually, link, trust_all};
 
 fn fenced<'a>(path: &'a str, data: &'a [u8], precondition: Precondition, token: u64) -> Commit<'a> {
     Commit {
         path: Path::new(path),
-        data,
+        content: Content::Bytes(data),
         precondition,
         fence: Some(Fence {
             scope: path.to_owned(),

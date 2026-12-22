@@ -56,6 +56,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use cascade_engine::backend::{Backend, BackendError};
 use cascade_engine::commit::{Commit, Committed, ContentVersion, Fence};
+use cascade_engine::content::Content;
 use cascade_engine::digest::ContentDigest;
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use cascade_p2p::block::BlockHash;
@@ -1302,7 +1303,7 @@ impl Backend for P2pBackend {
         // An upload overwrites whatever is at the path; a commit is the
         // write that checks first.
         let entry = self
-            .write_content(&path_str, data, None, |_, _| Ok(()))
+            .write_content(&path_str, Content::Bytes(data), None, |_, _| Ok(()))
             .await?;
         Ok(self.entry_to_file(&entry))
     }

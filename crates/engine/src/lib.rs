@@ -25,6 +25,7 @@ pub mod cache;
 pub mod changefeed;
 pub mod commit;
 pub mod config;
+pub mod content;
 pub mod db;
 // The engine owns the cache manager and sync runner (daemon-level concerns) as
 // fields, so it shares their compilation gate: native, or a non-wasm32 portable

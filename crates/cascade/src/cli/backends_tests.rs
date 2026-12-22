@@ -13,6 +13,7 @@ use std::sync::Arc;
 use cascade_engine::backend::Backend;
 use cascade_engine::commit::scoped::ScopedBackend;
 use cascade_engine::commit::{Commit, CommitOutcome, Precondition};
+use cascade_engine::content::Content;
 use p2p_harness::{Node, assert_eventually, cut, link, trust_all};
 use tempfile::TempDir;
 
@@ -44,7 +45,7 @@ async fn a_fork_is_labelled_with_the_device_not_the_backend() {
     let outcome = backend
         .commit_edit(&Commit {
             path: Path::new("report.pdf"),
-            data: b"mine",
+            content: Content::Bytes(b"mine"),
             precondition: Precondition::CreateIfAbsent,
             fence: None,
             block_size: None,
@@ -82,7 +83,7 @@ async fn edit(backend: &ScopedBackend, path: &str, data: &str, seen: Preconditio
     let outcome = backend
         .commit_edit(&Commit {
             path: Path::new(path),
-            data: data.as_bytes(),
+            content: Content::Bytes(data.as_bytes()),
             precondition: seen,
             fence: None,
             block_size: None,

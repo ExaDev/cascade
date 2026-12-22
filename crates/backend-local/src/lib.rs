@@ -29,7 +29,6 @@ use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use commit::{CommitLock, content_digest, content_version};
 use manifest::{FileState, Manifest, WalkFilter, walk_tree};
 use preset::Preset;
-use sha2::Digest;
 use tokio::sync::RwLock;
 
 /// Operating mode for the local backend.
@@ -229,19 +228,13 @@ impl LocalBackend {
         &self,
         abs: &Path,
         relative: String,
-        data: &[u8],
+        hash: String,
     ) -> anyhow::Result<FileState> {
         let metadata = tokio::fs::metadata(abs).await?;
         let modified = metadata
             .modified()?
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-
-        let hash = {
-            let mut hasher = sha2::Sha256::new();
-            sha2::Digest::update(&mut hasher, data);
-            hex::encode(hasher.finalize())
-        };
 
         let state = FileState {
             path: relative,
@@ -548,7 +541,7 @@ impl Backend for LocalBackend {
 
         tracing::debug!(path = %relative, size = data.len(), "uploaded to local");
 
-        let state = self.record_written(&abs, relative, data).await?;
+        let state = self.record_written(&abs, relative, sha256_of(data)).await?;
         Ok(self.state_to_entry(&state, false))
     }
 
@@ -560,11 +553,12 @@ impl Backend for LocalBackend {
         if let Some(fence) = &commit.fence {
             fence.check_covers(Path::new(&relative))?;
         }
-        let (root, target, name, data, precondition, fence) = (
+        let staged = commit::stage(&self.root, commit.content).await?;
+        let hash = staged.sha256().to_owned();
+        let (root, target, name, precondition, fence) = (
             self.root.clone(),
             abs.clone(),
             relative.clone(),
-            commit.data.to_vec(),
             commit.precondition.clone(),
             commit.fence.clone(),
         );
@@ -573,12 +567,12 @@ impl Backend for LocalBackend {
             if let Some(fence) = &fence {
                 lock.admit_fence(fence)?;
             }
-            lock.write(&target, &name, &data, &precondition)?;
+            staged.place(&lock, &target, &name, &precondition)?;
             content_version(&target)?
                 .ok_or_else(|| anyhow::anyhow!("{name} vanished as it was committed"))
         })
         .await??;
-        let state = self.record_written(&abs, relative, commit.data).await?;
+        let state = self.record_written(&abs, relative, hash).await?;
         Ok(Committed {
             entry: self.state_to_entry(&state, false),
             version,
@@ -783,6 +777,11 @@ impl Backend for LocalBackend {
 /// Counter that makes each temporary file name unique within the process.
 static WRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The hex SHA-256 of `data`, as the manifest records it.
+fn sha256_of(data: &[u8]) -> String {
+    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data))
+}
+
 /// Write `data` to `path` so that a reader, a crash or a full disk sees either the previous file
 /// or the complete new one, never a truncated or partial file.
 ///
@@ -836,6 +835,7 @@ async fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use cascade_engine::commit::{CommitError, Precondition};
+    use cascade_engine::content::Content;
 
     /// Build a TOML config table programmatically.
     fn make_config(root_path: &str, extra: &[(&str, &str)]) -> toml::Value {
@@ -1327,7 +1327,7 @@ mod tests {
     fn commit_of<'a>(path: &'a str, data: &'a [u8], precondition: Precondition) -> Commit<'a> {
         Commit {
             path: Path::new(path),
-            data,
+            content: Content::Bytes(data),
             precondition,
             fence: None,
             block_size: None,
