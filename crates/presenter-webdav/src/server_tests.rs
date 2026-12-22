@@ -1987,3 +1987,36 @@ async fn a_get_straight_after_a_nested_put_returns_the_new_content() {
         .unwrap();
     assert_eq!(&body[..], b"nested");
 }
+
+/// A `HEAD` of a file carries the content digest its backend reports, read
+/// when the request is answered rather than from the listing, so a client
+/// compares its own copy without a `GET` and never against a stale value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_sends_the_content_digest_read_live() {
+    use cascade_engine::digest::{DigestHasher, DigestKind, HEADER};
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (state, _backend) = local_state(root.path(), cache.path());
+    assert!(
+        handle_put(&state, "/doc.txt", conditional_put("one", &[]))
+            .await
+            .status()
+            .is_success()
+    );
+    let digest_of = |data: &[u8]| {
+        let mut hasher = DigestHasher::new(DigestKind::Sha256);
+        hasher.update(data);
+        hasher.finish().to_string()
+    };
+    let head = handle_head(&state, "/doc.txt").await;
+    assert_eq!(
+        head.headers().get(HEADER).unwrap(),
+        digest_of(b"one").as_str()
+    );
+    std::fs::write(root.path().join("doc.txt"), b"two").unwrap();
+    let head = handle_head(&state, "/doc.txt").await;
+    assert_eq!(
+        head.headers().get(HEADER).unwrap(),
+        digest_of(b"two").as_str()
+    );
+}

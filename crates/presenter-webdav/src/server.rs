@@ -14,12 +14,13 @@ use tokio::sync::RwLock;
 use axum::Router;
 use axum::body::{Body, Bytes, HttpBody as _};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use cascade_engine::backend::Backend;
 use cascade_engine::backend::BackendError;
 use cascade_engine::commit::served::ServedVersions;
 use cascade_engine::commit::{Commit, CommitError, CommitOutcome, ContentVersion, Precondition};
+use cascade_engine::digest;
 use cascade_engine::sync::mount_path::apply_mount_prefix;
 use cascade_engine::types::{FileId, ItemId, VfsItem};
 use tokio::net::TcpListener;
@@ -736,7 +737,9 @@ async fn handle_get(state: &AppState, path: &str, headers: &HeaderMap) -> Respon
 const GET_CACHE_FETCHES: u32 = 2;
 
 /// Read-only response (no body) for `HEAD`. Returns the Content-Length
-/// from the items map so clients can stat without forcing a download.
+/// from the items map so clients can stat without forcing a download, and
+/// the backend's content digest in the [`digest::HEADER`] header so a client
+/// holding a copy can tell whether it matches without a `GET`.
 async fn handle_head(state: &AppState, path: &str) -> Response {
     let normalised = normalise_path(path);
     let items = state.items.read().await;
@@ -750,6 +753,10 @@ async fn handle_head(state: &AppState, path: &str) -> Response {
     let (item_id, backend_id) = (item.id.0.clone(), item.id.backend_id().to_string());
     drop(items);
     let etag = current_etag(state, &item_id, &backend_id).await;
+    let digest = match current_digest(state, &item_id, &backend_id).await {
+        Ok(digest) => digest,
+        Err(response) => return response,
+    };
     let accept_ranges = HeaderValue::from_static("bytes");
     let content_type = HeaderValue::from_static("application/octet-stream");
     let mut resp = Response::new(Body::empty());
@@ -762,6 +769,9 @@ async fn handle_head(state: &AppState, path: &str) -> Response {
     }
     if let Some(etag) = etag {
         h.insert(header::ETAG, etag);
+    }
+    if let Some(digest) = digest {
+        h.insert(HeaderName::from_static(digest::HEADER), digest);
     }
     resp
 }
@@ -854,6 +864,34 @@ fn put_condition(headers: &HeaderMap) -> Result<Option<Precondition>, StatusCode
 async fn current_etag(state: &AppState, item_id: &str, backend_id: &str) -> Option<HeaderValue> {
     let (_, _, version) = current_version(state, item_id, backend_id).await?;
     etag_of(&version)
+}
+
+/// The content digest of an item as its backend reports it now (see
+/// [`Backend::content_digest`]), for a client to compare with its own copy
+/// instead of reading the content; `None` when the backend derives none.
+/// `Err` is the response for a backend that could not be read.
+async fn current_digest(
+    state: &AppState,
+    item_id: &str,
+    backend_id: &str,
+) -> Result<Option<HeaderValue>, Response> {
+    let backend = {
+        let backends = state.backends.read().await;
+        backends.iter().find(|b| b.id() == backend_id).cloned()
+    };
+    let Some((backend, path)) = backend.and_then(|b| {
+        b.path_of_native_id(native_of(item_id))
+            .map(|path| (b, path))
+    }) else {
+        return Ok(None);
+    };
+    match backend.content_digest(&path).await {
+        Ok(digest) => Ok(digest.and_then(|d| HeaderValue::from_str(&d.to_string()).ok())),
+        Err(error) => {
+            tracing::warn!(%error, item_id, "could not read the content digest");
+            Err(empty_response(backend_error_status(&error)))
+        }
+    }
 }
 
 /// An item's backend, backend-relative path and committed version, when its
