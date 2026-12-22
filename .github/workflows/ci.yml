@@ -1326,6 +1326,11 @@ jobs:
           # A push that landed while this run was testing has its own run queued behind this one, which releases these commits too. Releasing here would fail to push over it.
           git fetch -q origin main
           if [ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ]; then
+            # A release commit sitting on this one came from an earlier attempt of this run that pushed it and then failed. It has no run of its own (`[skip ci]`), so passing here would leave the version unpublished.
+            if [ "$(git rev-parse 'origin/main^')" = "$GITHUB_SHA" ] && git log -1 --format=%s origin/main | grep -q '^chore: release v'; then
+              echo "::error::an earlier attempt pushed $(git log -1 --format=%s origin/main) without publishing it"
+              exit 1
+            fi
             echo 'main has moved past this commit; the run for its head releases it'
             echo "bumped=false" >> "$GITHUB_OUTPUT"
             exit 0
