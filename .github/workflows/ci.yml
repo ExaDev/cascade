@@ -718,6 +718,10 @@ jobs:
         # only surfacing for whoever happens to build the feature.
         if: runner.os == 'Linux'
         run: cargo clippy -p cascade-p2p --all-targets --features "dht announce nat-integration" -- -D warnings
+      - name: Clippy (web and mcp features)
+        # The workspace steps build default features only, so the daemon's HTTP API and MCP code in the cascade crate, and the /mcp route, are never linted there.
+        if: runner.os == 'Linux'
+        run: cargo clippy -p cascade -p cascade-web-api --all-targets --features cascade/web,cascade/mcp,cascade-web-api/mcp -- -D warnings
       - name: Docs
         run: cargo doc --workspace --no-deps --document-private-items
         env:
@@ -783,6 +787,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libfuse3-dev
       - name: Run tests
         run: cargo test --workspace
+      - name: Run tests (web and mcp features)
+        # The step above builds default features only; the daemon composition, the derived commands behind `--web` and the /mcp route live behind these.
+        if: runner.os == 'Linux'
+        run: cargo test -p cascade -p cascade-web-api --features cascade/web,cascade/mcp,cascade-web-api/mcp
       - name: sccache stats
         run: sccache --show-stats
       - name: Save sccache
