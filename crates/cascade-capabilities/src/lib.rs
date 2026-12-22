@@ -3,6 +3,7 @@
 //! Every surface that reaches the node (the command line, the MCP server, and later the HTTP API and the peer protocol) goes through the registry [`registry`] builds, so a capability has one name, one set of schemas and one handler, whichever surface a caller used.
 
 pub mod adopt;
+pub mod authority;
 pub mod cache;
 pub mod node;
 pub mod ports;
@@ -177,6 +178,7 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
     for (contract, handler) in node::capabilities(node)
         .into_iter()
         .chain(cache::capabilities(node))
+        .chain(authority::capabilities(node))
     {
         dispatcher.register(contract, handler)?;
     }

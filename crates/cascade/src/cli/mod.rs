@@ -623,9 +623,6 @@ pub enum TokenCommands {
         /// Token ID (as printed by `token issue` / `token list`)
         token_id: String,
     },
-
-    /// List every token this node has issued
-    List,
 }
 
 impl TokenCommands {
@@ -646,7 +643,6 @@ impl TokenCommands {
                 expires,
             },
             Self::Revoke { token_id } => token::TokenCommand::Revoke { token_id },
-            Self::List => token::TokenCommand::List,
         }
     }
 }
@@ -671,17 +667,11 @@ pub enum GrantCommands {
         expires: Option<String>,
     },
 
-    /// List every grant held on this node
-    List,
-
     /// Revoke a grant by its ID
     Revoke {
         /// Grant ID (as shown by `grant list`)
         grant_id: i64,
     },
-
-    /// Print the management audit log
-    Audit,
 }
 
 #[derive(Subcommand)]
@@ -1128,9 +1118,7 @@ impl Cli {
                     scope,
                     expires,
                 } => grant::add(ctx, &device_id, &cap, &scope, expires.as_deref()),
-                GrantCommands::List => grant::list(ctx),
                 GrantCommands::Revoke { grant_id } => grant::revoke(ctx, grant_id),
-                GrantCommands::Audit => grant::audit(ctx),
             },
             Commands::Remote {
                 device_id,

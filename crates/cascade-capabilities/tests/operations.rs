@@ -18,11 +18,7 @@ const fn dead(_: u32) -> bool {
 }
 
 fn node(dir: &Path) -> Arc<Node> {
-    Arc::new(Node::new(
-        dir.join("state.db"),
-        dir.join("cascade.pid"),
-        dead,
-    ))
+    Arc::new(Node::new(dir.to_path_buf(), dead))
 }
 
 fn request(name: &str, input: Value) -> Request {

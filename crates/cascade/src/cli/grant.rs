@@ -248,33 +248,6 @@ pub fn add(
     Ok(())
 }
 
-/// `cascade grant list` — list every grant held on this node.
-pub fn list(ctx: &CliContext) -> Result<()> {
-    let db = open_db(ctx)?;
-    let records = db.list_grants()?;
-    if records.is_empty() {
-        println!("No grants.");
-        return Ok(());
-    }
-    println!("Grants:");
-    for record in &records {
-        let grant = &record.grant;
-        let scope_label = scope_label(&grant.scope);
-        let expiry_label = grant.expires.map_or_else(
-            || "never".to_owned(),
-            |dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        );
-        println!(
-            "  [{}] {} -> {} over {scope_label} (granted by {}, expires {expiry_label})",
-            record.id,
-            grant.capability.as_wire(),
-            grant.grantee,
-            grant.granted_by,
-        );
-    }
-    Ok(())
-}
-
 /// `cascade grant revoke <grant-id>` — remove a grant by its row id.
 pub fn revoke(ctx: &CliContext, grant_id: i64) -> Result<()> {
     let db = open_db(ctx)?;
@@ -282,33 +255,6 @@ pub fn revoke(ctx: &CliContext, grant_id: i64) -> Result<()> {
         println!("Revoked grant {grant_id}.");
     } else {
         println!("No grant with id {grant_id}.");
-    }
-    Ok(())
-}
-
-/// `cascade grant audit` — print the append-only management audit log.
-pub fn audit(ctx: &CliContext) -> Result<()> {
-    let db = open_db(ctx)?;
-    let records = db.list_audit()?;
-    if records.is_empty() {
-        println!("No audit entries.");
-        return Ok(());
-    }
-    println!("Management audit log:");
-    for record in &records {
-        let entry = &record.entry;
-        let scope_label = scope_label(&entry.scope);
-        let timestamp = entry
-            .timestamp
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        println!(
-            "  [{}] {timestamp} {} {} over {scope_label} -> {} ({})",
-            record.id,
-            entry.actor_device,
-            entry.capability.as_wire(),
-            entry.outcome,
-            entry.command,
-        );
     }
     Ok(())
 }
@@ -515,16 +461,6 @@ mod tests {
         seed_p2p_owner(&ctx);
         // Revoking a non-existent id is not an error — it prints "no grant".
         revoke(&ctx, 999).unwrap();
-    }
-
-    #[test]
-    fn list_and_audit_empty() {
-        let dir = TempDir::new().unwrap();
-        let ctx = make_ctx(&dir);
-        seed_p2p_owner(&ctx);
-        let _db = StateDb::open(&ctx.db_path).unwrap();
-        list(&ctx).unwrap();
-        audit(&ctx).unwrap();
     }
 
     #[test]

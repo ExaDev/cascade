@@ -35,6 +35,8 @@ pub struct Backend {
     pub mount_path: Option<String>,
     /// How far its change feed has been read, when it has been.
     pub cursor: Option<String>,
+    /// The folder id a peer names this backend by, for a peer-to-peer backend.
+    pub folder_id: Option<String>,
 }
 
 /// The node's registered backends.
@@ -70,12 +72,12 @@ pub struct PinList {
 }
 
 impl Node {
-    /// A node whose state database is at `db_path` and whose daemon writes its pid to `pid_path`.
+    /// A node whose files are in `config_dir`: its state database `state.db`, the pid its daemon writes in `cascade.pid`, and its configuration.
     #[must_use]
-    pub const fn new(db_path: PathBuf, pid_path: PathBuf, alive: Liveness) -> Self {
+    pub fn new(config_dir: PathBuf, alive: Liveness) -> Self {
         Self {
-            db_path,
-            pid_path,
+            db_path: config_dir.join("state.db"),
+            pid_path: config_dir.join("cascade.pid"),
             alive,
         }
     }
@@ -130,7 +132,9 @@ impl Node {
                     .get_cursor(&record.id)
                     .map_err(|e| schema::Failure::store(&e))?
                     .map(|cursor| cursor.0);
+                let folder_id = (record.backend_type == "p2p").then(|| record.id.clone());
                 Ok(Backend {
+                    folder_id,
                     id: record.id,
                     backend_type: record.backend_type,
                     display_name: record.display_name,

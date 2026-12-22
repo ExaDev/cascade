@@ -20,11 +20,7 @@ const fn dead(_: u32) -> bool {
 /// A node that has never run: its files do not exist, so every read is deterministic and creates nothing.
 async fn service() -> Arc<Service> {
     let nowhere = PathBuf::from("/nonexistent/cascade-conformance");
-    let node = Arc::new(Node::new(
-        nowhere.join("state.db"),
-        nowhere.join("cascade.pid"),
-        dead,
-    ));
+    let node = Arc::new(Node::new(nowhere, dead));
     let ports = Arc::new(Ports::new(Arc::clone(&node)));
     let dispatcher = Arc::new(registry(&node, &ports).unwrap());
     let exposure = dispatcher
