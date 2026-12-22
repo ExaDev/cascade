@@ -1121,6 +1121,7 @@ dependencies = [
  "herald",
  "herald-boundary",
  "herald-http",
+ "herald-mcp",
  "herald-sqlite",
  "ring",
  "serde",

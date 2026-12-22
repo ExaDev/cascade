@@ -372,3 +372,77 @@ async fn a_foreign_host_or_origin_is_refused_and_a_loopback_or_listed_origin_is_
     assert_eq!(status, StatusCode::FORBIDDEN);
     let _ = &h.dir;
 }
+
+/// A JSON-RPC call to the MCP endpoint, as an agent's client makes it.
+#[cfg(feature = "mcp")]
+fn mcp_call(token: Option<&CapabilityToken>, method: &str, params: &Value) -> Request<Body> {
+    let mut request = Harness::request(
+        "POST",
+        "/mcp",
+        token,
+        Some(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})),
+    );
+    request.headers_mut().insert(
+        header::ACCEPT,
+        "application/json, text/event-stream".parse().unwrap(),
+    );
+    request
+}
+
+#[cfg(feature = "mcp")]
+fn tools(listed: &Value) -> Vec<String> {
+    listed["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tools in {listed}"))
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn an_agent_over_mcp_sees_what_the_token_reaches_and_nothing_without_one() {
+    let h = Harness::new().await;
+    let (status, _, _) = h.send(mcp_call(None, "tools/list", &json!({}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let reader = h.issue("reader", Capability::StatusRead, Scope::Node);
+    let (status, _, listed) = h
+        .send(mcp_call(Some(&reader), "tools/list", &json!({})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let seen = tools(&listed);
+    assert!(
+        seen.iter().any(|name| name.contains("node.status")),
+        "{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|name| name.contains("pin.add")),
+        "{seen:?}"
+    );
+
+    let owner = h.owner().await;
+    let (_, _, listed) = h
+        .send(mcp_call(Some(&owner), "tools/list", &json!({})))
+        .await;
+    let names = tools(&listed);
+    assert!(
+        names.iter().any(|name| name.contains("pin.add")),
+        "{names:?}"
+    );
+
+    // A call runs the capability as the caller the token names.
+    let status_tool = names
+        .iter()
+        .find(|name| name.contains("node.status"))
+        .unwrap();
+    let (status, _, called) = h
+        .send(mcp_call(
+            Some(&owner),
+            "tools/call",
+            &json!({"name": status_tool, "arguments": {}}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{called}");
+    assert_ne!(called["result"]["isError"], json!(true), "{called}");
+}
