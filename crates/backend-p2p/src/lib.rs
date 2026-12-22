@@ -809,6 +809,33 @@ impl P2pBackend {
         scope: ManageScope,
         token: Option<String>,
     ) -> Result<ManageResult> {
+        self.ensure_verified_session(device_id).await?;
+        self.sync
+            .send_manage_request(device_id, command, scope, token)
+            .await
+    }
+
+    /// Open a channel to `device_id`'s capability registry, over a mutually
+    /// authenticated session dialled the way [`Self::manage_remote`] dials one.
+    ///
+    /// # Errors
+    ///
+    /// The device cannot be resolved or dialled, or it does not serve a
+    /// registry.
+    pub async fn capability_channel(
+        &self,
+        device_id: &str,
+    ) -> Result<crate::sync::CapabilityChannel> {
+        self.ensure_verified_session(device_id).await?;
+        self.sync
+            .open_capability_channel(device_id)
+            .await
+            .with_context(|| format!("opening a capability channel to {device_id}"))
+    }
+
+    /// Make sure a session to `device_id` exists whose peer identity the mutual
+    /// TLS handshake proved, dialling a fresh direct one when it does not.
+    async fn ensure_verified_session(&self, device_id: &str) -> Result<()> {
         // Reuse an existing session only when it is TLS-verified — the data
         // plane may already hold a connection to this device, but a relayed or
         // post-hole-punch session asserts the peer's device id on the wire
@@ -843,10 +870,7 @@ impl P2pBackend {
                 .await
                 .with_context(|| format!("waiting for session to management target {device_id}"))?;
         }
-
-        self.sync
-            .send_manage_request(device_id, command, scope, token)
-            .await
+        Ok(())
     }
 
     /// Register a receiver for inbound exec-stream frames from `device_id`

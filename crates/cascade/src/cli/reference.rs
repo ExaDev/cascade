@@ -7,6 +7,9 @@
 use clap::{Arg, Command};
 use std::fmt::Write as _;
 
+/// The command that carries a second copy of every capability command, which the reference lists once, at the top level.
+const REPEATS_THE_CAPABILITY_COMMANDS: &str = "cascade remote call";
+
 /// Commands that are only in a build with a feature on.
 const FEATURE_GATED: &[&str] = &["mcp"];
 
@@ -100,6 +103,10 @@ fn section(command: &Command, path: &mut Vec<String>, out: &mut String) {
     )
     .expect("a string accepts writes");
     table(command, out);
+    // `remote <device> call` mounts every capability command again, so listing them there would repeat the whole reference.
+    if heading == REPEATS_THE_CAPABILITY_COMMANDS {
+        return;
+    }
     for sub in visible(command) {
         path.push(sub.get_name().to_owned());
         section(sub, path, out);

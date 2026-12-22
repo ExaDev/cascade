@@ -140,11 +140,18 @@ pub struct GlobalArgs {
 /// The whole command line: the commands defined here, then those the capability registry derives.
 pub fn command(derived: &herald_cli::Derived) -> clap::Command {
     use clap::CommandFactory as _;
+    // Every capability can be called on a peer, so `remote <device> call` carries the same commands as the top level, which cannot disagree with them about what they take.
+    let call = derived.commands().iter().fold(
+        clap::Command::new("call")
+            .about("Call a capability on the remote node, as this device. Takes the capability commands listed at the top level, such as `status` or `grant add`, with the same options.")
+            .subcommand_required(true)
+            .arg_required_else_help(true),
+        |call, command| call.subcommand(command.clone()),
+    );
     // A derived command that shares its first word with a command defined here, as `adopt plan` does with `adopt`, joins that command instead of replacing it.
-    derived
-        .commands()
-        .iter()
-        .fold(Cli::command(), |command, derived| {
+    derived.commands().iter().fold(
+        Cli::command().mut_subcommand("remote", |remote| remote.subcommand(call)),
+        |command, derived| {
             if command.find_subcommand(derived.get_name()).is_some() {
                 command.mut_subcommand(derived.get_name(), |existing| {
                     derived
@@ -154,7 +161,8 @@ pub fn command(derived: &herald_cli::Derived) -> clap::Command {
             } else {
                 command.subcommand(derived.clone())
             }
-        })
+        },
+    )
 }
 
 /// Arguments for the `cascade init` sub-command.

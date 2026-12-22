@@ -514,6 +514,113 @@ pub async fn run(
     }
 }
 
+/// `cascade remote <device-id> call <command>`: runs a capability on a peer's registry over the node protocol and prints the result as the same command prints it locally.
+///
+/// The peer authorises the call as this node's device, which the mutual-TLS handshake proved, with `token` (the JSON of a signed capability token) conferring authority beside the peer's on-node grants. A capability that asks for confirmation is refused with a challenge, and `--yes` answers it, as it does for the local command. The exit code is the local command's: 0 for a success, 1 for a failure and 2 when the outcome is unknown.
+///
+/// # Errors
+///
+/// No P2P backend is configured, the peer cannot be reached or does not serve capabilities, or the connection ends before the peer answers.
+pub async fn call(
+    ctx: &CliContext,
+    device_id: &str,
+    token: Option<String>,
+    derived: &herald_cli::Derived,
+    invocation: &herald_cli::Invocation,
+) -> Result<i32> {
+    if device_id.trim().is_empty() {
+        anyhow::bail!("remote requires a non-empty device id");
+    }
+    let backend = open_p2p_backend(ctx)?;
+    let mut channel = backend.capability_channel(device_id).await?;
+    let mut confirmation: Option<String> = None;
+    for request in 1_u64.. {
+        let mut payload = serde_json::Map::new();
+        payload.insert("input".to_owned(), invocation.input.clone());
+        if let Some(key) = &invocation.key {
+            payload.insert("idempotency_key".to_owned(), serde_json::json!(key));
+        }
+        if let Some(challenge) = &confirmation {
+            payload.insert("confirmation".to_owned(), serde_json::json!(challenge));
+        }
+        let frame = serde_json::to_vec(&herald::frames::ClientFrame::Call {
+            id: request,
+            capability: invocation.capability.clone(),
+            payload: serde_json::Value::Object(payload),
+        })?;
+        channel.send(token.clone(), frame)?;
+        let answer = loop {
+            let bytes = tokio::time::timeout(CALL_TIMEOUT, channel.recv())
+                .await
+                .with_context(|| format!("{device_id} did not answer within {CALL_TIMEOUT:?}"))?
+                .with_context(|| {
+                    format!("the connection to {device_id} closed before it answered")
+                })?;
+            let frame: herald::frames::ServerFrame = serde_json::from_slice(&bytes)
+                .context("the peer sent a frame that is not a capability answer")?;
+            if frame_id(&frame) == request {
+                break frame;
+            }
+        };
+        match answer {
+            herald::frames::ServerFrame::Result { body, .. } => {
+                let outcome = body
+                    .get("outcome")
+                    .cloned()
+                    .context("the peer's answer carries no outcome")?;
+                let outcome: herald::Outcome = serde_json::from_value(outcome)
+                    .context("the peer's outcome is not one this node understands")?;
+                let rendered = derived.render(invocation, &Ok(outcome));
+                print!("{}", rendered.stdout);
+                eprint!("{}", rendered.stderr);
+                return Ok(rendered.code);
+            }
+            herald::frames::ServerFrame::Error { error, .. } => {
+                // A confirmation the operator already gave is answered once; a second challenge for the same call is a refusal.
+                let challenge = error
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail.get("challenge"))
+                    .and_then(serde_json::Value::as_str);
+                if let (
+                    herald::wire::ErrorCode::ConfirmationRequired,
+                    Some(challenge),
+                    true,
+                    None,
+                ) = (error.code, challenge, invocation.yes, &confirmation)
+                {
+                    confirmation = Some(challenge.to_owned());
+                    continue;
+                }
+                eprintln!("{}", error.message);
+                return Ok(1);
+            }
+            other => anyhow::bail!("the peer answered a call with {other:?}"),
+        }
+    }
+    unreachable!("the request counter does not end")
+}
+
+/// How long a peer has to answer one call.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// The request id a server frame answers.
+const fn frame_id(frame: &herald::frames::ServerFrame) -> u64 {
+    use herald::frames::ServerFrame::{
+        Cancelled, End, Error, Event, Events, Listed, Operation, Result,
+    };
+    match frame {
+        Listed { id, .. }
+        | Result { id, .. }
+        | Operation { id, .. }
+        | Events { id, .. }
+        | Cancelled { id, .. }
+        | Event { id, .. }
+        | End { id }
+        | Error { id, .. } => *id,
+    }
+}
+
 /// `cascade remote <device-id> exec` / `shell`.
 ///
 /// Spawns a PTY session on the remote node, then pumps I/O:
