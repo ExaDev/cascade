@@ -461,8 +461,9 @@ impl Backend for RecordingBackend {
     async fn changes(&self, _cursor: Option<&Cursor>) -> anyhow::Result<(Vec<Change>, Cursor)> {
         Ok((vec![], Cursor("rec".to_string())))
     }
-    async fn metadata(&self, _path: &Path) -> anyhow::Result<FileEntry> {
-        anyhow::bail!("no metadata")
+    /// The recorded writes are not stored, so the backend holds no path.
+    async fn metadata(&self, path: &Path) -> anyhow::Result<FileEntry> {
+        Err(BackendError::NotFound(path.display().to_string()).into())
     }
     async fn download(&self, _file: &FileEntry) -> anyhow::Result<Vec<u8>> {
         if self.refuses {

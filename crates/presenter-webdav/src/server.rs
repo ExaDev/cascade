@@ -498,12 +498,9 @@ async fn handle_propfind(state: &AppState, path: &str, headers: &HeaderMap) -> R
     }
 
     // Find the target item (block scope to drop the guard).
-    let target = {
-        let items = read_items(&state.items).await;
-        items
-            .values()
-            .find(|item| resolve_full_path(item, &items) == normalised)
-            .cloned()
+    let target = match find_item(state, &normalised).await {
+        Ok(target) => target,
+        Err(response) => return response,
     };
 
     // If the path isn't in the VFS, return 404 unless it is a top-level
@@ -660,19 +657,10 @@ async fn handle_propfind(state: &AppState, path: &str, headers: &HeaderMap) -> R
 
 /// Handle `GET` — return file contents from the cache.
 async fn handle_get(state: &AppState, path: &str, headers: &HeaderMap) -> Response {
-    let normalised = normalise_path(path);
-
-    let (item_id, backend_id) = {
-        let items = state.items.read().await;
-        let found = items.values().find(|item| {
-            let ip = resolve_full_path(item, &items);
-            ip == normalised || ip == path
-        });
-        tracing::debug!(path = %normalised, found = found.is_some(), items_count = items.len(), "GET lookup");
-        match found {
-            Some(item) => (item.id.0.clone(), item.id.backend_id().to_string()),
-            None => return empty_response(StatusCode::NOT_FOUND),
-        }
+    let (item_id, backend_id) = match find_item(state, path).await {
+        Ok(Some(item)) => (item.id.0.clone(), item.id.backend_id().to_string()),
+        Ok(None) => return empty_response(StatusCode::NOT_FOUND),
+        Err(response) => return response,
     };
 
     let cache_path = state.cache_dir.join(safe_filename(&item_id));
@@ -741,18 +729,14 @@ const GET_CACHE_FETCHES: u32 = 2;
 /// the backend's content digest in the [`digest::HEADER`] header so a client
 /// holding a copy can tell whether it matches without a `GET`.
 async fn handle_head(state: &AppState, path: &str) -> Response {
-    let normalised = normalise_path(path);
-    let items = state.items.read().await;
-    let Some(item) = items.values().find(|item| {
-        let ip = resolve_full_path(item, &items);
-        ip == normalised || ip == path
-    }) else {
-        return empty_response(StatusCode::NOT_FOUND);
+    let item = match find_item(state, path).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return empty_response(StatusCode::NOT_FOUND),
+        Err(response) => return response,
     };
     let size = item.size.unwrap_or(0);
     let is_dir = item.is_dir;
     let (item_id, backend_id) = (item.id.0.clone(), item.id.backend_id().to_string());
-    drop(items);
     let etag = current_etag(state, &item_id, &backend_id).await;
     // A directory has no content to digest.
     let digest = if is_dir {
@@ -1372,13 +1356,6 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
     let parent_id = if relative.is_empty() {
         cascade_engine::types::FileId(format!("{backend_id}:root"))
     } else {
-        let parent_segments: Vec<&str> = if relative.len() > 1 {
-            relative
-                .get(..relative.len().saturating_sub(1))
-                .map_or_else(Vec::new, ToOwned::to_owned)
-        } else {
-            vec![]
-        };
         // The parent's full VFS path is the parent of the request path itself,
         // which already carries the mount prefix. Reconstructing it from
         // `backend_id` (the old model) breaks whenever a backend's mount name
@@ -1388,48 +1365,27 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
             .parent()
             .map_or_else(|| "/".to_string(), |p| normalise_path(&p.to_string_lossy()));
 
-        // Try in-memory store first.
-        let found_in_items = {
-            let items = state.items.read().await;
-            items
-                .values()
-                .find(|item| {
-                    let ip = resolve_full_path(item, &items);
-                    ip == parent_normalised
-                })
-                .map(|p| cascade_engine::types::FileId(p.id.0.clone()))
-        };
-
-        if let Some(id) = found_in_items {
-            tracing::debug!(parent = %id.0, sought = %parent_normalised, "parent found in items");
-            id
-        } else {
-            // Fall back to backend metadata to resolve the parent.
-            let parent_path_str = parent_segments.join("/");
-            let parent_path = Path::new(&parent_path_str);
-            tracing::debug!(path = %parent_normalised, "parent NOT found in items, trying backend metadata");
-            if let Ok(parent_entry) = backend.metadata(parent_path).await {
-                tracing::debug!(parent = %parent_entry.id.0, "parent found via backend");
-                cascade_engine::types::FileId(parent_entry.id.0)
-            } else {
+        match find_item(state, &parent_normalised).await {
+            Ok(Some(parent)) => cascade_engine::types::FileId(parent.id.0),
+            Ok(None) => {
                 tracing::debug!(
                     path = %parent_normalised,
-                    "parent not found via items or backend, uploading to root"
+                    "parent not found, uploading to root"
                 );
                 cascade_engine::types::FileId(format!("{backend_id}:root"))
             }
+            Err(response) => return response,
         }
     };
 
-    // Check if a file with the same name already exists in the parent directory.
+    // Whether the client could have seen the file: only an item this server has served or written counts, since a plain `PUT` of a path the client's listing lacked is a create (see `ServedVersions::write`), so it is not looked up at the backend.
     let existing_file_id = {
         let items = state.items.read().await;
-        let file_normalised = normalise_path(path);
         items
             .values()
             .find(|item| {
-                let ip = resolve_full_path(item, &items);
-                ip == file_normalised
+                let ip = item_path(item);
+                ip == normalised || ip == path
             })
             .map(|item| cascade_engine::types::FileId(item.id.0.clone()))
     };
@@ -1575,18 +1531,10 @@ impl Drop for StaleCacheEntry {
 
 /// Handle `DELETE` — remove a file or directory.
 async fn handle_delete(state: &AppState, path: &str) -> Response {
-    let normalised = normalise_path(path);
-
-    let (item_id, backend_id) = {
-        let items = state.items.read().await;
-        let found = items.values().find(|item| {
-            let ip = resolve_full_path(item, &items);
-            ip == normalised || ip == path
-        });
-        match found {
-            Some(item) => (item.id.0.clone(), item.id.backend_id().to_string()),
-            None => return empty_response(StatusCode::NOT_FOUND),
-        }
+    let (item_id, backend_id) = match find_item(state, path).await {
+        Ok(Some(item)) => (item.id.0.clone(), item.id.backend_id().to_string()),
+        Ok(None) => return empty_response(StatusCode::NOT_FOUND),
+        Err(response) => return response,
     };
 
     // Find the backend.
@@ -1666,15 +1614,10 @@ async fn handle_mkcol(state: &AppState, path: &str) -> Response {
     }
 
     // Check if it already exists.
-    {
-        let items = state.items.read().await;
-        let exists = items.values().any(|item| {
-            let ip = resolve_full_path(item, &items);
-            ip == normalised || ip == path
-        });
-        if exists {
-            return empty_response(StatusCode::METHOD_NOT_ALLOWED);
-        }
+    match find_item(state, path).await {
+        Ok(Some(_)) => return empty_response(StatusCode::METHOD_NOT_ALLOWED),
+        Ok(None) => {}
+        Err(response) => return response,
     }
 
     // Resolve the backend by mount path.
@@ -1689,9 +1632,10 @@ async fn handle_mkcol(state: &AppState, path: &str) -> Response {
     let backend_id = backend.id().to_string();
     let relative = relative_parts.as_slice();
 
-    // Resolve the parent directory ID from the in-memory store if possible.
-    // This avoids a Drive API round-trip that would fail for freshly created
-    // parents not yet indexed by the Drive listing.
+    // Resolve the parent directory ID from the in-memory store, or from the
+    // backend when the store does not hold it. Creating under the parent's id
+    // avoids a Drive API walk that would fail for freshly created parents not
+    // yet indexed by the Drive listing.
     let dir_name = relative.last().copied().unwrap_or("New Folder");
     let parent_segments = relative
         .get(..relative.len().saturating_sub(1))
@@ -1705,21 +1649,17 @@ async fn handle_mkcol(state: &AppState, path: &str) -> Response {
         let parent_normalised = Path::new(&normalised)
             .parent()
             .map_or_else(|| "/".to_string(), |p| normalise_path(&p.to_string_lossy()));
-        let items = state.items.read().await;
-        items
-            .values()
-            .find(|item| {
-                let ip = resolve_full_path(item, &items);
-                ip == parent_normalised
-            })
-            .map(|p| cascade_engine::types::FileId(p.id.0.clone()))
+        match find_item(state, &parent_normalised).await {
+            Ok(parent) => parent.map(|p| cascade_engine::types::FileId(p.id.0)),
+            Err(response) => return response,
+        }
     };
 
     let create_result = if let Some(ref parent_id) = parent_found_in_items {
-        tracing::debug!(parent = %parent_id.0, dir = dir_name, "MKCOL: using parent ID from items");
+        tracing::debug!(parent = %parent_id.0, dir = dir_name, "MKCOL: creating under the parent's id");
         backend.create_dir_with_parent(dir_name, parent_id).await
     } else {
-        tracing::debug!(path = %relative_path.display(), "MKCOL: parent not in items, using path walk");
+        tracing::debug!(path = %relative_path.display(), "MKCOL: parent not found, using path walk");
         backend.create_dir(relative_path).await
     };
 
@@ -1761,44 +1701,32 @@ async fn handle_move(state: &AppState, src_path: &str, headers: &HeaderMap) -> R
     let src_normalised = normalise_path(src_path);
     let dest_normalised = normalise_path(dest);
 
-    // Resolve source item and destination parent from items map.
-    let (src_key, backend_id, new_name) = {
-        let items = state.items.read().await;
-        let Some((src_key, src_item)) = items.iter().find(|(_, item)| {
-            let ip = resolve_full_path(item, &items);
-            ip == src_normalised || ip == src_path
-        }) else {
-            return empty_response(StatusCode::NOT_FOUND);
-        };
-        let src_key = src_key.clone();
-        let backend_id = src_item.id.backend_id().to_string();
-
-        // Destination filename is the last path component.
-        let new_name = dest_normalised
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .to_string();
-
-        (src_key, backend_id, new_name)
+    // Resolve the source item and the destination parent.
+    let src_item = match find_item(state, src_path).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return empty_response(StatusCode::NOT_FOUND),
+        Err(response) => return response,
     };
+    let src_key = src_item.id.0.clone();
+    let backend_id = src_item.id.backend_id().to_string();
 
-    // Resolve destination parent from items map.
+    // Destination filename is the last path component.
+    let new_name = dest_normalised
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+
     let dest_parent_id = {
         let dest_parent_path = dest_normalised
             .trim_end_matches('/')
             .rsplit_once('/')
             .map_or("", |(parent, _)| parent);
-        let dest_parent_normalised = normalise_path(dest_parent_path);
-        let items = state.items.read().await;
-        items
-            .values()
-            .find(|item| {
-                let ip = resolve_full_path(item, &items);
-                ip == dest_parent_normalised
-            })
-            .map(|item| FileId(item.id.0.clone()))
+        match find_item(state, &normalise_path(dest_parent_path)).await {
+            Ok(parent) => parent.map(|item| FileId(item.id.0)),
+            Err(response) => return response,
+        }
     };
 
     // Find the backend.
@@ -1858,23 +1786,14 @@ async fn handle_copy(state: &AppState, src_path: &str, headers: &HeaderMap) -> R
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    let src_normalised = normalise_path(src_path);
     let dest_normalised = normalise_path(dest);
 
-    let mut items = state.items.write().await;
-
-    // Find source item.
-    let src_item = items
-        .values()
-        .find(|item| {
-            let ip = resolve_full_path(item, &items);
-            ip == src_normalised || ip == src_path
-        })
-        .cloned();
-
-    let Some(src_item) = src_item else {
-        return empty_response(StatusCode::NOT_FOUND);
+    let src_item = match find_item(state, src_path).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return empty_response(StatusCode::NOT_FOUND),
+        Err(response) => return response,
     };
+    let mut items = state.items.write().await;
 
     // Create a copy with a new ID.
     let dest_parts: Vec<&str> = dest_normalised.trim_start_matches('/').split('/').collect();
@@ -2124,6 +2043,57 @@ pub fn item_path(item: &VfsItem) -> String {
 /// The [`VfsItem::path`] of the item at the request path `normalised`: the mount-prefixed VFS path without its leading `/`, the inverse of [`item_path`].
 fn vfs_item_path(normalised: &str) -> String {
     normalised.trim_start_matches('/').to_owned()
+}
+
+/// The item at the request path `path`: from the item map, or, when the map does not hold it, from the backend that serves the path, recorded in the map.
+///
+/// The map holds only what this server has listed, written or been told of since it started, so a path asked for directly (after a restart, or without listing its directory first) is looked up at its backend, the same authority a conditional `PUT` checks. The mount point itself has no item.
+///
+/// # Errors
+///
+/// The response to answer with when the backend could not be read; a path the backend does not hold is `Ok(None)`.
+async fn find_item(state: &AppState, path: &str) -> Result<Option<VfsItem>, Response> {
+    let normalised = normalise_path(path);
+    {
+        let items = state.items.read().await;
+        if let Some(item) = items.values().find(|item| {
+            let ip = item_path(item);
+            ip == normalised || ip == path
+        }) {
+            return Ok(Some(item.clone()));
+        }
+    }
+    let vfs_path = vfs_item_path(&normalised);
+    let (backend, relative) = backend_for_path(state, &vfs_path).await;
+    let Some(backend) = backend else {
+        return Ok(None);
+    };
+    if relative.is_empty() {
+        return Ok(None);
+    }
+    let mut entry = match backend.metadata(Path::new(relative)).await {
+        Ok(entry) => entry,
+        Err(error) => {
+            let status = backend_error_status(&error);
+            if status == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            tracing::warn!(%error, path = %normalised, "could not look the path up at its backend");
+            return Err(empty_response(status));
+        }
+    };
+    entry.path = vfs_path;
+    // Root-level items are listed under the backend's root alias, whatever id the backend gives its root.
+    if backend.is_root_native_id(entry.parent_id.native_id()) {
+        entry.parent_id = ItemId(format!("{}:root", backend.id()));
+    }
+    let item = VfsItem::from(entry);
+    state
+        .items
+        .write()
+        .await
+        .insert(item.id.0.clone(), item.clone());
+    Ok(Some(item))
 }
 
 /// Resolve a VFS path to its owning backend using the mount table.
