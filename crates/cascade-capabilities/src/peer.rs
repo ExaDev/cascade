@@ -1,6 +1,6 @@
 //! A peer's conversation with the registry, over the node protocol's `capabilities` domain.
 //!
-//! The transport hands a [`PeerSession`] each frame the peer sends, with the capability token the peer presented for it, and relays what the session sends back. A frame is the JSON of one [`herald::frames::ClientFrame`], answered by [`herald::frames::ServerFrame`]s that carry its id.
+//! The transport hands a session ([`PeerService::open`](CapabilityService::open)) each frame the peer sends, with the capability token the peer presented for it, and relays what the session sends back. A frame is the JSON of one [`herald::frames::ClientFrame`], answered by [`herald::frames::ServerFrame`]s that carry its id.
 //!
 //! The caller is the peer's device id, which the mutual-TLS handshake proved and no frame can change. A token confers authority beside the peer's on-node grants after it is verified for that peer (issuer, expiry, revocation, bearer), exactly as the management plane verifies one. The peer is never the node's owner: it holds what grants and tokens give it.
 

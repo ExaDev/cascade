@@ -1081,20 +1081,17 @@ pub enum BepMessage {
         /// Bytes free on the disk that block store is on.
         free_bytes: u64,
     },
-    /// Run a capability on a peer: one Herald client frame, as JSON, with the
-    /// capability token the caller presents. Sent only to a peer that
-    /// advertised [`CapabilityDomain::Capabilities`]; answered with
-    /// [`BepMessage::CapabilityResponse`] frames whose Herald frames carry the
-    /// request's own id.
+    /// Run a capability on a peer that advertised
+    /// [`CapabilityDomain::Capabilities`]: one Herald client frame, answered by
+    /// [`BepMessage::CapabilityResponse`] frames carrying the request's id.
     CapabilityRequest {
-        /// The signed capability token the caller presents for this request, as
-        /// the JSON the management plane takes.
+        /// The signed capability token (JSON) presented for this request.
         token: Option<String>,
         /// The Herald client frame, as JSON.
         payload: Vec<u8>,
     },
-    /// One Herald server frame answering a [`BepMessage::CapabilityRequest`],
-    /// as JSON. A subscription answers with several.
+    /// One Herald server frame (JSON) answering a request; a subscription
+    /// answers with several.
     CapabilityResponse {
         /// The Herald server frame, as JSON.
         payload: Vec<u8>,
@@ -2484,13 +2481,10 @@ pub use domain::{CapabilityDomain, negotiate_domains};
 
 mod holdings;
 pub use holdings::{HoldingReport, MAX_HOLDINGS_PATHS};
-
 mod budget;
 mod capabilities;
-
-mod message_types;
-
 mod fences;
+mod message_types;
 pub use fences::{FenceMark, MAX_FENCE_MARKS};
 
 use xdr::{
