@@ -50,6 +50,8 @@ impl std::fmt::Debug for OwnerIdentity {
 pub struct EngineSource {
     open: Arc<dyn Fn() -> Result<Arc<NativeEngine>, String> + Send + Sync>,
     opened: Arc<std::sync::Mutex<Option<Arc<NativeEngine>>>>,
+    /// Whether the engine is one a daemon is running, whose workers and mounts are live, and not one opened to read the node's files.
+    live: bool,
 }
 
 impl EngineSource {
@@ -60,6 +62,7 @@ impl EngineSource {
         Self {
             open: Arc::new(open),
             opened: Arc::default(),
+            live: false,
         }
     }
 
@@ -80,7 +83,10 @@ impl EngineSource {
     /// The engine a daemon is running.
     #[must_use]
     pub fn running(engine: Arc<NativeEngine>) -> Self {
-        Self::new(move || Ok(Arc::clone(&engine)))
+        Self {
+            live: true,
+            ..Self::new(move || Ok(Arc::clone(&engine)))
+        }
     }
 }
 
@@ -172,6 +178,17 @@ impl Node {
             code: "unavailable".to_owned(),
             message,
         })
+    }
+
+    /// The engine a daemon is running, for what acts on its workers and live mounts. A node whose engine was only opened to read its files has no daemon to act on.
+    pub(crate) fn live_engine(&self) -> Result<Arc<NativeEngine>, schema::Failure> {
+        match &self.engine {
+            Some(source) if source.live => self.engine(),
+            _ => Err(schema::Failure {
+                code: "unavailable".to_owned(),
+                message: "no daemon is running on this node".to_owned(),
+            }),
+        }
     }
 
     /// The directory holding the node's configuration, state database and replica state.

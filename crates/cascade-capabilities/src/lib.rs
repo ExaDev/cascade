@@ -6,6 +6,7 @@ pub mod adopt;
 pub mod authority;
 pub mod cache;
 pub mod config;
+pub mod daemon;
 pub mod files;
 pub mod folders;
 pub mod grants;
@@ -254,6 +255,7 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
         .chain(authority::capabilities(node))
         .chain(policy::capabilities(node))
         .chain(config::capabilities(node))
+        .chain(daemon::capabilities(node))
         .chain(files::capabilities(node))
         .chain(folders::capabilities(node))
         .chain(grants::capabilities(node))
@@ -277,6 +279,14 @@ const LOCAL_ONLY: &[&str] = &[
     "replica.status",
 ];
 
+/// Capabilities that act on the engine a daemon is running, so there is nothing for them to act on from the command line or a local MCP server, which open the node's files without a daemon.
+const DAEMON_ONLY: &[&str] = &[
+    "daemon.stop",
+    "daemon.restart",
+    "backend.add",
+    "backend.remove",
+];
+
 /// Who is on the other end of a surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
@@ -296,7 +306,11 @@ pub fn exposure(dispatcher: &Dispatcher, reach: Reach) -> Exposure {
     dispatcher
         .contracts()
         .filter(|contract| {
-            reach == Reach::Local || !LOCAL_ONLY.contains(&contract.id.name.as_str())
+            let name = contract.id.name.as_str();
+            match reach {
+                Reach::Local => !DAEMON_ONLY.contains(&name),
+                Reach::Network => !LOCAL_ONLY.contains(&name),
+            }
         })
         .fold(Exposure::none(), |exposure, contract| {
             surfaces.iter().fold(exposure, |exposure, surface| {
