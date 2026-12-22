@@ -354,6 +354,10 @@ fn parse_relay_secret_hex(hex: &str) -> Result<[u8; 32]> {
 mod presenter_resources;
 use presenter_resources::PresenterResources;
 
+#[cfg(target_os = "linux")]
+#[path = "mount_stale_fuse.rs"]
+mod stale_fuse;
+
 #[path = "mount_shutdown.rs"]
 mod shutdown;
 pub use shutdown::daemon_stop_timeout;
@@ -461,6 +465,8 @@ pub async fn start(
     // exited without unmounting (e.g. kill -9, tmux kill, panic).
     #[cfg(target_os = "macos")]
     evict_stale_mount(&mount_path);
+    #[cfg(target_os = "linux")]
+    stale_fuse::evict_disconnected_fuse_mount(&mount_path)?;
 
     ensure_directory(&mount_path, "mount point")?;
 
