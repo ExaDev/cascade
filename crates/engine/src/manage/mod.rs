@@ -29,8 +29,8 @@ pub mod token;
 
 #[cfg(feature = "p2p")]
 pub use dispatch::{
-    ManageCommandExecutor, ManageDispatch, ManageGrantStore, required_capability, run_dispatch,
-    scope_from_wire, verify_data_token,
+    ExpiryBound, ManageCommandExecutor, ManageDispatch, ManageGrantStore, delegation_bound,
+    required_capability, run_dispatch, scope_from_wire, verify_data_token,
 };
 #[cfg(feature = "p2p")]
 pub use token::{

@@ -100,14 +100,15 @@ async fn create(
     Json(body): Json<GrantPost>,
 ) -> Result<impl IntoResponse, ApiError> {
     let scope = resolve_grant_scope(&state, body.capability, &body.scope)?;
-    session.require(&state, Capability::GrantAdmin, &scope)?;
+    // The expiry the session may confer: the requested one, clamped to the authority it holds.
+    let expires = session.confer(&state, body.capability, &scope, body.expires)?;
 
     let grant = Grant {
         grantee: DeviceId::new(body.grantee),
         capability: body.capability,
         scope: scope.clone(),
         granted_by: session.caller().clone(),
-        expires: body.expires,
+        expires,
     };
     let id = state
         .engine

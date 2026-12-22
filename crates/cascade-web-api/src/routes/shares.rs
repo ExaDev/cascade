@@ -109,7 +109,6 @@ async fn create(
 ) -> Result<impl IntoResponse, ApiError> {
     let folder_id = resolve_folder_name(&state, &body.folder)?;
     let scope = Scope::folder(folder_id.clone());
-    session.require(&state, Capability::GrantAdmin, &scope)?;
 
     let grantee = DeviceId::new(body.peer_device_id.clone());
     let mut verbs = Vec::new();
@@ -120,14 +119,23 @@ async fn create(
         verbs.push(Capability::DataWrite);
     }
 
-    let mut grant_ids = Vec::new();
+    // Every direction is checked before any is written, so a share is all or nothing, and each carries the expiry the session may confer for it.
+    let mut conferred = Vec::new();
     for capability in verbs {
+        let expires = session.confer(&state, capability, &scope, body.expires)?;
+        conferred.push((capability, expires));
+    }
+    // A share has one expiry to show: the soonest of its directions that has one, since that is when the share first changes.
+    let shown_expiry = conferred.iter().filter_map(|(_, expires)| *expires).min();
+
+    let mut grant_ids = Vec::new();
+    for (capability, expires) in conferred {
         let grant = Grant {
             grantee: grantee.clone(),
             capability,
             scope: scope.clone(),
             granted_by: session.caller().clone(),
-            expires: body.expires,
+            expires,
         };
         let id = state
             .engine
@@ -157,7 +165,7 @@ async fn create(
             folder_id,
             posture: body.posture,
             granted_by: session.caller().as_str().to_owned(),
-            expires: body.expires,
+            expires: shown_expiry,
             grant_ids,
         }),
     ))

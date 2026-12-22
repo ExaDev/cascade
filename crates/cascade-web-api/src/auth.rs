@@ -18,7 +18,7 @@ use cascade_engine::manage::owner_session::is_owner_session;
 use cascade_engine::manage::token::MAX_TOKEN_JSON_BYTES;
 use cascade_engine::manage::{
     Capability, CapabilityToken, DeviceId, Grant, ManageGrantStore, Scope, TokenClaims,
-    TokenVerifyError, authorises,
+    TokenVerifyError, authorises, delegation_bound,
 };
 use chrono::Utc;
 use data_encoding::BASE64;
@@ -78,6 +78,40 @@ impl Session {
     #[must_use]
     pub const fn caller(&self) -> &DeviceId {
         &self.claims.bearer
+    }
+
+    /// The expiry a grant of `capability` over `scope` may carry when this session confers it, and whether it may be conferred at all.
+    ///
+    /// An owner session confers the authority the node itself holds, so it needs no `grant:admin` and no backing grant, and the requested expiry stands. Any other session needs `grant:admin` over the scope and may confer only what a grant it holds, and could itself exercise, covers: the subset rule the peer protocol applies (`delegation_bound`), so a session cannot hand out authority it does not have or outlive the authority it derived from.
+    ///
+    /// # Errors
+    ///
+    /// `forbidden` when the session may not confer the grant at all, `unauthorised` when it lacks `grant:admin`.
+    pub fn confer(
+        &self,
+        state: &AppState,
+        capability: Capability,
+        scope: &Scope,
+        requested: Option<chrono::DateTime<Utc>>,
+    ) -> Result<Option<chrono::DateTime<Utc>>, ApiError> {
+        if self.class == SessionClass::Owner {
+            return Ok(requested);
+        }
+        self.require(state, Capability::GrantAdmin, scope)?;
+        let now = Utc::now();
+        let mut grants = state
+            .engine
+            .manage_grants()
+            .map_err(|e| ApiError::internal(format!("could not read grants: {e}")))?;
+        grants.push(self.claims.to_grant());
+        let bound =
+            delegation_bound(&grants, self.caller(), capability, scope, now).ok_or_else(|| {
+                ApiError::forbidden(format!(
+                    "caller does not hold {} over {scope:?}, so it cannot confer it",
+                    capability.as_wire()
+                ))
+            })?;
+        Ok(bound.clamp(requested))
     }
 
     /// Re-run the management-plane authorisation for `needed` over `target`,
