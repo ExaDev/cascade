@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.182](https://github.com/ExaDev/cascade/compare/cascade-v0.1.181...cascade-v0.1.182) - 2026-12-22
+
+### Added
+
+- *(cascade)* run adoptions as the adopt.run capability
+- *(cascade)* remote <device> call runs any capability on a peer
+- *(cascade)* the daemon offers one capability registry to its HTTP API and its peers
+- *(capabilities)* session.describe, peer.list and config.push
+
+### Other
+
+- *(cascade)* keep the source files under the length cap and link the docs
+
 ## [0.1.181](https://github.com/ExaDev/cascade/compare/cascade-v0.1.180...cascade-v0.1.181) - 2026-12-22
 
 ### Added
