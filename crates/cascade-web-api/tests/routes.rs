@@ -22,11 +22,11 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use cascade_engine::engine::{Engine, EngineConfig};
 use cascade_engine::manage::owner_session;
-use cascade_engine::manage::{Capability, CapabilityToken, DeviceId, Scope};
+use cascade_engine::manage::{Capability, CapabilityToken, DeviceId, Grant, Scope};
 use cascade_p2p::identity::DeviceIdentity;
 use cascade_web_api::auth::BEARER_DEVICE_HEADER;
 use cascade_web_api::state::{AppState, BindConfig, NodeIdentity, Readiness};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use data_encoding::BASE64;
 use serde_json::Value;
 use tower::ServiceExt as _;
@@ -2500,4 +2500,119 @@ async fn exec_ticket_redeem_rechecks_the_token_grant_and_its_revocation() {
     )
     .expect_err("a revoked token no longer redeems");
     assert_eq!(refused.code.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// A session holding `grant:admin` over a folder, and the grants it holds on the node.
+fn admin_over(h: &Harness, folder: &str, held: &[Grant]) -> (CapabilityToken, DeviceId) {
+    let node = h.node_id();
+    let token = h.issue(
+        "admin",
+        &node,
+        Capability::GrantAdmin,
+        Scope::folder(folder),
+    );
+    let bearer = token.claims.bearer.clone();
+    for grant in held {
+        h.state.engine.db().insert_grant(grant).unwrap();
+    }
+    (token, bearer)
+}
+
+fn held(
+    bearer: &DeviceId,
+    capability: Capability,
+    folder: &str,
+    expires: Option<DateTime<Utc>>,
+) -> Grant {
+    Grant {
+        grantee: bearer.clone(),
+        capability,
+        scope: Scope::folder(folder),
+        granted_by: DeviceId::new("owner"),
+        expires,
+    }
+}
+
+#[tokio::test]
+async fn a_session_cannot_confer_authority_it_does_not_hold() {
+    let h = Harness::new();
+    let node = h.node_id();
+    // `grant:admin` over /work is not `pin:write` over /work.
+    let (token, _) = admin_over(&h, "/work", &[]);
+    let body = serde_json::json!({
+        "grantee": "OTHER-DEVICE",
+        "capability": "pin:write",
+        "scope": { "kind": "folder", "path": "/work" },
+    });
+    let (status, _, resp) = h
+        .send(authed_post("/v1/grants", &token, &node, &body))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {resp}");
+    assert_error_code(&resp, "forbidden");
+    assert!(h.state.engine.db().list_grants().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_session_confers_what_it_holds_and_the_grant_cannot_outlive_it() {
+    let h = Harness::new();
+    let node = h.node_id();
+    let backing_expiry = Utc::now() + Duration::days(10);
+    let (token, _) = admin_over(
+        &h,
+        "/work",
+        &[held(
+            &node,
+            Capability::PinWrite,
+            "/work",
+            Some(backing_expiry),
+        )],
+    );
+    // Beneath the folder it holds, and asking never to expire, it is cut down to its own expiry.
+    let body = serde_json::json!({
+        "grantee": "OTHER-DEVICE",
+        "capability": "pin:write",
+        "scope": { "kind": "folder", "path": "/work/reports" },
+    });
+    let (status, _, resp) = h
+        .send(authed_post("/v1/grants", &token, &node, &body))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {resp}");
+    let conferred: DateTime<Utc> = serde_json::from_value(resp["expires"].clone()).unwrap();
+    assert_eq!(conferred.timestamp(), backing_expiry.timestamp());
+    // Outside the folder it holds is an escalation.
+    let outside = serde_json::json!({
+        "grantee": "OTHER-DEVICE",
+        "capability": "pin:write",
+        "scope": { "kind": "folder", "path": "/personal" },
+    });
+    let (status, _, resp) = h
+        .send(authed_post("/v1/grants", &token, &node, &outside))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {resp}");
+}
+
+#[tokio::test]
+async fn an_owner_session_confers_the_authority_the_node_itself_holds() {
+    let h = Harness::new();
+    let (token, device) = h.owner_session().await;
+    // The owner's own token carries only `status:read`, and holds no `pin:write` anywhere.
+    let body = serde_json::json!({
+        "grantee": "OTHER-DEVICE",
+        "capability": "pin:write",
+        "scope": { "kind": "folder", "path": "/work" },
+    });
+    let (status, _, resp) = h
+        .send(authed_post("/v1/grants", &token, &device, &body))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {resp}");
+    // The shape rules still hold for the owner: a data verb is never node-wide.
+    let node_wide = serde_json::json!({
+        "grantee": "OTHER-DEVICE",
+        "capability": "data:read",
+        "scope": { "kind": "node" },
+    });
+    let (status, _, resp) = h
+        .send(authed_post("/v1/grants", &token, &device, &node_wide))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {resp}");
 }

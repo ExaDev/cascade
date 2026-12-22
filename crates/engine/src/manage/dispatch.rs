@@ -1026,7 +1026,7 @@ where
 /// The upper bound a delegated grant's expiry must respect, derived from the
 /// caller's own authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExpiryBound {
+pub enum ExpiryBound {
     /// At least one backing grant never expires, so the delegate may carry any
     /// expiry (or none).
     Unbounded,
@@ -1042,7 +1042,8 @@ impl ExpiryBound {
     /// [`NoLaterThan`](Self::NoLaterThan) bound returns the earlier of the
     /// request and the bound; a request of `None` (never expires) is pulled down
     /// to the bound so the delegate cannot outlive its backing authority.
-    fn clamp(self, requested: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    #[must_use]
+    pub fn clamp(self, requested: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
         match self {
             Self::Unbounded => requested,
             Self::NoLaterThan(limit) => Some(requested.map_or(limit, |req| req.min(limit))),
@@ -1141,23 +1142,46 @@ fn caller_can_delegate(
         return Delegation::Refused;
     };
     let delegated_scope = scope_from_wire(&delegated.scope);
+    delegation_bound(grants, caller, capability, &delegated_scope, now)
+        .map_or(Delegation::Refused, Delegation::Permitted)
+}
 
+/// The subset rule for delegation, shared by every surface that confers a grant.
+///
+/// A caller may confer `capability` over `scope` only as far as authority it
+/// holds and could itself exercise: a grant of the same capability, held by
+/// `caller`, whose scope covers `scope` and which [`authorises`] accepts (so the
+/// dangerous-capability and node-wide bars and the expiry check apply). `None`
+/// is a refusal, an escalation attempt. Otherwise the returned [`ExpiryBound`] is
+/// the latest expiry among the backing grants, and the delegated grant's expiry
+/// must be [clamped](ExpiryBound::clamp) to it so a delegate never outlives the
+/// authority it derived from.
+///
+/// The node's own owner is not a caller of this rule: it confers authority the
+/// node itself holds, so a surface that has verified an owner does not apply it.
+#[must_use]
+pub fn delegation_bound(
+    grants: &[Grant],
+    caller: &DeviceId,
+    capability: Capability,
+    scope: &Scope,
+    now: DateTime<Utc>,
+) -> Option<ExpiryBound> {
     // The grants that back the delegation: the caller's own grants of the same
     // capability whose scope covers the delegated scope AND which the caller
-    // could actually exercise (the `authorises` check applies the dangerous +
-    // node-wide bar and the expiry check).
+    // could actually exercise.
     let backing: Vec<&Grant> = grants
         .iter()
         .filter(|held| {
             held.grantee == *caller
                 && held.capability == capability
-                && held.scope.covers(&delegated_scope)
+                && held.scope.covers(scope)
                 && authorises(grants, caller, capability, &held.scope, now)
         })
         .collect();
 
     if backing.is_empty() {
-        return Delegation::Refused;
+        return None;
     }
 
     // The delegate may live as long as the longest-living backing grant: if any
@@ -1179,7 +1203,7 @@ fn caller_can_delegate(
             }
         }
     }
-    Delegation::Permitted(bound)
+    Some(bound)
 }
 
 #[cfg(all(test, feature = "p2p", feature = "exec"))]
