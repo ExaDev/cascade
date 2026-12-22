@@ -22,7 +22,8 @@ use axum::routing::{get, post};
 use cascade_engine::backend::Backend;
 use cascade_engine::commit::{Commit, CommitError, CommitOutcome, ContentVersion, Precondition};
 use cascade_engine::manage::{Capability, Scope};
-use cascade_engine::types::{Change, DirEntry, FileEntry as EngineFileEntry, FileId};
+use cascade_engine::types::{DirEntry, FileEntry as EngineFileEntry, FileId};
+use cascade_engine::vfs::tree::{merge_listing, resolve_listing_native_id};
 use serde::Deserialize;
 
 use crate::auth::Session;
@@ -741,58 +742,27 @@ async fn archive(
         .map_err(|e| ApiError::internal(format!("could not build archive response: {e}")))
 }
 
-/// List a directory within a folder via the VFS.
-///
-/// Mirrors `VfsTree::read_dir` but takes the `std::sync::RwLock` guard only
-/// briefly — to clone the owning backend and the child mount names — then drops
-/// it before awaiting the backend, so the handler future stays `Send`. (The
-/// guard is `!Send`, so it can never be held across an `.await`.)
+/// The entries of a directory of a folder: what the owning backend lists for that directory, merged with the child mounts beneath it exactly as [`cascade_engine::vfs::tree::VfsTree::read_dir`] does, with the tree's lock released before anything is awaited (the guard is `!Send`).
 async fn read_dir(
     state: &AppState,
     base: &FsPath,
     sub_path: &str,
 ) -> Result<Vec<DirEntry>, ApiError> {
     let path = base.join(sub_path.trim_start_matches('/'));
-    let vfs = state.engine.vfs();
-    let (backend, child_dirs) = {
+    let (backend, backend_path, mounts) = {
+        let vfs = state.engine.vfs();
         let tree = vfs
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (backend, _) = tree.resolve(&path);
-        let child_dirs: Vec<String> = tree
-            .children()
-            .iter()
-            .filter(|(prefix, _)| prefix.parent() == Some(path.as_path()))
-            .filter_map(|(prefix, _)| {
-                prefix
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .collect();
-        (backend.clone(), child_dirs)
+        tree.resolve_listing(&path)
+            .map_err(|e| ApiError::internal(format!("could not list directory: {e}")))?
     };
-
-    let (changes, _) = backend
-        .changes(None)
+    let internal = |e: anyhow::Error| ApiError::internal(format!("could not list directory: {e}"));
+    let native_id = resolve_listing_native_id(backend.as_ref(), &backend_path)
         .await
-        .map_err(|e| ApiError::internal(format!("could not list directory: {e}")))?;
-    let mut entries: Vec<DirEntry> = changes
-        .into_iter()
-        .filter_map(|change| match change {
-            Change::Created(entry) => Some(DirEntry {
-                name: entry.name,
-                is_dir: entry.is_dir,
-                size: entry.size,
-            }),
-            _ => None,
-        })
-        .collect();
-    for dir in child_dirs {
-        if !entries.iter().any(|entry| entry.name == dir) {
-            entries.push(DirEntry::dir(dir));
-        }
-    }
-    Ok(entries)
+        .map_err(internal)?;
+    let children = backend.list_children(&native_id).await.map_err(internal)?;
+    Ok(merge_listing(children, &mounts))
 }
 
 /// Fetch a single entry's metadata within a folder via the VFS.

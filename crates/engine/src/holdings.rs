@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// How much of a file one holder has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum HoldState {
     /// Every block is held: the file reads with no peer connected.
@@ -33,6 +34,7 @@ pub enum HoldState {
 
 /// One holder's blocks of one file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct HolderBlocks {
     /// The holder: a target name, or the device id of a P2P node.
     pub holder: String,
@@ -77,6 +79,7 @@ impl HolderBlocks {
 
 /// A file with fewer verified copies than its policy requires.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct UnderReplicated {
     /// The backend-relative path.
     pub path: String,
@@ -91,6 +94,7 @@ pub struct UnderReplicated {
 
 /// A target that stopped confirming copies, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct StalledTarget {
     /// The target's name.
     pub target: String,
@@ -102,6 +106,7 @@ pub struct StalledTarget {
 /// A placement pass's verified replication counts: what a composite backend
 /// reports through [`Backend::replication_status`](crate::backend::Backend::replication_status).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ReplicationStatus {
     /// Placement passes run since the backend started.
     pub pass: u64,
@@ -186,6 +191,7 @@ impl StorageBudget {
 
 /// Every known holder's blocks of one path.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct PathHoldings {
     /// The backend-relative path.
     pub path: String,

@@ -22,6 +22,7 @@ ring = { version = "0.17", optional = true }
 data-encoding.workspace = true
 sha2 = { workspace = true }
 cascade-exec = { version = "0.1.180", path = "../exec", optional = true }
+schemars = { version = "1", optional = true }
 
 [features]
 # `native` carries the host-only runtime and storage backends — tokio,
@@ -45,6 +46,7 @@ portable = []
 # not compile to wasm32) is not pulled in. Requires the p2p feature: the exec
 # verbs travel as management frames defined in cascade-p2p.
 exec = ["dep:cascade-exec", "p2p", "cascade-p2p/exec"]
+schemars = ["dep:schemars"]
 
 # WASM-only deps — used by the portable::wasm (spawn_local, setTimeout) and
 # portable::wasm_io (fetch, Blob, Headers) adapters.

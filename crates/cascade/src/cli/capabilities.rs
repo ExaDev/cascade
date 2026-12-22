@@ -5,8 +5,8 @@
 use super::{CliContext, is_process_alive};
 use anyhow::{Result, anyhow};
 use cascade_capabilities::{
-    Node, OwnerIdentity, Ports, Reach, authority, cache, config, exposure, grants, id, node,
-    policy, registry, replicas, shares, tokens,
+    EngineSource, Node, OwnerIdentity, Ports, Reach, authority, cache, config, exposure, folders,
+    grants, id, node, policy, registry, replicas, shares, tokens,
 };
 use herald::{Dispatcher, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
@@ -89,6 +89,35 @@ fn overrides() -> Overrides {
             id("cache.clear"),
             Naming::new(["cache", "clear"]).positional("path"),
         )
+        .name(
+            id("folder.children"),
+            Naming::new(["folder", "children"])
+                .positional("folder")
+                .positional("path"),
+        )
+        .name(
+            id("folder.entry"),
+            Naming::new(["folder", "entry"])
+                .positional("folder")
+                .positional("path"),
+        )
+        .name(
+            id("folder.search"),
+            Naming::new(["folder", "search"])
+                .positional("folder")
+                .positional("query"),
+        )
+        .name(
+            id("folder.holdings"),
+            Naming::new(["folder", "holdings"])
+                .positional("folder")
+                .positional("path"),
+        )
+        .name(
+            id("folder.replication"),
+            Naming::new(["folder", "replication"]).positional("folder"),
+        )
+        .group(["folder"], "Read what a folder holds")
         .group(["cache"], "Cache management commands")
         .group(["policy"], "Lifecycle policy management")
         .human(id("node.status"), node::status_text)
@@ -119,6 +148,7 @@ fn overrides() -> Overrides {
         .human(id("cache.evict"), cache::evicted_text)
         .human(id("cache.warm"), cache::warmed_text)
         .human(id("cache.clear"), cache::cleared_text)
+        .human(id("folder.children"), folders::children_text)
         .human(id("adopt.plan"), cascade_capabilities::adopt::human)
 }
 
@@ -126,9 +156,21 @@ fn overrides() -> Overrides {
 pub fn dispatcher(config_dir: PathBuf) -> Result<Dispatcher> {
     let owner = config_dir.clone();
     let node = Arc::new(
-        Node::new(config_dir, is_process_alive).with_owner(OwnerIdentity::new(move || {
-            super::identity::resolve_owner_identity(&owner).map_err(|error| format!("{error:#}"))
-        })),
+        Node::new(config_dir.clone(), is_process_alive)
+            .with_owner(OwnerIdentity::new(move || {
+                super::identity::resolve_owner_identity(&owner)
+                    .map_err(|error| format!("{error:#}"))
+            }))
+            .with_engine(EngineSource::new(move || {
+                let ctx = CliContext {
+                    db_path: config_dir.join("state.db"),
+                    pid_path: config_dir.join("cascade.pid"),
+                    config_dir: config_dir.clone(),
+                };
+                super::files::build_engine(&ctx)
+                    .map(Arc::new)
+                    .map_err(|error| format!("{error:#}"))
+            })),
     );
     registry(&node, &Arc::new(Ports::new(Arc::clone(&node))))
         .map_err(|error| anyhow!("the capability registry is invalid: {error:?}"))
@@ -181,12 +223,16 @@ const OPERATION_RECORDS: (usize, u64) = (10_000, 30 * 24 * 60 * 60);
 #[cfg(feature = "web")]
 pub async fn daemon_capabilities(
     ctx: &CliContext,
+    engine: &Arc<cascade_engine::engine::NativeEngine>,
 ) -> Result<cascade_web_api::capabilities::Capabilities> {
     use herald::{
         runtime::{RunningLimit, Runtime, StoreBounds},
         service::Service,
     };
-    let node = Arc::new(Node::new(ctx.config_dir.clone(), is_process_alive));
+    let node = Arc::new(
+        Node::new(ctx.config_dir.clone(), is_process_alive)
+            .with_engine(EngineSource::running(Arc::clone(engine))),
+    );
     let ports = Arc::new(Ports::new(Arc::clone(&node)));
     let dispatcher = Arc::new(
         registry(&node, &ports)
@@ -557,6 +603,10 @@ mod parity {
         ("auth secret", "reads or sets a credential on this host"),
         ("adopt manifest", "unbounded text for piping, not a result"),
         (
+            "ls",
+            "takes a path in the mounted tree, which the folder capabilities name as a folder id plus a path",
+        ),
+        (
             "p2p-identity",
             "reads and creates this host's identity files",
         ),
@@ -569,7 +619,6 @@ mod parity {
         ("backend-add", "O05 backend.add"),
         ("backend-remove", "O05 backend.remove"),
         ("adopt run", "O09 adopt.run"),
-        ("ls", "Q03 folder.children"),
         ("cat", "W3 file content"),
         ("mkdir", "O08 file.mkdir"),
         ("cp", "W3 file content"),

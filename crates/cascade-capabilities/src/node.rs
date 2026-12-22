@@ -1,6 +1,7 @@
 //! The node's state as capabilities read it, and the handlers that answer from it.
 
 use crate::{Declaration, query, schema};
+use cascade_engine::engine::NativeEngine;
 use cascade_engine::{
     db::{AuditEntry, StateDb},
     manage::{DeviceId, Grant},
@@ -23,6 +24,7 @@ pub struct Node {
     pid_path: PathBuf,
     alive: Liveness,
     owner: Option<OwnerIdentity>,
+    engine: Option<EngineSource>,
 }
 
 /// How a node learns its own identity: the device id that is the principal issuing what its owner confers, and the key that signs the tokens it issues. It is read from the node's identity files by whoever composes the node, since reading them needs the peer-to-peer backend's configuration.
@@ -40,6 +42,31 @@ impl std::fmt::Debug for OwnerIdentity {
     // The identity holds a private key, so nothing of it is printed.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("OwnerIdentity")
+    }
+}
+
+/// How a node reaches its running engine, which holds the mounted backends the folder, file and daemon capabilities act on. The daemon hands over the engine it runs; the command line builds one from the node's configuration when a command needs it. It is read from where the node is composed, since building one needs the configuration and the backend crates.
+#[derive(Clone)]
+pub struct EngineSource(Arc<dyn Fn() -> Result<Arc<NativeEngine>, String> + Send + Sync>);
+
+impl EngineSource {
+    /// Obtains the engine with `open`, which fails with the reason there is none.
+    pub fn new(
+        open: impl Fn() -> Result<Arc<NativeEngine>, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(open))
+    }
+
+    /// The engine a daemon is running.
+    #[must_use]
+    pub fn running(engine: Arc<NativeEngine>) -> Self {
+        Self::new(move || Ok(Arc::clone(&engine)))
+    }
+}
+
+impl std::fmt::Debug for EngineSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EngineSource")
     }
 }
 
@@ -102,7 +129,29 @@ impl Node {
             config_dir,
             alive,
             owner: None,
+            engine: None,
         }
+    }
+
+    /// The same node, able to reach its engine.
+    #[must_use]
+    pub fn with_engine(mut self, engine: EngineSource) -> Self {
+        self.engine = Some(engine);
+        self
+    }
+
+    /// The node's engine, for what acts on the mounted backends.
+    pub(crate) fn engine(&self) -> Result<Arc<NativeEngine>, schema::Failure> {
+        let Some(engine) = &self.engine else {
+            return Err(schema::Failure {
+                code: "unavailable".to_owned(),
+                message: "this node was not given an engine to act on".to_owned(),
+            });
+        };
+        (engine.0)().map_err(|message| schema::Failure {
+            code: "unavailable".to_owned(),
+            message,
+        })
     }
 
     /// The directory holding the node's configuration, state database and replica state.

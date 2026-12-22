@@ -9,7 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 cascade-backend-local = { path = "../backend-local" }
 cascade-config = { path = "../cascade-config" }
-cascade-engine = { path = "../engine" }
+cascade-engine = { path = "../engine", features = ["schemars"] }
 cascade-node-config = { path = "../node-config" }
 cascade-p2p = { path = "../p2p" }
 cascade-replica = { path = "../replica" }
@@ -29,3 +29,4 @@ herald-boundary = { workspace = true }
 herald-conformance = { workspace = true }
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+toml.workspace = true
