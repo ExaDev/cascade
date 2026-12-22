@@ -389,12 +389,6 @@ pub enum Commands {
         command: ShareCommands,
     },
 
-    /// Administer the capability grants this node confers on remote managers
-    Grant {
-        #[command(subcommand)]
-        command: GrantCommands,
-    },
-
     /// Administer a remote node by its device ID
     Remote {
         /// Device ID of the node to administer
@@ -645,33 +639,6 @@ impl TokenCommands {
             Self::Revoke { token_id } => token::TokenCommand::Revoke { token_id },
         }
     }
-}
-
-#[derive(Subcommand)]
-pub enum GrantCommands {
-    /// Grant capabilities to a device over a scope
-    Add {
-        /// Device ID of the grantee
-        device_id: String,
-
-        /// Comma-separated capabilities (e.g. status:read,pin:write)
-        #[arg(long)]
-        cap: String,
-
-        /// Scope: a path prefix, or `*` for node-wide
-        #[arg(long)]
-        scope: String,
-
-        /// Optional RFC 3339 expiry timestamp
-        #[arg(long)]
-        expires: Option<String>,
-    },
-
-    /// Revoke a grant by its ID
-    Revoke {
-        /// Grant ID (as shown by `grant list`)
-        grant_id: i64,
-    },
 }
 
 #[derive(Subcommand)]
@@ -1110,15 +1077,6 @@ impl Cli {
                     folder,
                     direction,
                 } => share::revoke(ctx, &peer_device_id, &folder, direction.as_deref()),
-            },
-            Commands::Grant { command } => match command {
-                GrantCommands::Add {
-                    device_id,
-                    cap,
-                    scope,
-                    expires,
-                } => grant::add(ctx, &device_id, &cap, &scope, expires.as_deref()),
-                GrantCommands::Revoke { grant_id } => grant::revoke(ctx, grant_id),
             },
             Commands::Remote {
                 device_id,

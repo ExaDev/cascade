@@ -5,7 +5,7 @@
 use super::{CliContext, is_process_alive};
 use anyhow::{Result, anyhow};
 use cascade_capabilities::{
-    Node, Ports, Reach, authority, cache, exposure, id, node, policy, registry,
+    Node, OwnerDevice, Ports, Reach, authority, cache, exposure, grants, id, node, policy, registry,
 };
 use herald::{Dispatcher, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
@@ -22,6 +22,17 @@ fn overrides() -> Overrides {
             Naming::new(["adopt", "plan"]).positional("dir"),
         )
         .name(id("audit.list"), Naming::new(["grant", "audit"]))
+        .name(
+            id("grant.add"),
+            Naming::new(["grant", "add"])
+                .positional("grantee")
+                .option("capabilities", "cap")
+                .delimited("capabilities", ','),
+        )
+        .name(
+            id("grant.revoke"),
+            Naming::new(["grant", "revoke"]).positional("id"),
+        )
         .name(id("pin.add"), Naming::new(["pin"]).positional("path_glob"))
         .name(
             id("pin.remove"),
@@ -46,6 +57,8 @@ fn overrides() -> Overrides {
         .human(id("policy.remove"), policy::removed_text)
         .human(id("grant.list"), authority::grants_text)
         .human(id("audit.list"), authority::audit_text)
+        .human(id("grant.add"), grants::conferred_text)
+        .human(id("grant.revoke"), grants::revoked_text)
         .human(id("token.list"), authority::tokens_text)
         .human(id("pin.add"), cache::pinned_text)
         .human(id("pin.remove"), cache::unpinned_text)
@@ -58,7 +71,12 @@ fn overrides() -> Overrides {
 
 /// The registry over the node whose files are in `config_dir`.
 pub fn dispatcher(config_dir: PathBuf) -> Result<Dispatcher> {
-    let node = Arc::new(Node::new(config_dir, is_process_alive));
+    let owner = config_dir.clone();
+    let node = Arc::new(
+        Node::new(config_dir, is_process_alive).with_owner(OwnerDevice::new(move || {
+            super::grant::resolve_owner_device_in(&owner).map_err(|error| format!("{error:#}"))
+        })),
+    );
     registry(&node, &Arc::new(Ports::new(Arc::clone(&node))))
         .map_err(|error| anyhow!("the capability registry is invalid: {error:?}"))
 }
@@ -201,6 +219,70 @@ mod tests {
         assert!(parse(&["pin-list", "--json"]).json);
     }
 
+    /// A node that has a P2P backend, and so a device identity to stamp what it confers with.
+    fn seed_p2p_owner(dir: &std::path::Path) {
+        std::fs::write(
+            dir.join("config.toml"),
+            "[backends.shared]\ntype = \"p2p\"\n",
+        )
+        .unwrap();
+        // A TOML literal string, so a Windows path's backslashes are not escapes.
+        let backend = format!(
+            "type = \"p2p\"\nname = \"shared\"\ndata_dir = '{}'\n",
+            dir.join("p2p-data").display()
+        );
+        std::fs::write(dir.join("shared.toml"), backend).unwrap();
+    }
+
+    #[tokio::test]
+    async fn grant_add_confers_as_the_nodes_own_device_and_grant_revoke_asks_first() {
+        let dir = TempDir::new().unwrap();
+        seed_p2p_owner(dir.path());
+        let ctx = CliContext::resolve(dir.path().to_str().unwrap()).unwrap();
+        let derived = derived().unwrap();
+        let add = parse(&[
+            "grant",
+            "add",
+            "phone",
+            "--cap",
+            "status:read,pin:write",
+            "--scope",
+            "*",
+        ]);
+        assert_eq!(
+            add.input["capabilities"],
+            serde_json::json!(["status:read", "pin:write"])
+        );
+        assert_eq!(run(&ctx, &derived, &add).await.unwrap(), 0);
+        let owner = super::super::grant::resolve_owner_device(&ctx).unwrap();
+        let grants = StateDb::open(&ctx.db_path).unwrap().list_grants().unwrap();
+        assert_eq!(grants.len(), 2);
+        assert!(grants.iter().all(|record| record.grant.granted_by == owner));
+
+        // Revoking asks for consent: without `--yes` nothing is removed, with it the grant goes.
+        let id = grants[0].id.to_string();
+        let without = parse(&["grant", "revoke", &id]);
+        assert_ne!(run(&ctx, &derived, &without).await.unwrap(), 0);
+        assert_eq!(
+            StateDb::open(&ctx.db_path)
+                .unwrap()
+                .list_grants()
+                .unwrap()
+                .len(),
+            2
+        );
+        let with = parse(&["grant", "revoke", &id, "--yes"]);
+        assert_eq!(run(&ctx, &derived, &with).await.unwrap(), 0);
+        assert_eq!(
+            StateDb::open(&ctx.db_path)
+                .unwrap()
+                .list_grants()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn adopt_plan_takes_the_directory_as_it_always_has() {
         let call = parse(&[
@@ -325,8 +407,6 @@ mod parity {
         ("share add", "O06 share.add"),
         ("share list", "Q09 share.list"),
         ("share revoke", "O06 share.revoke"),
-        ("grant add", "O06 grant.add"),
-        ("grant revoke", "O06 grant.revoke"),
         ("token issue", "O06 token.issue"),
         ("token revoke", "O06 token.revoke"),
         ("adopt run", "O09 adopt.run"),
