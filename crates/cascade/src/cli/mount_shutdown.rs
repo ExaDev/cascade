@@ -9,7 +9,7 @@ use cascade_presenter_webdav::server::{DEFAULT_MAX_PUT_BODY_BYTES, drain_grace};
 
 use super::super::CliContext;
 #[cfg(unix)]
-use super::super::is_process_alive;
+use super::super::{daemon_lock, is_process_alive};
 use super::{load_main_config, unmount_path, webdav_max_put_body_bytes};
 #[cfg(unix)]
 use super::{read_text_file, resolve_mount_path_from_config};
@@ -195,6 +195,13 @@ pub fn stop(ctx: &CliContext) -> anyhow::Result<()> {
     let pid_signed =
         i32::try_from(pid_u32).with_context(|| format!("PID {pid_u32} overflows i32"))?;
     let pid = nix::unistd::Pid::from_raw(pid_signed);
+
+    if !daemon_lock::is_daemon(&ctx.pid_path, pid_u32) {
+        // The daemon that wrote the file is gone, and the number may be another process's by now.
+        remove_pid_file(&ctx.pid_path);
+        println!("Cascade is not running.");
+        return Ok(());
+    }
 
     match nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM) {
         Ok(()) => {}

@@ -28,7 +28,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wra
 
 use super::cache::make_manager;
 use super::files::{build_engine, list_dir};
-use super::{CliContext, is_process_alive};
+use super::{CliContext, daemon_lock};
 
 type Term = io::Stdout;
 
@@ -242,7 +242,7 @@ fn draw_status(frame: &mut Frame, area: Rect, ctx: &CliContext, db: &Arc<StateDb
         .to_str()
         .and_then(|_| std::fs::read_to_string(&ctx.pid_path).ok())
         .and_then(|raw| raw.trim().parse::<u32>().ok())
-        .is_some_and(is_process_alive);
+        .is_some_and(|pid| daemon_lock::is_daemon(&ctx.pid_path, pid));
     lines.push(format!(
         "Cascade  daemon: {}  db: {}",
         if running { "running" } else { "stopped" },

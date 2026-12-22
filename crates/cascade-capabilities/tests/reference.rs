@@ -7,7 +7,7 @@ use herald::{Contract, exposure::Surface};
 use serde_json::Value;
 use std::{fmt::Write as _, path::PathBuf, sync::Arc};
 
-const fn dead(_: u32) -> bool {
+const fn dead(_: &std::path::Path, _: u32) -> bool {
     false
 }
 

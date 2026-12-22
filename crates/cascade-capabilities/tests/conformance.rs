@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const fn dead(_: u32) -> bool {
+const fn dead(_: &std::path::Path, _: u32) -> bool {
     false
 }
 

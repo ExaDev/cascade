@@ -10,7 +10,9 @@ use cascade_presenter_nfs::nfs::server::{NfsCacheMode, NfsServer, NfsServerConfi
 use cascade_presenter_webdav::WebDavPresenter;
 
 use super::backends::{cli_backend_factory, create_backend, this_device};
-use super::{CliContext, is_process_alive};
+#[cfg(windows)]
+use super::is_process_alive;
+use super::{CliContext, daemon_lock};
 use cascade_node_config::{BackendConfig, CascadeConfig, P2pConfig, WebConfig};
 
 // ---------------------------------------------------------------------------
@@ -382,17 +384,8 @@ pub async fn start(
 
     ensure_directory(&ctx.config_dir, "config directory")?;
 
-    // Bail early if the daemon is already running.
-    if ctx.pid_path.exists() {
-        let raw = read_text_file(&ctx.pid_path, "PID file")?;
-        if let Ok(pid) = raw.trim().parse::<u32>() {
-            if is_process_alive(pid) {
-                anyhow::bail!("Cascade is already running (PID {pid}). Run `cascade stop` first.");
-            }
-            // Stale PID file — clean it up and continue.
-            let _ = std::fs::remove_file(&ctx.pid_path);
-        }
-    }
+    // Refuse to start beside a running daemon, before anything of its is touched; held until this one exits.
+    let _lock = daemon_lock::acquire(&ctx.pid_path)?;
 
     // Read main config.toml written by `cascade init`.
     let main_config = load_main_config(&ctx.config_dir)?;
@@ -1574,7 +1567,7 @@ pub fn stop(ctx: &CliContext) -> anyhow::Result<()> {
         )
     })?;
 
-    if !is_process_alive(pid) {
+    if !daemon_lock::is_daemon(&ctx.pid_path, pid) {
         // Process already gone — clean up the stale PID file and exit.
         let _ = std::fs::remove_file(&ctx.pid_path);
         println!("Cascade is not running.");
