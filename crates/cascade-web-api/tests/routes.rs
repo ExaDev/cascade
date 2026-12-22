@@ -25,11 +25,11 @@ use axum::http::{Request, StatusCode, header};
 use cascade_engine::db::Approver;
 use cascade_engine::engine::{Engine, EngineConfig};
 use cascade_engine::manage::owner_session;
-use cascade_engine::manage::{Capability, CapabilityToken, DeviceId, Grant, Scope};
+use cascade_engine::manage::{Capability, CapabilityToken, DeviceId, Scope};
 use cascade_p2p::identity::DeviceIdentity;
 use cascade_web_api::auth::BEARER_DEVICE_HEADER;
 use cascade_web_api::state::{AppState, BindConfig, NodeIdentity, Readiness};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use data_encoding::BASE64;
 use serde_json::Value;
 use tower::ServiceExt as _;
@@ -105,11 +105,6 @@ impl Harness {
             .count()
     }
 
-    /// Whether the token `id` is revoked.
-    fn revoked(&self, id: &str) -> bool {
-        self.state.engine.db().is_token_revoked(id).unwrap()
-    }
-
     fn node_id(&self) -> DeviceId {
         DeviceId::new(self.identity.device_id.clone())
     }
@@ -168,17 +163,23 @@ impl Harness {
         (token, bearer_device)
     }
 
-    /// The session class `/v1/session` reports for `token` presented as
-    /// `bearer_device`.
+    /// Whether the node treats `token`, presented as `bearer_device`, as an owner session: only an owner approves a device code, so the answer is read from whether it may. Returns `"owner"` or `"other"`.
     async fn session_class(&self, token: &CapabilityToken, bearer_device: &DeviceId) -> String {
+        let (code, _) = request_device_code(self).await;
         let (status, _, body) = self
-            .send(authed_get("/v1/session", token, bearer_device))
+            .send(authed_post(
+                &format!("/v1/auth/device/{code}/authorize"),
+                token,
+                bearer_device,
+                &Value::Null,
+            ))
             .await;
-        assert_eq!(status, StatusCode::OK, "session: {body}");
-        body.pointer("/session/class")
-            .and_then(Value::as_str)
-            .unwrap()
-            .to_owned()
+        match status {
+            StatusCode::OK => "owner",
+            StatusCode::FORBIDDEN => "other",
+            other => panic!("approval answered {other}: {body}"),
+        }
+        .to_owned()
     }
 
     async fn send(&self, req: Request<Body>) -> (StatusCode, Option<String>, Value) {
@@ -813,121 +814,6 @@ async fn auth_device_approved_by_an_owner_yields_one_owner_session() {
 }
 
 #[tokio::test]
-async fn revoking_an_owner_session_revokes_the_sessions_it_approved_and_the_tokens_it_minted() {
-    let h = Harness::new();
-    let (parent, parent_device) = h.owner_session().await;
-
-    // The parent session approves a second device, which mints a long-lived token.
-    let (code, poll_secret) = request_device_code(&h).await;
-    let (status, _, body) = h
-        .send(authed_post(
-            &format!("/v1/auth/device/{code}/authorize"),
-            &parent,
-            &parent_device,
-            &Value::Null,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::OK, "approve: {body}");
-    let (status, body) = poll_device(&h, &poll_secret).await;
-    assert_eq!(status, StatusCode::OK, "poll: {body}");
-    let child: CapabilityToken =
-        serde_json::from_value(body.get("token").cloned().unwrap()).unwrap();
-    let minted = serde_json::json!({
-        "bearer": "SOME-DEVICE",
-        "capability": "pin:write",
-        "scope": { "kind": "folder", "path": "work" },
-        "expires": (Utc::now() + Duration::days(365)).to_rfc3339(),
-    });
-    let (status, _, body) = h
-        .send(authed_post(
-            "/v1/tokens",
-            &child,
-            &child.claims.bearer,
-            &minted,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "mint: {body}");
-    let minted: CapabilityToken = serde_json::from_value(body).unwrap();
-
-    // The approval, the child's issue and the mint are audited.
-    assert_eq!(
-        h.audit_rows(|command, outcome| {
-            command == format!("device code approve by session {}", parent.claims.token_id)
-                && outcome == "allowed"
-        }),
-        1
-    );
-    assert_eq!(
-        h.audit_rows(
-            |command, _| command.ends_with(&format!("approved by {}", parent.claims.token_id))
-        ),
-        1
-    );
-    assert_eq!(
-        h.audit_rows(
-            |command, _| command.starts_with(&format!("token mint {}", minted.claims.token_id))
-        ),
-        1
-    );
-
-    // Another owner revokes the parent: the child and the token it minted go with it.
-    let (other, other_device) = h.owner_session().await;
-    let (status, _, body) = h
-        .send(authed_post(
-            &format!("/v1/tokens/{}/revoke", parent.claims.token_id),
-            &other,
-            &other_device,
-            &Value::Null,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::OK, "revoke: {body}");
-    assert!(h.revoked(&parent.claims.token_id));
-    assert!(h.revoked(&child.claims.token_id));
-    assert!(h.revoked(&minted.claims.token_id));
-    assert!(!h.revoked(&other.claims.token_id));
-    let (status, _, _) = h
-        .send(authed_get("/v1/session", &child, &child.claims.bearer))
-        .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn a_session_that_is_not_an_owner_lists_only_its_own_tokens() {
-    let h = Harness::new();
-    let (owner, owner_device) = h.owner_session().await;
-    let (peer_token, peer) = node_issued_peer_token(&h);
-    h.state
-        .engine
-        .db()
-        .insert_token(&peer_token, Utc::now())
-        .unwrap();
-    let listed = |body: Value| -> Vec<String> {
-        let parsed: cascade_web_api::schemas::tokens::TokensResponse =
-            serde_json::from_value(body).unwrap();
-        parsed
-            .tokens
-            .into_iter()
-            .map(|view| view.token_id)
-            .collect()
-    };
-
-    let (status, _, body) = h.send(authed_get("/v1/tokens", &peer_token, &peer)).await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_eq!(
-        listed(body),
-        std::slice::from_ref(&peer_token.claims.token_id)
-    );
-
-    let (status, _, body) = h
-        .send(authed_get("/v1/tokens", &owner, &owner_device))
-        .await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    let all = listed(body);
-    assert!(all.contains(&owner.claims.token_id));
-    assert!(all.contains(&peer_token.claims.token_id));
-}
-
-#[tokio::test]
 async fn auth_device_approved_by_the_cli_yields_an_owner_session() {
     // `cascade auth device approve` approves through the node's state database.
     let h = Harness::new();
@@ -993,148 +879,9 @@ async fn auth_secret_refuses_the_stored_hash() {
 
 // ── Backends route tests ──────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn backends_list_requires_status_read() {
-    // A `data:read` token does not cover `status:read`, so this is 401.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("dr", &node, Capability::DataRead, Scope::folder("anything"));
-    let (status, _, body) = h.send(authed_get("/v1/backends", &token, &node)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-    assert_error_code(&body, "unauthorised");
-}
-
-#[tokio::test]
-async fn backends_list_status_read_node_wide_returns_ok() {
-    // The harness engine registers the `NullBackend` (type `"unknown"`, id `"root"`)
-    // during initialisation, so the list is never empty. The test asserts the
-    // route runs correctly and the response parses cleanly.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("sr", &node, Capability::StatusRead, Scope::Node);
-    let (status, _, body) = h.send(authed_get("/v1/backends", &token, &node)).await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    let parsed: cascade_web_api::schemas::backends::BackendsResponse =
-        serde_json::from_value(body).unwrap();
-    // The NullBackend registered at startup is present and has no P2P folder id.
-    assert!(
-        !parsed.backends.is_empty(),
-        "at least the root NullBackend must appear"
-    );
-    assert!(
-        parsed.backends.iter().all(|b| b.folder_id.is_none()),
-        "no non-P2P backend should carry a folder_id"
-    );
-}
-
 // ── Config route tests ────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn config_push_requires_config_push_capability() {
-    // A `status:read` token does not grant `config:push`.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("sr", &node, Capability::StatusRead, Scope::Node);
-    let body = serde_json::json!({
-        "folder": "some-folder",
-        "format": "gitignore",
-        "body": "*.log",
-    });
-    let (status, _, resp) = h
-        .send(authed_post("/v1/config/push", &token, &node, &body))
-        .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {resp}");
-    assert_error_code(&resp, "unauthorised");
-}
-
-#[tokio::test]
-async fn config_push_malformed_json_returns_bad_request() {
-    // axum's `Json` extractor returns 400 for structurally invalid JSON.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("cp", &node, Capability::ConfigPush, Scope::folder("x"));
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/config/push")
-        .header(header::AUTHORIZATION, bearer(&token))
-        .header(BEARER_DEVICE_HEADER, node.as_str())
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from("{ bad json"))
-        .unwrap();
-    let (status, _, _body) = h.send(req).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn config_push_missing_fields_returns_422() {
-    // Body is valid JSON but missing required fields.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("cp", &node, Capability::ConfigPush, Scope::folder("x"));
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/config/push")
-        .header(header::AUTHORIZATION, bearer(&token))
-        .header(BEARER_DEVICE_HEADER, node.as_str())
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"folder":"x"}"#))
-        .unwrap();
-    let (status, _, _body) = h.send(req).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-}
-
 // ── Files / folders route tests ───────────────────────────────────────────────
-
-#[tokio::test]
-async fn folder_children_unknown_folder_returns_404() {
-    let h = Harness::new();
-    let node = h.node_id();
-    // Use the special "p2p-nope" canonical id, which no backend provides.
-    let token = h.issue(
-        "sr",
-        &node,
-        Capability::StatusRead,
-        Scope::folder("p2p-nope"),
-    );
-    let (status, _, body) = h
-        .send(authed_get("/v1/folders/p2p-nope/children", &token, &node))
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
-    assert_error_code(&body, "not_found");
-}
-
-#[tokio::test]
-async fn folder_children_requires_status_read_not_data_read() {
-    // A data:read token does not satisfy the status:read requirement for
-    // `children`, even if scoped to the correct folder.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("dr", &node, Capability::DataRead, Scope::folder("p2p-nope"));
-    let (status, _, body) = h
-        .send(authed_get("/v1/folders/p2p-nope/children", &token, &node))
-        .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-    assert_error_code(&body, "unauthorised");
-}
-
-#[tokio::test]
-async fn folder_children_pagination_cursor_malformed_returns_422() {
-    // A syntactically invalid cursor (not base64url) must return 422.
-    let h = Harness::new();
-    let node = h.node_id();
-    // Scope to "root" — the NullBackend mounts at "root" in the harness.
-    let token = h.issue("sr", &node, Capability::StatusRead, Scope::folder("root"));
-    let (status, _, body) = h
-        .send(authed_get(
-            "/v1/folders/root/children?cursor=!!!invalid!!!",
-            &token,
-            &node,
-        ))
-        .await;
-    // The folder is unknown (not a P2P folder), so 404 comes first.
-    // Either way it is an error, not 200.
-    assert_ne!(status, StatusCode::OK, "body: {body}");
-}
 
 #[tokio::test]
 async fn file_get_requires_data_plane_ready() {
@@ -1246,353 +993,9 @@ async fn archive_requires_data_plane_ready() {
 
 // ── Pins route tests ──────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn pins_list_requires_status_read() {
-    let h = Harness::new();
-    let node = h.node_id();
-    // pin:write does not cover status:read.
-    let token = h.issue("pw", &node, Capability::PinWrite, Scope::Node);
-    let (status, _, body) = h.send(authed_get("/v1/pins", &token, &node)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-    assert_error_code(&body, "unauthorised");
-}
-
-#[tokio::test]
-async fn pins_create_requires_pin_write() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("sr", &node, Capability::StatusRead, Scope::Node);
-    let body = serde_json::json!({"path_glob": "docs/**", "recursive": true});
-    let (status, _, resp) = h.send(authed_post("/v1/pins", &token, &node, &body)).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {resp}");
-    assert_error_code(&resp, "unauthorised");
-}
-
-#[tokio::test]
-async fn pins_create_and_list() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("pw", &node, Capability::PinWrite, Scope::Node);
-    let sr_token = h.issue("sr", &node, Capability::StatusRead, Scope::Node);
-
-    let body = serde_json::json!({"path_glob": "docs/**", "recursive": true});
-    let (status, _, resp) = h.send(authed_post("/v1/pins", &token, &node, &body)).await;
-    assert_eq!(status, StatusCode::CREATED, "create: {resp}");
-    assert_eq!(
-        resp.get("path_glob").and_then(Value::as_str),
-        Some("docs/**"),
-    );
-    let id = resp.get("id").and_then(Value::as_i64).unwrap();
-
-    // List must now contain the new rule.
-    let (list_status, _, list_body) = h.send(authed_get("/v1/pins", &sr_token, &node)).await;
-    assert_eq!(list_status, StatusCode::OK, "list: {list_body}");
-    let pins = list_body.get("pins").and_then(Value::as_array).unwrap();
-    assert!(
-        pins.iter()
-            .any(|p| p.get("id").and_then(Value::as_i64) == Some(id))
-    );
-}
-
-#[tokio::test]
-async fn pins_delete_unknown_id_returns_404() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("pw", &node, Capability::PinWrite, Scope::Node);
-    // id 9999 does not exist in a fresh engine.
-    let (status, _, body) = h.send(authed_delete("/v1/pins/9999", &token, &node)).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
-    assert_error_code(&body, "not_found");
-}
-
-#[tokio::test]
-async fn pins_create_malformed_json_returns_bad_request() {
-    // axum's `Json` extractor returns 400 for structurally invalid JSON.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("pw", &node, Capability::PinWrite, Scope::Node);
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/pins")
-        .header(header::AUTHORIZATION, bearer(&token))
-        .header(BEARER_DEVICE_HEADER, node.as_str())
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from("bad json"))
-        .unwrap();
-    let (status, _, _) = h.send(req).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-}
-
 // ── Grants route tests ────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn grants_list_requires_authentication() {
-    let h = Harness::new();
-    let req = Request::builder()
-        .uri("/v1/grants")
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-}
-
-#[tokio::test]
-async fn grants_list_any_verified_session() {
-    // `GET /v1/grants` accepts any verified session — even a data:read token.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("dr", &node, Capability::DataRead, Scope::folder("anywhere"));
-    let (status, _, body) = h.send(authed_get("/v1/grants", &token, &node)).await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    let parsed: cascade_web_api::schemas::grants::GrantsResponse =
-        serde_json::from_value(body).unwrap();
-    assert!(parsed.grants.is_empty());
-}
-
-#[tokio::test]
-async fn grants_create_requires_grant_admin() {
-    let h = Harness::new();
-    let node = h.node_id();
-    // status:read does not cover grant:admin.
-    let token = h.issue("sr", &node, Capability::StatusRead, Scope::Node);
-    let body = serde_json::json!({
-        "grantee": "OTHER-DEVICE",
-        "capability": "status:read",
-        "scope": { "kind": "node" },
-    });
-    let (status, _, resp) = h
-        .send(authed_post("/v1/grants", &token, &node, &body))
-        .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {resp}");
-    assert_error_code(&resp, "unauthorised");
-}
-
-#[tokio::test]
-async fn grants_create_data_verb_node_wide_is_rejected() {
-    // Already covered in contract.rs, but we verify the exact code here.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "admin",
-        &node,
-        Capability::GrantAdmin,
-        Scope::folder("p2p-shared"),
-    );
-    let body = serde_json::json!({
-        "grantee": "PEER",
-        "capability": "data:write",
-        "scope": { "kind": "node" },
-    });
-    let (status, _, resp) = h
-        .send(authed_post("/v1/grants", &token, &node, &body))
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {resp}");
-    assert_error_code(&resp, "data_verb_node_wide_forbidden");
-}
-
-#[tokio::test]
-async fn grants_delete_unknown_id_returns_404() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("admin", &node, Capability::GrantAdmin, Scope::Node);
-    let (status, _, body) = h
-        .send(authed_delete("/v1/grants/9999", &token, &node))
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
-    assert_error_code(&body, "not_found");
-}
-
-#[tokio::test]
-async fn grants_create_malformed_capability_returns_422() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("admin", &node, Capability::GrantAdmin, Scope::Node);
-    let body = serde_json::json!({
-        "grantee": "PEER",
-        "capability": "not-a-real-capability",
-        "scope": { "kind": "node" },
-    });
-    let (status, _, _resp) = h
-        .send(authed_post("/v1/grants", &token, &node, &body))
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-}
-
 // ── Token route tests ─────────────────────────────────────────────────────────
-
-#[tokio::test]
-async fn tokens_list_requires_authentication() {
-    let h = Harness::new();
-    let req = Request::builder()
-        .uri("/v1/tokens")
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-}
-
-#[tokio::test]
-async fn tokens_list_any_verified_session() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("sr", &node, Capability::StatusRead, Scope::Node);
-    let (status, _, body) = h.send(authed_get("/v1/tokens", &token, &node)).await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    let parsed: cascade_web_api::schemas::tokens::TokensResponse =
-        serde_json::from_value(body).unwrap();
-    // The harness does not pre-populate tokens, but the route runs cleanly.
-    assert!(parsed.tokens.is_empty());
-}
-
-#[tokio::test]
-async fn tokens_issue_data_verb_node_wide_is_rejected() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("admin", &node, Capability::GrantAdmin, Scope::folder("/x"));
-    let body = serde_json::json!({
-        "bearer": "PEER",
-        "capability": "data:read",
-        "scope": { "kind": "node" },
-        "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
-    });
-    let (status, _, resp) = h
-        .send(authed_post("/v1/tokens", &token, &node, &body))
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {resp}");
-    assert_error_code(&resp, "data_verb_node_wide_forbidden");
-}
-
-#[tokio::test]
-async fn tokens_issue_owner_issues_any_capability() {
-    // An owner session can issue any capability over a folder scope.
-    let h = Harness::new();
-    let (token, owner) = h.owner_session().await;
-    let body = serde_json::json!({
-        "bearer": "SOME-DEVICE",
-        "capability": "data:read",
-        "scope": { "kind": "folder", "path": "shared-folder" },
-        "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
-    });
-    let (status, _, resp) = h
-        .send(authed_post("/v1/tokens", &token, &owner, &body))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "body: {resp}");
-    // The body is the signed token itself.
-    assert!(resp.get("claims").is_some(), "expected token: {resp}");
-}
-
-#[tokio::test]
-async fn tokens_revoke_requires_owner() {
-    // A non-owner session is forbidden from revoking tokens.
-    let h = Harness::new();
-    let delegator = DeviceIdentity::generate().unwrap();
-    let delegator_id = DeviceId::new(delegator.device_id.clone());
-    let delegate = DeviceIdentity::generate().unwrap();
-    let delegate_id = DeviceId::new(delegate.device_id.clone());
-
-    let parent = h.issue("parent", &delegator_id, Capability::StatusRead, Scope::Node);
-    let leaf = parent
-        .delegate(
-            "leaf",
-            &delegator,
-            &delegate_id,
-            Capability::StatusRead,
-            Scope::Node,
-            Utc::now() + Duration::days(30),
-        )
-        .unwrap();
-
-    // The delegate tries to revoke a token.
-    let (status, _, body) = h
-        .send(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/tokens/some-token-id/revoke")
-                .header(header::AUTHORIZATION, bearer(&leaf))
-                .header(BEARER_DEVICE_HEADER, delegate_id.as_str())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
-    assert_error_code(&body, "forbidden");
-}
-
-#[tokio::test]
-async fn tokens_revoke_unknown_id_succeeds() {
-    // The revocation store (`token_revocations`) is a deny-list that any token
-    // id can be added to, regardless of whether that id appears in the `tokens`
-    // table. Revoking an id that was never issued succeeds (200 OK) rather than
-    // returning 404, because `INSERT OR IGNORE` inserts the new row and reports
-    // one row affected.
-    let h = Harness::new();
-    let (token, owner) = h.owner_session().await;
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/tokens/totally-unknown-id/revoke")
-        .header(header::AUTHORIZATION, bearer(&token))
-        .header(BEARER_DEVICE_HEADER, owner.as_str())
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_eq!(
-        body.get("token_id").and_then(Value::as_str),
-        Some("totally-unknown-id"),
-    );
-}
-
-#[tokio::test]
-async fn tokens_revoke_already_revoked_returns_gone() {
-    // Issue a token, revoke it, then try to revoke it again.
-    let h = Harness::new();
-    let (owner_token, owner) = h.owner_session().await;
-
-    // Issue a sub-token so we have a token_id to revoke.
-    let body = serde_json::json!({
-        "bearer": "PEER-DEVICE",
-        "capability": "status:read",
-        "scope": { "kind": "node" },
-        "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
-    });
-    let (issue_status, _, issue_body) = h
-        .send(authed_post("/v1/tokens", &owner_token, &owner, &body))
-        .await;
-    assert_eq!(issue_status, StatusCode::CREATED, "issue: {issue_body}");
-    let token_id = issue_body
-        .pointer("/claims/token_id")
-        .and_then(Value::as_str)
-        .unwrap();
-
-    // First revoke.
-    let (rev1_status, _, rev1_body) = h
-        .send(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/tokens/{token_id}/revoke"))
-                .header(header::AUTHORIZATION, bearer(&owner_token))
-                .header(BEARER_DEVICE_HEADER, owner.as_str())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(rev1_status, StatusCode::OK, "first revoke: {rev1_body}");
-
-    // Second revoke must fail with 410 Gone.
-    let (rev2_status, _, rev2_body) = h
-        .send(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/tokens/{token_id}/revoke"))
-                .header(header::AUTHORIZATION, bearer(&owner_token))
-                .header(BEARER_DEVICE_HEADER, owner.as_str())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(rev2_status, StatusCode::GONE, "second revoke: {rev2_body}");
-    assert_error_code(&rev2_body, "gone");
-}
 
 // ── Owner session derivation ──────────────────────────────────────────────────
 //
@@ -1602,7 +1005,7 @@ async fn tokens_revoke_already_revoked_returns_gone() {
 // peer, or one a peer delegated, must never reach it.
 
 /// A peer holding a narrow token the node signed for it (as `cascade token
-/// issue` and `POST /v1/tokens` both produce) together with the request that
+/// issue` and `token.issue` both produce) together with the request that
 /// peer could make with it.
 fn node_issued_peer_token(h: &Harness) -> (CapabilityToken, DeviceId) {
     let peer = DeviceIdentity::generate().unwrap();
@@ -1624,77 +1027,6 @@ async fn a_node_issued_peer_token_is_not_an_owner_session() {
 }
 
 #[tokio::test]
-async fn a_node_issued_peer_token_cannot_mint_authority_it_does_not_hold() {
-    let h = Harness::new();
-    let (token, peer) = node_issued_peer_token(&h);
-    let body = serde_json::json!({
-        "bearer": peer.as_str(),
-        "capability": "grant:admin",
-        "scope": { "kind": "folder", "path": "p2p-shared" },
-        "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
-    });
-    let (status, _, resp) = h
-        .send(authed_post("/v1/tokens", &token, &peer, &body))
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {resp}");
-    assert_error_code(&resp, "delegation_exceeds_parent");
-    assert!(
-        h.state.engine.db().list_tokens().unwrap().is_empty(),
-        "a refused issue must record no token"
-    );
-}
-
-#[tokio::test]
-async fn a_node_issued_peer_token_cannot_revoke() {
-    let h = Harness::new();
-    let (owner_token, _) = h.owner_session().await;
-    let (token, peer) = node_issued_peer_token(&h);
-    let target = owner_token.claims.token_id.clone();
-    let (status, _, body) = h
-        .send(authed_post(
-            &format!("/v1/tokens/{target}/revoke"),
-            &token,
-            &peer,
-            &Value::Null,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
-    assert_error_code(&body, "forbidden");
-    assert!(!h.state.engine.db().is_token_revoked(&target).unwrap());
-}
-
-#[tokio::test]
-async fn a_token_delegated_to_the_node_bearer_is_not_an_owner_session() {
-    // A peer that holds any delegatable token can name the node as the bearer
-    // of a delegation and present it with the node's device id in the header.
-    let h = Harness::new();
-    let peer = DeviceIdentity::generate().unwrap();
-    let peer_id = DeviceId::new(peer.device_id.clone());
-    let node = h.node_id();
-    let parent = h.issue("peer-status", &peer_id, Capability::StatusRead, Scope::Node);
-    let leaf = parent
-        .delegate(
-            "to-node",
-            &peer,
-            &node,
-            Capability::StatusRead,
-            Scope::Node,
-            Utc::now() + Duration::days(1),
-        )
-        .unwrap();
-    assert_ne!(h.session_class(&leaf, &node).await, "owner");
-    let (status, _, body) = h
-        .send(authed_post(
-            "/v1/tokens/any-token-id/revoke",
-            &leaf,
-            &node,
-            &Value::Null,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
-}
-
-#[tokio::test]
 async fn a_token_the_node_issued_to_itself_is_not_an_owner_session() {
     // Owner follows from a login, not from the shape of the claims: a bounded
     // caller must not be able to obtain owner by naming the node as a bearer.
@@ -1712,49 +1044,6 @@ async fn an_owner_session_from_a_login_is_an_owner() {
 }
 
 #[tokio::test]
-async fn an_owner_session_cannot_mint_a_node_wide_data_verb() {
-    let h = Harness::new();
-    let (token, owner) = h.owner_session().await;
-    for capability in ["data:read", "data:write"] {
-        let body = serde_json::json!({
-            "bearer": "PEER",
-            "capability": capability,
-            "scope": { "kind": "node" },
-            "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
-        });
-        let (status, _, resp) = h
-            .send(authed_post("/v1/tokens", &token, &owner, &body))
-            .await;
-        assert_eq!(
-            status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{capability}: {resp}"
-        );
-        assert_error_code(&resp, "data_verb_node_wide_forbidden");
-    }
-}
-
-#[tokio::test]
-async fn a_token_minted_by_an_owner_is_not_itself_an_owner_session() {
-    let h = Harness::new();
-    let (owner_token, owner) = h.owner_session().await;
-    let peer = DeviceIdentity::generate().unwrap();
-    let peer_id = DeviceId::new(peer.device_id);
-    let body = serde_json::json!({
-        "bearer": peer_id.as_str(),
-        "capability": "status:read",
-        "scope": { "kind": "node" },
-        "expires": (Utc::now() + Duration::days(1)).to_rfc3339(),
-    });
-    let (status, _, resp) = h
-        .send(authed_post("/v1/tokens", &owner_token, &owner, &body))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "body: {resp}");
-    let minted: CapabilityToken = serde_json::from_value(resp).unwrap();
-    assert_ne!(h.session_class(&minted, &peer_id).await, "owner");
-}
-
-#[tokio::test]
 async fn a_token_signed_by_another_node_is_refused() {
     let h = Harness::new();
     let other = DeviceIdentity::generate().unwrap();
@@ -1768,7 +1057,13 @@ async fn a_token_signed_by_another_node_is_refused() {
         Utc::now() + Duration::days(1),
     )
     .unwrap();
-    let (status, _, body) = h.send(authed_get("/v1/session", &token, &node)).await;
+    let (status, _, body) = h
+        .send(authed_get(
+            "/v1/files/p2p-shared/entries/probe",
+            &token,
+            &node,
+        ))
+        .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
     assert_error_code(&body, "unauthorised");
 }
@@ -1780,7 +1075,13 @@ async fn an_owner_token_with_altered_claims_is_refused() {
     let (mut token, owner) = h.owner_session().await;
     token.claims.capability = Capability::GrantAdmin;
     token.claims.scope = Scope::folder("p2p-shared");
-    let (status, _, body) = h.send(authed_get("/v1/session", &token, &owner)).await;
+    let (status, _, body) = h
+        .send(authed_get(
+            "/v1/files/p2p-shared/entries/probe",
+            &token,
+            &owner,
+        ))
+        .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
     assert_error_code(&body, "unauthorised");
 }
@@ -1803,7 +1104,13 @@ async fn expired_token_is_rejected() {
     )
     .unwrap();
 
-    let (status, _, body) = h.send(authed_get("/v1/session", &token, &node)).await;
+    let (status, _, body) = h
+        .send(authed_get(
+            "/v1/files/p2p-shared/entries/probe",
+            &token,
+            &node,
+        ))
+        .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
     assert_error_code(&body, "unauthorised");
 }
@@ -1813,7 +1120,7 @@ async fn malformed_bearer_is_rejected() {
     let h = Harness::new();
     let node = h.node_id();
     let req = Request::builder()
-        .uri("/v1/session")
+        .uri("/v1/files/p2p-shared/entries/probe")
         .header(header::AUTHORIZATION, "Bearer !!not-base64!!")
         .header(BEARER_DEVICE_HEADER, node.as_str())
         .body(Body::empty())
@@ -1831,7 +1138,7 @@ async fn wrong_bearer_device_header_returns_401() {
     // The token was issued to `node` but we present a different device id.
     let wrong_device = DeviceId::new("some-other-device".to_owned());
     let req = Request::builder()
-        .uri("/v1/session")
+        .uri("/v1/files/p2p-shared/entries/probe")
         .header(header::AUTHORIZATION, bearer(&token))
         .header(BEARER_DEVICE_HEADER, wrong_device.as_str())
         .body(Body::empty())
@@ -1847,7 +1154,7 @@ async fn non_bearer_scheme_returns_401() {
     let h = Harness::new();
     let node = h.node_id();
     let req = Request::builder()
-        .uri("/v1/session")
+        .uri("/v1/files/p2p-shared/entries/probe")
         .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
         .header(BEARER_DEVICE_HEADER, node.as_str())
         .body(Body::empty())
@@ -1869,7 +1176,13 @@ async fn revoked_token_is_rejected() {
     let token_id = &token.claims.token_id;
     db.revoke_token(token_id, Utc::now()).unwrap();
 
-    let (status, _, body) = h.send(authed_get("/v1/session", &token, &node)).await;
+    let (status, _, body) = h
+        .send(authed_get(
+            "/v1/files/p2p-shared/entries/probe",
+            &token,
+            &node,
+        ))
+        .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
     assert_error_code(&body, "unauthorised");
 }
@@ -1890,117 +1203,6 @@ fn authed_put(
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(Body::from(body.to_vec()))
         .unwrap()
-}
-
-#[tokio::test]
-async fn create_dir_requires_data_write() {
-    let h = Harness::new();
-    let node = h.node_id();
-    h.set_ready();
-    // status:read does not satisfy data:write.
-    let token = h.issue(
-        "sr",
-        &node,
-        Capability::StatusRead,
-        Scope::folder("p2p-shared"),
-    );
-    let req = authed_post(
-        "/v1/folders/p2p-shared/dirs/subdir",
-        &token,
-        &node,
-        &serde_json::json!({}),
-    );
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-    assert_error_code(&body, "unauthorised");
-}
-
-#[tokio::test]
-async fn create_dir_requires_data_plane_ready() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "dw",
-        &node,
-        Capability::DataWrite,
-        Scope::folder("p2p-shared"),
-    );
-    let req = authed_post(
-        "/v1/folders/p2p-shared/dirs/subdir",
-        &token,
-        &node,
-        &serde_json::json!({}),
-    );
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
-    assert_error_code(&body, "data_plane_not_ready");
-}
-
-#[tokio::test]
-async fn create_dir_unknown_folder_returns_404() {
-    let h = Harness::new();
-    let node = h.node_id();
-    h.set_ready();
-    // Scope to the unknown folder so the capability check passes, then the
-    // known-folder check produces the 404.
-    let token = h.issue(
-        "dw",
-        &node,
-        Capability::DataWrite,
-        Scope::folder("p2p-unknown"),
-    );
-    let req = authed_post(
-        "/v1/folders/p2p-unknown/dirs/subdir",
-        &token,
-        &node,
-        &serde_json::json!({}),
-    );
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
-    assert_error_code(&body, "not_found");
-}
-
-#[tokio::test]
-async fn move_entry_requires_data_write() {
-    let h = Harness::new();
-    let node = h.node_id();
-    h.set_ready();
-    let token = h.issue(
-        "sr",
-        &node,
-        Capability::StatusRead,
-        Scope::folder("p2p-shared"),
-    );
-    let req = authed_post(
-        "/v1/folders/p2p-shared/move",
-        &token,
-        &node,
-        &serde_json::json!({"from": "a.txt", "to": "b.txt"}),
-    );
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-    assert_error_code(&body, "unauthorised");
-}
-
-#[tokio::test]
-async fn move_entry_requires_data_plane_ready() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "dw",
-        &node,
-        Capability::DataWrite,
-        Scope::folder("p2p-shared"),
-    );
-    let req = authed_post(
-        "/v1/folders/p2p-shared/move",
-        &token,
-        &node,
-        &serde_json::json!({"from": "a.txt", "to": "b.txt"}),
-    );
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
-    assert_error_code(&body, "data_plane_not_ready");
 }
 
 #[tokio::test]
@@ -2335,91 +1537,6 @@ async fn exec_ticket_route_is_registered() {
     assert_ne!(status, StatusCode::NOT_FOUND, "route should be registered");
 }
 
-#[tokio::test]
-async fn holdings_requires_status_read() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "dr",
-        &node,
-        Capability::DataRead,
-        Scope::folder("p2p-shared"),
-    );
-    let (status, _, body) = h
-        .send(authed_get(
-            "/v1/folders/p2p-shared/holdings/a.bin",
-            &token,
-            &node,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-    assert_error_code(&body, "unauthorised");
-}
-
-#[tokio::test]
-async fn replication_requires_status_read() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "dr",
-        &node,
-        Capability::DataRead,
-        Scope::folder("p2p-shared"),
-    );
-    let (status, _, body) = h
-        .send(authed_get(
-            "/v1/folders/p2p-shared/replication",
-            &token,
-            &node,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-    assert_error_code(&body, "unauthorised");
-}
-
-/// A backend that places no copies has no replication status to serve.
-#[tokio::test]
-async fn replication_of_a_backend_without_placement_is_not_found() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "sr",
-        &node,
-        Capability::StatusRead,
-        Scope::folder("p2p-shared"),
-    );
-    let (status, _, body) = h
-        .send(authed_get(
-            "/v1/folders/p2p-shared/replication",
-            &token,
-            &node,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
-    assert_error_code(&body, "not_found");
-}
-
-#[tokio::test]
-async fn holdings_of_an_absent_path_is_not_found() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "sr",
-        &node,
-        Capability::StatusRead,
-        Scope::folder("p2p-shared"),
-    );
-    let (status, _, body) = h
-        .send(authed_get(
-            "/v1/folders/p2p-shared/holdings/absent.bin",
-            &token,
-            &node,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
-    assert_error_code(&body, "not_found");
-}
-
 // ── Route authentication guard ────────────────────────────────────────────────
 //
 // Every route carries one guard class in `ROUTE_GUARDS`, and the test checks
@@ -2457,47 +1574,9 @@ const ROUTE_GUARDS: &[(&str, &str, Guard)] = &[
     ("POST", "/v1/auth/device", Guard::Public),
     ("POST", "/v1/auth/device/poll", Guard::Public),
     ("POST", "/v1/auth/device/{code}/authorize", Guard::Owner),
-    ("GET", "/v1/session", Guard::Session),
-    ("POST", "/v1/session/revoke", Guard::Session),
-    ("GET", "/v1/tokens", Guard::Session),
-    ("POST", "/v1/tokens", Guard::Session),
-    ("POST", "/v1/tokens/{id}/revoke", Guard::Owner),
-    ("GET", "/v1/grants", Guard::Session),
-    ("POST", "/v1/grants", Guard::Session),
-    ("DELETE", "/v1/grants/{id}", Guard::Session),
-    ("GET", "/v1/shares", Guard::Session),
-    ("POST", "/v1/shares", Guard::Session),
-    ("DELETE", "/v1/shares/{id}", Guard::Session),
-    ("GET", "/v1/audit", Guard::Session),
-    ("GET", "/v1/peers", Guard::Session),
-    ("GET", "/v1/backends", Guard::Session),
-    ("POST", "/v1/cache/evict", Guard::Session),
-    ("POST", "/v1/cache/warm", Guard::Session),
-    ("POST", "/v1/config/push", Guard::Session),
-    ("GET", "/v1/pins", Guard::Session),
-    ("POST", "/v1/pins", Guard::Session),
-    ("DELETE", "/v1/pins/{id}", Guard::Session),
-    ("GET", "/v1/policies", Guard::Session),
-    ("POST", "/v1/policies", Guard::Session),
-    ("DELETE", "/v1/policies/{id}", Guard::Session),
     ("POST", "/v1/exec/ticket", Guard::Session),
     ("GET", "/v1/exec/ws", Guard::Ticket),
-    ("GET", "/v1/folders/{folder}/children", Guard::Session),
-    (
-        "GET",
-        "/v1/folders/{folder}/entries/{*path}",
-        Guard::Session,
-    ),
-    (
-        "GET",
-        "/v1/folders/{folder}/holdings/{*path}",
-        Guard::Session,
-    ),
-    ("GET", "/v1/folders/{folder}/replication", Guard::Session),
-    ("GET", "/v1/folders/{folder}/search", Guard::Session),
     ("GET", "/v1/folders/{folder}/archive", Guard::Session),
-    ("POST", "/v1/folders/{folder}/dirs/{*path}", Guard::Session),
-    ("POST", "/v1/folders/{folder}/move", Guard::Session),
     ("GET", "/v1/files/{folder}/entries/{*path}", Guard::Session),
     ("HEAD", "/v1/files/{folder}/entries/{*path}", Guard::Session),
     ("PUT", "/v1/files/{folder}/entries/{*path}", Guard::Session),
@@ -2837,134 +1916,14 @@ async fn exec_ticket_redeem_rechecks_the_token_grant_and_its_revocation() {
         .expect("token-only authority redeems the ticket it was issued");
 
     // Revoke the token between issue and redeem.
-    let (owner_token, owner) = h.owner_session().await;
-    let revoke = Request::builder()
-        .method("POST")
-        .uri(format!("/v1/tokens/{}/revoke", authority.claims.token_id))
-        .header(header::AUTHORIZATION, bearer(&owner_token))
-        .header(BEARER_DEVICE_HEADER, owner.as_str())
-        .body(Body::empty())
+    h.state
+        .engine
+        .db()
+        .revoke_token(&authority.claims.token_id, chrono::Utc::now())
         .unwrap();
-    let (status, _, body) = h.send(revoke).await;
-    assert_eq!(status, StatusCode::OK, "revoke: {body}");
     let refused = cascade_web_api::routes::exec::recheck_ticket_authority(
         &h.state, &authority, "work", &scope,
     )
     .expect_err("a revoked token no longer redeems");
     assert_eq!(refused.code.status(), StatusCode::UNAUTHORIZED);
-}
-
-/// A session holding `grant:admin` over a folder, and the grants it holds on the node.
-fn admin_over(h: &Harness, folder: &str, held: &[Grant]) -> (CapabilityToken, DeviceId) {
-    let node = h.node_id();
-    let token = h.issue(
-        "admin",
-        &node,
-        Capability::GrantAdmin,
-        Scope::folder(folder),
-    );
-    let bearer = token.claims.bearer.clone();
-    for grant in held {
-        h.state.engine.db().insert_grant(grant).unwrap();
-    }
-    (token, bearer)
-}
-
-fn held(
-    bearer: &DeviceId,
-    capability: Capability,
-    folder: &str,
-    expires: Option<DateTime<Utc>>,
-) -> Grant {
-    Grant {
-        grantee: bearer.clone(),
-        capability,
-        scope: Scope::folder(folder),
-        granted_by: DeviceId::new("owner"),
-        expires,
-    }
-}
-
-#[tokio::test]
-async fn a_session_cannot_confer_authority_it_does_not_hold() {
-    let h = Harness::new();
-    let node = h.node_id();
-    // `grant:admin` over /work is not `pin:write` over /work.
-    let (token, _) = admin_over(&h, "/work", &[]);
-    let body = serde_json::json!({
-        "grantee": "OTHER-DEVICE",
-        "capability": "pin:write",
-        "scope": { "kind": "folder", "path": "/work" },
-    });
-    let (status, _, resp) = h
-        .send(authed_post("/v1/grants", &token, &node, &body))
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "body: {resp}");
-    assert_error_code(&resp, "forbidden");
-    assert!(h.state.engine.db().list_grants().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn a_session_confers_what_it_holds_and_the_grant_cannot_outlive_it() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let backing_expiry = Utc::now() + Duration::days(10);
-    let (token, _) = admin_over(
-        &h,
-        "/work",
-        &[held(
-            &node,
-            Capability::PinWrite,
-            "/work",
-            Some(backing_expiry),
-        )],
-    );
-    // Beneath the folder it holds, and asking never to expire, it is cut down to its own expiry.
-    let body = serde_json::json!({
-        "grantee": "OTHER-DEVICE",
-        "capability": "pin:write",
-        "scope": { "kind": "folder", "path": "/work/reports" },
-    });
-    let (status, _, resp) = h
-        .send(authed_post("/v1/grants", &token, &node, &body))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "body: {resp}");
-    let conferred: DateTime<Utc> = serde_json::from_value(resp["expires"].clone()).unwrap();
-    assert_eq!(conferred.timestamp(), backing_expiry.timestamp());
-    // Outside the folder it holds is an escalation.
-    let outside = serde_json::json!({
-        "grantee": "OTHER-DEVICE",
-        "capability": "pin:write",
-        "scope": { "kind": "folder", "path": "/personal" },
-    });
-    let (status, _, resp) = h
-        .send(authed_post("/v1/grants", &token, &node, &outside))
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "body: {resp}");
-}
-
-#[tokio::test]
-async fn an_owner_session_confers_the_authority_the_node_itself_holds() {
-    let h = Harness::new();
-    let (token, device) = h.owner_session().await;
-    // The owner's own token carries only `status:read`, and holds no `pin:write` anywhere.
-    let body = serde_json::json!({
-        "grantee": "OTHER-DEVICE",
-        "capability": "pin:write",
-        "scope": { "kind": "folder", "path": "/work" },
-    });
-    let (status, _, resp) = h
-        .send(authed_post("/v1/grants", &token, &device, &body))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "body: {resp}");
-    // The shape rules still hold for the owner: a data verb is never node-wide.
-    let node_wide = serde_json::json!({
-        "grantee": "OTHER-DEVICE",
-        "capability": "data:read",
-        "scope": { "kind": "node" },
-    });
-    let (status, _, resp) = h
-        .send(authed_post("/v1/grants", &token, &device, &node_wide))
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {resp}");
 }

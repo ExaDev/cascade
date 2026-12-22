@@ -118,7 +118,7 @@ The PWA has no credential when it first loads, so four routes issue an owner ses
 - `POST /v1/auth/device/poll` body `{ "poll_secret": "..." }`: collects the session. `403 authorization_pending` until the code is approved; then `200` `{ "status": "authorised", "token": { ... } }` exactly once (the session is minted at this poll and the code consumed in the same transaction); after that, or once expired, `410 gone`. The poll secret travels in a body, never a URL, and is separate from the displayed code, so a process that sees the code (in a terminal, a process list or shell history) cannot collect the session.
 - Approval is the proof of control and never comes from the requesting page. The operator runs `cascade auth device approve <code>` on the node; the CLI shows when and from which address the code was requested and how the requester describes itself (with control characters removed), and approves only after the operator confirms, or with `--yes` (required when stdin is not a terminal). It writes the approval through the node's state database, so it is authenticated by the node's local configuration and makes no HTTP call. A page or process can request a code and ask the operator to approve it, so approve only a code you requested yourself, on a page you opened. To sign in a second device from one already signed in, an owner session calls `POST /v1/auth/device/{code}/authorize`: `401` without a session, `403 forbidden` for a session that is not an owner, `404 not_found` for an unknown code, `410 gone` once expired, `409 conflict` once already approved. A cross-origin page cannot drive it: it needs an owner bearer token in the `Authorization` header, which no page holds without having logged in, and a CORS preflight only answers which headers may be sent.
 
-Every owner session is a root token the node signs for a fresh random bearer (`pwa-` and 32 hex digits): `status:read` over the node for 24 hours, recorded in the owner-session registry with the login that issued it and, for a device code, who approved it (the CLI, or the approving owner session). A token an owner mints through `POST /v1/tokens` is never itself an owner session. An owner session ends by expiry or by revoking its token id; revoking it also revokes every session it approved and every token it minted, transitively. Issuing a session and approving a code each write a `manage_audit` row; an approval refused to a session that is not an owner's is audited as `denied`. A failed login is not audited, since anyone who reaches the port could then grow the append-only audit table; it is rate-limited instead.
+Every owner session is a root token the node signs for a fresh random bearer (`pwa-` and 32 hex digits): `status:read` over the node for 24 hours, recorded in the owner-session registry with the login that issued it and, for a device code, who approved it (the CLI, or the approving owner session). A token an owner mints through `token.issue` is never itself an owner session. An owner session ends by expiry or by revoking its token id; revoking it also revokes every session it approved and every token it minted, transitively. Issuing a session and approving a code each write a `manage_audit` row; an approval refused to a session that is not an owner's is audited as `denied`. A failed login is not audited, since anyone who reaches the port could then grow the append-only audit table; it is rate-limited instead.
 
 The four login routes are rate-limited per requester address: a burst of 30 requests, then one more each second; past that they are `429 rate_limited` with `Retry-After`. Each takes only a JSON body, so a page on another origin cannot send one without a CORS preflight, which it fails.
 
@@ -221,52 +221,7 @@ capability, brief body and response, error codes.
 
 ### Session
 
-- `GET /v1/session` — capability: any verified session. Returns the
-  verified session:
-
-  ```json
-  {
-    "session": {
-      "class": "owner",
-      "node_device_id": "ABCD...EFGH",
-      "verified_bearer": "WXYZ...1234"
-    },
-    "token": {
-      "token_id": "ABCDEF...",
-      "issuer": "ABCD...EFGH",
-      "bearer": "WXYZ...1234",
-      "capability": "status:read",
-      "scope": { "kind": "node" },
-      "expires": "2026-07-04T00:00:00Z",
-      "issued_at": "2026-06-04T00:00:00Z"
-    },
-    "abilities": {
-      "status_read": true,
-      "pin_write": true,
-      "cache_manage": true,
-      "config_push": true,
-      "policy_set": true,
-      "backend_manage": true,
-      "lifecycle_control": true,
-      "grant_admin": true,
-      "data_read": ["/work", "/personal"],
-      "data_write": ["/work"]
-    }
-  }
-  ```
-
-  `abilities.data_read` and `data_write` are **arrays of folder
-  prefixes**, not booleans — the PWA renders a per-folder sharing
-  badge. Folders are the canonical BEP folder ids (`p2p-<name>`), the
-  namespace the F1 fix binds grant scope to. The `*_manage` booleans
-  are all-or-nothing; the dangerous verbs apply over a folder rather
-  than a list.
-
-- `POST /v1/session/revoke` — capability: any verified session. Logs
-  the verified token out. The daemon is stateless about sessions, so
-  this returns the same `SessionResponse` body with a synthetic
-  expired class; the PWA clears its local copy and redirects to
-  login. Not a security boundary.
+What a session may do is read with the `session.describe` capability (see "Capability registry"); it answers the session class, the capabilities its grants and token hold and the folders it may read and write. There is no logout route: a token is withdrawn with `token.revoke`, and the page forgets its copy.
 
 ### Files and folders
 
@@ -275,12 +230,6 @@ or `data:write` (write) over the folder. All routes under
 `/v1/folders/{folder}/...` require `status:read` over the folder.
 `{folder}` is a P2P backend's canonical BEP folder id (`p2p-<name>`) or any other mounted backend's name (a composite, local, S3 or Drive mount), resolved to the prefix the backend is mounted at; unknown folders are `404 not_found`.
 
-- `GET /v1/folders/{folder}/children?path=&limit=&cursor=` — list
-  directory entries. Response:
-  `{ "folder": "p2p-shared", "path": "reports", "entries": [...],
-  "next_cursor": null }`. `size` is `null` for directories.
-- `GET /v1/folders/{folder}/entries/{path}` — entry metadata
-  (kind, size, mtime, etag).
 - `GET /v1/files/{folder}/entries/{path}` and `HEAD` — file content
   with `Content-Type` and `ETag`.
 - `PUT /v1/files/{folder}/entries/{path}` — file content.
@@ -296,26 +245,6 @@ or `data:write` (write) over the folder. All routes under
   `Content-Disposition: attachment; filename="<folder>.tar.gz"`. The
   only v1 streaming route; server-side timeout from
   `[web].request_timeout_secs` (default 3600).
-- `GET /v1/folders/{folder}/search?q=&limit=` — substring match on
-  entry name. v1 is substring only; glob / regex are v2.
-- `POST /v1/folders/{folder}/dirs/{path}` — capability: `data:write`.
-  Creates a directory; the parent must exist. Optional body
-  `{ "name": "..." }` overrides the leaf name. `201` with the entry.
-- `POST /v1/folders/{folder}/move` — capability: `data:write`. Body
-  `{ "from": "...", "to": "..." }`. Moves or renames an entry within
-  one backend; `422 unprocessable` when the two paths are served by
-  different backends.
-- `GET /v1/folders/{folder}/holdings/{path}` — capability: `status:read`.
-  Which blocks of the file each holder has and whether that meets the
-  folder's replication policy, answered from indexes without reading
-  the file.
-- `GET /v1/folders/{folder}/replication` — capability: `status:read`.
-  The verified replication counts of the folder's last placement pass:
-  files meeting `min_copies`, each under-replicated file with its
-  verified and pending holders, and the targets placement passed over.
-  `404 not_found` when the folder's backend places no copies or has not
-  run a pass yet.
-
 ### Terminals
 
 A terminal is opened in two steps, because a browser cannot set headers on a websocket.
@@ -324,103 +253,6 @@ A terminal is opened in two steps, because a browser cannot set headers on a web
 - `GET /v1/exec/ws?folder=&ticket=&shell=&cols=&rows=` — websocket upgrade, authorised by the ticket alone. The client sends spawn, write, resize and signal messages and receives spawned, output, exit and error messages.
 
 The capability registry offers the same sessions as streams, `terminal.open` (`exec:pty`) and `process.open` (`exec:proc`), each authorised over the folder they run in and opened through `/v1/streams` with Herald's single-use ticket. Frames from the caller: binary is the terminal's input, text is a control message (`resize`, `signal`). Frames from the node: text `ready`, `exited` and `error` messages, and binary output led by one tag byte (0 standard output, 1 standard error). The stream ends with the session, and closing it ends the session.
-
-### Shares (data-verb grants)
-
-- `GET /v1/shares` — capability: any verified session. Returns the
-  operator-facing view of every data-verb grant, denormalised into a
-  per-peer / per-folder posture:
-
-  ```json
-  {
-    "shares": [
-      {
-        "peer_device_id": "WXYZ...1234",
-        "folder": "shared",
-        "folder_id": "p2p-shared",
-        "posture": "read-only",
-        "granted_by": "ABCD...EFGH",
-        "expires": null,
-        "grant_ids": [12, 13]
-      }
-    ]
-  }
-  ```
-
-  `posture` is one of `read-only`, `write-only`, `read-write`,
-  derived from the data-verb grants the peer holds for the folder.
-
-- `POST /v1/shares` — capability: `grant:admin` over the folder.
-  Body: `{ "peer_device_id": "...", "folder": "shared", "posture":
-  "read-only", "expires": "..." }`. The daemon resolves `folder` to
-  `p2p-<name>` (F1 fix) and refuses unknown / non-P2P names with
-  `404 not_found` and `details.folders_known`. The underlying grants
-  are the data verbs the posture maps to; the audit row is written
-  with `actor_device` set to the verified bearer and the request id
-  stamped on the `command` column. Response 201 carries the
-  canonicalised share.
-
-- `DELETE /v1/shares/{id}` — capability: `grant:admin` over the
-  folder. Revokes both verbs in a single transaction so the posture
-  drops to `none` atomically. `{id}` is one of the underlying grant
-  row ids. `204` on success.
-
-### Tokens (portable capability credentials)
-
-- `GET /v1/tokens` — capability: any verified session. An owner session sees every token this node has issued; any other session sees only the tokens issued to its own bearer and those it minted. Each with `revoked: bool`.
-- `POST /v1/tokens` — capability: the capability being conferred,
-  plus grant-admin-equivalent authority for the issuing device.
-  Concretely: an owner session (see [Logins and owner sessions](#logins-and-owner-sessions)) can issue any token; `NamedUser` / `Bearer` can
-  only delegate authority they themselves hold (the same
-  `claims.contains` rule `CapabilityToken::delegate` enforces).
-  Body:
-  `{ "bearer": "...", "capability": "data:read", "scope": { "kind":
-  "folder", "path": "p2p-shared" }, "expires": "..." }`. The F4 bar
-  blocks `data:read` / `data:write` over `{ "kind": "node" }` with
-  `422 unprocessable` and `code: "data_verb_node_wide_forbidden"`.
-  Call-overreach is `422` with `code: "delegation_exceeds_parent"`.
-  Response 201 carries the issued token in its JSON form so the
-  caller can carry it. The node records which session minted the token and writes a `manage_audit` row.
-- `POST /v1/tokens/{id}/revoke` (capability: an owner session). Revokes the token with every owner session it approved and every token it minted, transitively, and writes a `manage_audit` row (a refusal of a session that is not an owner's is audited as `denied`). Response 200
-  with `revoked_at`; `410 gone` if already revoked.
-
-### Grants, audit, peers, pins, policies, backends, cache, config
-
-- `GET /v1/grants` — capability: any verified session. Lists every
-  capability grant row.
-- `POST /v1/grants` — capability: `grant:admin` over the scope. The
-  F4 bar applies (data verbs over node-wide are
-  `data_verb_node_wide_forbidden`); the dangerous-capability bar
-  applies; the canonical-folder rule applies (unknown or non-P2P
-  folders are `unprocessable` with `unknown_folder`).
-- `DELETE /v1/grants/{id}` — capability: `grant:admin` over the
-  grant's scope. `204` on success.
-- `GET /v1/audit?since=&limit=&cursor=` — capability: `status:read`.
-  Reads the same `manage_audit` table the BEP dispatcher writes to.
-  Each entry: `{ id, timestamp, actor_device, capability, scope,
-  command, outcome, request_id }`. `request_id` is added by this
-  contract; existing rows have `request_id: null` until a one-shot
-  back-fill migration on first startup.
-- `GET /v1/peers` — capability: `status:read`. Returns peer list
-  with `data_verb_grants` (the F1 grant columns per folder) and
-  `explicit_control` (the F2 `data_explicit_control` table — every
-  folder where the peer has ever presented a verified data-verb
-  token, even after the token is revoked or expires).
-- `GET /v1/pins` / `POST /v1/pins` / `DELETE /v1/pins/{id}` —
-  capability: `pin:write` for write, `status:read` for read. Same
-  engine `pin_rules` table the CLI writes to.
-- `GET /v1/policies` / `POST /v1/policies` / `DELETE /v1/policies/{id}` — capability: `policy:set` for write,
-  `status:read` for read. Same engine path.
-- `GET /v1/backends` — capability: `status:read`. Returns the
-  `backends` table. `folder_id` is the canonical BEP folder id; null
-  for non-P2P backends. The PWA uses this as the folder picker.
-- `POST /v1/cache/evict` and `POST /v1/cache/warm` — capability:
-  `cache:manage`. `warm` body: `{ "path_glob": "..." }`. `evict` has
-  no body. Both route through the engine's `manage_cache_evict` /
-  `manage_cache_warm` and return the engine's short summary string.
-- `POST /v1/config/push` — capability: `config:push` over the target
-  folder. Body: `{ "folder": "/work", "format": "toml", "body":
-  "..." }`. `format` is one of `gitignore`, `toml`, `yaml`, `json`.
 
 ### Capability registry
 
@@ -432,26 +264,7 @@ The verbs that have moved into the capability registry are served by one set of 
 
 ## Typed client generation
 
-The PWA needs a typed client. Two viable options:
-
-1. **Hand-maintained TypeScript types** in
-   `apps/web/src/api/types.ts`, kept in lockstep with the Rust
-   schemas by review. Cheaper to start, no codegen pipeline, the
-   types live next to the PWA code, and
-   `serde(rename_all = "snake_case")` makes field names match JSON
-   1:1.
-2. **JSON Schema export + quicktype generation** — `cascade-web-api`
-   derives `schemars::JsonSchema` on every schema type and emits
-   `docs/api-schema/<resource>.json` at build time; the PWA repo
-   runs quicktype against the snapshot; CI fails on drift.
-
-The v1 choice is **option 1**, with `schemars` schemas emitted as
-reference and a future codegen entry point, but no automated
-pipeline. Reasoning: the PWA is small (< 30 lines per resource),
-hand-maintained types let the PWA put `readonly` and branded types
-on the TS side without negotiation with the generator, and the
-contract test (below) catches Rust-side drift. v2 is free to switch
-to quicktype once the surface stops moving.
+The PWA's types for every capability are generated from the registry: `cascade-contracts` renders the contracts' JSON Schemas to `apps/web/src/api/generated/capabilities.ts`, and a test in that crate fails when the checked-in file is stale (`UPDATE_CAPABILITY_TYPES=1 cargo test -p cascade-contracts` rewrites it). The hand-written types in `apps/web/src/api/types.ts` cover only the routes above (sign-in, health and file content).
 
 ## Configuration and bind
 
@@ -547,7 +360,7 @@ Deferred to v2:
 
 The HTTP API is compatible with the F1–F4 fix at every layer:
 
-- **F1 (namespace fix).** `POST /v1/shares` and `POST /v1/grants`
+- **F1 (namespace fix).** `share.add` and `grant.add`
   resolve the operator-facing folder name to `p2p-<name>` before
   storing the `Scope::folder` value, going through the same
   resolution function `cascade share add` and `cascade grant add`
@@ -557,7 +370,7 @@ The HTTP API is compatible with the F1–F4 fix at every layer:
   `data_explicit_control` table on every `data_access` call. The
   HTTP layer does not gate the data plane differently from the BEP
   layer; every `GET /v1/files/{folder}/entries/{path}` and `PUT /v1/files/{folder}/entries/{path}` flows
-  through the same gate. `GET /v1/peers` surfaces the table so the
+  through the same gate. `peer.list` surfaces the table so the
   PWA can render the explicit-control badge per peer per folder.
 - **F3 (startup window).** `/v1/ready` reports the
   `data_plane_ready` bit. The HTTP server is bound before the bit
@@ -565,8 +378,8 @@ The HTTP API is compatible with the F1–F4 fix at every layer:
   route (`/v1/files/...`, `/v1/folders/{folder}/archive`) returns
   `503 unavailable` with `code: "data_plane_not_ready"` while the
   bit is false. Management routes are unaffected.
-- **F4 (no node-wide data verbs).** `POST /v1/shares`,
-  `POST /v1/grants`, and `POST /v1/tokens` refuse `data:read` or
+- **F4 (no node-wide data verbs).** `share.add`, `grant.add` and
+  `token.issue` refuse `data:read` or
   `data:write` over `{ "kind": "node" }` with `422 unprocessable`
   and `code: "data_verb_node_wide_forbidden"`. The error names the
   offending capability, the offending scope, and the fix.
@@ -608,10 +421,10 @@ change to any schema that does not update the test fails CI.
 - **Body limits.** `axum`'s default 2 MiB body limit is overridden
   by `[web].max_body_bytes`. The crate's README is honest about
   both numbers so deployments that need > 1 GiB PUTs know the knob.
-- **Session card in the PWA.** `GET /v1/session` is denormalised
+- **Session card in the PWA.** `session.describe` is denormalised
   for first-load rendering. The PWA re-renders the abilities after
-  every mutation that might change them (a `POST /v1/shares`, a
-  `POST /v1/tokens/{id}/revoke`) rather than caching across mutations.
+  every mutation that might change them (a `share.add`, a
+  `token.revoke`) rather than caching across mutations.
 
 The implementer picks up from here. The contract is the spec; the
 crate ships when the contract tests pass.

@@ -175,7 +175,7 @@ part.
 
 The PWA never crosses the boundary inside a render. The render path
 holds a `SessionResponse` parsed once from the last successful call;
-mutations (a `POST /v1/shares`, a `POST /v1/tokens/revoke`) trigger a
+mutations (a `share.add`, a `token.revoke`) trigger a
 single `validate_*` call before the fetch and a single
 `verify_token` call after, not a per-keystroke validation.
 
@@ -185,7 +185,7 @@ The v1 PWA does no crypto. It carries a `CapabilityToken` JSON
 document in the `Authorization` header and lets the daemon do
 everything. v2 moves the cryptographic operations into the browser
 because the v1 model is round-trip-heavy: every token issuance is a
-`POST /v1/tokens`, every verification is implicit in the daemon's
+`token.issue` call, every verification is implicit in the daemon's
 response, and there is no way to validate a token offline (for
 example, before pasting it into a teammate's `cascade remote`).
 
@@ -342,14 +342,14 @@ not break.
    a parallel implementation.
 6. **Move token verification client-side.** The PWA's session
    store calls `core.verify_token(token_json, [daemon_pubkey],
-   now)` after every `GET /v1/session`. The verified claims are
+   now)` after every `session.describe` call. The verified claims are
    the UI state; the daemon's response is a hint, not the
    source of truth. The PWA's "abilities" view is now
    cryptographically grounded — the v1 contract's "no
    client-side trust" rule is satisfied by construction, not by
    convention.
-7. **Move token issuance client-side.** The `POST /v1/tokens`
-   route stays (the daemon is the authority for which tokens
+7. **Move token issuance client-side.** The `token.issue`
+   capability stays (the daemon is the authority for which tokens
    exist), but the PWA builds the claim set in the WASM module,
    signs the token locally, and submits the signed JSON. The
    daemon verifies the signature, checks the F4 no-node-wide

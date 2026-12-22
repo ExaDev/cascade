@@ -15,23 +15,20 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use cascade_engine::backend::Backend;
 use cascade_engine::commit::{Commit, CommitError, CommitOutcome, ContentVersion, Precondition};
 use cascade_engine::manage::{Capability, Scope};
 use cascade_engine::types::{DirEntry, FileEntry as EngineFileEntry, FileId};
 use cascade_engine::vfs::tree::{merge_listing, resolve_listing_native_id};
-use serde::Deserialize;
 
 use crate::auth::Session;
 use crate::error::{ApiError, ErrorCode};
-use crate::routes::{decode_cursor, encode_cursor, require_data_plane_ready, require_known_folder};
-use crate::schemas::common::{DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, MIN_PAGE_LIMIT};
-use crate::schemas::files::{EntryKind, FileEntry, FolderChildren, SearchResponse};
-use crate::schemas::holdings::HoldingsResponse;
+use crate::routes::{require_data_plane_ready, require_known_folder};
+use crate::schemas::files::{EntryKind, FileEntry};
 use crate::state::AppState;
 
 /// The default content type for a file whose backend reports no MIME type.
@@ -40,14 +37,6 @@ const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 /// Register the file and folder routes.
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/v1/folders/{folder}/children", get(children))
-        .route("/v1/folders/{folder}/entries/{*path}", get(folder_entry))
-        .route(
-            "/v1/folders/{folder}/holdings/{*path}",
-            get(folder_holdings),
-        )
-        .route("/v1/folders/{folder}/replication", get(folder_replication))
-        .route("/v1/folders/{folder}/search", get(search))
         .route("/v1/folders/{folder}/archive", get(archive))
         .route(
             "/v1/files/{folder}/entries/{*path}",
@@ -56,51 +45,6 @@ pub fn routes() -> Router<AppState> {
                 .put(put_file)
                 .delete(delete_file),
         )
-        .route(
-            "/v1/folders/{folder}/dirs/{*path}",
-            post(create_dir_handler),
-        )
-        .route("/v1/folders/{folder}/move", post(move_entry_handler))
-}
-
-/// Query parameters for `children`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-struct ChildrenQuery {
-    #[serde(default)]
-    path: Option<String>,
-    limit: Option<usize>,
-    cursor: Option<String>,
-}
-
-/// Query parameters for `search`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-struct SearchQuery {
-    q: String,
-    limit: Option<usize>,
-}
-
-/// Map a VFS [`DirEntry`] to the schema [`FileEntry`], with its path joined onto
-/// the listed directory.
-fn dir_entry_to_schema(parent_path: &str, entry: &DirEntry) -> FileEntry {
-    let path = if parent_path.is_empty() {
-        entry.name.clone()
-    } else {
-        format!("{}/{}", parent_path.trim_end_matches('/'), entry.name)
-    };
-    FileEntry {
-        name: entry.name.clone(),
-        path,
-        kind: if entry.is_dir {
-            EntryKind::Dir
-        } else {
-            EntryKind::File
-        },
-        size: None,
-        mtime: None,
-        etag: None,
-    }
 }
 
 /// Map an engine [`FileEntry`](EngineFileEntry) to the schema view.
@@ -186,172 +130,6 @@ fn write_error(error: &anyhow::Error, what: &str) -> ApiError {
         )),
         None => ApiError::internal(format!("could not {what}: {error}")),
     }
-}
-
-/// `GET /v1/folders/{folder}/children` — capability: `status:read`.
-async fn children(
-    State(state): State<AppState>,
-    session: Session,
-    Path(folder): Path<String>,
-    Query(query): Query<ChildrenQuery>,
-) -> Result<Json<FolderChildren>, ApiError> {
-    session.require(
-        &state,
-        Capability::StatusRead,
-        &Scope::folder(folder.clone()),
-    )?;
-    let base = require_known_folder(&state, &folder)?;
-
-    let sub_path = query.path.clone().unwrap_or_default();
-    let listing = read_dir(&state, &base, &sub_path).await?;
-
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_LIMIT)
-        .clamp(MIN_PAGE_LIMIT, MAX_PAGE_LIMIT);
-    let offset = query
-        .cursor
-        .as_deref()
-        .map(decode_cursor)
-        .transpose()?
-        .map_or(0, |id| usize::try_from(id).unwrap_or(0));
-
-    let mut entries: Vec<FileEntry> = listing
-        .iter()
-        .map(|entry| dir_entry_to_schema(&sub_path, entry))
-        .collect();
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let page: Vec<FileEntry> = entries.iter().skip(offset).take(limit).cloned().collect();
-    let next_offset = offset.saturating_add(page.len());
-    let next_cursor = (next_offset < entries.len())
-        .then(|| encode_cursor(i64::try_from(next_offset).unwrap_or(i64::MAX)));
-
-    Ok(Json(FolderChildren {
-        folder,
-        path: sub_path,
-        entries: page,
-        next_cursor,
-    }))
-}
-
-/// `GET /v1/folders/{folder}/entries/{path}` — capability: `status:read`.
-async fn folder_entry(
-    State(state): State<AppState>,
-    session: Session,
-    Path((folder, path)): Path<(String, String)>,
-) -> Result<Json<FileEntry>, ApiError> {
-    session.require(
-        &state,
-        Capability::StatusRead,
-        &Scope::folder(folder.clone()),
-    )?;
-    let base = require_known_folder(&state, &folder)?;
-    let entry = metadata(&state, &base, &path).await?;
-    let (backend, backend_rel) = resolve(&state, &base, &path);
-    let etag = if entry.is_dir {
-        None
-    } else {
-        file_etag(backend.as_ref(), &backend_rel, &entry).await?
-    };
-    Ok(Json(engine_entry_to_schema(&path, &entry, etag)))
-}
-
-/// `GET /v1/folders/{folder}/holdings/{path}` — capability: `status:read`.
-/// Which blocks of the file each holder has and whether it meets its
-/// replication policy, answered from indexes without reading the file.
-async fn folder_holdings(
-    State(state): State<AppState>,
-    session: Session,
-    Path((folder, path)): Path<(String, String)>,
-) -> Result<Json<HoldingsResponse>, ApiError> {
-    session.require(
-        &state,
-        Capability::StatusRead,
-        &Scope::folder(folder.clone()),
-    )?;
-    let base = require_known_folder(&state, &folder)?;
-    let rel = base.join(path.trim_start_matches('/'));
-    let vfs = state.engine.vfs();
-    let (backend, backend_rel) = {
-        let tree = vfs
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (backend, backend_rel) = tree.resolve(&rel);
-        (backend.clone(), backend_rel)
-    };
-    let holdings = backend
-        .path_holdings(&backend_rel)
-        .await
-        .map_err(|_| ApiError::not_found(format!("no entry at {path}")))?;
-    Ok(Json(holdings.into()))
-}
-
-/// `GET /v1/folders/{folder}/replication` — capability: `status:read`.
-/// The verified replication counts of the folder's last placement pass:
-/// files meeting `min_copies`, each under-replicated file with its verified
-/// and pending holders, and the targets placement passed over. `404` when the
-/// folder's backend places no copies (it is not a composite) or has not run a
-/// pass yet.
-async fn folder_replication(
-    State(state): State<AppState>,
-    session: Session,
-    Path(folder): Path<String>,
-) -> Result<Json<cascade_engine::holdings::ReplicationStatus>, ApiError> {
-    session.require(
-        &state,
-        Capability::StatusRead,
-        &Scope::folder(folder.clone()),
-    )?;
-    let base = require_known_folder(&state, &folder)?;
-    let vfs = state.engine.vfs();
-    let backend = {
-        let tree = vfs
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tree.resolve(&base).0.clone()
-    };
-    backend.replication_status().map(Json).ok_or_else(|| {
-        ApiError::not_found(format!(
-            "{folder} has no replication status: its backend places no copies or has not run a placement pass"
-        ))
-    })
-}
-
-/// `GET /v1/folders/{folder}/search` — capability: `status:read`. Substring
-/// match on entry name.
-async fn search(
-    State(state): State<AppState>,
-    session: Session,
-    Path(folder): Path<String>,
-    Query(query): Query<SearchQuery>,
-) -> Result<Json<SearchResponse>, ApiError> {
-    session.require(
-        &state,
-        Capability::StatusRead,
-        &Scope::folder(folder.clone()),
-    )?;
-    let base = require_known_folder(&state, &folder)?;
-
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_LIMIT)
-        .clamp(MIN_PAGE_LIMIT, MAX_PAGE_LIMIT);
-    let needle = query.q.to_lowercase();
-    let listing = read_dir(&state, &base, "").await?;
-    let entries: Vec<FileEntry> = listing
-        .iter()
-        .filter(|entry| entry.name.to_lowercase().contains(&needle))
-        .take(limit)
-        .map(|entry| dir_entry_to_schema("", entry))
-        .collect();
-
-    Ok(Json(SearchResponse {
-        folder,
-        query: query.q,
-        entries,
-        next_cursor: None,
-    }))
 }
 
 /// `GET /v1/files/{folder}/entries/{path}` — capability: `data:read`.
@@ -581,140 +359,6 @@ async fn delete_file(
         .await
         .map_err(|e| write_error(&e, "delete file"))?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Request body for creating a directory.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-struct CreateDirBody {
-    /// Optional override for the directory name. When omitted, the leaf segment
-    /// of `{path}` is used.
-    name: Option<String>,
-}
-
-/// `POST /v1/folders/{folder}/dirs/{path}` — capability: `data:write`. Creates
-/// a directory at the given path.
-async fn create_dir_handler(
-    State(state): State<AppState>,
-    session: Session,
-    Path((folder, path)): Path<(String, String)>,
-    body: Option<Json<CreateDirBody>>,
-) -> Result<Response, ApiError> {
-    require_data_plane_ready(&state)?;
-    session.require(
-        &state,
-        Capability::DataWrite,
-        &Scope::folder(folder.clone()),
-    )?;
-    let base = require_known_folder(&state, &folder)?;
-
-    let dir_name = body.and_then(|Json(b)| b.name).unwrap_or_else(|| {
-        FsPath::new(&path)
-            .file_name()
-            .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned())
-    });
-
-    let rel = base.join(path.trim_start_matches('/'));
-    let vfs = state.engine.vfs();
-    let (backend, backend_rel) = {
-        let tree = vfs
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (backend, backend_rel) = tree.resolve(&rel);
-        (backend.clone(), backend_rel)
-    };
-
-    // If the parent exists, use `create_dir_with_parent` to avoid a full walk;
-    // otherwise fall back to `create_dir`.
-    let parent_rel = backend_rel
-        .parent()
-        .map(FsPath::to_path_buf)
-        .unwrap_or_default();
-
-    let created = if parent_rel.as_os_str().is_empty() {
-        backend
-            .create_dir(&backend_rel)
-            .await
-            .map_err(|e| write_error(&e, "create directory"))?
-    } else {
-        match backend.metadata(&parent_rel).await {
-            Ok(parent) => backend
-                .create_dir_with_parent(&dir_name, &FileId(parent.id.0.clone()))
-                .await
-                .map_err(|e| write_error(&e, "create directory"))?,
-            Err(e) => {
-                return Err(ApiError::not_found(format!(
-                    "parent directory not found: {e}"
-                )));
-            }
-        }
-    };
-
-    Ok((
-        StatusCode::CREATED,
-        Json(engine_entry_to_schema(&path, &created, None)),
-    )
-        .into_response())
-}
-
-/// Request body for moving/renaming an entry.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-struct MoveEntryBody {
-    /// The source path within the folder.
-    from: String,
-    /// The destination path within the folder.
-    to: String,
-}
-
-/// `POST /v1/folders/{folder}/move` — capability: `data:write`. Moves or
-/// renames an entry from `from` to `to` within the folder.
-async fn move_entry_handler(
-    State(state): State<AppState>,
-    session: Session,
-    Path(folder): Path<String>,
-    Json(body): Json<MoveEntryBody>,
-) -> Result<Response, ApiError> {
-    require_data_plane_ready(&state)?;
-    session.require(
-        &state,
-        Capability::DataWrite,
-        &Scope::folder(folder.clone()),
-    )?;
-    let base = require_known_folder(&state, &folder)?;
-
-    let src_rel = base.join(body.from.trim_start_matches('/'));
-    let dst_rel = base.join(body.to.trim_start_matches('/'));
-    let vfs = state.engine.vfs();
-    let (backend, backend_src, backend_dst) = {
-        let tree = vfs
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (src_backend, src_rel) = tree.resolve(&src_rel);
-        let (dst_backend, dst_rel) = tree.resolve(&dst_rel);
-        if !Arc::ptr_eq(src_backend, dst_backend) {
-            return Err(ApiError::unprocessable(
-                "cross-backend moves are not supported through this route",
-            ));
-        }
-        (src_backend.clone(), src_rel, dst_rel)
-    };
-
-    let moved = backend
-        .move_entry(&backend_src, &backend_dst)
-        .await
-        .map_err(|e| write_error(&e, "move entry"))?;
-    let moved_etag = if moved.is_dir {
-        None
-    } else {
-        file_etag(backend.as_ref(), &backend_dst, &moved).await?
-    };
-
-    Ok((
-        StatusCode::OK,
-        Json(engine_entry_to_schema(&body.to, &moved, moved_etag)),
-    )
-        .into_response())
 }
 
 /// `GET /v1/folders/{folder}/archive` — capability: `data:read`. Streams a
