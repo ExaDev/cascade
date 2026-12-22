@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::adopt_run::Outcome;
+use super::run::Outcome;
 
 /// Finished files between two reports.
 pub const PROGRESS_EVERY_FILES: u64 = 1000;
@@ -29,7 +29,7 @@ impl Default for ProgressInterval {
 }
 
 /// One progress report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
     /// Files finished, whatever their outcome.
     pub files_done: u64,
@@ -80,6 +80,20 @@ impl Progress {
     /// The report as one line of JSON, an object with a field for each count; a rate not yet known is `null`.
     #[must_use]
     pub fn json_line(&self) -> String {
+        self.fields().to_string()
+    }
+
+    /// The report as a progress note of an operation: the same fields as [`Progress::json_line`] plus `text`, the line [`Progress::text_line`] gives, which is what a terminal shows when it does not print JSON.
+    #[must_use]
+    pub fn note(&self) -> serde_json::Value {
+        let mut note = self.fields();
+        if let Some(fields) = note.as_object_mut() {
+            fields.insert("text".to_owned(), self.text_line().into());
+        }
+        note
+    }
+
+    fn fields(&self) -> serde_json::Value {
         serde_json::json!({
             "files_done": self.files_done,
             "files_total": self.files_total,
@@ -93,7 +107,6 @@ impl Progress {
             "bytes_per_second": self.bytes_per_second,
             "files_per_second": self.files_per_second,
         })
-        .to_string()
     }
 }
 
@@ -125,7 +138,7 @@ pub fn human_bytes(bytes: u64) -> String {
 }
 
 /// The running totals of an adoption and the point of its last report, which decide when the next report is due.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct ProgressTracker {
     interval: ProgressInterval,
     started: Instant,
@@ -205,10 +218,10 @@ impl ProgressTracker {
         self.last_at = now;
         self.last_files = self.report.files_done;
         self.last_bytes = self.report.bytes_done;
-        self.report.clone()
+        self.report
     }
 }
 
 #[cfg(test)]
-#[path = "adopt_progress_tests.rs"]
+#[path = "progress_tests.rs"]
 mod tests;

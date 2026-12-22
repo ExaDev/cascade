@@ -31,6 +31,39 @@ version 1; kind query; needs `status:read`; idempotent; offered on the command l
 | `top_level` | object | yes | Files and bytes per top-level entry of the root. |
 | `unreadable` | array | yes | Entries the walk could not read, with the reason. |
 
+## `adopt.run`
+
+Adopt a directory. Copy a directory's files into a shared tree over WebDAV without replacing anything already there. A file whose path holds the same bytes is skipped; one whose path holds other bytes is stored under .hosts/<origin>/<path>. Running it again changes nothing, so a stopped run is finished by running it again. A path that is taken is compared by the content digest the server sends, so no stored content is downloaded; only a server that sends no digest has the content read back. Progress (files and bytes done, each outcome, the rate) is reported every 1000 files or 10 seconds.
+
+version 1; kind operation; needs `data:write`; idempotent; offered on the command line and over local MCP only.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `concurrency` | integer | no | Files stored at once. |
+| `dir` | string | yes | The directory to adopt. It is only read. |
+| `dry_run` | boolean | no | Compare against the shared tree and report what would be stored, without writing anything. |
+| `keep_regenerable` | boolean | no | Index the directories a build or a package manager recreates instead of leaving them out. Credential files are always left out. |
+| `origin` | string | yes | Name of this host, used in the variant path `.hosts/<origin>/` (letters, digits, `.`, `_`, `-`). |
+| `url` | string | yes | Base URL of the shared tree's `WebDAV` endpoint, with a trailing slash. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `added` | integer | yes | Files stored at their own path. |
+| `bytes_stored` | integer | yes | Bytes of the files stored, at either path. |
+| `cancelled` | boolean | yes | The run was stopped before every file was offered. |
+| `dry_run` | boolean | yes | Nothing was written. |
+| `failed` | array | yes | Files that could not be adopted and entries that could not be read. |
+| `identical` | integer | yes | Files already stored with the same bytes. |
+| `root` | string | yes | The directory, resolved. |
+| `skipped_dirs` | integer | yes | Directories the exclusions left out, never entered. |
+| `skipped_files` | integer | yes | Files the exclusions left out. |
+| `symlinks` | integer | yes | Symbolic links met and not followed. |
+| `variants` | integer | yes | Files stored under `.hosts/<origin>/` because their path holds other bytes. |
+
 ## `audit.list`
 
 Management audit log. Every refusal and every change made through the management plane, oldest first. A row names the capability and never its input.

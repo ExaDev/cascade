@@ -22,6 +22,10 @@ fn overrides() -> Overrides {
             id("adopt.plan"),
             Naming::new(["adopt", "plan"]).positional("dir"),
         )
+        .name(
+            id("adopt.run"),
+            Naming::new(["adopt", "run"]).positional("dir"),
+        )
         .name(id("audit.list"), Naming::new(["grant", "audit"]))
         .name(
             id("grant.add"),
@@ -177,6 +181,7 @@ fn overrides() -> Overrides {
         .human(id("file.move"), files::moved_text)
         .human(id("file.remove"), files::removed_text)
         .human(id("adopt.plan"), cascade_capabilities::adopt::human)
+        .human(id("adopt.run"), cascade_capabilities::adopt::run_text)
 }
 
 /// The registry over the node whose files are in `config_dir`.
@@ -217,13 +222,29 @@ pub fn derived() -> Result<Derived> {
 /// Runs a derived command against the node `ctx` names, prints its result, and returns the exit code.
 pub async fn run(ctx: &CliContext, derived: &Derived, call: &Invocation) -> Result<i32> {
     let dispatcher = dispatcher(ctx.config_dir.clone())?;
+    let (notes, mut progress) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    // A local call is not recorded, so its handler's progress notes arrive here as they are sent and go to standard error: each note's `text` line, or with `--json` the note as one JSON object without it. The channel closes when the dispatch drops its cancellation, which ends the printer.
+    let json = call.json;
+    let printer = tokio::spawn(async move {
+        while let Some(mut note) = progress.recv().await {
+            if json {
+                if let Some(fields) = note.as_object_mut() {
+                    fields.remove("text");
+                }
+                eprintln!("{note}");
+            } else if let Some(text) = note.get("text").and_then(serde_json::Value::as_str) {
+                eprintln!("{text}");
+            }
+        }
+    });
     let result = invoke(
         &dispatcher,
         call,
         cascade_capabilities::LOCAL_OWNER,
-        cancellation().1,
+        cancellation().1.with_progress(notes),
     )
     .await;
+    printer.await?;
     let rendered = derived.render(call, &result);
     print!("{}", rendered.stdout);
     eprint!("{}", rendered.stderr);
@@ -725,7 +746,6 @@ mod parity {
 
     /// Commands that will be capabilities, and the item in the plan that makes each one. Each leaves this table when its capability lands and the command is derived.
     const PENDING: &[(&str, &str)] = &[
-        ("adopt run", "O09 adopt.run"),
         ("cat", "W3 file content"),
         ("cp", "W3 file content"),
         (

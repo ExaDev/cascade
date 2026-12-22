@@ -606,28 +606,6 @@ cascade adopt manifest [OPTIONS] <DIR>
 | `<DIR>` | yes | The directory to list |
 | `--keep-regenerable` | no | List the directories a build or a package manager recreates instead of leaving them out; credential files are always left out |
 
-#### `cascade adopt run`
-
-Copy a directory's files into a shared tree over `WebDAV` without replacing anything already there
-
-A file whose path holds the same bytes is skipped. A file whose path holds other bytes is stored under `.hosts/<origin>/<path>`, so every host's bytes stay readable. Running it again changes nothing. The directory itself is only read.
-
-A path that is taken is compared by the content digest the server sends, so no stored content is downloaded; only a server that sends no digest has the content read back. Progress (files and bytes done, each outcome, the rate) is reported on standard error every 1000 files or 10 seconds.
-
-```
-cascade adopt run [OPTIONS] --url <URL> --origin <ORIGIN> <DIR>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<DIR>` | yes | The directory to adopt |
-| `--url <URL>` | yes | Base URL of the shared tree's `WebDAV` endpoint, with a trailing slash |
-| `--origin <ORIGIN>` | yes | Name of this host, used in the variant path `.hosts/<origin>/` (letters, digits, `.`, `_`, `-`) |
-| `--keep-regenerable` | no | Index the directories a build or a package manager recreates instead of leaving them out; credential files are always left out |
-| `--concurrency <CONCURRENCY>` | no | Files stored at once Default: `8`. |
-| `--dry-run` | no | Compare against the shared tree and report what would be stored, without writing anything |
-| `--json` | no | Write each progress report to standard error, and the final report to standard output, as one JSON object per line instead of text |
-
 #### `cascade adopt plan`
 
 What adopting a directory would index, without reading content or writing anything: the files and bytes, what the exclusions leave out, and the largest files.
@@ -642,6 +620,26 @@ cascade adopt plan [OPTIONS] [DIR]
 | `--keep-regenerable <KEEP_REGENERABLE>` | no | Index the directories a build or a package manager recreates (`node_modules`, `target` beside a `Cargo.toml`, virtual environments, caches) instead of leaving them out. Credential files are always left out. |
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
+
+#### `cascade adopt run`
+
+Copy a directory's files into a shared tree over WebDAV without replacing anything already there. A file whose path holds the same bytes is skipped; one whose path holds other bytes is stored under .hosts/<origin>/<path>. Running it again changes nothing, so a stopped run is finished by running it again. A path that is taken is compared by the content digest the server sends, so no stored content is downloaded; only a server that sends no digest has the content read back. Progress (files and bytes done, each outcome, the rate) is reported every 1000 files or 10 seconds.
+
+```
+cascade adopt run [OPTIONS] [DIR]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--concurrency <CONCURRENCY>` | no | Files stored at once. |
+| `<DIR>` | no | The directory to adopt. It is only read. |
+| `--dry-run <DRY_RUN>` | no | Compare against the shared tree and report what would be stored, without writing anything. |
+| `--keep-regenerable <KEEP_REGENERABLE>` | no | Index the directories a build or a package manager recreates instead of leaving them out. Credential files are always left out. |
+| `--origin <ORIGIN>` | no | Name of this host, used in the variant path `.hosts/<origin>/` (letters, digits, `.`, `_`, `-`). |
+| `--url <URL>` | no | Base URL of the shared tree's `WebDAV` endpoint, with a trailing slash. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
 
 ### `cascade grant`
 

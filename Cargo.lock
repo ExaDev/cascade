@@ -539,7 +539,6 @@ dependencies = [
  "shellexpand",
  "tempfile",
  "tokio",
- "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
@@ -687,6 +686,7 @@ name = "cascade-capabilities"
 version = "0.1.181"
 dependencies = [
  "anyhow",
+ "async-trait",
  "cascade-backend-local",
  "cascade-backend-p2p",
  "cascade-config",
@@ -694,6 +694,7 @@ dependencies = [
  "cascade-exec",
  "cascade-node-config",
  "cascade-p2p",
+ "cascade-presenter-webdav",
  "cascade-replica",
  "chrono",
  "flate2",
@@ -701,12 +702,15 @@ dependencies = [
  "herald",
  "herald-boundary",
  "herald-conformance",
+ "reqwest",
  "schemars",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tar",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml 1.1.2+spec-1.1.0",
 ]
 

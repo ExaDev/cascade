@@ -1,6 +1,12 @@
-//! Test module for `adopt_remote.rs`, declared from there so it stays a child module.
+//! Test module for `webdav.rs`, declared from there so it stays a child module.
 //!
 //! The server below is the smallest `WebDAV` peer that answers the way the Cascade server does for the five requests an adoption makes: `PUT` with `If-None-Match: *`, `MKCOL`, `HEAD` (with the content digest header when the tree is given a digest form, as a store that derives one sends it) and `GET`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -413,15 +419,17 @@ async fn a_rerun_over_stored_data_reads_no_stored_content() {
         .unwrap()
         .files
         .insert("shared/a.txt".to_string(), b"other host".to_vec());
+    let (_stop, cancel) = herald::cancellation();
     let adopt = || {
-        super::super::adopt_run::run_adoption(
+        super::super::run::run_adoption(
             Arc::clone(&remote),
             "alpha",
             dir.path(),
             &[],
             2,
             true,
-            super::super::adopt_run::tests::unwatched(),
+            super::super::run::tests::unwatched(),
+            &cancel,
         )
     };
     let first = adopt().await.unwrap();

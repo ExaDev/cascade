@@ -17,7 +17,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
 
-use super::adopt_run::{Probe, Put, Remote};
+use super::run::{Probe, Put, Remote};
 
 /// How long a connection or a stalled transfer may wait before the request fails.
 const IO_TIMEOUT: Duration = Duration::from_mins(2);
@@ -228,9 +228,9 @@ impl Remote for WebDavRemote {
 }
 
 #[cfg(test)]
-#[path = "adopt_remote_tests.rs"]
+#[path = "webdav_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "adopt_remote_server_tests.rs"]
+#[path = "webdav_server_tests.rs"]
 mod server_tests;
