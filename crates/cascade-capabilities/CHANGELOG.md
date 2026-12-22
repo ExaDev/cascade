@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.183](https://github.com/ExaDev/cascade/compare/cascade-capabilities-v0.1.182...cascade-capabilities-v0.1.183) - 2026-12-22
+
+### Added
+
+- *(wasm)* the worker answers capabilities from the registry's contracts
+- *(cascade)* run adoptions as the adopt.run capability
+- *(cascade)* the daemon offers one capability registry to its HTTP API and its peers
+- *(capabilities)* serve the registry to peers as the device the handshake named
+- *(capabilities)* folder.replication.watch, folder.changes and sync.progress subscriptions
+- *(capabilities)* session.describe, peer.list and config.push
+- *(capabilities)* terminal and process sessions as stream capabilities
+- *(capabilities)* file.read, file.write and file.archive as content capabilities
+- *(capabilities)* daemon.stop, daemon.restart, backend.add and backend.remove
+- *(capabilities)* file.mkdir, file.move and file.remove
+- *(capabilities)* folder reads as capabilities
+- *(capabilities)* config.show and config.validate as capabilities
+- *(capabilities)* replicas as capabilities
+- *(capabilities)* share and token management as capabilities
+- *(capabilities)* confer and withdraw grants as capabilities
+- *(web-api)* serve the capability registry beside the hand-written routes
+- *(capabilities)* a verified owner has the authority of the node
+- *(capabilities)* lifecycle policies as capabilities
+- *(capabilities)* list grants, tokens and the audit log as capabilities
+- *(capabilities)* pin and cache as capabilities, and derive their commands
+- *(capabilities)* authorise by the node's grants and audit before the effect
+- *(capabilities)* declare the first reads once and derive their commands
+
+### Fixed
+
+- *(presenter-webdav)* store a PUT body without holding it in memory
+- *(capabilities)* compare the capability reference without its line endings
+- *(exec)* a pseudo-terminal session's exit no longer waits for end of file
+- *(capabilities)* pin.list needs status:read, and check every name
+- *(capabilities)* declare no content on the reads
+
+### Other
+
+- release v0.1.182 [skip ci]
+- *(cascade)* keep the source files under the length cap and link the docs
+- release v0.1.181 [skip ci]
+- *(cascade)* follow the exec crate's released version
+- generate the capability reference and check the contract against the router
+- move the node's config.toml into its own crate
+- release v0.1.180 [skip ci]
+- depend on Herald's release tag through one workspace entry
+
 ## [0.1.182](https://github.com/ExaDev/cascade/compare/cascade-capabilities-v0.1.181...cascade-capabilities-v0.1.182) - 2026-12-22
 
 ### Added

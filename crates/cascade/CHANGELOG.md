@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.183](https://github.com/ExaDev/cascade/compare/cascade-v0.1.182...cascade-v0.1.183) - 2026-12-22
+
+### Added
+
+- *(wasm)* the worker answers capabilities from the registry's contracts
+- *(web-api)* serve the registry to agents at /mcp
+
+### Fixed
+
+- *(presenter-webdav)* store a PUT body without holding it in memory
+
 ## [0.1.182](https://github.com/ExaDev/cascade/compare/cascade-v0.1.181...cascade-v0.1.182) - 2026-12-22
 
 ### Added
