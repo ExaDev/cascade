@@ -49,6 +49,7 @@ use cascade_config::{CascadeConfig, Reads, ScopeClass, Writers};
 use super::policy::{ScopePolicy, commit_with_policy, volume_class_disabled};
 use super::{Commit, CommitError, CommitOutcome, Committed, ContentVersion, Fence, Precondition};
 use crate::backend::{Backend, BackendError};
+use crate::digest::ContentDigest;
 use crate::types::{Change, Cursor, FileEntry, FileId, Quota};
 
 /// How long a `.cascade` layer read from a backend is reused.
@@ -571,6 +572,17 @@ impl Backend for ScopedBackend {
 
     async fn committed_version(&self, path: &Path) -> anyhow::Result<Option<ContentVersion>> {
         self.inner.committed_version(path).await
+    }
+
+    /// The inner backend's digest, except in a volume scope, which offers
+    /// none: its content is refused to every reader, and a client offered no
+    /// digest falls back to a read, which the scope then refuses.
+    async fn content_digest(&self, path: &Path) -> anyhow::Result<Option<ContentDigest>> {
+        let policy = self.policy.policy_for(path).await?;
+        if policy.class == ScopeClass::Volume && !is_cascade_file(path) {
+            return Ok(None);
+        }
+        self.inner.content_digest(path).await
     }
 
     /// A conditional delete is admitted as any delete is.

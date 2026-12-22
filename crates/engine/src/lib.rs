@@ -10,6 +10,7 @@
 //! Cascade engine — core types, backend trait, VFS tree, state database.
 
 pub mod backend;
+pub mod digest;
 // The cache manager and sync runner are daemon-level concerns: they schedule
 // background work, flush dirty files, and run eviction sweeps. A wasm32 build
 // uses the storage `_sync` helpers directly and has no need for these modules.
