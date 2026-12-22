@@ -2219,8 +2219,8 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "herald"
-version = "0.1.2"
-source = "git+https://github.com/ExaDev/herald?branch=main#4845cdc3d2ae2939dd542e55cc287c1c9ee59853"
+version = "0.1.3"
+source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
 dependencies = [
  "hmac",
  "jsonschema",
@@ -2234,7 +2234,7 @@ dependencies = [
 [[package]]
 name = "herald-boundary"
 version = "0.1.2"
-source = "git+https://github.com/ExaDev/herald?branch=main#4845cdc3d2ae2939dd542e55cc287c1c9ee59853"
+source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
 dependencies = [
  "axum",
  "herald",
@@ -2245,7 +2245,7 @@ dependencies = [
 [[package]]
 name = "herald-cli"
 version = "0.1.2"
-source = "git+https://github.com/ExaDev/herald?branch=main#4845cdc3d2ae2939dd542e55cc287c1c9ee59853"
+source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
 dependencies = [
  "clap",
  "herald",
@@ -2255,7 +2255,7 @@ dependencies = [
 [[package]]
 name = "herald-conformance"
 version = "0.1.2"
-source = "git+https://github.com/ExaDev/herald?branch=main#4845cdc3d2ae2939dd542e55cc287c1c9ee59853"
+source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
 dependencies = [
  "axum",
  "herald",
@@ -2271,7 +2271,7 @@ dependencies = [
 [[package]]
 name = "herald-http"
 version = "0.1.2"
-source = "git+https://github.com/ExaDev/herald?branch=main#4845cdc3d2ae2939dd542e55cc287c1c9ee59853"
+source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
 dependencies = [
  "axum",
  "futures-util",
@@ -2286,7 +2286,7 @@ dependencies = [
 [[package]]
 name = "herald-mcp"
 version = "0.1.2"
-source = "git+https://github.com/ExaDev/herald?branch=main#4845cdc3d2ae2939dd542e55cc287c1c9ee59853"
+source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2302,7 +2302,7 @@ dependencies = [
 [[package]]
 name = "herald-sqlite"
 version = "0.1.1"
-source = "git+https://github.com/ExaDev/herald?branch=main#4845cdc3d2ae2939dd542e55cc287c1c9ee59853"
+source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
 dependencies = [
  "herald",
  "rusqlite",

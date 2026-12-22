@@ -25,14 +25,14 @@ flate2 = "1"
 ring = "0.17"
 anyhow.workspace = true
 cascade-capabilities = { path = "../cascade-capabilities" }
-herald = { git = "https://github.com/ExaDev/herald", branch = "main" }
-herald-boundary = { git = "https://github.com/ExaDev/herald", branch = "main" }
-herald-http = { git = "https://github.com/ExaDev/herald", branch = "main" }
+herald = { workspace = true }
+herald-boundary = { workspace = true }
+herald-http = { workspace = true }
 
 [dev-dependencies]
 cascade-backend-local = { path = "../backend-local" }
 cascade-backend-p2p = { path = "../backend-p2p" }
-herald-sqlite = { git = "https://github.com/ExaDev/herald", branch = "main" }
+herald-sqlite = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 toml.workspace = true

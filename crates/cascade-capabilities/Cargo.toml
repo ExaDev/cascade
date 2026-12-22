@@ -9,7 +9,7 @@ license.workspace = true
 cascade-backend-local = { path = "../backend-local" }
 cascade-engine = { path = "../engine" }
 chrono = { workspace = true, features = ["serde"] }
-herald = { git = "https://github.com/ExaDev/herald", branch = "main" }
+herald = { workspace = true }
 schemars = "1"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -19,7 +19,7 @@ tokio.workspace = true
 workspace = true
 
 [dev-dependencies]
-herald-boundary = { git = "https://github.com/ExaDev/herald", branch = "main" }
-herald-conformance = { git = "https://github.com/ExaDev/herald", branch = "main" }
+herald-boundary = { workspace = true }
+herald-conformance = { workspace = true }
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
