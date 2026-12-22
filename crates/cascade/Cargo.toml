@@ -10,7 +10,7 @@ path = "src/main.rs"
 [features]
 # Serve the typed HTTP JSON API for the PWA. Off by default so `axum` does not
 # build when the operator never passes `--web`.
-web = ["dep:cascade-web-api", "dep:herald-sqlite"]
+web = ["dep:cascade-web-api"]
 # Serve the capabilities to agents as an MCP server (`cascade mcp`). Off by default so the MCP SDK does not build for a plain node.
 mcp = ["dep:herald-mcp"]
 
@@ -54,7 +54,7 @@ cascade-capabilities = { path = "../cascade-capabilities" }
 herald-mcp = { workspace = true, optional = true }
 herald = { workspace = true }
 herald-cli = { workspace = true }
-herald-sqlite = { workspace = true, optional = true }
+herald-sqlite = { workspace = true }
 cascade-exec = { version = "0.1.181", path = "../exec" }
 
 [target.'cfg(unix)'.dependencies]

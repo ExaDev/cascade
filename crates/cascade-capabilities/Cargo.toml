@@ -28,6 +28,7 @@ tokio.workspace = true
 workspace = true
 
 [dev-dependencies]
+cascade-backend-p2p = { path = "../backend-p2p" }
 flate2 = "1"
 herald-boundary = { workspace = true }
 herald-conformance = { workspace = true }

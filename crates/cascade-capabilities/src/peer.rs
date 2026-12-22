@@ -45,7 +45,7 @@ impl std::fmt::Debug for PeerService {
 impl PeerService {
     /// Offer the registry `service` to peers of `node`.
     #[must_use]
-    pub fn new(node: Arc<Node>, service: Arc<Service>) -> Self {
+    pub const fn new(node: Arc<Node>, service: Arc<Service>) -> Self {
         Self { node, service }
     }
 }
