@@ -6,8 +6,8 @@
 //! flag.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use cascade_capabilities::served::ServedByCaller;
 use cascade_engine::engine::NativeEngine;

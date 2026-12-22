@@ -8,6 +8,7 @@ pub mod cache;
 pub mod config;
 pub mod content;
 pub mod daemon;
+pub mod exec;
 pub mod files;
 pub mod folders;
 pub mod grants;
@@ -269,6 +270,9 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
     }
     for (contract, handler) in content::capabilities(node) {
         dispatcher.register_content(contract, handler)?;
+    }
+    for (contract, handler) in exec::capabilities(node) {
+        dispatcher.register_stream(contract, handler)?;
     }
     Ok(dispatcher)
 }

@@ -243,6 +243,13 @@ async fn stop_web(runtime: WebRuntimeOpt) {
 #[allow(clippy::unused_async)]
 async fn stop_web(_runtime: WebRuntimeOpt) {}
 
+/// The engine a daemon runs: built from `config`, with the provider that runs the sessions `exec:pty` and `exec:proc` hold authority over. Without it every exec capability fails as unavailable, whoever holds the grant.
+fn daemon_engine(config: EngineConfig) -> Result<Arc<NativeEngine>> {
+    Ok(Arc::new(NativeEngine::new(config)?.with_exec_provider(
+        Arc::new(cascade_exec::LocalExecProvider::new()),
+    )))
+}
+
 /// Resolved optimisation-layer P2P configuration threaded into every
 /// `EngineConfig` at daemon startup.
 ///
@@ -776,7 +783,7 @@ async fn try_fskit(
         p2p_relay_shared_secret: p2p.relay_shared_secret,
         backend_factory: Some(cli_backend_factory(&this_device())),
     };
-    let engine = Arc::new(NativeEngine::new(engine_config)?);
+    let engine = daemon_engine(engine_config)?;
     // Wire the management-plane dispatcher into every backend that serves
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
@@ -947,7 +954,7 @@ async fn try_fileprovider(
         p2p_relay_shared_secret: p2p.relay_shared_secret,
         backend_factory: Some(cli_backend_factory(&this_device())),
     };
-    let engine = Arc::new(NativeEngine::new(engine_config)?);
+    let engine = daemon_engine(engine_config)?;
     // Wire the management-plane dispatcher into every backend that serves
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
@@ -1090,7 +1097,7 @@ async fn try_projfs(
         p2p_relay_shared_secret: p2p.relay_shared_secret,
         backend_factory: Some(cli_backend_factory(&this_device())),
     };
-    let engine = Arc::new(NativeEngine::new(engine_config)?);
+    let engine = daemon_engine(engine_config)?;
     // Wire the management-plane dispatcher into every backend that serves
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
@@ -1237,7 +1244,7 @@ async fn try_webdav(
         p2p_relay_shared_secret: p2p.relay_shared_secret,
         backend_factory: Some(cli_backend_factory(&this_device())),
     };
-    let engine = Arc::new(NativeEngine::new(engine_config)?);
+    let engine = daemon_engine(engine_config)?;
     // Wire the management-plane dispatcher into every backend that serves
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
@@ -1389,7 +1396,7 @@ async fn try_fuse(
         p2p_relay_shared_secret: p2p.relay_shared_secret,
         backend_factory: Some(cli_backend_factory(&this_device())),
     };
-    let engine = Arc::new(NativeEngine::new(engine_config)?);
+    let engine = daemon_engine(engine_config)?;
     // Wire the management-plane dispatcher into every backend that serves
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
@@ -1492,7 +1499,7 @@ async fn try_nfs(
         p2p_relay_shared_secret: p2p.relay_shared_secret,
         backend_factory: Some(cli_backend_factory(&this_device())),
     };
-    let engine = Arc::new(NativeEngine::new(engine_config)?);
+    let engine = daemon_engine(engine_config)?;
     // Wire the management-plane dispatcher into every backend that serves
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
