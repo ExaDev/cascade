@@ -32,6 +32,8 @@ pub struct Caller {
     pub device: DeviceId,
     /// The grant a verified capability token carries, if the caller presented one.
     pub token: Option<Grant>,
+    /// The caller is the node's owner, logged in: a session this node issued to someone who proved control of it. Only an authenticator that has checked the owner-session registry sets this. The owner has the authority of the node itself, as the local operator does, so grants do not limit it.
+    pub owner: bool,
 }
 
 /// Cascade's ports over a node.
@@ -85,13 +87,17 @@ impl Ports {
     }
 
     async fn decide(&self, request: &Request, contract: &Contract) -> bool {
-        let Some(caller) = Self::caller(request) else {
-            // No verified caller: only the local owner, and only for a capability the node knows.
-            return request.identity == LOCAL_OWNER && Self::need(request, contract).is_some();
-        };
+        let caller = Self::caller(request);
         let Some(need) = Self::need(request, contract) else {
             return false;
         };
+        let Some(caller) = caller else {
+            // No verified caller: only the local operator.
+            return request.identity == LOCAL_OWNER;
+        };
+        if caller.owner {
+            return true;
+        }
         let (node, caller) = (Arc::clone(&self.node), caller.clone());
         tokio::task::spawn_blocking(move || {
             let mut grants = node.grants().ok()?;
