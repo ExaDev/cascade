@@ -4,7 +4,7 @@
 
 use super::{CliContext, is_process_alive};
 use anyhow::{Result, anyhow};
-use cascade_capabilities::{Node, Ports, cache, exposure, id, node, registry};
+use cascade_capabilities::{Node, Ports, authority, cache, exposure, id, node, registry};
 use herald::{Dispatcher, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
 use std::{path::PathBuf, sync::Arc};
@@ -19,6 +19,7 @@ fn overrides() -> Overrides {
             id("adopt.plan"),
             Naming::new(["adopt", "plan"]).positional("dir"),
         )
+        .name(id("audit.list"), Naming::new(["grant", "audit"]))
         .name(id("pin.add"), Naming::new(["pin"]).positional("path_glob"))
         .name(
             id("pin.remove"),
@@ -36,6 +37,9 @@ fn overrides() -> Overrides {
         .human(id("node.status"), node::status_text)
         .human(id("backend.list"), node::backends_text)
         .human(id("pin.list"), node::pins_text)
+        .human(id("grant.list"), authority::grants_text)
+        .human(id("audit.list"), authority::audit_text)
+        .human(id("token.list"), authority::tokens_text)
         .human(id("pin.add"), cache::pinned_text)
         .human(id("pin.remove"), cache::unpinned_text)
         .human(id("cache.stats"), cache::usage_text)
@@ -45,23 +49,23 @@ fn overrides() -> Overrides {
         .human(id("adopt.plan"), cascade_capabilities::adopt::human)
 }
 
-/// The registry over the node whose files are at `db_path` and `pid_path`.
-pub fn dispatcher(db_path: PathBuf, pid_path: PathBuf) -> Result<Dispatcher> {
-    let node = Arc::new(Node::new(db_path, pid_path, is_process_alive));
+/// The registry over the node whose files are in `config_dir`.
+pub fn dispatcher(config_dir: PathBuf) -> Result<Dispatcher> {
+    let node = Arc::new(Node::new(config_dir, is_process_alive));
     registry(&node, &Arc::new(Ports::new(Arc::clone(&node))))
         .map_err(|error| anyhow!("the capability registry is invalid: {error:?}"))
 }
 
 /// The commands derived from the registry. They do not depend on where the node's files are, so they can be built before `--config` is read.
 pub fn derived() -> Result<Derived> {
-    let dispatcher = dispatcher(PathBuf::new(), PathBuf::new())?;
+    let dispatcher = dispatcher(PathBuf::new())?;
     derive(dispatcher.contracts(), &exposure(&dispatcher), &overrides())
         .map_err(|error| anyhow!("the capability commands cannot be derived: {error}"))
 }
 
 /// Runs a derived command against the node `ctx` names, prints its result, and returns the exit code.
 pub async fn run(ctx: &CliContext, derived: &Derived, call: &Invocation) -> Result<i32> {
-    let dispatcher = dispatcher(ctx.db_path.clone(), ctx.pid_path.clone())?;
+    let dispatcher = dispatcher(ctx.config_dir.clone())?;
     let result = invoke(
         &dispatcher,
         call,
@@ -82,7 +86,7 @@ pub async fn serve_mcp(ctx: &CliContext) -> Result<()> {
         runtime::{MemoryOperationStore, Runtime},
         service::{Principal, Service},
     };
-    let dispatcher = Arc::new(dispatcher(ctx.db_path.clone(), ctx.pid_path.clone())?);
+    let dispatcher = Arc::new(dispatcher(ctx.config_dir.clone())?);
     let exposure = exposure(&dispatcher);
     let (runtime, _) = Runtime::open(
         Arc::clone(&dispatcher),
@@ -154,7 +158,7 @@ mod tests {
 
         let derived = derived().unwrap();
         let call = parse(&["pin-list"]);
-        let node = dispatcher(ctx.db_path.clone(), ctx.pid_path.clone()).unwrap();
+        let node = dispatcher(ctx.config_dir.clone()).unwrap();
         let result = invoke(
             &node,
             &call,
@@ -169,7 +173,7 @@ mod tests {
         // A node that has never run is not running, and a read does not create its database.
         let empty = TempDir::new().unwrap();
         let ctx = CliContext::resolve(empty.path().to_str().unwrap()).unwrap();
-        let node = dispatcher(ctx.db_path.clone(), ctx.pid_path.clone()).unwrap();
+        let node = dispatcher(ctx.config_dir.clone()).unwrap();
         let call = parse(&["status"]);
         let result = invoke(
             &node,
@@ -252,12 +256,9 @@ mod parity {
         ("share list", "Q09 share.list"),
         ("share revoke", "O06 share.revoke"),
         ("grant add", "O06 grant.add"),
-        ("grant list", "Q09 grant.list"),
         ("grant revoke", "O06 grant.revoke"),
-        ("grant audit", "Q09 audit.list"),
         ("token issue", "O06 token.issue"),
         ("token revoke", "O06 token.revoke"),
-        ("token list", "Q09 token.list"),
         ("adopt run", "O09 adopt.run"),
         ("ls", "Q03 folder.children"),
         ("cat", "W3 file content"),

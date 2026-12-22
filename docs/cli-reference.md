@@ -211,57 +211,6 @@ cascade share revoke [OPTIONS] <PEER_DEVICE_ID> <FOLDER>
 | `<FOLDER>` | yes | Folder path |
 | `--direction <DIRECTION>` | no | Restrict revocation to a specific direction (read-only, write-only, read-write) |
 
-### `cascade grant`
-
-Administer the capability grants this node confers on remote managers
-
-```
-cascade grant <COMMAND>
-```
-
-#### `cascade grant add`
-
-Grant capabilities to a device over a scope
-
-```
-cascade grant add [OPTIONS] --cap <CAP> --scope <SCOPE> <DEVICE_ID>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<DEVICE_ID>` | yes | Device ID of the grantee |
-| `--cap <CAP>` | yes | Comma-separated capabilities (e.g. status:read,pin:write) |
-| `--scope <SCOPE>` | yes | Scope: a path prefix, or `*` for node-wide |
-| `--expires <EXPIRES>` | no | Optional RFC 3339 expiry timestamp |
-
-#### `cascade grant list`
-
-List every grant held on this node
-
-```
-cascade grant list
-```
-
-#### `cascade grant revoke`
-
-Revoke a grant by its ID
-
-```
-cascade grant revoke <GRANT_ID>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<GRANT_ID>` | yes | Grant ID (as shown by `grant list`) |
-
-#### `cascade grant audit`
-
-Print the management audit log
-
-```
-cascade grant audit
-```
-
 ### `cascade remote`
 
 Administer a remote node by its device ID
@@ -500,49 +449,6 @@ cascade remote shell [OPTIONS]
 | --- | --- | --- |
 | `--cwd <CWD>` | no | Working directory — the scope the exec:pty grant covers |
 | `--shell <SHELL>` | no | Shell to launch (absent uses the node's default) |
-
-### `cascade token`
-
-Issue, revoke, and list signed capability tokens this node confers
-
-```
-cascade token <COMMAND>
-```
-
-#### `cascade token issue`
-
-Mint a token for a bearer device and print its JSON
-
-```
-cascade token issue --cap <CAP> --scope <SCOPE> --expires <EXPIRES> <BEARER>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<BEARER>` | yes | Device ID of the bearer the token authorises |
-| `--cap <CAP>` | yes | Capability conferred (e.g. status:read, pin:write) |
-| `--scope <SCOPE>` | yes | Scope: a path prefix, or `*` for node-wide |
-| `--expires <EXPIRES>` | yes | RFC 3339 expiry timestamp (a token always expires) |
-
-#### `cascade token revoke`
-
-Revoke a token by its id
-
-```
-cascade token revoke <TOKEN_ID>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<TOKEN_ID>` | yes | Token ID (as printed by `token issue` / `token list`) |
-
-#### `cascade token list`
-
-List every token this node has issued
-
-```
-cascade token list
-```
 
 ### `cascade service`
 
@@ -793,6 +699,67 @@ cascade adopt plan [OPTIONS]
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 
+### `cascade grant`
+
+Administer the capability grants this node confers on remote managers
+
+```
+cascade grant <COMMAND>
+```
+
+#### `cascade grant add`
+
+Grant capabilities to a device over a scope
+
+```
+cascade grant add [OPTIONS] --cap <CAP> --scope <SCOPE> <DEVICE_ID>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<DEVICE_ID>` | yes | Device ID of the grantee |
+| `--cap <CAP>` | yes | Comma-separated capabilities (e.g. status:read,pin:write) |
+| `--scope <SCOPE>` | yes | Scope: a path prefix, or `*` for node-wide |
+| `--expires <EXPIRES>` | no | Optional RFC 3339 expiry timestamp |
+
+#### `cascade grant revoke`
+
+Revoke a grant by its ID
+
+```
+cascade grant revoke <GRANT_ID>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<GRANT_ID>` | yes | Grant ID (as shown by `grant list`) |
+
+#### `cascade grant audit`
+
+Every refusal and every change made through the management plane, oldest first. A row names the capability and never its input.
+
+```
+cascade grant audit [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+#### `cascade grant list`
+
+The capability grants held on this node: who may do what, over which scope, until when.
+
+```
+cascade grant list [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
 ### `cascade backend-list`
 
 The backends registered on this node. Their configuration, which can hold credentials, is not shown.
@@ -926,4 +893,52 @@ cascade unpin [OPTIONS] [PATH-GLOB]
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 | `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+### `cascade token`
+
+Issue, revoke, and list signed capability tokens this node confers
+
+```
+cascade token <COMMAND>
+```
+
+#### `cascade token issue`
+
+Mint a token for a bearer device and print its JSON
+
+```
+cascade token issue --cap <CAP> --scope <SCOPE> --expires <EXPIRES> <BEARER>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<BEARER>` | yes | Device ID of the bearer the token authorises |
+| `--cap <CAP>` | yes | Capability conferred (e.g. status:read, pin:write) |
+| `--scope <SCOPE>` | yes | Scope: a path prefix, or `*` for node-wide |
+| `--expires <EXPIRES>` | yes | RFC 3339 expiry timestamp (a token always expires) |
+
+#### `cascade token revoke`
+
+Revoke a token by its id
+
+```
+cascade token revoke <TOKEN_ID>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<TOKEN_ID>` | yes | Token ID (as printed by `token issue` / `token list`) |
+
+#### `cascade token list`
+
+The capability tokens this node issued, and whether each was revoked. A token's signature is never shown.
+
+```
+cascade token list [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
 

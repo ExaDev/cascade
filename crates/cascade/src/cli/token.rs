@@ -45,8 +45,6 @@ pub enum TokenCommand {
         /// The token id (as printed by `token issue` / `token list`).
         token_id: String,
     },
-    /// List every token this node has issued.
-    List,
 }
 
 /// Open the state database.
@@ -87,7 +85,6 @@ pub fn run(ctx: &CliContext, command: TokenCommand) -> Result<()> {
             expires,
         } => issue(ctx, &bearer, &capability, &scope, &expires),
         TokenCommand::Revoke { token_id } => revoke(ctx, &token_id),
-        TokenCommand::List => list(ctx),
     }
 }
 
@@ -204,40 +201,6 @@ fn revoke(ctx: &CliContext, token_id: &str) -> Result<()> {
         );
     } else {
         println!("Token {token_id} was already revoked.");
-    }
-    Ok(())
-}
-
-/// `cascade token list` — list every token this node has issued.
-fn list(ctx: &CliContext) -> Result<()> {
-    let db = open_db(ctx)?;
-    let records = db.list_tokens()?;
-    if records.is_empty() {
-        println!("No tokens issued.");
-        return Ok(());
-    }
-    let revoked = db.revoked_token_ids()?;
-    println!("Issued tokens:");
-    for record in &records {
-        let claims = &record.token.claims;
-        let scope_label = match &claims.scope {
-            Scope::Node => SCOPE_WILDCARD.to_owned(),
-            Scope::Folder { path } => path.clone(),
-        };
-        let status = if revoked.contains(&claims.token_id) {
-            " [revoked]"
-        } else {
-            ""
-        };
-        println!(
-            "  {} {} -> {} over {scope_label} (expires {}){status}",
-            claims.token_id,
-            claims.capability.as_wire(),
-            claims.bearer,
-            claims
-                .expires
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        );
     }
     Ok(())
 }
@@ -386,15 +349,6 @@ mod tests {
         // A second revoke is a no-op, not an error.
         drop(db);
         revoke(&ctx, &token_id).unwrap();
-    }
-
-    #[test]
-    fn list_empty_is_fine() {
-        let dir = TempDir::new().unwrap();
-        let ctx = make_ctx(&dir);
-        seed_p2p_owner(&ctx);
-        let _db = StateDb::open(&ctx.db_path).unwrap();
-        list(&ctx).unwrap();
     }
 
     #[test]

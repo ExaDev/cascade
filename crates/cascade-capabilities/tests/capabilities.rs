@@ -26,11 +26,7 @@ fn seeded(dir: &Path) -> Arc<Node> {
     db.add_pin_rule("photos/**", true, None).unwrap();
     db.add_pin_rule("notes.md", false, None).unwrap();
     std::fs::write(dir.join("cascade.pid"), "4242").unwrap();
-    Arc::new(Node::new(
-        dir.join("state.db"),
-        dir.join("cascade.pid"),
-        alive,
-    ))
+    Arc::new(Node::new(dir.to_path_buf(), alive))
 }
 
 async fn call(node: &Arc<Node>, who: &str, name: &str) -> Result<Outcome, DispatchError> {
@@ -69,15 +65,18 @@ async fn the_registry_builds_and_declares_each_capability_once() {
         names,
         [
             "adopt.plan",
+            "audit.list",
             "backend.list",
             "cache.clear",
             "cache.evict",
             "cache.stats",
             "cache.warm",
+            "grant.list",
             "node.status",
             "pin.add",
             "pin.list",
             "pin.remove",
+            "token.list",
         ]
     );
     for contract in dispatcher.contracts() {
@@ -102,11 +101,7 @@ async fn status_reports_the_running_daemon_and_its_backends() {
 #[tokio::test]
 async fn a_node_that_never_started_is_not_running_and_a_read_creates_nothing() {
     let dir = TempDir::new().unwrap();
-    let node = Arc::new(Node::new(
-        dir.path().join("state.db"),
-        dir.path().join("cascade.pid"),
-        alive,
-    ));
+    let node = Arc::new(Node::new(dir.path().to_path_buf(), alive));
     let status = success(call(&node, LOCAL_OWNER, "node.status").await);
     assert_eq!(
         status,
@@ -127,11 +122,7 @@ async fn a_node_that_never_started_is_not_running_and_a_read_creates_nothing() {
 async fn a_dead_pid_is_not_running() {
     let dir = TempDir::new().unwrap();
     seeded(dir.path());
-    let node = Arc::new(Node::new(
-        dir.path().join("state.db"),
-        dir.path().join("cascade.pid"),
-        |_| false,
-    ));
+    let node = Arc::new(Node::new(dir.path().to_path_buf(), |_| false));
     let status = success(call(&node, LOCAL_OWNER, "node.status").await);
     assert_eq!(status["running"], false);
 }

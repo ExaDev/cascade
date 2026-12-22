@@ -16,11 +16,7 @@ const fn dead(_: u32) -> bool {
 }
 
 fn node(dir: &Path) -> Arc<Node> {
-    Arc::new(Node::new(
-        dir.join("state.db"),
-        dir.join("cascade.pid"),
-        dead,
-    ))
+    Arc::new(Node::new(dir.to_path_buf(), dead))
 }
 
 fn grant(device: &str, capability: Capability, scope: Scope) -> Grant {
@@ -201,12 +197,10 @@ async fn a_request_stops_when_its_audit_row_cannot_be_written() {
     db.insert_grant(&grant("phone", Capability::StatusRead, Scope::Node))
         .unwrap();
     drop(db);
-    // A node whose database path is a directory can be read as absent but never written.
-    let broken = Arc::new(Node::new(
-        dir.path().to_path_buf(),
-        dir.path().join("cascade.pid"),
-        dead,
-    ));
+    // A node whose database path is a directory can be neither read nor written.
+    let unusable = TempDir::new().unwrap();
+    std::fs::create_dir(unusable.path().join("state.db")).unwrap();
+    let broken = Arc::new(Node::new(unusable.path().to_path_buf(), dead));
     let result = run(
         &broken,
         request(Some(device("phone")), "phone", "node.status"),
