@@ -17,12 +17,14 @@
 //! concurrent rows and resolve as before (newer modification time wins, the
 //! other kept as a conflict copy).
 
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use anyhow::Result;
 use cascade_engine::commit::{
     Commit, CommitError, Committed, ContentVersion, Fence, FencingToken, Precondition,
 };
+use cascade_engine::digest::ContentDigest;
 use cascade_p2p::block::{MAX_BLOCK_SIZE, split_data_into};
 use cascade_p2p::protocol::Version;
 
@@ -42,6 +44,17 @@ fn content_version(entry: &IndexEntry) -> Option<ContentVersion> {
                 .join(","),
         )
     })
+}
+
+/// The [`ContentDigest`] of a file row: the SHA-256 of its block hashes at
+/// the row's block size, read from the row without touching the content. A
+/// deleted row and a directory have none.
+fn content_digest(entry: &IndexEntry) -> Option<ContentDigest> {
+    if entry.deleted || entry.is_dir {
+        return None;
+    }
+    NonZeroU32::new(entry.effective_block_size())
+        .map(|block_size| ContentDigest::from_block_hashes(block_size, &entry.block_hashes))
 }
 
 /// A backend-relative path in the index's form: no leading slash.
@@ -223,6 +236,14 @@ impl P2pBackend {
             }])
         })?;
         Ok(())
+    }
+
+    pub(super) fn content_digest_of(&self, path: &Path) -> Result<Option<ContentDigest>> {
+        Ok(self
+            .index
+            .get(&index_path(path)?)?
+            .as_ref()
+            .and_then(content_digest))
     }
 
     pub(super) fn committed_version_of(&self, path: &Path) -> Result<Option<ContentVersion>> {

@@ -56,6 +56,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use cascade_engine::backend::{Backend, BackendError};
 use cascade_engine::commit::{Commit, Committed, ContentVersion, Fence};
+use cascade_engine::digest::ContentDigest;
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use cascade_p2p::block::BlockHash;
 use cascade_p2p::candidate::{Candidate, CandidateKind};
@@ -1288,6 +1289,10 @@ impl Backend for P2pBackend {
 
     async fn committed_version(&self, path: &Path) -> Result<Option<ContentVersion>> {
         self.committed_version_of(path)
+    }
+
+    async fn content_digest(&self, path: &Path) -> Result<Option<ContentDigest>> {
+        self.content_digest_of(path)
     }
 
     async fn advance_fence(&self, fence: &Fence) -> Result<()> {
