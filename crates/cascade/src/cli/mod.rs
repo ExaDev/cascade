@@ -1,4 +1,5 @@
 pub mod adopt;
+pub mod adopt_progress;
 mod adopt_remote;
 pub mod adopt_run;
 pub mod auth;

@@ -1,5 +1,7 @@
 //! `cascade adopt`: bring an existing directory under Cascade without changing it.
 //!
+//! `adopt run` reports its progress on standard error every [`PROGRESS_EVERY_FILES`](super::adopt_progress::PROGRESS_EVERY_FILES) files or [`PROGRESS_EVERY`](super::adopt_progress::PROGRESS_EVERY), as text or, with `--json`, one JSON object per line.
+//!
 //! `adopt plan` reads a directory's entries and file sizes, applies the exclusions adoption would apply and reports what would be indexed. It never opens a file's content and never writes, so it is safe to run on a tree that other tools are using.
 
 use std::path::{Path, PathBuf};
@@ -11,8 +13,9 @@ use cascade_backend_local::preset::Preset;
 use cascade_capabilities::adopt::presets;
 use clap::Subcommand;
 
+use super::adopt_progress::ProgressInterval;
 use super::adopt_remote::WebDavRemote;
-use super::adopt_run::{RunReport, run_adoption};
+use super::adopt_run::{ProgressReports, RunReport, run_adoption};
 
 /// What `cascade adopt` can do.
 #[derive(Debug, Subcommand)]
@@ -32,6 +35,8 @@ pub enum AdoptCommand {
     /// Copy a directory's files into a shared tree over `WebDAV` without replacing anything already there
     ///
     /// A file whose path holds the same bytes is skipped. A file whose path holds other bytes is stored under `.hosts/<origin>/<path>`, so every host's bytes stay readable. Running it again changes nothing. The directory itself is only read.
+    ///
+    /// A path that is taken is compared by the content digest the server sends, so no stored content is downloaded; only a server that sends no digest has the content read back. Progress (files and bytes done, each outcome, the rate) is reported on standard error every 1000 files or 10 seconds.
     Run {
         /// The directory to adopt
         dir: PathBuf,
@@ -55,6 +60,10 @@ pub enum AdoptCommand {
         /// Compare against the shared tree and report what would be stored, without writing anything
         #[arg(long)]
         dry_run: bool,
+
+        /// Write each progress report to standard error, and the final report to standard output, as one JSON object per line instead of text
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -92,6 +101,7 @@ pub async fn run(command: &AdoptCommand) -> Result<()> {
             keep_regenerable,
             concurrency,
             dry_run,
+            json,
         } => {
             let root = dir
                 .canonicalize()
@@ -104,9 +114,23 @@ pub async fn run(command: &AdoptCommand) -> Result<()> {
                 &presets(*keep_regenerable),
                 *concurrency,
                 !dry_run,
+                ProgressReports {
+                    interval: ProgressInterval::default(),
+                    send: Box::new(|progress| {
+                        if *json {
+                            eprintln!("{}", progress.json_line());
+                        } else {
+                            eprintln!("{}", progress.text_line());
+                        }
+                    }),
+                },
             )
             .await?;
-            println!("{}", render_report(&root, &report, *dry_run));
+            if *json {
+                println!("{}", render_report_json(&report, *dry_run));
+            } else {
+                println!("{}", render_report(&root, &report, *dry_run));
+            }
             if report.failed.is_empty() {
                 Ok(())
             } else {
@@ -224,6 +248,28 @@ pub fn render_report(root: &Path, report: &RunReport, dry_run: bool) -> String {
             .map(|(rel, reason)| format!("  {rel}: {reason}")),
     );
     lines.join("\n")
+}
+
+/// An adoption's totals as one line of JSON, with every failure as an object naming its path and reason.
+#[must_use]
+pub fn render_report_json(report: &RunReport, dry_run: bool) -> String {
+    let failed: Vec<serde_json::Value> = report
+        .failed
+        .iter()
+        .map(|(path, reason)| serde_json::json!({ "path": path, "reason": reason }))
+        .collect();
+    serde_json::json!({
+        "dry_run": dry_run,
+        "added": report.added,
+        "identical": report.identical,
+        "variants": report.variants,
+        "bytes_stored": report.bytes_stored,
+        "skipped_dirs": report.skipped_dirs,
+        "skipped_files": report.skipped_files,
+        "symlinks": report.symlinks,
+        "failed": failed,
+    })
+    .to_string()
 }
 
 /// How many failures [`render_report`] names.
