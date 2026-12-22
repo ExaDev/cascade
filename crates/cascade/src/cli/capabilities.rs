@@ -231,36 +231,73 @@ pub async fn run(ctx: &CliContext, derived: &Derived, call: &Invocation) -> Resu
 }
 
 /// How many operations the daemon runs at once, and how many one caller may have running.
-#[cfg(feature = "web")]
 const RUNNING_OPERATIONS: (usize, usize) = (64, 16);
 
 /// The longest one operation may run before the daemon stops it and records it as interrupted.
-#[cfg(feature = "web")]
 const OPERATION_CEILING: std::time::Duration = std::time::Duration::from_hours(1);
 
 /// How many operation records one caller may hold, and how long a finished one is kept, in seconds.
-#[cfg(feature = "web")]
 const OPERATION_RECORDS: (usize, u64) = (10_000, 30 * 24 * 60 * 60);
 
-/// The capability registry for the daemon's HTTP surface: the contracts and handlers over this node, with a durable runtime that records every operation in `operations.db` beside the state database, so a retry with the same key replays the outcome and an operation lost with the daemon reads as unknown after a restart.
+/// The capability registry a running daemon serves to every surface that reaches it from outside: the HTTP API and the node protocol share this one, so a retry with the same key replays the same outcome on either.
+pub struct DaemonRegistry {
+    node: Arc<Node>,
+    service: Arc<herald::service::Service>,
+    #[cfg(feature = "web")]
+    served: Arc<cascade_capabilities::served::ServedByCaller>,
+}
+
+impl DaemonRegistry {
+    /// The record of what each caller read, shared by the registry's file capabilities and any hand-written file route.
+    #[cfg(feature = "web")]
+    #[must_use]
+    pub fn served(&self) -> Arc<cascade_capabilities::served::ServedByCaller> {
+        Arc::clone(&self.served)
+    }
+
+    /// The registry as the HTTP API serves it.
+    #[cfg(feature = "web")]
+    #[must_use]
+    pub fn http(&self) -> cascade_web_api::capabilities::Capabilities {
+        cascade_web_api::capabilities::Capabilities::new(Arc::clone(&self.service))
+    }
+
+    /// Offer the registry to peers, who call it over the node protocol as the device the connection proved.
+    pub async fn offer_to_peers(&self, engine: &Arc<cascade_engine::engine::NativeEngine>) {
+        engine
+            .wire_capability_service(Arc::new(cascade_capabilities::peer::PeerService::new(
+                Arc::clone(&self.node),
+                Arc::clone(&self.service),
+            )))
+            .await;
+    }
+}
+
+/// Opens the capability registry over a running daemon, with a durable runtime that records every operation in `operations.db` beside the state database, so a retry with the same key replays the outcome and an operation lost with the daemon reads as unknown after a restart.
 ///
 /// # Errors
 ///
 /// An error naming what could not be opened: the registry, the operation store, or the runtime.
-#[cfg(feature = "web")]
-pub async fn daemon_capabilities(
+pub async fn daemon_registry(
     ctx: &CliContext,
     engine: &Arc<cascade_engine::engine::NativeEngine>,
-    served: Arc<cascade_capabilities::served::ServedByCaller>,
-) -> Result<cascade_web_api::capabilities::Capabilities> {
+) -> Result<DaemonRegistry> {
     use herald::{
         runtime::{RunningLimit, Runtime, StoreBounds},
         service::Service,
     };
+    let served = Arc::new(cascade_capabilities::served::ServedByCaller::default());
+    // The daemon is the device its engine runs as, which signs the tokens it issues and verifies the ones peers present. A node with no P2P backend has no identity, so those capabilities fail naming that.
+    let identity = engine.device_identity().cloned();
     let node = Arc::new(
         Node::new(ctx.config_dir.clone(), is_process_alive)
+            .with_owner(OwnerIdentity::new(move || {
+                identity.clone().ok_or_else(|| {
+                    "this node has no device identity: configure a P2P backend".to_owned()
+                })
+            }))
             .with_engine(EngineSource::running(Arc::clone(engine)))
-            .with_served(served),
+            .with_served(Arc::clone(&served)),
     );
     let ports = Arc::new(Ports::new(Arc::clone(&node)));
     let dispatcher = Arc::new(
@@ -290,9 +327,12 @@ pub async fn daemon_capabilities(
             "operations the last daemon was running when it stopped now read as unknown"
         );
     }
-    Ok(cascade_web_api::capabilities::Capabilities::new(Arc::new(
-        Service::new(Arc::new(runtime), exposure),
-    )))
+    Ok(DaemonRegistry {
+        node,
+        service: Arc::new(Service::new(Arc::new(runtime), exposure)),
+        #[cfg(feature = "web")]
+        served,
+    })
 }
 
 /// Serves the registry to an MCP client over stdio, as the local owner. Stdout carries protocol traffic only, so nothing else may print to it.

@@ -688,6 +688,7 @@ version = "0.1.181"
 dependencies = [
  "anyhow",
  "cascade-backend-local",
+ "cascade-backend-p2p",
  "cascade-config",
  "cascade-engine",
  "cascade-exec",

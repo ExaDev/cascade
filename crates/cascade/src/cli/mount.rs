@@ -156,9 +156,9 @@ fn validated_web_config(
 /// `web` feature is compiled in and the operator enabled it.
 #[cfg(feature = "web")]
 async fn start_web(
-    ctx: &CliContext,
     engine: &Arc<NativeEngine>,
     web: &WebOptions,
+    registry: &super::capabilities::DaemonRegistry,
 ) -> Result<WebRuntimeOpt> {
     use cascade_web_api::state::{AppState, NodeIdentity, Readiness};
 
@@ -179,16 +179,15 @@ async fn start_web(
     }
 
     let readiness = Readiness::new(chrono::Utc::now());
-    let state = AppState::new(
+    let mut state = AppState::new(
         engine.clone(),
         NodeIdentity::new(identity),
         bind_config,
         readiness.clone(),
     );
     // The hand-written file routes and the file capabilities share one record of what each caller read, so a read by either is the base of that caller's next plain write by either.
-    let capabilities =
-        super::capabilities::daemon_capabilities(ctx, engine, Arc::clone(&state.served)).await?;
-    let state = state.with_capabilities(capabilities);
+    state.served = registry.served();
+    let state = state.with_capabilities(registry.http());
     let handle = cascade_web_api::serve(state)
         .await
         .context("could not bind the HTTP API socket")?;
@@ -202,9 +201,9 @@ async fn start_web(
 #[cfg(not(feature = "web"))]
 #[allow(clippy::unused_async)]
 async fn start_web(
-    _ctx: &CliContext,
     _engine: &Arc<NativeEngine>,
     web: &WebOptions,
+    _registry: &super::capabilities::DaemonRegistry,
 ) -> Result<WebRuntimeOpt> {
     if web.enabled {
         anyhow::bail!(
@@ -788,6 +787,9 @@ async fn try_fskit(
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
     engine.wire_manage_dispatch().await;
+    // One registry serves the HTTP API and the node protocol, so the peers a node trusts reach every capability the browser does, as the device their connection proved.
+    let registry = super::capabilities::daemon_registry(ctx, &engine).await?;
+    registry.offer_to_peers(&engine).await;
 
     // Clone the engine handle for the HTTP API before the engine is moved into
     // the presenter resources; the API server is started only once the winning
@@ -841,7 +843,7 @@ async fn try_fskit(
 
     // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
     // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(ctx, &engine_for_web, web).await?;
+    let web_runtime = start_web(&engine_for_web, web, &registry).await?;
     mark_web_ready(&web_runtime);
 
     run_replicas_until_shutdown(ctx, &replica_backends).await?;
@@ -959,6 +961,9 @@ async fn try_fileprovider(
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
     engine.wire_manage_dispatch().await;
+    // One registry serves the HTTP API and the node protocol, so the peers a node trusts reach every capability the browser does, as the device their connection proved.
+    let registry = super::capabilities::daemon_registry(ctx, &engine).await?;
+    registry.offer_to_peers(&engine).await;
 
     // Clone the engine handle for the HTTP API before the engine is moved into
     // the presenter resources; the API server is started only once the winning
@@ -1031,7 +1036,7 @@ async fn try_fileprovider(
 
     // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
     // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(ctx, &engine_for_web, web).await?;
+    let web_runtime = start_web(&engine_for_web, web, &registry).await?;
     mark_web_ready(&web_runtime);
 
     run_replicas_until_shutdown(ctx, &replica_backends).await?;
@@ -1102,6 +1107,9 @@ async fn try_projfs(
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
     engine.wire_manage_dispatch().await;
+    // One registry serves the HTTP API and the node protocol, so the peers a node trusts reach every capability the browser does, as the device their connection proved.
+    let registry = super::capabilities::daemon_registry(ctx, &engine).await?;
+    registry.offer_to_peers(&engine).await;
 
     // Clone the engine handle for the HTTP API before the engine is moved into
     // the presenter resources; the API server is started only once the winning
@@ -1195,7 +1203,7 @@ async fn try_projfs(
 
     // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
     // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(ctx, &engine_for_web, web).await?;
+    let web_runtime = start_web(&engine_for_web, web, &registry).await?;
     mark_web_ready(&web_runtime);
 
     run_replicas_until_shutdown(ctx, &replica_backends).await?;
@@ -1249,6 +1257,9 @@ async fn try_webdav(
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
     engine.wire_manage_dispatch().await;
+    // One registry serves the HTTP API and the node protocol, so the peers a node trusts reach every capability the browser does, as the device their connection proved.
+    let registry = super::capabilities::daemon_registry(ctx, &engine).await?;
+    registry.offer_to_peers(&engine).await;
 
     // Clone the engine handle for the HTTP API before the engine is moved into
     // the presenter resources; the API server is started only once the winning
@@ -1343,7 +1354,7 @@ async fn try_webdav(
 
     // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
     // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(ctx, &engine_for_web, web).await?;
+    let web_runtime = start_web(&engine_for_web, web, &registry).await?;
     mark_web_ready(&web_runtime);
 
     run_replicas_until_shutdown(ctx, &replica_backends).await?;
@@ -1401,6 +1412,9 @@ async fn try_fuse(
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
     engine.wire_manage_dispatch().await;
+    // One registry serves the HTTP API and the node protocol, so the peers a node trusts reach every capability the browser does, as the device their connection proved.
+    let registry = super::capabilities::daemon_registry(ctx, &engine).await?;
+    registry.offer_to_peers(&engine).await;
 
     // Clone the engine handle for the HTTP API before the engine is moved into
     // the presenter resources; the API server is started only once the winning
@@ -1452,7 +1466,7 @@ async fn try_fuse(
 
     // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
     // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(ctx, &engine_for_web, web).await?;
+    let web_runtime = start_web(&engine_for_web, web, &registry).await?;
     mark_web_ready(&web_runtime);
 
     run_replicas_until_shutdown(ctx, &replica_backends).await?;
@@ -1504,6 +1518,9 @@ async fn try_nfs(
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
     engine.wire_manage_dispatch().await;
+    // One registry serves the HTTP API and the node protocol, so the peers a node trusts reach every capability the browser does, as the device their connection proved.
+    let registry = super::capabilities::daemon_registry(ctx, &engine).await?;
+    registry.offer_to_peers(&engine).await;
 
     // Clone the engine handle for the HTTP API before the engine is moved into
     // the presenter resources; the API server is started only once the winning
@@ -1572,7 +1589,7 @@ async fn try_nfs(
 
     // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
     // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(ctx, &engine_for_web, web).await?;
+    let web_runtime = start_web(&engine_for_web, web, &registry).await?;
     mark_web_ready(&web_runtime);
 
     run_replicas_until_shutdown(ctx, &replica_backends).await?;
