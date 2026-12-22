@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 use crate::commit::FencingToken;
+use crate::digest::{DigestHasher, DigestKind};
 use crate::types::ItemId;
 
 /// What a commit asked for.
@@ -152,6 +153,18 @@ impl Backend for PathBackend {
             .unwrap()
             .get(&path_str(path))
             .map(|(_, v)| ContentVersion::new(v.to_string())))
+    }
+    async fn content_digest(&self, path: &Path) -> anyhow::Result<Option<ContentDigest>> {
+        Ok(self
+            .files
+            .lock()
+            .unwrap()
+            .get(&path_str(path))
+            .map(|(body, _)| {
+                let mut hasher = DigestHasher::new(DigestKind::Sha256);
+                hasher.update(body);
+                hasher.finish()
+            }))
     }
     async fn commit(&self, commit: &Commit<'_>) -> anyhow::Result<Committed> {
         let path = path_str(commit.path);
@@ -577,4 +590,51 @@ async fn a_direct_commit_follows_the_scope_policy() {
     let commits = inner.commits.lock().unwrap().clone();
     assert_eq!(commits[0].fence, Some(lease("sessions", 4)));
     assert_eq!(commits[1].block_size, Some(64 * 1024));
+}
+
+/// The wrapper passes the inner backend's digest through, so a mount reports
+/// what its store derives.
+#[tokio::test]
+async fn a_content_digest_is_the_inner_backends() {
+    let inner = PathBackend::with(&[("docs/a.txt", "one")]);
+    let backend = scoped(&inner);
+    assert_eq!(
+        backend
+            .content_digest(Path::new("docs/a.txt"))
+            .await
+            .unwrap(),
+        inner.content_digest(Path::new("docs/a.txt")).await.unwrap()
+    );
+    assert!(
+        backend
+            .content_digest(Path::new("docs/a.txt"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// A volume scope offers no digest of its content, which it refuses to every
+/// reader, while its own `.cascade` file keeps one.
+#[tokio::test]
+async fn a_volume_scope_offers_no_content_digest() {
+    let inner = PathBackend::with(&[
+        ("vol/.cascade", ":policy class=volume\n"),
+        ("vol/disk.img", "old"),
+    ]);
+    let backend = scoped(&inner);
+    assert_eq!(
+        backend
+            .content_digest(Path::new("vol/disk.img"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        backend
+            .content_digest(Path::new("vol/.cascade"))
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

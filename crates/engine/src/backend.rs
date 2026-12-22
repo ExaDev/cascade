@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::commit::{Commit, CommitError, CommitOutcome, Committed, ContentVersion, Fence};
+use crate::digest::ContentDigest;
 use crate::holdings::{BlockHolder, HolderBlocks, PathHoldings};
 #[cfg(feature = "p2p")]
 use crate::manage::{DataAuthority, ManageDispatch};
@@ -237,6 +238,21 @@ pub trait Backend: Send + Sync {
     async fn committed_version(&self, path: &Path) -> anyhow::Result<Option<ContentVersion>> {
         let _ = path;
         Err(unsupported(self.id(), "committed versions"))
+    }
+
+    /// The digest of the content at `path`, for a client to compare with the
+    /// digest of its own copy instead of reading the stored bytes (see
+    /// [`crate::digest`]). It is read live, never from a listing, since a
+    /// stale digest would report a client's different bytes as already
+    /// stored. `None`, the default, when nothing is at `path` or the backend
+    /// derives no digest a client can compute.
+    ///
+    /// # Errors
+    ///
+    /// The backend cannot be read.
+    async fn content_digest(&self, path: &Path) -> anyhow::Result<Option<ContentDigest>> {
+        let _ = path;
+        Ok(None)
     }
 
     /// Record that a lease with `fence.token` now holds `fence.scope`, so this
