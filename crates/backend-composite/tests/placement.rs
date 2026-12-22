@@ -547,6 +547,15 @@ async fn a_named_peer_that_never_fetches_is_reported_and_passed_over() {
         })
         .await;
     }
+    // A watcher of the writer's replication is woken by each pass that publishes its status.
+    let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener: Arc<cascade_engine::observers::Listener> = {
+        let woken = Arc::clone(&woken);
+        Arc::new(move || {
+            woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
+    assert!(writer.observe_replication(&listener));
     // b is named for the files it ranks top two for; a and c fetch theirs.
     let first = pass(&[&store_a, &store_c, &writer]).await;
     let owed_by_b: Vec<String> = first
@@ -590,6 +599,11 @@ async fn a_named_peer_that_never_fetches_is_reported_and_passed_over() {
     assert_eq!(
         writer.replication_status().as_ref(),
         Some(&report.replication)
+    );
+    // One pass of the writer in the first round, one in each idle round, and those of the last loop.
+    assert_eq!(
+        woken.load(std::sync::atomic::Ordering::SeqCst),
+        usize::try_from(IDLE_PASSES_BEFORE_PROMOTION).unwrap() + passes
     );
     let stalled = &report.replication.stalled_targets;
     assert_eq!(stalled.len(), 1, "{stalled:?}");

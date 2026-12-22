@@ -23,6 +23,7 @@ pub mod served;
 pub mod session;
 pub mod shares;
 pub mod tokens;
+pub mod watch;
 
 pub use node::{EngineSource, Liveness, Node, OwnerIdentity};
 pub use ports::{Caller, LOCAL_OWNER, Ports};
@@ -268,6 +269,13 @@ where
     )
 }
 
+/// A subscription: it reports `E` whenever what it watches changes, until the caller stops listening.
+pub(crate) fn subscription<I: JsonSchema, E: JsonSchema>(declaration: &Declaration) -> Contract {
+    let mut contract = contract::<I, schema::Nothing>(Kind::Subscription, declaration, Flags::READ);
+    contract.event_schema = schema::of::<E>();
+    contract
+}
+
 /// Every capability the node offers, with its handler.
 ///
 /// # Errors
@@ -301,6 +309,9 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
     }
     for (contract, handler) in exec::capabilities(node) {
         dispatcher.register_stream(contract, handler)?;
+    }
+    for (contract, handler) in watch::capabilities(node) {
+        dispatcher.register_subscription(contract, handler)?;
     }
     Ok(dispatcher)
 }

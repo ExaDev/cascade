@@ -342,6 +342,12 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// Run `listener` after each placement pass publishes its status, for as long as the caller keeps the `Arc` alive. Returns whether this backend places copies by policy and so has passes to watch; the default, a backend that does not, registers nothing and returns `false`.
+    fn observe_replication(&self, listener: &Arc<crate::observers::Listener>) -> bool {
+        let _ = listener;
+        false
+    }
+
     /// Whether a commit to this backend can count `target`'s acknowledgement
     /// towards a scope's `durability`. A plain backend acknowledges only for
     /// itself; a composite backend also for each of its targets.

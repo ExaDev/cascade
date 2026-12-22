@@ -55,6 +55,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
+use crate::observers::{Listener, Observers};
 use crate::types::{Change, FileEntry, ItemId};
 
 /// Maximum number of events retained per parent directory.
@@ -93,6 +94,23 @@ struct BackendChangeState {
     next_seq: u64,
     /// Per-parent ring buffers, keyed by the parent's [`ItemId`].
     by_parent: HashMap<ItemId, VecDeque<StampedChange>>,
+    /// What the sync runner has done for this backend.
+    progress: SyncProgress,
+}
+
+/// What the sync runner has done for one backend, counted in work and never in time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncProgress {
+    /// Sync cycles that finished, whether they applied anything or not.
+    pub cycles: u64,
+    /// Changes applied across every cycle.
+    pub changes_applied: u64,
+    /// Changes the latest finished cycle applied.
+    pub last_cycle_changes: usize,
+    /// Cycles that failed.
+    pub failures: u64,
+    /// Why the latest cycle failed, until a later cycle finishes.
+    pub last_error: Option<String>,
 }
 
 impl BackendChangeState {
@@ -225,6 +243,8 @@ type FeedState = Arc<RwLock<HashMap<String, BackendChangeState>>>;
 #[derive(Default)]
 pub struct ChangeFeed {
     state: FeedState,
+    /// Woken after every cycle the runner records, so a watcher need not poll.
+    observers: Observers,
 }
 
 impl std::fmt::Debug for ChangeFeed {
@@ -243,6 +263,7 @@ impl ChangeFeed {
     pub fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(HashMap::new())),
+            observers: Observers::default(),
         }
     }
 
@@ -272,20 +293,51 @@ impl ChangeFeed {
     /// order and persist across calls, so the cursor a presenter holds
     /// stays monotonic from one poll cycle to the next.
     pub fn record(&self, backend_id: &str, changes: &[Change]) {
-        if changes.is_empty() {
-            // Still register the backend so a parent query can distinguish
-            // "backend known, parent empty" from "backend never seen". A
-            // backend with no changes yet should not block the delta path
-            // once changes do arrive.
+        {
+            // A backend with no changes yet is still registered, so a parent query can tell "backend known, parent empty" from "backend never seen", and it does not block the delta path once changes do arrive.
             let mut guard = self.write_state();
-            guard.entry(backend_id.to_string()).or_default();
-            return;
+            let entry = guard.entry(backend_id.to_string()).or_default();
+            for change in changes {
+                entry.file_change(change.clone());
+            }
+            entry.progress.cycles += 1;
+            entry.progress.changes_applied += changes.len() as u64;
+            entry.progress.last_cycle_changes = changes.len();
+            entry.progress.last_error = None;
         }
-        let mut guard = self.write_state();
-        let entry = guard.entry(backend_id.to_string()).or_default();
-        for change in changes {
-            entry.file_change(change.clone());
+        self.notify();
+    }
+
+    /// Note that a sync cycle for `backend_id` failed, so a watcher sees the failure and a later cycle that finishes clears it.
+    pub fn record_failure(&self, backend_id: &str, error: &str) {
+        {
+            let mut guard = self.write_state();
+            let entry = guard.entry(backend_id.to_string()).or_default();
+            entry.progress.failures += 1;
+            entry.progress.last_error = Some(error.to_owned());
         }
+        self.notify();
+    }
+
+    /// What the sync runner has done for each backend it has recorded, by backend id.
+    #[must_use]
+    pub fn progress(&self) -> Vec<(String, SyncProgress)> {
+        let mut all: Vec<_> = self
+            .read_state()
+            .iter()
+            .map(|(id, state)| (id.clone(), state.progress.clone()))
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    }
+
+    /// Run `listener` after every cycle the runner records, for as long as the caller keeps the `Arc` alive.
+    pub fn observe(&self, listener: &Arc<Listener>) {
+        self.observers.add(listener);
+    }
+
+    fn notify(&self) {
+        self.observers.notify();
     }
 
     /// Query the events filed under `parent_id` strictly after `since`.
@@ -524,5 +576,49 @@ mod tests {
             },
             other => panic!("expected Delta on new parent, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn progress_counts_cycles_and_changes_and_a_failure_clears_on_the_next_cycle() {
+        let feed = ChangeFeed::new();
+        feed.record("a", &[]);
+        feed.record(
+            "a",
+            &[
+                Change::Created(make_entry("a", "x", "root", "x.txt")),
+                Change::Created(make_entry("a", "y", "root", "y.txt")),
+            ],
+        );
+        feed.record_failure("a", "the backend is down");
+        let progress = feed.progress();
+        assert_eq!(progress.len(), 1);
+        assert_eq!(
+            progress[0].1,
+            SyncProgress {
+                cycles: 2,
+                changes_applied: 2,
+                last_cycle_changes: 2,
+                failures: 1,
+                last_error: Some("the backend is down".to_owned()),
+            }
+        );
+        feed.record("a", &[]);
+        assert_eq!(feed.progress()[0].1.last_error, None);
+        assert_eq!(feed.progress()[0].1.failures, 1);
+    }
+
+    #[test]
+    fn a_listener_is_woken_by_a_record_and_by_a_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let feed = ChangeFeed::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let listener: Arc<Listener> = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        feed.observe(&listener);
+        feed.record("a", &[]);
+        feed.record_failure("a", "down");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
