@@ -109,6 +109,8 @@ pub struct ShareFilter {
 pub struct Share {
     pub peer: String,
     pub scope: String,
+    /// The folder's name as `share.revoke` takes it, present when the scope is one peer-to-peer folder and absent for the whole node.
+    pub folder: Option<String>,
     /// `read-only`, `write-only` or `read-write`.
     pub posture: String,
 }
@@ -291,6 +293,7 @@ async fn share_list(node: Arc<Node>, value: Value) -> Result<Value, Failure> {
                 };
                 Some(Share {
                     peer,
+                    folder: cascade_p2p::folder_id::name_of_folder_id(&scope).map(str::to_owned),
                     scope,
                     posture: posture.label().to_owned(),
                 })
