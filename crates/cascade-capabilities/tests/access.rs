@@ -52,6 +52,7 @@ fn device(id: &str) -> Caller {
     Caller {
         device: DeviceId::new(id),
         token: None,
+        owner: false,
     }
 }
 
@@ -116,6 +117,7 @@ async fn an_expired_grant_confers_nothing_and_a_token_grant_is_folded_in() {
     let token = Caller {
         device: DeviceId::new("phone"),
         token: Some(grant("phone", Capability::StatusRead, Scope::Node)),
+        owner: false,
     };
     assert!(matches!(
         run(&node, request(Some(token), "phone", "node.status")).await,
@@ -209,5 +211,38 @@ async fn a_request_stops_when_its_audit_row_cannot_be_written() {
     assert!(
         matches!(result, Err(DispatchError::Denied | DispatchError::Audit(_))),
         "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_verified_owner_has_the_authority_of_the_node_and_nobody_else_does() {
+    let dir = TempDir::new().unwrap();
+    let node = node(dir.path());
+    // The owner holds no grant at all.
+    let owner = Caller {
+        device: DeviceId::new("browser"),
+        token: None,
+        owner: true,
+    };
+    for name in ["node.status", "pin.add"] {
+        let mut request = request(Some(owner.clone()), "browser", name);
+        if name == "pin.add" {
+            request.input = json!({"path_glob": "Photos"});
+        }
+        let result = run(&node, request).await;
+        assert!(
+            matches!(result, Ok(Outcome::Success(_))),
+            "{name}: {result:?}"
+        );
+    }
+    // The same device without the owner flag is judged by its grants, which are none.
+    let mut plain = request(Some(device("browser")), "browser", "pin.add");
+    plain.input = json!({"path_glob": "Photos"});
+    assert_eq!(run(&node, plain).await, Err(DispatchError::Denied));
+    // The owner's actions are on the record, as the device that took them.
+    assert!(
+        audit(dir.path())
+            .iter()
+            .any(|row| row.0 == "browser" && row.1 == "pin.add")
     );
 }
