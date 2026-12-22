@@ -5,12 +5,13 @@
 pub mod adopt;
 pub mod authority;
 pub mod cache;
+pub mod grants;
 pub mod node;
 pub mod policy;
 pub mod ports;
 mod schema;
 
-pub use node::{Liveness, Node};
+pub use node::{Liveness, Node, OwnerDevice};
 pub use ports::{Caller, LOCAL_OWNER, Ports};
 
 use herald::{
@@ -122,6 +123,71 @@ where
     }
 }
 
+/// Who is acting, as the authoriser admitted them: a verified caller, or the local operator when none was attached.
+#[derive(Clone, Debug)]
+pub(crate) struct Acting {
+    pub(crate) caller: Option<Caller>,
+}
+
+impl Acting {
+    /// The authority of the node itself: the local operator, or an owner session.
+    pub(crate) fn is_node(&self) -> bool {
+        self.caller.as_ref().is_none_or(|caller| caller.owner)
+    }
+}
+
+/// Like [`Act`], for a handler whose effect depends on who is acting.
+struct ActAs<F> {
+    node: Arc<Node>,
+    run: F,
+}
+
+impl<F, Fut> Handler for ActAs<F>
+where
+    F: Fn(Arc<Node>, Value, Acting) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Value, schema::Failure>> + Send + 'static,
+{
+    fn invoke<'a>(&'a self, request: &'a Request, _: Cancellation) -> PortFuture<'a, Outcome> {
+        let acting = Acting {
+            caller: request
+                .context
+                .as_ref()
+                .and_then(|context| context.get::<Caller>())
+                .cloned(),
+        };
+        let running = (self.run)(Arc::clone(&self.node), request.input.clone(), acting);
+        Box::pin(async move {
+            match running.await {
+                Ok(value) => Outcome::Success(value),
+                Err(failure) => Outcome::Error(serde_json::to_value(&failure).unwrap_or_default()),
+            }
+        })
+    }
+}
+
+/// An operation whose effect depends on who is acting, such as conferring authority, which is bounded by the authority the actor holds.
+pub(crate) fn operation_as<I, O, F, Fut>(
+    node: &Arc<Node>,
+    declaration: &Declaration,
+    flags: Flags,
+    run: F,
+) -> (Contract, Arc<dyn Handler>)
+where
+    I: JsonSchema,
+    O: JsonSchema,
+    F: Fn(Arc<Node>, Value, Acting) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, schema::Failure>> + Send + 'static,
+{
+    let handler: Arc<dyn Handler> = Arc::new(ActAs {
+        node: Arc::clone(node),
+        run,
+    });
+    (
+        contract::<I, O>(Kind::Operation, declaration, flags),
+        handler,
+    )
+}
+
 /// An operation: it changes state, so it is recorded and replayed by its idempotency key wherever a durable runtime serves it.
 pub(crate) fn operation<I, O, F, Fut>(
     node: &Arc<Node>,
@@ -181,6 +247,7 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
         .chain(cache::capabilities(node))
         .chain(authority::capabilities(node))
         .chain(policy::capabilities(node))
+        .chain(grants::capabilities(node))
     {
         dispatcher.register(contract, handler)?;
     }

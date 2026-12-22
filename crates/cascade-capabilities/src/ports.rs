@@ -15,7 +15,7 @@ use cascade_engine::{
 use chrono::Utc;
 use herald::{
     AuditError, Auditor, Authorizer, Clock, Confirmer, Contract, Decision, DispatchError, Kind,
-    Observer, Outcome, PortFuture, Request, Resource,
+    Observer, Outcome, PortFuture, Request, Resource, confirmation::Challenges,
 };
 use std::{
     sync::Arc,
@@ -37,16 +37,35 @@ pub struct Caller {
 }
 
 /// Cascade's ports over a node.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Ports {
     node: Arc<Node>,
+    challenges: Challenges,
 }
+
+impl std::fmt::Debug for Ports {
+    // The challenge key is a secret, so it is never printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ports")
+            .field("node", &self.node)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How long a confirmation challenge stays valid, in seconds: long enough to read what is about to happen and answer, short enough that an old one is worthless.
+const CHALLENGE_LIFETIME_SECS: u64 = 300;
 
 /// What a request needs and where, as the node's authorisation knows them.
 struct Need {
     capability: Capability,
     target: Target,
 }
+
+/// Capabilities whose scope is a fact about stored state the input only names by id, so the authoriser admits any caller who holds the capability somewhere and the handler bounds it by the scope it finds (a folder administrator may withdraw only grants over its folder).
+const BOUNDED_BY_HANDLER: &[&str] = &["grant.revoke"];
+
+/// The scope that names the whole node where a capability's resource field takes a path.
+const WHOLE_NODE: &str = "*";
 
 enum Target {
     /// The whole node, for a capability that is not about a path.
@@ -61,9 +80,20 @@ enum Target {
 
 impl Ports {
     /// Ports for the node whose state `node` describes.
+    ///
+    /// # Panics
+    ///
+    /// When the operating system has no source of random bytes, since a confirmation key that is not random would let a client confirm what it chose.
     #[must_use]
-    pub const fn new(node: Arc<Node>) -> Self {
-        Self { node }
+    #[allow(clippy::expect_used)]
+    pub fn new(node: Arc<Node>) -> Self {
+        let mut key = [0_u8; 32];
+        getrandom::fill(&mut key).expect("the operating system has no source of random bytes");
+        Self {
+            node,
+            challenges: Challenges::new(&key, CHALLENGE_LIFETIME_SECS)
+                .expect("a 32 byte key is long enough"),
+        }
     }
 
     fn need(request: &Request, contract: &Contract) -> Option<Need> {
@@ -72,10 +102,17 @@ impl Ports {
             .first()
             .and_then(|name| Capability::from_wire(name))?;
         let target = match &request.resource {
+            Resource::Unscoped if BOUNDED_BY_HANDLER.contains(&contract.id.name.as_str()) => {
+                Target::Anything
+            }
             Resource::Unscoped => Target::Node,
-            Resource::Named(value) => value
-                .as_str()
-                .map_or(Target::Unresolved, |path| Target::Folder(path.to_owned())),
+            Resource::Named(value) => value.as_str().map_or(Target::Unresolved, |path| {
+                if path == WHOLE_NODE {
+                    Target::Node
+                } else {
+                    Target::Folder(path.to_owned())
+                }
+            }),
             Resource::Any => Target::Anything,
             Resource::Unresolved => Target::Unresolved,
         };
@@ -143,18 +180,42 @@ impl Authorizer for Ports {
 }
 
 impl Confirmer for Ports {
-    // The operator's `--yes` arrives as `confirmed`: this process is the trusted local caller. Over a network a caller's own claim of consent is never read here, since the service never sets it from the wire.
+    // The operator's `--yes` arrives as `confirmed`: this process is the trusted local caller. A verified caller's own claim of consent is never read, since the service never sets it from the wire: it confirms by presenting the challenge it was given for exactly this request.
     fn confirm<'a>(&'a self, request: &'a Request, _: &'a Contract) -> PortFuture<'a, bool> {
-        let confirmed = request.confirmed && Self::caller(request).is_none();
+        let confirmed = if Self::caller(request).is_none() {
+            request.confirmed
+        } else {
+            request
+                .confirmation
+                .as_deref()
+                .is_some_and(|presented| self.challenges.verify(request, presented, unix_now()))
+        };
         Box::pin(async move { confirmed })
     }
+
+    fn challenge<'a>(
+        &'a self,
+        request: &'a Request,
+        _: &'a Contract,
+    ) -> PortFuture<'a, Option<String>> {
+        // The local operator confirms on their own terminal; anyone else is asked to confirm by challenge.
+        let challenge = Self::caller(request)
+            .is_some()
+            .then(|| self.challenges.issue(request, unix_now()));
+        Box::pin(async move { challenge })
+    }
+}
+
+/// Seconds since the Unix epoch.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 impl Clock for Ports {
     fn now(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs())
+        unix_now()
     }
 }
 
