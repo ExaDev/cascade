@@ -625,6 +625,22 @@ mod parity {
         ("auth secret", "reads or sets a credential on this host"),
         ("adopt manifest", "unbounded text for piping, not a result"),
         (
+            "stop",
+            "signals this host's daemon process and unmounts; daemon.stop acts on the workers of a daemon a network surface reaches",
+        ),
+        (
+            "restart",
+            "restarts this host's daemon process; daemon.restart acts on the cache manager of a daemon a network surface reaches",
+        ),
+        (
+            "backend-add",
+            "an interactive wizard that writes this host's configuration; backend.add mounts a backend into a running daemon",
+        ),
+        (
+            "backend-remove",
+            "edits this host's configuration; backend.remove unmounts a backend from a running daemon",
+        ),
+        (
             "ls",
             "reads a path of the mounted tree, which the folder capabilities name as a folder id plus a path inside it",
         ),
@@ -648,10 +664,6 @@ mod parity {
 
     /// Commands that will be capabilities, and the item in the plan that makes each one. Each leaves this table when its capability lands and the command is derived.
     const PENDING: &[(&str, &str)] = &[
-        ("stop", "O07 daemon.stop"),
-        ("restart", "O07 daemon.restart"),
-        ("backend-add", "O05 backend.add"),
-        ("backend-remove", "O05 backend.remove"),
         ("adopt run", "O09 adopt.run"),
         ("cat", "W3 file content"),
         ("cp", "W3 file content"),
