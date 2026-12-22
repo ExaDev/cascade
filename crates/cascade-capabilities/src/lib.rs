@@ -13,6 +13,7 @@ pub mod files;
 pub mod folders;
 pub mod grants;
 pub mod node;
+pub mod peer;
 pub mod peers;
 pub mod policy;
 pub mod ports;
@@ -340,7 +341,7 @@ const DAEMON_ONLY: &[&str] = &[
 pub enum Reach {
     /// The operator at this machine: the command line, the terminal interface and an MCP server over stdio.
     Local,
-    /// Another device or a browser, over the HTTP API or a network MCP server. Capabilities that act on this host's own files are left out.
+    /// Another device or a browser, over the HTTP API, a network MCP server or the node protocol. Capabilities that act on this host's own files are left out.
     Network,
 }
 
@@ -349,7 +350,7 @@ pub enum Reach {
 pub fn exposure(dispatcher: &Dispatcher, reach: Reach) -> Exposure {
     let surfaces: &[Surface] = match reach {
         Reach::Local => &[Surface::Cli, Surface::Tui, Surface::Mcp],
-        Reach::Network => &[Surface::Api, Surface::Mcp],
+        Reach::Network => &[Surface::Api, Surface::Mcp, Surface::Peer],
     };
     dispatcher
         .contracts()
