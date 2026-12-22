@@ -41,6 +41,9 @@ use crate::{ExecProvider, ProcSpec, PtySpec};
 /// the producer pauses when the consumer falls behind.
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
+/// How long a session waits, after its process has exited, for the process's output to reach the consumer before it reports the exit anyway. The output of a process that has exited is finite and already written, so this bounds only a descendant that kept a pipe open, or a consumer that stopped reading.
+const PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Internal state for one PTY session.
 struct PtySession {
     /// The portable-pty master — used for resize and process-group lookup.
@@ -423,7 +426,7 @@ impl ExecProvider for LocalExecProvider {
         };
 
         // Stdout pump task.
-        {
+        let stdout_pump = {
             let tx_out = tx.clone();
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stdout);
@@ -446,11 +449,11 @@ impl ExecProvider for LocalExecProvider {
                         }
                     }
                 }
-            });
-        }
+            })
+        };
 
         // Stderr pump task.
-        {
+        let stderr_pump = {
             let tx_err = tx.clone();
             tokio::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stderr);
@@ -473,8 +476,8 @@ impl ExecProvider for LocalExecProvider {
                         }
                     }
                 }
-            });
-        }
+            })
+        };
 
         // Exit-wait task: owns the child for the whole session, awaits exit
         // (racing a kill request from a non-Unix `proc_kill`), emits
@@ -516,6 +519,13 @@ impl ExecProvider for LocalExecProvider {
                     let sig: Option<i32> = None;
                     (status.code(), sig)
                 });
+
+                // The process has exited, but its output may not have: what it wrote is still in the pipes or queued behind a consumer that is slow. `Exited` is the last event of a session, so wait for both pumps to reach end of file first. A descendant that inherited a pipe and outlives the process holds it open, so the wait is bounded, and what that descendant writes later is not part of this session.
+                let _ = tokio::time::timeout(PIPE_DRAIN_GRACE, async {
+                    let _ = stdout_pump.await;
+                    let _ = stderr_pump.await;
+                })
+                .await;
 
                 let _ = tx_exit.send(ExecEvent::Exited { code, signal }).await;
 
@@ -765,6 +775,57 @@ mod tests {
                 .windows(b"subscribed".len())
                 .any(|w| w == b"subscribed"),
             "stdout should carry the echoed text, got {collected:?}"
+        );
+    }
+
+    /// The exit event is the last event of a session: every byte the process wrote reaches the consumer first, even when the consumer is slow. A process that exits while its output is still in the pipe, or queued behind a full channel, must not have that output cut off by its own exit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_arrives_after_every_byte_of_output_even_for_a_slow_consumer() {
+        // More than the channel holds and more than a pipe buffers, so the reader is blocked when the process exits.
+        const BYTES: usize = 3 << 19;
+        let provider = LocalExecProvider::new();
+        let id = provider
+            .proc_spawn(ProcSpec {
+                argv: vec![
+                    "head".to_owned(),
+                    "-c".to_owned(),
+                    BYTES.to_string(),
+                    "/dev/zero".to_owned(),
+                ],
+                cwd: None,
+                env: vec![],
+            })
+            .await
+            .unwrap();
+        let mut rx = provider
+            .subscribe(id)
+            .expect("first subscribe yields receiver");
+        // Let the output pile up before anyone reads it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut received = 0usize;
+        let mut exited_after = None;
+        let drain = tokio::time::timeout(Duration::from_mins(1), async {
+            while let Some(event) = rx.recv().await {
+                match event {
+                    ExecEvent::Output { bytes, .. } => {
+                        received += bytes.len();
+                        // A slow consumer, slower than the process's exit is noticed.
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    ExecEvent::Exited { .. } => {
+                        exited_after = Some(received);
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(drain.is_ok(), "draining should not time out");
+        assert_eq!(
+            exited_after,
+            Some(BYTES),
+            "Exited arrived before all of the output"
         );
     }
 
