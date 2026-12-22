@@ -63,6 +63,7 @@ use async_trait::async_trait;
 use cascade_config::{Reads, TargetClass, TargetRole};
 use cascade_engine::backend::{Backend, BackendError, BackendFactory};
 use cascade_engine::commit::{Commit, CommitError, Committed, ContentVersion, Fence, Precondition};
+use cascade_engine::digest::ContentDigest;
 use cascade_engine::holdings::{PathHoldings, ReplicationStatus};
 use cascade_engine::replication::{ReplicationError, Target, read_order};
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
@@ -787,6 +788,12 @@ impl Backend for CompositeBackend {
                 .entry(&commit.path.to_string_lossy(), &landed.entry),
             version: ContentVersion::new(format!("{}:{}", authority.name, landed.version)),
         })
+    }
+
+    /// The authority's digest: every child holds the content the authority
+    /// records, whichever one a read is served from.
+    async fn content_digest(&self, path: &Path) -> Result<Option<ContentDigest>> {
+        self.inner.authority()?.backend.content_digest(path).await
     }
 
     async fn committed_version(&self, path: &Path) -> Result<Option<ContentVersion>> {

@@ -710,3 +710,32 @@ async fn a_conditional_delete_removes_every_copy_only_of_the_version_named() {
     );
     assert!(vault.metadata(Path::new("note.md")).await.is_err());
 }
+
+/// The composite reports its authority's digest of a file, the content every
+/// child holds, so a client compares its copy without reading it.
+#[tokio::test]
+async fn a_content_digest_is_the_authoritys() {
+    let mesh_dir = tempfile::tempdir().unwrap();
+    let vault_dir = tempfile::tempdir().unwrap();
+    let mesh = p2p(&mesh_dir);
+    let all = composite(
+        vec![
+            ("mesh".into(), Arc::clone(&mesh)),
+            ("vault".into(), local(&vault_dir, "vault")),
+        ],
+        &[],
+    );
+    all.upload(Path::new("a.txt"), b"shared", &FileId("all:root".into()))
+        .await
+        .unwrap();
+    let digest = all.content_digest(Path::new("a.txt")).await.unwrap();
+    assert!(digest.is_some());
+    assert_eq!(
+        digest,
+        mesh.content_digest(Path::new("a.txt")).await.unwrap()
+    );
+    assert_eq!(
+        all.content_digest(Path::new("missing.txt")).await.unwrap(),
+        None
+    );
+}
