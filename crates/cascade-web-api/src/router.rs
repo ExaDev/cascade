@@ -67,7 +67,7 @@ pub fn try_build_router(state: AppState) -> Result<Router, String> {
     Ok(app
         .layer(DefaultBodyLimit::max(max_body))
         .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
+            state,
             origin::host_guard,
         ))
         .layer(cors)
