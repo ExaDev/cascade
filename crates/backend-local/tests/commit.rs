@@ -257,3 +257,39 @@ async fn exactly_one_of_two_racing_commits_lands() {
         assert_eq!(landed, 1, "race {race}");
     }
 }
+
+/// The local backend reports the SHA-256 of the file's bytes as read now, so
+/// a client computes the same value from its copy; nothing at the path has
+/// none.
+#[tokio::test]
+async fn a_content_digest_is_the_sha256_of_the_file_on_disk() {
+    use cascade_engine::digest::{ContentDigest, DigestKind};
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir().unwrap();
+    let backend = backend(root.path());
+    std::fs::write(root.path().join("a.txt"), b"first").unwrap();
+    let expected = |data: &[u8]| {
+        Some(ContentDigest::new(
+            DigestKind::Sha256,
+            Sha256::digest(data).into(),
+        ))
+    };
+    assert_eq!(
+        backend.content_digest(Path::new("a.txt")).await.unwrap(),
+        expected(b"first")
+    );
+    std::fs::write(root.path().join("a.txt"), b"second").unwrap();
+    assert_eq!(
+        backend.content_digest(Path::new("a.txt")).await.unwrap(),
+        expected(b"second"),
+        "the digest is of the bytes on disk now, not of an earlier listing"
+    );
+    assert_eq!(
+        backend
+            .content_digest(Path::new("missing.txt"))
+            .await
+            .unwrap(),
+        None
+    );
+}

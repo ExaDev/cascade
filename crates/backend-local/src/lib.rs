@@ -24,8 +24,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cascade_engine::backend::{Backend, BackendError};
 use cascade_engine::commit::{Commit, Committed, ContentVersion, Fence};
+use cascade_engine::digest::ContentDigest;
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
-use commit::{CommitLock, content_version};
+use commit::{CommitLock, content_digest, content_version};
 use manifest::{FileState, Manifest, WalkFilter, walk_tree};
 use preset::Preset;
 use sha2::Digest;
@@ -587,6 +588,11 @@ impl Backend for LocalBackend {
     async fn committed_version(&self, path: &Path) -> anyhow::Result<Option<ContentVersion>> {
         let (abs, _) = self.resolve_under_root(path)?;
         tokio::task::spawn_blocking(move || content_version(&abs)).await?
+    }
+
+    async fn content_digest(&self, path: &Path) -> anyhow::Result<Option<ContentDigest>> {
+        let (abs, _) = self.resolve_under_root(path)?;
+        tokio::task::spawn_blocking(move || content_digest(&abs)).await?
     }
 
     fn path_of_native_id(&self, native_id: &str) -> Option<PathBuf> {
