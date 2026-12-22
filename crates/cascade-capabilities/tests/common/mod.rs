@@ -109,3 +109,51 @@ pub fn grants(dir: &Path) -> Vec<Grant> {
         .map(|record| record.grant)
         .collect()
 }
+
+/// A node over an engine that mounts one local directory per id in `ids`, each registered under its id as its folder id, with files `name -> contents` written into `files`' folder first.
+pub fn node_with_folders(dir: &Path, ids: &[&str], files: &[(&str, &str, &str)]) -> Arc<Node> {
+    use cascade_engine::{
+        backend::{Backend, MountedBackend},
+        engine::{Engine, EngineConfig},
+    };
+    let mounts = ids
+        .iter()
+        .map(|id| {
+            let root = dir.join("backends").join(id);
+            std::fs::create_dir_all(&root).unwrap();
+            for (folder, name, contents) in files {
+                if folder == id {
+                    std::fs::write(root.join(name), contents).unwrap();
+                }
+            }
+            let config: toml::Value = toml::from_str(&format!(
+                "root_path = {:?}\nid = {id:?}",
+                root.to_str().unwrap()
+            ))
+            .unwrap();
+            let backend: Arc<dyn Backend> =
+                Arc::from(cascade_backend_local::create_backend(&config).unwrap());
+            MountedBackend::at_default("local", backend)
+        })
+        .collect();
+    let engine = Arc::new(
+        Engine::new(EngineConfig {
+            db_path: dir.join("state.db"),
+            mount_point: dir.join("mount"),
+            backends: mounts,
+            cache_dir: None,
+            enable_p2p: false,
+            p2p_data_dir: None,
+            p2p_posture: None,
+            p2p_relay_endpoints: Vec::new(),
+            p2p_relay_shared_secret: None,
+            backend_factory: None,
+        })
+        .unwrap(),
+    );
+    Arc::new(
+        Node::new(dir.to_path_buf(), dead)
+            .with_owner(OwnerIdentity::new(|| Ok(node_identity())))
+            .with_engine(cascade_capabilities::EngineSource::running(engine)),
+    )
+}

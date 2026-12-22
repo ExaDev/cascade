@@ -185,7 +185,7 @@ async fn start_web(
         bind_config,
         readiness.clone(),
     )
-    .with_capabilities(super::capabilities::daemon_capabilities(ctx).await?);
+    .with_capabilities(super::capabilities::daemon_capabilities(ctx, engine).await?);
     let handle = cascade_web_api::serve(state)
         .await
         .context("could not bind the HTTP API socket")?;

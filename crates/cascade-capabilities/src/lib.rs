@@ -6,6 +6,7 @@ pub mod adopt;
 pub mod authority;
 pub mod cache;
 pub mod config;
+pub mod folders;
 pub mod grants;
 pub mod node;
 pub mod policy;
@@ -15,7 +16,7 @@ mod schema;
 pub mod shares;
 pub mod tokens;
 
-pub use node::{Liveness, Node, OwnerIdentity};
+pub use node::{EngineSource, Liveness, Node, OwnerIdentity};
 pub use ports::{Caller, LOCAL_OWNER, Ports};
 
 use herald::{
@@ -252,6 +253,7 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
         .chain(authority::capabilities(node))
         .chain(policy::capabilities(node))
         .chain(config::capabilities(node))
+        .chain(folders::capabilities(node))
         .chain(grants::capabilities(node))
         .chain(replicas::capabilities(node))
         .chain(shares::capabilities(node))

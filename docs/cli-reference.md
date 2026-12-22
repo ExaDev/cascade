@@ -808,6 +808,91 @@ cascade config-validate [OPTIONS]
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 
+### `cascade folder`
+
+Read what a folder holds
+
+```
+cascade folder <COMMAND>
+```
+
+#### `cascade folder children`
+
+The entries of one directory of a folder, a page at a time, sorted by name.
+
+```
+cascade folder children [OPTIONS] [FOLDER] [PATH]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--cursor <CURSOR>` | no | The `next_cursor` of the previous page. |
+| `<FOLDER>` | no | The folder id `backend.list` shows. |
+| `--limit <LIMIT>` | no | How many entries to return, at most 200 and 50 when left out. |
+| `<PATH>` | no | The directory within the folder. The folder's root when left out. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+#### `cascade folder entry`
+
+One file's or directory's metadata, with the version a conditional write names.
+
+```
+cascade folder entry [OPTIONS] [FOLDER] [PATH]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<FOLDER>` | no | The folder id `backend.list` shows. |
+| `<PATH>` | no | The path within the folder. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+#### `cascade folder holdings`
+
+Which holders have which blocks of a file and whether that meets the folder's replication policy, answered from indexes without reading the file.
+
+```
+cascade folder holdings [OPTIONS] [FOLDER] [PATH]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<FOLDER>` | no | The folder id `backend.list` shows. |
+| `<PATH>` | no | The path within the folder. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+#### `cascade folder replication`
+
+The verified copy counts of the folder's last placement pass: files meeting the minimum, each under-replicated file with its verified and pending holders, and the targets placement passed over. It fails when the folder's backend places no copies or has not yet run a pass.
+
+```
+cascade folder replication [OPTIONS] [FOLDER]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<FOLDER>` | no | The folder id `backend.list` shows. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+#### `cascade folder search`
+
+The entries of a folder's root whose name contains the query, without regard to case.
+
+```
+cascade folder search [OPTIONS] [FOLDER] [QUERY]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<FOLDER>` | no | The folder id `backend.list` shows. |
+| `--limit <LIMIT>` | no | How many entries to return, at most 200 and 50 when left out. |
+| `<QUERY>` | no | A substring of the entry's name, matched without regard to case. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
 ### `cascade status`
 
 Whether the Cascade daemon is running, and the backends it serves.
