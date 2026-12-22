@@ -14,7 +14,8 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push replaces a pull request's run, but never a running `main` run: its release job tags a version whose assets are built by later jobs, so cancelling it leaves a published release without them. `main` runs queue instead, one running and the newest waiting.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -1278,11 +1279,16 @@ jobs:
             echo "Forced patch bump v${CUR} -> v${NEW} (manual release, no new releasable commits)"
           fi
           VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed -E 's/version = "(.*)"/\1/')
-          # [skip ci] keeps this bot bump from spawning a second, redundant CI
+          # A push that landed while this run was testing has its own run queued behind this one, which releases these commits too. Releasing here would fail to push over it.
+          git fetch -q origin main
+          if [ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ]; then
+            echo 'main has moved past this commit; the run for its head releases it'
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # [skip ci] keeps this bot bump from queueing a second, redundant CI
           # run: the release and its asset builds already ran as downstream
-          # jobs of the push that triggered this one, so re-running the full
-          # matrix here only burns minutes and cancels the original run's
-          # trailing jobs via the cancel-in-progress concurrency group.
+          # jobs of the push that triggered this one.
           git commit -m "chore: release v${VERSION} [skip ci]"
           git push
           echo "bumped=true" >> "$GITHUB_OUTPUT"
