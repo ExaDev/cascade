@@ -20,8 +20,8 @@ use crate::ticket::TicketStore;
 
 /// Default bind address — loopback only, the contract's documented default.
 pub const DEFAULT_BIND: &str = "127.0.0.1:7842";
-/// Default server-side request timeout in seconds (one hour) — bounds the only
-/// streaming route, `/v1/folders/{folder}/archive`.
+/// Default server-side request timeout in seconds (one hour) — bounds the
+/// longest request, the `file.archive` download.
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 3600;
 /// Default maximum request body size in bytes (1 GiB), overriding `axum`'s 2 MiB
 /// default so large `PUT`s are accepted.

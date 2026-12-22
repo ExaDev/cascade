@@ -348,23 +348,30 @@ export class ApiClient {
 
   // ─── Files ─────────────────────────────────────────────────────────────────
 
+  /** The credential headers of a request the page sends itself, because its body is not JSON. */
+  private credentialHeaders(): Record<string, string> {
+    const token = this.getToken();
+    if (token === null) return {};
+    return { Authorization: `Bearer ${btoa(JSON.stringify(token))}`, 'X-Cascade-Bearer-Device': token.bearer };
+  }
+
+  /** The route of a content capability, which names the file in its `input` query and carries the bytes as the body. */
+  private contentUrl(name: 'file.read' | 'file.write', folder: string, path: string): string {
+    const input = encodeURIComponent(JSON.stringify({ folder, path }));
+    return `${getBase()}/v1/capabilities/${name}/${String(CAPABILITY_VERSION)}/content?input=${input}`;
+  }
+
   /** Download a file's content. In WASM mode, `path` is the Drive file ID. */
   downloadFile(folder: string, path: string): Promise<Response> {
     if (this.bridgeClient !== null) {
       // WASM mode: fetch directly from Drive API using the stored access token.
       return downloadDriveFile(path).then((blob) => new Response(blob));
     }
-    const token = this.getToken();
-    const headers: Record<string, string> = {};
-    if (token !== null) {
-      headers.Authorization = `Bearer ${btoa(JSON.stringify(token))}`;
-      headers['X-Cascade-Bearer-Device'] = token.bearer;
-    }
-    return fetch(`${getBase()}/v1/files/${encodeURIComponent(folder)}/entries/${encodeURIComponent(path)}`, { headers });
+    return fetch(this.contentUrl('file.read', folder, path), { headers: this.credentialHeaders() });
   }
 
   /** Upload a new file. In WASM mode, `folder` is the backend ID and `path` is
-   *  interpreted as the parent folder ID. */
+   *  interpreted as the parent folder ID. `etag` is the version a replacement must land over. */
   uploadFile(folder: string, path: string, content: Blob, etag?: string): Promise<void> {
     if (this.bridgeClient !== null) {
       // WASM mode: upload directly to Drive API. `folder` is backend ID,
@@ -373,19 +380,13 @@ export class ApiClient {
       const name = content instanceof File ? content.name : `upload-${String(Date.now())}`;
       return uploadDriveFile(folder, path, name, content, content.type).then(() => undefined);
     }
-    const token = this.getToken();
-    const headers: Record<string, string> = {};
-    if (token !== null) {
-      headers.Authorization = `Bearer ${btoa(JSON.stringify(token))}`;
-      headers['X-Cascade-Bearer-Device'] = token.bearer;
-    }
+    const headers = this.credentialHeaders();
+    headers['Content-Type'] = content.type === '' ? 'application/octet-stream' : content.type;
     if (etag !== undefined) headers['If-Match'] = etag;
-    return fetch(
-      `${getBase()}/v1/files/${encodeURIComponent(folder)}/entries/${encodeURIComponent(path)}`,
-      { method: 'PUT', headers, body: content },
-    ).then(async (r) => {
-      if (!r.ok) throw new ApiError(parseApiError(await r.json().catch(() => null)));
-    });
+    return fetch(this.contentUrl('file.write', folder, path), { method: 'PUT', headers, body: content })
+      .then(async (r) => {
+        if (!r.ok) throw new ApiError(parseApiError(await r.json().catch(() => null)));
+      });
   }
 
   /** Delete a file. In WASM mode, `path` is the Drive file ID. The caller has asked the person already. */

@@ -117,3 +117,24 @@ describe('ApiClient.call', () => {
     expect(sent[1]?.body.confirmed).toBe(true);
   });
 });
+
+describe('ApiClient file content', () => {
+  it('reads and writes a file through the content capabilities, naming it in the input query', async () => {
+    respond(200, {});
+    respond(200, {});
+    const client = new ApiClient();
+    await client.downloadFile('p2p-docs', 'a b.txt');
+    await client.uploadFile('p2p-docs', 'a b.txt', new Blob(['hi'], { type: 'text/plain' }), '"v1"');
+    const input = encodeURIComponent(JSON.stringify({ folder: 'p2p-docs', path: 'a b.txt' }));
+    expect(sent.map((request) => request.url)).toEqual([
+      `/v1/capabilities/file.read/1/content?input=${input}`,
+      `/v1/capabilities/file.write/1/content?input=${input}`,
+    ]);
+  });
+
+  it('refuses an upload the daemon refused, with the daemon\'s code', async () => {
+    respond(412, { error: { code: 'precondition_failed', message: 'the version moved' } });
+    const failure = new ApiClient().uploadFile('f', 'p', new Blob(['x']), '"old"');
+    await expect(failure).rejects.toMatchObject({ code: 'precondition_failed' });
+  });
+});
