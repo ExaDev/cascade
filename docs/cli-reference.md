@@ -520,6 +520,63 @@ cascade mount-watch [OPTIONS] <URL> <DIR>
 | `--interval-secs <INTERVAL_SECS>` | no | Seconds between checks Default: `30`. |
 | `--check` | no | Check once and fail when the mount is missing, without mounting |
 
+### `cascade replica`
+
+Keep an ordinary directory in sync both ways with a shared folder
+
+```
+cascade replica <COMMAND>
+```
+
+#### `cascade replica add`
+
+Keep a directory in sync with a shared folder; takes effect at the next `cascade start`
+
+```
+cascade replica add [OPTIONS] --folder <FOLDER> <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | The directory to keep in sync |
+| `--folder <FOLDER>` | yes | The shared folder, as a path in the mounted tree (`<backend mount>/<folder>`) |
+| `--name <NAME>` | no | The replica's name (default: the directory's name) |
+| `--exclude <EXCLUDE>` | no | Exclusion presets, comma-separated (default: every preset); `secrets` applies whether named or not |
+| `--conflicts <CONFLICTS>` | no | What a file changed on both sides does Default: `fork`. One of `fork`, `reject`. |
+| `--poll-secs <POLL_SECS>` | no | Seconds between listings of the shared folder |
+
+#### `cascade replica list`
+
+List the configured replicas
+
+```
+cascade replica list
+```
+
+#### `cascade replica status`
+
+Show what the running daemon last reported for each replica, or for one
+
+```
+cascade replica status [NAME]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<NAME>` | no | Only this replica |
+
+#### `cascade replica remove`
+
+Stop keeping a directory in sync; deletes the replica's entry and state, not the directory or the shared folder
+
+```
+cascade replica remove <NAME>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<NAME>` | yes | The replica's name |
+
 ### `cascade auth`
 
 PWA authentication: pairing codes, device codes, and shared secrets
@@ -689,12 +746,12 @@ cascade adopt run [OPTIONS] --url <URL> --origin <ORIGIN> <DIR>
 What adopting a directory would index, without reading content or writing anything: the files and bytes, what the exclusions leave out, and the largest files.
 
 ```
-cascade adopt plan [OPTIONS]
+cascade adopt plan [OPTIONS] [DIR]
 ```
 
 | Argument | Required | Description |
 | --- | --- | --- |
-| `--dir <DIR>` | no | The directory to adopt. |
+| `<DIR>` | no | The directory to adopt. |
 | `--keep-regenerable <KEEP_REGENERABLE>` | no | Index the directories a build or a package manager recreates (`node_modules`, `target` beside a `Cargo.toml`, virtual environments, caches) instead of leaving them out. Credential files are always left out. |
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
@@ -774,6 +831,8 @@ cascade backend-list [OPTIONS]
 | `--json` | no | Print the result as JSON |
 
 ### `cascade cache`
+
+Cache management commands
 
 ```
 cascade cache <COMMAND>
@@ -895,6 +954,8 @@ cascade unpin [OPTIONS] [PATH-GLOB]
 | `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
 
 ### `cascade policy`
+
+Lifecycle policy management
 
 ```
 cascade policy <COMMAND>
