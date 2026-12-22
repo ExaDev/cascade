@@ -171,9 +171,8 @@ fn read_revoked(state: &AppState) -> Result<std::collections::HashSet<String>, A
 }
 
 /// Decode and parse the bearer credential into a [`CapabilityToken`].
-fn parse_bearer_token(parts: &Parts) -> Result<CapabilityToken, ApiError> {
-    let header = parts
-        .headers
+fn parse_bearer_token(headers: &axum::http::HeaderMap) -> Result<CapabilityToken, ApiError> {
+    let header = headers
         .get(AUTHORIZATION)
         .ok_or_else(|| ApiError::unauthorised("missing Authorization header"))?;
     let value = header
@@ -264,19 +263,21 @@ fn bearer_is_known(state: &AppState, bearer: &DeviceId) -> bool {
     false
 }
 
-impl FromRequestParts<AppState> for Session {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
+impl Session {
+    /// Verify the credential in a request's `headers` and derive the session, exactly as the extractor does for a hand-written route. Herald's boundary calls it for the registry's routes, so a caller is verified by one path whichever surface it arrives on.
+    ///
+    /// # Errors
+    ///
+    /// An [`ApiError`]: a credential that does not verify is `unauthorised` (or the more specific code), and a fault reading the node's own state is `internal`.
+    pub fn from_headers(
         state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
-        let token = parse_bearer_token(parts)?;
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Self, ApiError> {
+        let token = parse_bearer_token(headers)?;
 
         // The mandatory bearer-device header is the HTTP stand-in for the
         // TLS-authenticated device id the BEP path uses as `connected_device`.
-        let connected_device = parts
-            .headers
+        let connected_device = headers
             .get(BEARER_DEVICE_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(|value| DeviceId::new(value.to_owned()))
@@ -303,5 +304,22 @@ impl FromRequestParts<AppState> for Session {
             node_device_id,
             chain_token_ids,
         })
+    }
+
+    /// Whether this is an owner session: the node's owner, logged in.
+    #[must_use]
+    pub fn is_owner(&self) -> bool {
+        self.class == SessionClass::Owner
+    }
+}
+
+impl FromRequestParts<AppState> for Session {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Self::from_headers(state, &parts.headers)
     }
 }

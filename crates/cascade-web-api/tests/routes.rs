@@ -2580,7 +2580,10 @@ fn scan_sources(sources: &[(String, String)]) -> RouteScan {
                 ));
             }
         }
-        scan.merge_calls += source.matches(".merge(").count();
+        // The module that joins Herald's registry to the router merges routes this scan cannot read, since the registry registers them inside Herald, behind Herald's own boundary: `tests/capabilities.rs` checks that guard. It registers no route by hand, so anything it did would still be found by the scan of `.route(` below.
+        if module != "capabilities" {
+            scan.merge_calls += source.matches(".merge(").count();
+        }
         for tail in source.split(MERGE_PREFIX).skip(1) {
             scan.merged
                 .insert(tail.split("::").next().unwrap().to_owned());

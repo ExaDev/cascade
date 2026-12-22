@@ -176,6 +176,12 @@ impl ApiError {
         Self::new(ErrorCode::Unauthorised, message)
     }
 
+    /// Whether the fault is the node's, not the caller's: a read of the node's own state failed, so no verdict was reached about the caller.
+    #[must_use]
+    pub const fn is_server_fault(&self) -> bool {
+        matches!(self.code, ErrorCode::Internal | ErrorCode::Unavailable)
+    }
+
     /// A `403 forbidden` — the caller holds the capability but not over the
     /// requested scope.
     #[must_use]

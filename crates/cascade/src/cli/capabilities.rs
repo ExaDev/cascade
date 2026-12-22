@@ -4,7 +4,9 @@
 
 use super::{CliContext, is_process_alive};
 use anyhow::{Result, anyhow};
-use cascade_capabilities::{Node, Ports, authority, cache, exposure, id, node, policy, registry};
+use cascade_capabilities::{
+    Node, Ports, Reach, authority, cache, exposure, id, node, policy, registry,
+};
 use herald::{Dispatcher, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
 use std::{path::PathBuf, sync::Arc};
@@ -62,8 +64,12 @@ pub fn dispatcher(config_dir: PathBuf) -> Result<Dispatcher> {
 /// The commands derived from the registry. They do not depend on where the node's files are, so they can be built before `--config` is read.
 pub fn derived() -> Result<Derived> {
     let dispatcher = dispatcher(PathBuf::new())?;
-    derive(dispatcher.contracts(), &exposure(&dispatcher), &overrides())
-        .map_err(|error| anyhow!("the capability commands cannot be derived: {error}"))
+    derive(
+        dispatcher.contracts(),
+        &exposure(&dispatcher, Reach::Local),
+        &overrides(),
+    )
+    .map_err(|error| anyhow!("the capability commands cannot be derived: {error}"))
 }
 
 /// Runs a derived command against the node `ctx` names, prints its result, and returns the exit code.
@@ -82,6 +88,65 @@ pub async fn run(ctx: &CliContext, derived: &Derived, call: &Invocation) -> Resu
     Ok(rendered.code)
 }
 
+/// How many operations the daemon runs at once, and how many one caller may have running.
+#[cfg(feature = "web")]
+const RUNNING_OPERATIONS: (usize, usize) = (64, 16);
+
+/// The longest one operation may run before the daemon stops it and records it as interrupted.
+#[cfg(feature = "web")]
+const OPERATION_CEILING: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// How many operation records one caller may hold, and how long a finished one is kept, in seconds.
+#[cfg(feature = "web")]
+const OPERATION_RECORDS: (usize, u64) = (10_000, 30 * 24 * 60 * 60);
+
+/// The capability registry for the daemon's HTTP surface: the contracts and handlers over this node, with a durable runtime that records every operation in `operations.db` beside the state database, so a retry with the same key replays the outcome and an operation lost with the daemon reads as unknown after a restart.
+///
+/// # Errors
+///
+/// An error naming what could not be opened: the registry, the operation store, or the runtime.
+#[cfg(feature = "web")]
+pub async fn daemon_capabilities(
+    ctx: &CliContext,
+) -> Result<cascade_web_api::capabilities::Capabilities> {
+    use herald::{
+        runtime::{RunningLimit, Runtime, StoreBounds},
+        service::Service,
+    };
+    let node = Arc::new(Node::new(ctx.config_dir.clone(), is_process_alive));
+    let ports = Arc::new(Ports::new(Arc::clone(&node)));
+    let dispatcher = Arc::new(
+        registry(&node, &ports)
+            .map_err(|error| anyhow!("the capability registry is invalid: {error:?}"))?,
+    );
+    let exposure = exposure(&dispatcher, Reach::Network);
+    let bounds = StoreBounds::new(OPERATION_RECORDS.0, OPERATION_RECORDS.1)
+        .map_err(|error| anyhow!("the operation record bounds are invalid: {}", error.0))?;
+    let store = Arc::new(herald_sqlite::SqliteStore::bounded(
+        ctx.config_dir.join("operations.db"),
+        bounds,
+        ports,
+    ));
+    let limit = RunningLimit::new(
+        RUNNING_OPERATIONS.0,
+        RUNNING_OPERATIONS.1,
+        OPERATION_CEILING,
+    )
+    .map_err(|error| anyhow!("the running limit is invalid: {error:?}"))?;
+    let (runtime, interrupted) = Runtime::open_limited(dispatcher, store, limit)
+        .await
+        .map_err(|error| anyhow!("the operation store cannot be opened: {error:?}"))?;
+    if !interrupted.is_empty() {
+        tracing::warn!(
+            count = interrupted.len(),
+            "operations the last daemon was running when it stopped now read as unknown"
+        );
+    }
+    Ok(cascade_web_api::capabilities::Capabilities::new(Arc::new(
+        Service::new(Arc::new(runtime), exposure),
+    )))
+}
+
 /// Serves the registry to an MCP client over stdio, as the local owner. Stdout carries protocol traffic only, so nothing else may print to it.
 #[cfg(feature = "mcp")]
 pub async fn serve_mcp(ctx: &CliContext) -> Result<()> {
@@ -90,7 +155,7 @@ pub async fn serve_mcp(ctx: &CliContext) -> Result<()> {
         service::{Principal, Service},
     };
     let dispatcher = Arc::new(dispatcher(ctx.config_dir.clone())?);
-    let exposure = exposure(&dispatcher);
+    let exposure = exposure(&dispatcher, Reach::Local);
     let (runtime, _) = Runtime::open(
         Arc::clone(&dispatcher),
         Arc::new(MemoryOperationStore::default()),
