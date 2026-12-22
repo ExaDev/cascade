@@ -335,6 +335,20 @@ pub async fn daemon_registry(
     })
 }
 
+/// Opens the daemon's registry and offers it to the peers its backends serve, so the HTTP API and the node protocol share one: the peers a node trusts reach every capability the browser does, as the device their connection proved.
+///
+/// # Errors
+///
+/// As [`daemon_registry`].
+pub async fn serve_registry(
+    ctx: &CliContext,
+    engine: &Arc<cascade_engine::engine::NativeEngine>,
+) -> Result<DaemonRegistry> {
+    let registry = daemon_registry(ctx, engine).await?;
+    registry.offer_to_peers(engine).await;
+    Ok(registry)
+}
+
 /// Serves the registry to an MCP client over stdio, as the local owner. Stdout carries protocol traffic only, so nothing else may print to it.
 #[cfg(feature = "mcp")]
 pub async fn serve_mcp(ctx: &CliContext) -> Result<()> {

@@ -787,9 +787,7 @@ async fn try_fskit(
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
     engine.wire_manage_dispatch().await;
-    // One registry serves the HTTP API and the node protocol, so the peers a node trusts reach every capability the browser does, as the device their connection proved.
-    let registry = super::capabilities::daemon_registry(ctx, &engine).await?;
-    registry.offer_to_peers(&engine).await;
+    let registry = super::capabilities::serve_registry(ctx, &engine).await?;
 
     // Clone the engine handle for the HTTP API before the engine is moved into
     // the presenter resources; the API server is started only once the winning
@@ -961,9 +959,7 @@ async fn try_fileprovider(
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
     engine.wire_manage_dispatch().await;
-    // One registry serves the HTTP API and the node protocol, so the peers a node trusts reach every capability the browser does, as the device their connection proved.
-    let registry = super::capabilities::daemon_registry(ctx, &engine).await?;
-    registry.offer_to_peers(&engine).await;
+    let registry = super::capabilities::serve_registry(ctx, &engine).await?;
 
     // Clone the engine handle for the HTTP API before the engine is moved into
     // the presenter resources; the API server is started only once the winning
@@ -1107,9 +1103,7 @@ async fn try_projfs(
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
     engine.wire_manage_dispatch().await;
-    // One registry serves the HTTP API and the node protocol, so the peers a node trusts reach every capability the browser does, as the device their connection proved.
-    let registry = super::capabilities::daemon_registry(ctx, &engine).await?;
-    registry.offer_to_peers(&engine).await;
+    let registry = super::capabilities::serve_registry(ctx, &engine).await?;
 
     // Clone the engine handle for the HTTP API before the engine is moved into
     // the presenter resources; the API server is started only once the winning
@@ -1257,9 +1251,7 @@ async fn try_webdav(
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
     engine.wire_manage_dispatch().await;
-    // One registry serves the HTTP API and the node protocol, so the peers a node trusts reach every capability the browser does, as the device their connection proved.
-    let registry = super::capabilities::daemon_registry(ctx, &engine).await?;
-    registry.offer_to_peers(&engine).await;
+    let registry = super::capabilities::serve_registry(ctx, &engine).await?;
 
     // Clone the engine handle for the HTTP API before the engine is moved into
     // the presenter resources; the API server is started only once the winning
@@ -1412,9 +1404,7 @@ async fn try_fuse(
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
     engine.wire_manage_dispatch().await;
-    // One registry serves the HTTP API and the node protocol, so the peers a node trusts reach every capability the browser does, as the device their connection proved.
-    let registry = super::capabilities::daemon_registry(ctx, &engine).await?;
-    registry.offer_to_peers(&engine).await;
+    let registry = super::capabilities::serve_registry(ctx, &engine).await?;
 
     // Clone the engine handle for the HTTP API before the engine is moved into
     // the presenter resources; the API server is started only once the winning
@@ -1518,9 +1508,7 @@ async fn try_nfs(
     // remote management (the P2P backend). Done before the presenter starts so
     // an inbound ManageRequest is authorised and executed rather than refused.
     engine.wire_manage_dispatch().await;
-    // One registry serves the HTTP API and the node protocol, so the peers a node trusts reach every capability the browser does, as the device their connection proved.
-    let registry = super::capabilities::daemon_registry(ctx, &engine).await?;
-    registry.offer_to_peers(&engine).await;
+    let registry = super::capabilities::serve_registry(ctx, &engine).await?;
 
     // Clone the engine handle for the HTTP API before the engine is moved into
     // the presenter resources; the API server is started only once the winning
