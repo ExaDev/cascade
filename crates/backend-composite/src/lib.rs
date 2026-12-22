@@ -568,6 +568,16 @@ fn split_version<'a>(authority: &str, version: &'a ContentVersion) -> Option<&'a
         .and_then(|rest| rest.strip_prefix(':'))
 }
 
+impl CompositeBackend {
+    /// The backend-relative path a composite id names: ids are paths, and the root's id names the empty path.
+    fn path_of(&self, native_id: &str) -> PathBuf {
+        if self.is_root_native_id(native_id) || native_id.is_empty() {
+            return PathBuf::new();
+        }
+        PathBuf::from(native_id.trim_start_matches('/'))
+    }
+}
+
 #[async_trait]
 impl Backend for CompositeBackend {
     fn id(&self) -> &str {
@@ -834,10 +844,7 @@ impl Backend for CompositeBackend {
     /// Composite ids are backend-relative paths; the root's id names the
     /// empty path.
     fn path_of_native_id(&self, native_id: &str) -> Option<PathBuf> {
-        if self.is_root_native_id(native_id) || native_id.is_empty() {
-            return Some(PathBuf::new());
-        }
-        Some(PathBuf::from(native_id.trim_start_matches('/')))
+        Some(self.path_of(native_id))
     }
 
     /// Stop the placement loop and wait for it to end, then close every
@@ -887,10 +894,21 @@ impl Backend for CompositeBackend {
             .clone()
     }
 
+    /// The union of the children's listings of the directory, each child asked by its own id for it: its root container for the composite's root, otherwise the id its metadata gives the directory's path. A child that does not hold the directory contributes nothing.
     async fn list_children(&self, parent_native_id: &str) -> Result<Vec<FileEntry>> {
+        let parent = self.path_of(parent_native_id);
         let mut seen: Vec<FileEntry> = Vec::new();
         for child in &self.inner.children {
-            for entry in child.backend.list_children(parent_native_id).await? {
+            let child_parent = if parent.as_os_str().is_empty() {
+                child.backend.root_native_id().to_owned()
+            } else {
+                match child.backend.metadata(&parent).await {
+                    Ok(entry) => entry.id.native_id().to_owned(),
+                    Err(error) if is_not_found(&error) => continue,
+                    Err(error) => return Err(error),
+                }
+            };
+            for entry in child.backend.list_children(&child_parent).await? {
                 if !seen.iter().any(|e| e.name == entry.name) {
                     let path = entry.id.native_id().trim_start_matches('/').to_owned();
                     seen.push(self.inner.entry(&path, &entry));
