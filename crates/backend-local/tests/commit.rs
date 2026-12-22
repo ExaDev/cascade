@@ -293,3 +293,15 @@ async fn a_content_digest_is_the_sha256_of_the_file_on_disk() {
         None
     );
 }
+
+/// A directory has no content, so it has no digest rather than an error.
+#[tokio::test]
+async fn a_directory_has_no_content_digest() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = backend(root.path());
+    std::fs::create_dir(root.path().join("dir")).unwrap();
+    assert_eq!(
+        backend.content_digest(Path::new("dir")).await.unwrap(),
+        None
+    );
+}

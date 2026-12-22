@@ -750,12 +750,18 @@ async fn handle_head(state: &AppState, path: &str) -> Response {
         return empty_response(StatusCode::NOT_FOUND);
     };
     let size = item.size.unwrap_or(0);
+    let is_dir = item.is_dir;
     let (item_id, backend_id) = (item.id.0.clone(), item.id.backend_id().to_string());
     drop(items);
     let etag = current_etag(state, &item_id, &backend_id).await;
-    let digest = match current_digest(state, &item_id, &backend_id).await {
-        Ok(digest) => digest,
-        Err(response) => return response,
+    // A directory has no content to digest.
+    let digest = if is_dir {
+        None
+    } else {
+        match current_digest(state, &item_id, &backend_id).await {
+            Ok(digest) => digest,
+            Err(response) => return response,
+        }
     };
     let accept_ranges = HeaderValue::from_static("bytes");
     let content_type = HeaderValue::from_static("application/octet-stream");
