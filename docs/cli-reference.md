@@ -758,38 +758,9 @@ cascade adopt plan [OPTIONS] [DIR]
 
 ### `cascade grant`
 
-Administer the capability grants this node confers on remote managers
-
 ```
 cascade grant <COMMAND>
 ```
-
-#### `cascade grant add`
-
-Grant capabilities to a device over a scope
-
-```
-cascade grant add [OPTIONS] --cap <CAP> --scope <SCOPE> <DEVICE_ID>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<DEVICE_ID>` | yes | Device ID of the grantee |
-| `--cap <CAP>` | yes | Comma-separated capabilities (e.g. status:read,pin:write) |
-| `--scope <SCOPE>` | yes | Scope: a path prefix, or `*` for node-wide |
-| `--expires <EXPIRES>` | no | Optional RFC 3339 expiry timestamp |
-
-#### `cascade grant revoke`
-
-Revoke a grant by its ID
-
-```
-cascade grant revoke <GRANT_ID>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<GRANT_ID>` | yes | Grant ID (as shown by `grant list`) |
 
 #### `cascade grant audit`
 
@@ -804,6 +775,24 @@ cascade grant audit [OPTIONS]
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 
+#### `cascade grant add`
+
+Give a device capabilities over a folder or the whole node, for a time or until revoked. A caller can confer only what it holds itself, over no wider a scope and for no longer than its own authority lasts.
+
+```
+cascade grant add [OPTIONS] [GRANTEE]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--cap <CAPABILITIES>` | no | The capabilities to confer, as their wire names such as `status:read`. One grant is made for each. |
+| `--expires <EXPIRES>` | no | When the grants lapse, as an RFC 3339 timestamp. They never lapse when this is left out, unless the conferrer's own authority does. |
+| `<GRANTEE>` | no | The device to confer authority on. |
+| `--scope <SCOPE>` | no | The scope: a folder path, or `*` for the whole node. Dangerous capabilities and the data verbs are never conferred node-wide. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
 #### `cascade grant list`
 
 The capability grants held on this node: who may do what, over which scope, until when.
@@ -816,6 +805,22 @@ cascade grant list [OPTIONS]
 | --- | --- | --- |
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
+
+#### `cascade grant revoke`
+
+Withdraw a grant by the id `grant.list` shows. Tokens issued under it stop working at once.
+
+```
+cascade grant revoke [OPTIONS] [ID]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<ID>` | no | The row id `grant.list` shows. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `-y, --yes` | no | Confirm without being asked |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
 
 ### `cascade backend-list`
 
