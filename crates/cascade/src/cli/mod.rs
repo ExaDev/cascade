@@ -8,7 +8,7 @@ pub mod cache;
 pub mod capabilities;
 pub mod config;
 pub mod files;
-pub mod grant;
+mod identity;
 pub mod init;
 pub mod mount;
 pub mod mount_watch;
@@ -24,8 +24,6 @@ pub mod remote;
 pub mod replica;
 mod replica_daemon;
 pub mod service;
-pub mod share;
-pub mod token;
 pub mod tui;
 
 use std::path::PathBuf;
@@ -384,12 +382,6 @@ pub enum Commands {
         device_code: bool,
     },
 
-    /// Configure per-peer, per-folder directional data sharing
-    Share {
-        #[command(subcommand)]
-        command: ShareCommands,
-    },
-
     /// Administer a remote node by its device ID
     Remote {
         /// Device ID of the node to administer
@@ -403,12 +395,6 @@ pub enum Commands {
 
         #[command(subcommand)]
         command: RemoteCommands,
-    },
-
-    /// Issue, revoke, and list signed capability tokens this node confers
-    Token {
-        #[command(subcommand)]
-        command: TokenCommands,
     },
 
     /// Manage the Cascade daemon as an OS background service
@@ -590,94 +576,6 @@ pub enum DeviceCommands {
         /// stdin is not a terminal)
         #[arg(long)]
         yes: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum TokenCommands {
-    /// Mint a token for a bearer device and print its JSON
-    Issue {
-        /// Device ID of the bearer the token authorises
-        bearer: String,
-
-        /// Capability conferred (e.g. status:read, pin:write)
-        #[arg(long)]
-        cap: String,
-
-        /// Scope: a path prefix, or `*` for node-wide
-        #[arg(long)]
-        scope: String,
-
-        /// RFC 3339 expiry timestamp (a token always expires)
-        #[arg(long)]
-        expires: String,
-    },
-
-    /// Revoke a token by its id
-    Revoke {
-        /// Token ID (as printed by `token issue` / `token list`)
-        token_id: String,
-    },
-}
-
-impl TokenCommands {
-    /// Map the parsed clap subcommand to the [`token::TokenCommand`] the handler
-    /// runs.
-    #[must_use]
-    pub fn into_token_command(self) -> token::TokenCommand {
-        match self {
-            Self::Issue {
-                bearer,
-                cap,
-                scope,
-                expires,
-            } => token::TokenCommand::Issue {
-                bearer,
-                capability: cap,
-                scope,
-                expires,
-            },
-            Self::Revoke { token_id } => token::TokenCommand::Revoke { token_id },
-        }
-    }
-}
-
-#[derive(Subcommand)]
-pub enum ShareCommands {
-    /// Grant a peer directional access to a folder
-    Add {
-        /// Device ID of the peer to share with
-        peer_device_id: String,
-
-        /// Folder path to share (must be an explicit folder, not `*`)
-        folder: String,
-
-        /// Sharing direction: read-only, write-only, or read-write
-        #[arg(long)]
-        direction: String,
-
-        /// Optional RFC 3339 expiry timestamp
-        #[arg(long)]
-        expires: Option<String>,
-    },
-
-    /// List directional shares per peer
-    List {
-        /// Restrict listing to a specific folder
-        folder: Option<String>,
-    },
-
-    /// Revoke a peer's directional access to a folder
-    Revoke {
-        /// Device ID of the peer
-        peer_device_id: String,
-
-        /// Folder path
-        folder: String,
-
-        /// Restrict revocation to a specific direction (read-only, write-only, read-write)
-        #[arg(long)]
-        direction: Option<String>,
     },
 }
 
@@ -1059,26 +957,6 @@ impl Cli {
                 )
                 .await
             }
-            Commands::Share { command } => match command {
-                ShareCommands::Add {
-                    peer_device_id,
-                    folder,
-                    direction,
-                    expires,
-                } => share::add(
-                    ctx,
-                    &peer_device_id,
-                    &folder,
-                    &direction,
-                    expires.as_deref(),
-                ),
-                ShareCommands::List { folder } => share::list(ctx, folder.as_deref()),
-                ShareCommands::Revoke {
-                    peer_device_id,
-                    folder,
-                    direction,
-                } => share::revoke(ctx, &peer_device_id, &folder, direction.as_deref()),
-            },
             Commands::Remote {
                 device_id,
                 token,
@@ -1088,7 +966,6 @@ impl Cli {
                 let token_json = token.as_deref().map(remote::read_token_file).transpose()?;
                 remote::run(ctx, &device_id, remote_command, token_json).await
             }
-            Commands::Token { command } => token::run(ctx, command.into_token_command()),
             Commands::Service {
                 command,
                 user,

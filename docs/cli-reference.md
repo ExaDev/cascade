@@ -163,55 +163,6 @@ cascade backend-auth [OPTIONS] <NAME>
 | `--client-secret <CLIENT_SECRET>` | no | Override the OAuth client secret (takes priority over config and built-in) |
 | `--device-code` | no | Use the device code flow instead of the localhost redirect. Device code grants per-file access (drive.file scope) only |
 
-### `cascade share`
-
-Configure per-peer, per-folder directional data sharing
-
-```
-cascade share <COMMAND>
-```
-
-#### `cascade share add`
-
-Grant a peer directional access to a folder
-
-```
-cascade share add [OPTIONS] --direction <DIRECTION> <PEER_DEVICE_ID> <FOLDER>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<PEER_DEVICE_ID>` | yes | Device ID of the peer to share with |
-| `<FOLDER>` | yes | Folder path to share (must be an explicit folder, not `*`) |
-| `--direction <DIRECTION>` | yes | Sharing direction: read-only, write-only, or read-write |
-| `--expires <EXPIRES>` | no | Optional RFC 3339 expiry timestamp |
-
-#### `cascade share list`
-
-List directional shares per peer
-
-```
-cascade share list [FOLDER]
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<FOLDER>` | no | Restrict listing to a specific folder |
-
-#### `cascade share revoke`
-
-Revoke a peer's directional access to a folder
-
-```
-cascade share revoke [OPTIONS] <PEER_DEVICE_ID> <FOLDER>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<PEER_DEVICE_ID>` | yes | Device ID of the peer |
-| `<FOLDER>` | yes | Folder path |
-| `--direction <DIRECTION>` | no | Restrict revocation to a specific direction (read-only, write-only, read-write) |
-
 ### `cascade remote`
 
 Administer a remote node by its device ID
@@ -1017,9 +968,63 @@ cascade policy set [OPTIONS]
 | `--json` | no | Print the result as JSON |
 | `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
 
-### `cascade token`
+### `cascade share`
 
-Issue, revoke, and list signed capability tokens this node confers
+```
+cascade share <COMMAND>
+```
+
+#### `cascade share add`
+
+Let a peer read from, write into, or both read and write a peer-to-peer folder, for a time or until revoked. A caller can share only what it holds itself, over no wider a scope and for no longer than its own authority lasts.
+
+```
+cascade share add [OPTIONS] [PEER] [FOLDER]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--direction <DIRECTION>` | no | Which way data may move: `read-only` lets the peer read from the folder, `write-only` lets it push into the folder, `read-write` allows both. One of `read-only`, `write-only`, `read-write`. |
+| `--expires <EXPIRES>` | no | When the share lapses, as an RFC 3339 timestamp. It never lapses when this is left out, unless the sharer's own authority does. |
+| `<FOLDER>` | no | The name of a peer-to-peer folder this node has, as `backend.list` shows it. |
+| `<PEER>` | no | The device id of the peer to share with. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade share list`
+
+What each peer may do with the folders this node shares with it: read only, write only or both.
+
+```
+cascade share list [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--folder <FOLDER>` | no | Show only shares that cover this peer-to-peer folder. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+#### `cascade share revoke`
+
+Withdraw what a peer was shared over a peer-to-peer folder, in one direction or all. The peer returns to the default for a trusted peer, which is full sharing.
+
+```
+cascade share revoke [OPTIONS] [PEER] [FOLDER]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--direction <DIRECTION>` | no | Withdraw only this direction. Every data grant the peer holds over the folder is withdrawn when this is left out. |
+| `<FOLDER>` | no | The name of the peer-to-peer folder. |
+| `<PEER>` | no | The device id of the peer. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `-y, --yes` | no | Confirm without being asked |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+### `cascade token`
 
 ```
 cascade token <COMMAND>
@@ -1027,30 +1032,21 @@ cascade token <COMMAND>
 
 #### `cascade token issue`
 
-Mint a token for a bearer device and print its JSON
+Mint a signed token that lets a device present one capability over a folder or the whole node until it lapses. A caller can issue only what it holds itself, over no wider a scope and for no longer than its own authority lasts. The token is a credential and is shown once.
 
 ```
-cascade token issue --cap <CAP> --scope <SCOPE> --expires <EXPIRES> <BEARER>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<BEARER>` | yes | Device ID of the bearer the token authorises |
-| `--cap <CAP>` | yes | Capability conferred (e.g. status:read, pin:write) |
-| `--scope <SCOPE>` | yes | Scope: a path prefix, or `*` for node-wide |
-| `--expires <EXPIRES>` | yes | RFC 3339 expiry timestamp (a token always expires) |
-
-#### `cascade token revoke`
-
-Revoke a token by its id
-
-```
-cascade token revoke <TOKEN_ID>
+cascade token issue [OPTIONS] [BEARER]
 ```
 
 | Argument | Required | Description |
 | --- | --- | --- |
-| `<TOKEN_ID>` | yes | Token ID (as printed by `token issue` / `token list`) |
+| `<BEARER>` | no | The device that may present it. |
+| `--cap <CAPABILITY>` | no | The capability it confers, as its wire name such as `status:read`. |
+| `--expires <EXPIRES>` | no | When it lapses, as an RFC 3339 timestamp. A token always lapses, and never later than the issuer's own authority. |
+| `--scope <SCOPE>` | no | The scope: a folder path, or `*` for the whole node. Dangerous capabilities and the data verbs are never issued node-wide. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
 
 #### `cascade token list`
 
@@ -1064,4 +1060,20 @@ cascade token list [OPTIONS]
 | --- | --- | --- |
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
+
+#### `cascade token revoke`
+
+Revoke a token by the id `token.list` shows, with every session and token it approved or minted. It stops authorising at once.
+
+```
+cascade token revoke [OPTIONS] [TOKEN-ID]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<TOKEN-ID>` | no | The id `token.list` shows. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `-y, --yes` | no | Confirm without being asked |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
 

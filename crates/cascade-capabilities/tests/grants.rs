@@ -1,95 +1,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-use cascade_capabilities::{Caller, LOCAL_OWNER, Node, OwnerDevice, Ports, id, registry};
+mod common;
+
+use cascade_capabilities::{Caller, LOCAL_OWNER, Node};
 use cascade_engine::{
     db::StateDb,
-    manage::{Capability, DeviceId, Grant, Scope},
+    manage::{Capability, DeviceId, Scope},
 };
 use chrono::{Duration, Utc};
-use herald::{Context, DispatchError, Outcome, Request, Resource, cancellation};
-use serde_json::{Value, json};
-use std::{path::Path, sync::Arc};
+use common::{call, confirmed, dead, device, grants, held, node, node_device, run, succeeded};
+use herald::{DispatchError, Outcome};
+use serde_json::json;
+use std::sync::Arc;
 use tempfile::TempDir;
-
-const fn dead(_: u32) -> bool {
-    false
-}
-
-fn node(dir: &Path) -> Arc<Node> {
-    Arc::new(
-        Node::new(dir.to_path_buf(), dead)
-            .with_owner(OwnerDevice::new(|| Ok(DeviceId::new("node-device")))),
-    )
-}
-
-fn held(device: &str, capability: Capability, scope: Scope) -> Grant {
-    Grant {
-        grantee: DeviceId::new(device),
-        capability,
-        scope,
-        granted_by: DeviceId::new("node-device"),
-        expires: None,
-    }
-}
-
-fn call(caller: Option<Caller>, who: &str, name: &str, input: Value) -> Request {
-    Request {
-        capability: id(name),
-        identity: who.to_owned(),
-        input,
-        // The local operator's `--yes`; a network caller's claim is never read.
-        confirmed: true,
-        confirmation: None,
-        context: caller.map(Context::new),
-        resource: Resource::Unscoped,
-    }
-}
-
-async fn run(node: &Arc<Node>, request: Request) -> Result<Outcome, DispatchError> {
-    registry(node, &Arc::new(Ports::new(Arc::clone(node))))
-        .unwrap()
-        .dispatch(request, cancellation().1)
-        .await
-}
-
-/// A network caller's request, confirmed the way a client does: refused with a challenge, then resubmitted with it. One registry serves both calls, since the challenge key belongs to its ports.
-async fn confirmed(node: &Arc<Node>, request: Request) -> Result<Outcome, DispatchError> {
-    let dispatcher = registry(node, &Arc::new(Ports::new(Arc::clone(node)))).unwrap();
-    let mut request = request;
-    request.confirmed = false;
-    let Err(DispatchError::ConfirmationChallenged(challenge)) =
-        dispatcher.dispatch(request.clone(), cancellation().1).await
-    else {
-        panic!("expected a confirmation challenge");
-    };
-    request.confirmation = Some(challenge);
-    dispatcher.dispatch(request, cancellation().1).await
-}
-
-fn device(id: &str) -> Caller {
-    Caller {
-        device: DeviceId::new(id),
-        token: None,
-        owner: false,
-    }
-}
-
-fn succeeded(outcome: Result<Outcome, DispatchError>) -> Value {
-    match outcome {
-        Ok(Outcome::Success(value)) => value,
-        other => panic!("expected success, got {other:?}"),
-    }
-}
-
-fn grants(dir: &Path) -> Vec<Grant> {
-    StateDb::open(&dir.join("state.db"))
-        .unwrap()
-        .list_grants()
-        .unwrap()
-        .into_iter()
-        .map(|record| record.grant)
-        .collect()
-}
 
 #[tokio::test]
 async fn the_local_operator_confers_each_capability_stamped_with_the_nodes_device() {
@@ -115,13 +38,9 @@ async fn the_local_operator_confers_each_capability_stamped_with_the_nodes_devic
     assert_eq!(result["grants"].as_array().unwrap().len(), 2);
     let stored = grants(dir.path());
     assert_eq!(stored.len(), 2);
-    assert!(
-        stored
-            .iter()
-            .all(|grant| grant.granted_by == DeviceId::new("node-device")
-                && grant.grantee == DeviceId::new("phone")
-                && grant.expires.is_some())
-    );
+    assert!(stored.iter().all(|grant| grant.granted_by == node_device()
+        && grant.grantee == DeviceId::new("phone")
+        && grant.expires.is_some()));
 }
 
 #[tokio::test]
@@ -218,10 +137,7 @@ async fn an_owner_session_confers_with_the_nodes_own_authority() {
         )
         .await,
     );
-    assert_eq!(
-        grants(dir.path())[0].granted_by,
-        DeviceId::new("node-device")
-    );
+    assert_eq!(grants(dir.path())[0].granted_by, node_device());
 }
 
 #[tokio::test]

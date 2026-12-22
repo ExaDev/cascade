@@ -5,7 +5,8 @@
 use super::{CliContext, is_process_alive};
 use anyhow::{Result, anyhow};
 use cascade_capabilities::{
-    Node, OwnerDevice, Ports, Reach, authority, cache, exposure, grants, id, node, policy, registry,
+    Node, OwnerIdentity, Ports, Reach, authority, cache, exposure, grants, id, node, policy,
+    registry, shares, tokens,
 };
 use herald::{Dispatcher, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
@@ -33,6 +34,28 @@ fn overrides() -> Overrides {
             id("grant.revoke"),
             Naming::new(["grant", "revoke"]).positional("id"),
         )
+        .name(
+            id("share.add"),
+            Naming::new(["share", "add"])
+                .positional("peer")
+                .positional("folder"),
+        )
+        .name(
+            id("share.revoke"),
+            Naming::new(["share", "revoke"])
+                .positional("peer")
+                .positional("folder"),
+        )
+        .name(
+            id("token.issue"),
+            Naming::new(["token", "issue"])
+                .positional("bearer")
+                .option("capability", "cap"),
+        )
+        .name(
+            id("token.revoke"),
+            Naming::new(["token", "revoke"]).positional("token_id"),
+        )
         .name(id("pin.add"), Naming::new(["pin"]).positional("path_glob"))
         .name(
             id("pin.remove"),
@@ -59,6 +82,11 @@ fn overrides() -> Overrides {
         .human(id("audit.list"), authority::audit_text)
         .human(id("grant.add"), grants::conferred_text)
         .human(id("grant.revoke"), grants::revoked_text)
+        .human(id("share.add"), shares::shared_text)
+        .human(id("share.revoke"), shares::revoked_text)
+        .human(id("share.list"), shares::list_text)
+        .human(id("token.issue"), tokens::issued_text)
+        .human(id("token.revoke"), tokens::revoked_text)
         .human(id("token.list"), authority::tokens_text)
         .human(id("pin.add"), cache::pinned_text)
         .human(id("pin.remove"), cache::unpinned_text)
@@ -73,8 +101,8 @@ fn overrides() -> Overrides {
 pub fn dispatcher(config_dir: PathBuf) -> Result<Dispatcher> {
     let owner = config_dir.clone();
     let node = Arc::new(
-        Node::new(config_dir, is_process_alive).with_owner(OwnerDevice::new(move || {
-            super::grant::resolve_owner_device_in(&owner).map_err(|error| format!("{error:#}"))
+        Node::new(config_dir, is_process_alive).with_owner(OwnerIdentity::new(move || {
+            super::identity::resolve_owner_identity(&owner).map_err(|error| format!("{error:#}"))
         })),
     );
     registry(&node, &Arc::new(Ports::new(Arc::clone(&node))))
@@ -193,7 +221,7 @@ pub async fn serve_mcp(ctx: &CliContext) -> Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use cascade_engine::db::StateDb;
+    use cascade_engine::{db::StateDb, manage::DeviceId};
     use tempfile::TempDir;
 
     fn parse(args: &[&str]) -> Invocation {
@@ -254,7 +282,11 @@ mod tests {
             serde_json::json!(["status:read", "pin:write"])
         );
         assert_eq!(run(&ctx, &derived, &add).await.unwrap(), 0);
-        let owner = super::super::grant::resolve_owner_device(&ctx).unwrap();
+        let owner = DeviceId::new(
+            super::super::identity::resolve_owner_identity(&ctx.config_dir)
+                .unwrap()
+                .device_id,
+        );
         let grants = StateDb::open(&ctx.db_path).unwrap().list_grants().unwrap();
         assert_eq!(grants.len(), 2);
         assert!(grants.iter().all(|record| record.grant.granted_by == owner));
@@ -281,6 +313,86 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn share_and_token_commands_keep_their_arguments() {
+        let share = parse(&["share", "add", "PEER", "work", "--direction", "read-only"]);
+        assert_eq!(share.capability, id("share.add"));
+        assert_eq!(
+            share.input,
+            serde_json::json!({"peer": "PEER", "folder": "work", "direction": "read-only"})
+        );
+        let token = parse(&[
+            "token",
+            "issue",
+            "BEARER",
+            "--cap",
+            "pin:write",
+            "--scope",
+            "/work",
+            "--expires",
+            "2027-01-01T00:00:00Z",
+        ]);
+        assert_eq!(
+            token.input,
+            serde_json::json!({
+                "bearer": "BEARER",
+                "capability": "pin:write",
+                "scope": "/work",
+                "expires": "2027-01-01T00:00:00Z"
+            })
+        );
+        assert_eq!(
+            parse(&["token", "revoke", "abc"]).input,
+            serde_json::json!({"token_id": "abc"})
+        );
+    }
+
+    #[tokio::test]
+    async fn token_issue_signs_with_the_nodes_own_key_and_token_revoke_asks_first() {
+        let dir = TempDir::new().unwrap();
+        let ctx = CliContext {
+            db_path: dir.path().join("state.db"),
+            pid_path: dir.path().join("cascade.pid"),
+            config_dir: dir.path().to_path_buf(),
+        };
+        seed_p2p_owner(dir.path());
+        let derived = derived().unwrap();
+        let issue = parse(&[
+            "token",
+            "issue",
+            "BEARER",
+            "--cap",
+            "pin:write",
+            "--scope",
+            "/work",
+            "--expires",
+            "2099-01-01T00:00:00Z",
+        ]);
+        assert_eq!(run(&ctx, &derived, &issue).await.unwrap(), 0);
+        let db = StateDb::open(&ctx.db_path).unwrap();
+        let tokens = db.list_tokens().unwrap();
+        assert_eq!(tokens.len(), 1);
+        let node = DeviceId::new(
+            super::super::identity::resolve_owner_identity(&ctx.config_dir)
+                .unwrap()
+                .device_id,
+        );
+        tokens[0]
+            .token
+            .verify(&node, &DeviceId::new("BEARER"), chrono::Utc::now(), &|_| {
+                false
+            })
+            .unwrap();
+
+        let token_id = tokens[0].token.claims.token_id.clone();
+        let without = parse(&["token", "revoke", &token_id]);
+        assert_ne!(run(&ctx, &derived, &without).await.unwrap(), 0);
+        assert!(db.revoked_token_ids().unwrap().is_empty());
+        let with = parse(&["token", "revoke", &token_id, "--yes"]);
+        assert_eq!(run(&ctx, &derived, &with).await.unwrap(), 0);
+        assert!(db.revoked_token_ids().unwrap().contains(&token_id));
     }
 
     #[test]
@@ -404,11 +516,6 @@ mod parity {
         ("replica list", "Q12 replica.list"),
         ("replica status", "Q12 replica.status"),
         ("replica remove", "O12 replica.remove"),
-        ("share add", "O06 share.add"),
-        ("share list", "Q09 share.list"),
-        ("share revoke", "O06 share.revoke"),
-        ("token issue", "O06 token.issue"),
-        ("token revoke", "O06 token.revoke"),
         ("adopt run", "O09 adopt.run"),
         ("ls", "Q03 folder.children"),
         ("cat", "W3 file content"),

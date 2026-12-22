@@ -686,6 +686,7 @@ version = "0.1.180"
 dependencies = [
  "cascade-backend-local",
  "cascade-engine",
+ "cascade-p2p",
  "chrono",
  "getrandom 0.4.4",
  "herald",
