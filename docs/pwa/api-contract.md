@@ -298,6 +298,30 @@ or `data:write` (write) over the folder. All routes under
   `[web].request_timeout_secs` (default 3600).
 - `GET /v1/folders/{folder}/search?q=&limit=` — substring match on
   entry name. v1 is substring only; glob / regex are v2.
+- `POST /v1/folders/{folder}/dirs/{path}` — capability: `data:write`.
+  Creates a directory; the parent must exist. Optional body
+  `{ "name": "..." }` overrides the leaf name. `201` with the entry.
+- `POST /v1/folders/{folder}/move` — capability: `data:write`. Body
+  `{ "from": "...", "to": "..." }`. Moves or renames an entry within
+  one backend; `422 unprocessable` when the two paths are served by
+  different backends.
+- `GET /v1/folders/{folder}/holdings/{path}` — capability: `status:read`.
+  Which blocks of the file each holder has and whether that meets the
+  folder's replication policy, answered from indexes without reading
+  the file.
+- `GET /v1/folders/{folder}/replication` — capability: `status:read`.
+  The verified replication counts of the folder's last placement pass:
+  files meeting `min_copies`, each under-replicated file with its
+  verified and pending holders, and the targets placement passed over.
+  `404 not_found` when the folder's backend places no copies or has not
+  run a pass yet.
+
+### Terminals
+
+A terminal is opened in two steps, because a browser cannot set headers on a websocket.
+
+- `POST /v1/exec/ticket` — capability: `exec:pty` over the folder the terminal opens in, which must be a real subdirectory (a dangerous capability is never satisfied node-wide). Body `{ "folder": "..." }`. Returns an opaque ticket bound to the verified bearer and the folder, valid for about 30 seconds and redeemable once.
+- `GET /v1/exec/ws?folder=&ticket=&shell=&cols=&rows=` — websocket upgrade, authorised by the ticket alone. The client sends spawn, write, resize and signal messages and receives spawned, output, exit and error messages.
 
 ### Shares (data-verb grants)
 
@@ -383,8 +407,7 @@ or `data:write` (write) over the folder. All routes under
 - `GET /v1/pins` / `POST /v1/pins` / `DELETE /v1/pins/{id}` —
   capability: `pin:write` for write, `status:read` for read. Same
   engine `pin_rules` table the CLI writes to.
-- `GET /v1/policies` / `POST /v1/policies` / `DELETE
-  /v1/policies/{id}` — capability: `policy:set` for write,
+- `GET /v1/policies` / `POST /v1/policies` / `DELETE /v1/policies/{id}` — capability: `policy:set` for write,
   `status:read` for read. Same engine path.
 - `GET /v1/backends` — capability: `status:read`. Returns the
   `backends` table. `folder_id` is the canonical BEP folder id; null
@@ -396,6 +419,14 @@ or `data:write` (write) over the folder. All routes under
 - `POST /v1/config/push` — capability: `config:push` over the target
   folder. Body: `{ "folder": "/work", "format": "toml", "body":
   "..." }`. `format` is one of `gitignore`, `toml`, `yaml`, `json`.
+
+### Capability registry
+
+The verbs that have moved into the capability registry are served by one set of routes and documented by two generated artefacts, so the hand-written routes above are the ones that have not moved yet:
+
+- `GET /v1/capabilities` lists the capabilities the caller may use, `POST /v1/capabilities/{name}/{version}/call` runs a query or an operation, `POST /v1/capabilities/{name}/{version}/start` starts one as a recorded operation, and `GET /v1/operations/{id}` reads it. A capability that asks for confirmation is first answered with a challenge, which the client resubmits.
+- `GET /v1/openapi.json` is the machine-readable contract of every capability the node serves.
+- [`docs/capability-reference.md`](../capability-reference.md) is generated from the registry and lists each capability with its required Cascade capability, scope, flags and fields; a test fails when it is out of date.
 
 ## Typed client generation
 
@@ -466,7 +497,7 @@ Ships in v1:
 Deferred to v2:
 
 - SSE / WebSocket streams (live change feeds, sync progress).
-- `Range` support on `GET /v1/files/...`.
+- `Range` support on `GET /v1/files/{folder}/entries/{path}`.
 - `PATCH` verbs.
 - A `cascade web` CLI subcommand.
 - The quicktype codegen pipeline.
@@ -523,7 +554,7 @@ The HTTP API is compatible with the F1–F4 fix at every layer:
 - **F2 (explicit-control bit).** The data-plane gate consults the
   `data_explicit_control` table on every `data_access` call. The
   HTTP layer does not gate the data plane differently from the BEP
-  layer; every `GET /v1/files/...` and `PUT /v1/files/...` flows
+  layer; every `GET /v1/files/{folder}/entries/{path}` and `PUT /v1/files/{folder}/entries/{path}` flows
   through the same gate. `GET /v1/peers` surfaces the table so the
   PWA can render the explicit-control badge per peer per folder.
 - **F3 (startup window).** `/v1/ready` reports the
@@ -578,7 +609,7 @@ change to any schema that does not update the test fails CI.
 - **Session card in the PWA.** `GET /v1/session` is denormalised
   for first-load rendering. The PWA re-renders the abilities after
   every mutation that might change them (a `POST /v1/shares`, a
-  `POST /v1/tokens/revoke`) rather than caching across mutations.
+  `POST /v1/tokens/{id}/revoke`) rather than caching across mutations.
 
 The implementer picks up from here. The contract is the spec; the
 crate ships when the contract tests pass.
