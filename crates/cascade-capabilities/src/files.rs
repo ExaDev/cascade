@@ -39,7 +39,7 @@ pub struct Removed {
 }
 
 /// A write the backend's commit, or the scope policy around it, refused, named by its cause: a version the caller did not read, a lease another device holds, a scope that allows no such write, or a backend that cannot check a precondition atomically. Any other fault is the node's own.
-fn write_failure(error: &anyhow::Error, what: &str) -> Failure {
+pub(crate) fn write_failure(error: &anyhow::Error, what: &str) -> Failure {
     match error.downcast_ref::<CommitError>() {
         Some(CommitError::PreconditionFailed { .. }) => refused(
             "precondition_failed",

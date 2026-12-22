@@ -184,8 +184,11 @@ async fn start_web(
         NodeIdentity::new(identity),
         bind_config,
         readiness.clone(),
-    )
-    .with_capabilities(super::capabilities::daemon_capabilities(ctx, engine).await?);
+    );
+    // The hand-written file routes and the file capabilities share one record of what each caller read, so a read by either is the base of that caller's next plain write by either.
+    let capabilities =
+        super::capabilities::daemon_capabilities(ctx, engine, Arc::clone(&state.served)).await?;
+    let state = state.with_capabilities(capabilities);
     let handle = cascade_web_api::serve(state)
         .await
         .context("could not bind the HTTP API socket")?;

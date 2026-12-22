@@ -246,6 +246,7 @@ const OPERATION_RECORDS: (usize, u64) = (10_000, 30 * 24 * 60 * 60);
 pub async fn daemon_capabilities(
     ctx: &CliContext,
     engine: &Arc<cascade_engine::engine::NativeEngine>,
+    served: Arc<cascade_capabilities::served::ServedByCaller>,
 ) -> Result<cascade_web_api::capabilities::Capabilities> {
     use herald::{
         runtime::{RunningLimit, Runtime, StoreBounds},
@@ -253,7 +254,8 @@ pub async fn daemon_capabilities(
     };
     let node = Arc::new(
         Node::new(ctx.config_dir.clone(), is_process_alive)
-            .with_engine(EngineSource::running(Arc::clone(engine))),
+            .with_engine(EngineSource::running(Arc::clone(engine)))
+            .with_served(served),
     );
     let ports = Arc::new(Ports::new(Arc::clone(&node)));
     let dispatcher = Arc::new(

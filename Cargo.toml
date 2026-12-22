@@ -67,13 +67,13 @@ license = "MIT"
 
 [workspace.dependencies]
 # Herald, from its release tag (the crate name on crates.io belongs to an unrelated project)
-herald = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.4" }
-herald-boundary = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.4" }
-herald-http = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.4" }
-herald-sqlite = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.4" }
-herald-mcp = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.4" }
-herald-cli = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.4" }
-herald-conformance = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.4" }
+herald = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
+herald-boundary = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
+herald-http = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
+herald-sqlite = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
+herald-mcp = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
+herald-cli = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
+herald-conformance = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
 # Async
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"

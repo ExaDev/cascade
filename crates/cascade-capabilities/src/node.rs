@@ -25,6 +25,7 @@ pub struct Node {
     alive: Liveness,
     owner: Option<OwnerIdentity>,
     engine: Option<EngineSource>,
+    served: Arc<crate::served::ServedByCaller>,
 }
 
 /// How a node learns its own identity: the device id that is the principal issuing what its owner confers, and the key that signs the tokens it issues. It is read from the node's identity files by whoever composes the node, since reading them needs the peer-to-peer backend's configuration.
@@ -156,7 +157,20 @@ impl Node {
             alive,
             owner: None,
             engine: None,
+            served: Arc::default(),
         }
+    }
+
+    /// The same node, recording what it serves and what callers write in `served`, which a surface that reads and writes files by another route shares so that one caller's read is the base of that caller's later write by either.
+    #[must_use]
+    pub fn with_served(mut self, served: Arc<crate::served::ServedByCaller>) -> Self {
+        self.served = served;
+        self
+    }
+
+    /// The versions each caller was last served or wrote.
+    pub(crate) fn served(&self) -> &crate::served::ServedByCaller {
+        &self.served
     }
 
     /// The same node, able to reach its engine.
