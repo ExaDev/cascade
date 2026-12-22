@@ -18,7 +18,7 @@ cascade-replica = { path = "../replica" }
 chrono = { workspace = true, features = ["serde"] }
 flate2 = "1"
 getrandom = "0.4.4"
-herald = { workspace = true }
+herald = { workspace = true, features = ["runtime"] }
 reqwest.workspace = true
 schemars = "1"
 serde = { workspace = true, features = ["derive"] }

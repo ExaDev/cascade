@@ -58,6 +58,11 @@ pub fn route(request: &WorkerRequest, engine: &EngineState) -> WorkerResponse {
         }
         ("GET", ["v1", "capabilities"]) => ok(&request.id, caps::detect()),
 
+        // ── Capabilities: the contracts the daemon registers, answered from the worker's own state ──
+        ("POST", ["v1", "capabilities", name, version, "call"]) => {
+            handle_capability_call(request, engine, name, version)
+        }
+
         // ── Session ──
         ("GET", ["v1", "session"]) => handle_session(&request.id, engine),
 
@@ -102,6 +107,32 @@ pub fn route(request: &WorkerRequest, engine: &EngineState) -> WorkerResponse {
 }
 
 // ─────────────────────────── Handlers ───────────────────────────
+
+/// `POST /v1/capabilities/:name/:version/call`: run a capability the way the daemon's route does, over the same contracts.
+fn handle_capability_call(
+    request: &WorkerRequest,
+    engine: &EngineState,
+    name: &str,
+    version: &str,
+) -> WorkerResponse {
+    let Ok(version) = version.parse::<u32>() else {
+        return bad_request("the capability version is not a number");
+    };
+    let dispatcher = match engine.capabilities() {
+        Ok(dispatcher) => dispatcher,
+        Err(message) => {
+            return error_response(&request.id, 500, "capabilities_unavailable", message);
+        }
+    };
+    let body = request.body.clone().unwrap_or_else(|| json!({}));
+    let (status, body) = crate::capability::call(dispatcher, name, version, &body);
+    WorkerResponse {
+        id: request.id.clone(),
+        status,
+        body,
+        error: None,
+    }
+}
 
 /// `GET /v1/session` — merge engine backends with auth-token session state.
 fn handle_session(id: &str, engine: &EngineState) -> WorkerResponse {
@@ -596,6 +627,28 @@ mod tests {
             .pointer("/error/code")
             .and_then(Value::as_str)
             .expect("error envelope has a string code")
+    }
+
+    #[test]
+    fn a_capability_call_runs_through_the_shared_contracts() {
+        let engine = EngineState::new();
+        let call = request(
+            "POST",
+            "/v1/capabilities/pin.add/1/call",
+            Some(json!({"input": {"path_glob": "Photos"}})),
+        );
+        let resp = route(&call, &engine);
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        assert_eq!(
+            resp.body["outcome"]["Success"],
+            json!({"path_glob": "Photos", "changed": true})
+        );
+        assert_eq!(engine.storage.list_pin_rules_sync().len(), 1);
+
+        let missing = request("POST", "/v1/capabilities/token.issue/1/call", None);
+        assert_eq!(route(&missing, &engine).status, 404);
+        let version = request("POST", "/v1/capabilities/pin.add/x/call", None);
+        assert_eq!(route(&version, &engine).status, 400);
     }
 
     #[test]

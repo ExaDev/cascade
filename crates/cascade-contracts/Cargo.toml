@@ -1,0 +1,25 @@
+[package]
+name = "cascade-contracts"
+description = "The capability contracts of a Cascade node, extracted from the registry at build time so a browser, a worker and the native node share one declaration."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+herald = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+# The registry that declares the contracts is native code, so it is built for the host to write them out; the crate itself carries only their JSON and compiles for every target, wasm32 included.
+[build-dependencies]
+cascade-capabilities = { path = "../cascade-capabilities" }
+herald = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+cascade-capabilities = { path = "../cascade-capabilities" }
+tempfile = "3"
+
+[lints]
+workspace = true

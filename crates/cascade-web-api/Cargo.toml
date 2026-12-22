@@ -29,7 +29,7 @@ flate2 = "1"
 ring = "0.17"
 anyhow.workspace = true
 cascade-capabilities = { path = "../cascade-capabilities" }
-herald = { workspace = true }
+herald = { workspace = true, features = ["runtime"] }
 herald-boundary = { workspace = true }
 herald-http = { workspace = true }
 herald-mcp = { workspace = true, optional = true }
