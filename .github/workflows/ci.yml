@@ -36,6 +36,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       web: ${{ steps.check.outputs.web }}
+      ios: ${{ steps.ios.outputs.ios }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -62,6 +63,35 @@ jobs:
             echo "web=true" >> "$GITHUB_OUTPUT"
           else
             echo "web=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The iOS app links cascade-ffi, so the iOS jobs (the longest on the macOS runners, which an account gets few of at once) run only for a change to that crate, a workspace crate it is built from, or the app and its build. A pull request is compared with its base. A push is compared with the last release, not the previous push, whose run may have been superseded before its iOS jobs ran. A manual run always builds them. No release job depends on them.
+      - id: ios
+        shell: bash
+        run: |
+          case "${{ github.event_name }}" in
+            workflow_dispatch)
+              echo "ios=true" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            pull_request)
+              range="${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}"
+              ;;
+            *)
+              range="$(git describe --tags --match 'cascade-v*' --abbrev=0)..HEAD"
+              ;;
+          esac
+          mapfile -t crates < <(cargo tree -p cascade-ffi --target aarch64-apple-ios --edges normal,build --prefix none --format '{p}' \
+            | sed -n "s|.*($PWD/\(crates/[^)]*\)).*|\1|p" | sort -u)
+          # An empty list would skip the jobs for a change to the crates, so it is a failure.
+          (( ${#crates[@]} > 0 ))
+          changed=$(git diff --name-only "$range" -- \
+            "${crates[@]}" swift/ tools/uniffi-bindgen/ scripts/ios-simulator-destination.py \
+            Cargo.toml Cargo.lock rust-toolchain.toml .github/workflows/ci.yml)
+          if [[ -n "$changed" ]]; then
+            echo "ios=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ios=false" >> "$GITHUB_OUTPUT"
           fi
 
   # Lints the browser crates against the wasm32 target. The host clippy in
@@ -182,6 +212,8 @@ jobs:
   # gate here; the rust-cache keeps the warm path short.
   ios-app:
     name: Build iOS File Provider extension
+    needs: [changes]
+    if: needs.changes.outputs.ios == 'true'
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
@@ -612,6 +644,8 @@ jobs:
   # export gated on the IOS_* secrets.
   ios-archive-check:
     name: iOS archive (unsigned)
+    needs: [changes]
+    if: needs.changes.outputs.ios == 'true'
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
@@ -657,8 +691,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
+          # aarch64-apple-darwin is linted by the `test` job, so that it takes one macOS runner rather than two.
           - os: windows-2025-vs2026
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
@@ -763,6 +796,8 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          components: clippy
       - name: Install sccache
         uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
         with:
@@ -786,6 +821,15 @@ jobs:
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libfuse3-dev
+      # macOS has no `check` job (runners are scarce), so its lint and docs run here. Formatting is checked on the other targets.
+      - name: Clippy
+        if: runner.os == 'macOS'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Docs
+        if: runner.os == 'macOS'
+        run: cargo doc --workspace --no-deps --document-private-items
+        env:
+          RUSTDOCFLAGS: "-D warnings"
       - name: Run tests
         run: cargo test --workspace
       - name: Run tests (web and mcp features)
