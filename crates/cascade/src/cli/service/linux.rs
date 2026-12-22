@@ -89,6 +89,10 @@ pub fn generate(spec: &ServiceSpec, scope: ServiceScope) -> String {
 
     let restart = if spec.keep_alive { "on-failure" } else { "no" };
 
+    let stop_timeout = spec.stop_timeout.map_or_else(String::new, |timeout| {
+        format!("TimeoutStopSec={}\n", timeout.as_secs())
+    });
+
     let install_section = if spec.run_at_load {
         format!("\n[Install]\nWantedBy={}\n", wanted_target(scope))
     } else {
@@ -109,6 +113,7 @@ pub fn generate(spec: &ServiceSpec, scope: ServiceScope) -> String {
          StandardError=append:{stderr_log}\n\
          Restart={restart}\n\
          RestartSec=5\n\
+         {stop_timeout}\
          {install_section}",
         working_dir = spec.working_dir.display(),
         stdout_log = spec.stdout_log.display(),
@@ -337,6 +342,13 @@ mod tests {
     use super::super::{SERVICE_LABEL, ServiceScope, ServiceSpec};
     use super::{generate, quote_exec_token};
 
+    /// A service manager that gives up on a stop before the daemon has drained its uploads would cut them off.
+    #[test]
+    fn a_stop_is_given_the_specs_timeout() {
+        let definition = generate(&sample_spec(), ServiceScope::User);
+        assert!(definition.contains("TimeoutStopSec=141\n"), "{definition}");
+    }
+
     fn sample_spec() -> ServiceSpec {
         ServiceSpec {
             label: SERVICE_LABEL.to_owned(),
@@ -347,6 +359,7 @@ mod tests {
             working_dir: PathBuf::from("/home/u/.config/cascade"),
             keep_alive: true,
             run_at_load: true,
+            stop_timeout: Some(std::time::Duration::from_secs(141)),
         }
     }
 

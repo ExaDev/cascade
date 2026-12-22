@@ -101,11 +101,17 @@ impl WebDavPresenter {
 
     /// Override the largest `PUT` body the server accepts ([`server::DEFAULT_MAX_PUT_BODY_BYTES`] by default).
     ///
-    /// The server holds each body in memory until the backend and the cache have it, so this is also the most memory one upload takes.
+    /// The limit bounds what one upload takes of the cache directory, the memory a store that takes one whole object needs for it, and how long [`Self::drain_grace`] waits at shutdown.
     #[must_use]
     pub const fn with_max_put_body_bytes(mut self, bytes: usize) -> Self {
         self.max_put_body_bytes = bytes;
         self
+    }
+
+    /// The longest [`VfsPresenter::stop`] waits for requests in flight: see [`server::drain_grace`].
+    #[must_use]
+    pub const fn drain_grace(&self) -> std::time::Duration {
+        server::drain_grace(self.max_put_body_bytes)
     }
 
     /// Create with default mount point.
@@ -242,9 +248,10 @@ impl VfsPresenter for WebDavPresenter {
 
     async fn stop(&self) -> anyhow::Result<()> {
         tracing::info!("stopping WebDAV presenter");
-        let mut guard = self.server.lock().await;
-        if let Some(server) = guard.take() {
-            server.stop()?;
+        // The lock is released before the drain, which can take as long as an upload.
+        let server = self.server.lock().await.take();
+        if let Some(server) = server {
+            server.stop().await?;
         }
         Ok(())
     }

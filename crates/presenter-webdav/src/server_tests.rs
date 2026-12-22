@@ -158,7 +158,7 @@ async fn server_starts_and_stops() {
     .await
     .unwrap();
     assert!(server.port() > 0);
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -193,7 +193,7 @@ async fn server_propfind_returns_multistatus() {
     assert!(body.contains("multistatus"));
     assert!(body.contains("DAV:"));
 
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -220,7 +220,7 @@ async fn server_get_returns_not_found_for_missing() {
         .unwrap();
 
     assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -261,7 +261,7 @@ async fn server_put_and_get_roundtrip() {
     let body = resp.bytes().await.unwrap();
     assert_eq!(&*body, b"hello world");
 
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -300,7 +300,7 @@ async fn server_mkcol_creates_directory() {
             .any(|item| item.name == "newdir" && item.is_dir)
     );
 
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -338,7 +338,7 @@ async fn server_delete_removes_item() {
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
 
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -370,7 +370,7 @@ async fn server_options_returns_dav_header() {
     let dav_header = resp.headers().get("dav").unwrap();
     assert_eq!(dav_header, "1, 2");
 
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 // ── Mount-table routing ────────────────────────────────────────────────
@@ -653,7 +653,7 @@ async fn propfind_root_lists_custom_mount_directory() {
     // The mount NAME is listed, not the backend id.
     assert!(body.contains("/personal/"), "body: {body}");
     assert!(!body.contains("gdrive-personal"), "body: {body}");
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 /// A backend mounted deep (`a/b/c`) with no backend at the intermediate paths
@@ -711,7 +711,7 @@ async fn propfind_lists_pure_intermediate_mount_ancestor() {
         body_a.contains("/a/b"),
         "intermediate /a must list 'b'; body: {body_a}"
     );
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 /// A backend mounted *inside* another backend's subtree (e.g. `work/projects`)
@@ -772,7 +772,7 @@ async fn propfind_lists_nested_mount_in_parent_directory() {
         body.contains("/work/projects"),
         "nested mount 'projects' must appear under /work; body: {body}"
     );
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -821,7 +821,7 @@ async fn propfind_root_lists_at_root_children_inline() {
     // The root item is listed directly under "/", not as a "gdrive" dir.
     assert!(body.contains("/Documents/"), "body: {body}");
     assert!(!body.contains("/gdrive/"), "body: {body}");
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -854,7 +854,7 @@ async fn put_routes_to_custom_mount_backend() {
     // stripped (backend-relative path).
     let recorded = uploads.lock().unwrap().clone();
     assert_eq!(recorded, vec!["report.txt".to_string()]);
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 /// A PUT into a nested directory under a custom-named mount must resolve the
@@ -913,7 +913,7 @@ async fn put_nested_under_custom_mount_resolves_parent_not_root() {
         vec!["gdrive-personal:docs".to_string()],
         "nested PUT must be parented to the Documents dir, not the backend root"
     );
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -945,7 +945,7 @@ async fn put_routes_to_at_root_backend() {
     // The at-root backend receives the path verbatim (no prefix to strip).
     let recorded = uploads.lock().unwrap().clone();
     assert_eq!(recorded, vec!["report.txt".to_string()]);
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 // ── Lazy expansion under a non-root mount ───────────────────────────────
@@ -1020,7 +1020,7 @@ async fn expand_root_under_non_root_mount_prefixes_child_paths() {
     let bytes = resp.bytes().await.unwrap();
     assert_eq!(bytes.as_ref(), b"recording-backend-contents");
 
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -1085,7 +1085,7 @@ async fn expand_root_at_root_mount_yields_unprefixed_child_paths() {
     let bytes = resp.bytes().await.unwrap();
     assert_eq!(bytes.as_ref(), b"recording-backend-contents");
 
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 /// A request body source whose connection fails: every read is an error.
@@ -1204,7 +1204,7 @@ async fn server_put_limit_is_ten_mebibytes() {
         assert_eq!(status, reqwest::StatusCode::PAYLOAD_TOO_LARGE);
         assert!(writes.lock().unwrap().is_empty());
     }
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 /// `content` as a request body without a declared length.
@@ -1288,7 +1288,7 @@ async fn put_cut_short_on_the_wire_writes_nothing() {
         response.starts_with("HTTP/1.1 400") && lengths.is_empty(),
         "response: {response:?}, backend got lengths {lengths:?}"
     );
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 /// A failed cache write leaves the entry it was replacing as it was: that entry
@@ -1403,7 +1403,7 @@ async fn cache_files_after_start(cache_dir: &Path) -> Vec<String> {
     .await
     .unwrap();
     let left = file_names(cache_dir);
-    server.stop().unwrap();
+    server.stop().await.unwrap();
     left
 }
 
@@ -1647,7 +1647,7 @@ async fn server_starts_when_the_cache_directory_cannot_be_swept() {
     )
     .await
     .unwrap();
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 /// A backend whose every file is, or is not, in a `reads = latest` scope.

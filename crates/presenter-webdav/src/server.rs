@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 
 use axum::Router;
@@ -146,6 +147,20 @@ pub struct WebDavServer {
     /// Port the server is listening on.
     port: u16,
     shutdown: tokio::sync::oneshot::Sender<()>,
+    /// The task accepting and serving requests; it ends once shut down and no request is in flight.
+    served: tokio::task::JoinHandle<()>,
+    drain_grace: Duration,
+}
+
+/// The slowest a body still arriving at shutdown is assumed to arrive (1 MiB a second), from which [`drain_grace`] allows the largest one time to finish.
+const MIN_DRAIN_BYTES_PER_SEC: u64 = 1024 * 1024;
+
+/// The longest [`WebDavServer::stop`] waits for requests in flight on a server that accepts `max_put_body_bytes`: the largest body arriving at [`MIN_DRAIN_BYTES_PER_SEC`], then the backend call that stores it.
+#[must_use]
+pub const fn drain_grace(max_put_body_bytes: usize) -> Duration {
+    BACKEND_UPLOAD_TIMEOUT.saturating_add(Duration::from_secs(
+        (max_put_body_bytes as u64).div_ceil(MIN_DRAIN_BYTES_PER_SEC),
+    ))
 }
 
 impl WebDavServer {
@@ -221,7 +236,7 @@ impl WebDavServer {
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
-        tokio::spawn(async move {
+        let served = tokio::spawn(async move {
             let result = axum::serve(listener, app)
                 .with_graceful_shutdown(async {
                     let _ = shutdown_rx.await;
@@ -237,6 +252,8 @@ impl WebDavServer {
         Ok(Self {
             port,
             shutdown: shutdown_tx,
+            served,
+            drain_grace: drain_grace(max_put_body_bytes),
         })
     }
 
@@ -246,13 +263,22 @@ impl WebDavServer {
         self.port
     }
 
-    /// Stop the `WebDAV` server.
+    /// Stop the `WebDAV` server: accept no more connections, and return once every request in flight has been answered, so that the backends can then be closed.
     ///
     /// # Errors
     ///
-    /// Returns an error if the shutdown signal cannot be sent.
-    pub fn stop(self) -> anyhow::Result<()> {
+    /// Returns an error when requests are still in flight after [`drain_grace`] of the server's body limit (they are left running, for the caller's exit to end), or when the serving task panicked.
+    pub async fn stop(self) -> anyhow::Result<()> {
+        // A failed send means the serving task has already ended, which the join reports.
         let _ = self.shutdown.send(());
+        tokio::time::timeout(self.drain_grace, self.served)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "WebDAV requests were still in flight after {}s",
+                    self.drain_grace.as_secs()
+                )
+            })??;
         tracing::info!("WebDAV server stopped");
         Ok(())
     }

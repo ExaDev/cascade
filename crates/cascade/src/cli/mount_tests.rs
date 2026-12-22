@@ -65,7 +65,7 @@ fn write_pid_file_includes_path_in_error() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
     }
 
-    let result = write_pid_file(&file_path);
+    let result = write_pid_file(&file_path, std::time::Duration::ZERO);
 
     #[cfg(unix)]
     {

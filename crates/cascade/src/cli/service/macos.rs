@@ -90,9 +90,16 @@ pub fn generate(spec: &ServiceSpec) -> String {
          \t<string>{stdout_log}</string>\n\
          \t<key>StandardErrorPath</key>\n\
          \t<string>{stderr_log}</string>\n\
+         {exit_timeout}\
          </dict>\n\
          </plist>\n",
         prologue = PLIST_PROLOGUE,
+        exit_timeout = spec
+            .stop_timeout
+            .map_or_else(String::new, |timeout| format!(
+                "\t<key>ExitTimeOut</key>\n\t<integer>{}</integer>\n",
+                timeout.as_secs()
+            )),
         label = xml_escape(&spec.label),
         program_arguments = program_arguments,
         run_at_load = bool_tag(spec.run_at_load),
@@ -319,6 +326,16 @@ mod tests {
     use super::*;
     use crate::cli::service::{SERVICE_LABEL, ServiceSpec};
 
+    /// A service manager that gives up on a stop before the daemon has drained its uploads would cut them off.
+    #[test]
+    fn a_stop_is_given_the_specs_timeout() {
+        let definition = generate(&sample_spec());
+        assert!(
+            definition.contains("<key>ExitTimeOut</key>\n\t<integer>141</integer>"),
+            "{definition}"
+        );
+    }
+
     fn sample_spec() -> ServiceSpec {
         ServiceSpec {
             label: SERVICE_LABEL.to_owned(),
@@ -329,6 +346,7 @@ mod tests {
             working_dir: PathBuf::from("/home/u/.config/cascade"),
             keep_alive: true,
             run_at_load: true,
+            stop_timeout: Some(std::time::Duration::from_secs(141)),
         }
     }
 
