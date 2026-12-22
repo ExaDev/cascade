@@ -3,7 +3,7 @@
 use crate::{Declaration, query, schema};
 use cascade_engine::{
     db::{AuditEntry, StateDb},
-    manage::Grant,
+    manage::{DeviceId, Grant},
 };
 use herald::{Cancellation, Contract, Handler, Outcome, PortFuture, Request};
 use schemars::JsonSchema;
@@ -20,6 +20,24 @@ pub struct Node {
     db_path: PathBuf,
     pid_path: PathBuf,
     alive: Liveness,
+    owner: Option<OwnerDevice>,
+}
+
+/// How a node learns its own device id, the principal that issues what its owner confers. It is read from the node's identity files by whoever composes the node, since reading them needs the peer-to-peer backend's configuration.
+#[derive(Clone)]
+pub struct OwnerDevice(Arc<dyn Fn() -> Result<DeviceId, String> + Send + Sync>);
+
+impl OwnerDevice {
+    /// Reads the device id with `read`, which fails with the reason the node has none.
+    pub fn new(read: impl Fn() -> Result<DeviceId, String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+}
+
+impl std::fmt::Debug for OwnerDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnerDevice")
+    }
 }
 
 /// A registered backend. Its configuration is left out, since it can hold credentials.
@@ -79,7 +97,29 @@ impl Node {
             db_path: config_dir.join("state.db"),
             pid_path: config_dir.join("cascade.pid"),
             alive,
+            owner: None,
         }
+    }
+
+    /// The same node, able to say which device it is.
+    #[must_use]
+    pub fn with_owner(mut self, owner: OwnerDevice) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    /// The node's own device id, which stamps the grants its owner confers.
+    pub(crate) fn owner_device(&self) -> Result<DeviceId, schema::Failure> {
+        let Some(owner) = &self.owner else {
+            return Err(schema::Failure {
+                code: "no_identity".to_owned(),
+                message: "this node was not given its device identity".to_owned(),
+            });
+        };
+        (owner.0)().map_err(|message| schema::Failure {
+            code: "no_identity".to_owned(),
+            message,
+        })
     }
 
     /// Every grant on the node, or none when the node has never been started.
