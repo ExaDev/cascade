@@ -454,16 +454,18 @@ async fn file_content_waits_for_the_data_plane_and_nothing_else_does() {
     let content = "/v1/capabilities/file.read/1/content?input=%7B%22folder%22%3A%22x%22%2C%22path%22%3A%22a%22%7D";
 
     // No credential is refused before the readiness is told.
-    let (status, _, _) = h
-        .send(Harness::request("GET", content, None, None))
-        .await;
+    let (status, _, _) = h.send(Harness::request("GET", content, None, None)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let (status, _, body) = h
         .send(Harness::request("GET", content, Some(&owner), None))
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["error"]["code"], json!("data_plane_not_ready"), "{body}");
+    assert_eq!(
+        body["error"]["code"],
+        json!("data_plane_not_ready"),
+        "{body}"
+    );
 
     // A capability that moves no bytes answers meanwhile.
     let (status, _, body) = h
@@ -481,4 +483,141 @@ async fn file_content_waits_for_the_data_plane_and_nothing_else_does() {
         .send(Harness::request("GET", content, Some(&owner), None))
         .await;
     assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+// ── Terminal streams ──────────────────────────────────────────────────────────
+//
+// A terminal is opened in two steps, because a browser cannot set headers on a WebSocket: the caller asks, with its credential, for a single-use ticket, and offers only the ticket to open the stream. A WebSocket upgrade needs a live connection, which a request driven through `oneshot` lacks, so these tests serve the router on a loopback socket and read the status line of a real upgrade.
+
+impl Harness {
+    /// The status of a WebSocket upgrade to `/v1/streams` offering `ticket` and no credential: `101` when the stream opens.
+    async fn upgrade(&self, ticket: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, self.router.clone()).into_future());
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "GET /v1/streams HTTP/1.1\r\nHost: {HOST}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: herald.ticket.{ticket}\r\n\r\n"
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut head = vec![0_u8; 64];
+        let read = socket.read(&mut head).await.unwrap();
+        server.abort();
+        let line = String::from_utf8_lossy(&head[..read]).into_owned();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    /// A ticket for a terminal in `work`, asked for with `token` as `token`'s bearer.
+    async fn terminal_ticket(&self, token: &CapabilityToken) -> (StatusCode, Value) {
+        let (status, _, body) = self
+            .send(Self::request(
+                "POST",
+                "/v1/capabilities/terminal.open/1/stream",
+                Some(token),
+                Some(&json!({"folder": "work"})),
+            ))
+            .await;
+        (status, body)
+    }
+}
+
+#[tokio::test]
+async fn a_terminal_stream_needs_a_ticket_this_node_issued() {
+    let h = Harness::new().await;
+    for ticket in ["", "not-a-ticket-this-node-issued"] {
+        assert_eq!(h.upgrade(ticket).await, 401, "{ticket:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_ticket_opens_the_stream_once_on_the_authority_it_was_issued_on() {
+    let h = Harness::new().await;
+    // The token alone carries `exec:pty`, with no on-node grant.
+    let token = h.issue("exec", Capability::ExecPty, Scope::folder("work"));
+    let (status, body) = h.terminal_ticket(&token).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    assert_eq!(h.upgrade(&ticket).await, 101);
+    // The ticket is single-use.
+    assert_eq!(h.upgrade(&ticket).await, 401);
+}
+
+#[tokio::test]
+async fn a_ticket_is_refused_to_a_caller_without_the_capability_over_the_folder() {
+    let h = Harness::new().await;
+    for (label, capability, scope) in [
+        ("other", Capability::ExecPty, Scope::folder("elsewhere")),
+        ("node-wide", Capability::ExecPty, Scope::Node),
+        ("status", Capability::StatusRead, Scope::folder("work")),
+    ] {
+        let token = h.issue(label, capability, scope);
+        let (status, body) = h.terminal_ticket(&token).await;
+        assert!(
+            status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN,
+            "{label}: {status} {body}"
+        );
+        assert!(body.get("ticket").is_none(), "{label}: {body}");
+    }
+    let (status, _, _) = h
+        .send(Harness::request(
+            "POST",
+            "/v1/capabilities/terminal.open/1/stream",
+            None,
+            Some(&json!({"folder": "work"})),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_ticket_is_refused_when_its_token_is_revoked_after_issue() {
+    let h = Harness::new().await;
+    let token = h.issue("exec", Capability::ExecPty, Scope::folder("work"));
+    let (_, body) = h.terminal_ticket(&token).await;
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    h.state
+        .engine
+        .db()
+        .revoke_token(&token.claims.token_id, Utc::now())
+        .unwrap();
+    // A caller whose authority was withdrawn is told no more than one who never held it: the stream is not found.
+    assert_eq!(h.upgrade(&ticket).await, 404);
+}
+
+#[tokio::test]
+async fn a_ticket_is_refused_once_a_token_it_was_delegated_from_is_revoked() {
+    // The caller presents a delegated token; revoking its parent after issue must refuse the ticket, though the leaf itself is not revoked.
+    let h = Harness::new().await;
+    let delegator = DeviceIdentity::generate().unwrap();
+    let delegator_id = DeviceId::new(delegator.device_id.clone());
+    let parent = CapabilityToken::issue(
+        "exec-parent".to_owned(),
+        &h.identity,
+        &delegator_id,
+        Capability::ExecPty,
+        Scope::folder("work"),
+        Utc::now() + Duration::days(1),
+    )
+    .unwrap();
+    let leaf = parent
+        .delegate(
+            "exec-leaf",
+            &delegator,
+            &DeviceId::new("leaf-device".to_owned()),
+            Capability::ExecPty,
+            Scope::folder("work"),
+            Utc::now() + Duration::hours(1),
+        )
+        .unwrap();
+    let (status, body) = h.terminal_ticket(&leaf).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let ticket = body["ticket"].as_str().unwrap().to_owned();
+    h.state
+        .engine
+        .db()
+        .revoke_token(&parent.claims.token_id, Utc::now())
+        .unwrap();
+    // A caller whose authority was withdrawn is told no more than one who never held it: the stream is not found.
+    assert_eq!(h.upgrade(&ticket).await, 404);
 }

@@ -1126,7 +1126,6 @@ dependencies = [
  "cascade-backend-p2p",
  "cascade-capabilities",
  "cascade-engine",
- "cascade-exec",
  "cascade-p2p",
  "chrono",
  "data-encoding",

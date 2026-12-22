@@ -4,7 +4,7 @@
 //!
 //! The caller is the peer's device id, which the mutual-TLS handshake proved and no frame can change. A token confers authority beside the peer's on-node grants after it is verified for that peer (issuer, expiry, revocation, bearer), exactly as the management plane verifies one. The peer is never the node's owner: it holds what grants and tokens give it.
 
-use crate::{Caller, node::Node};
+use crate::{Caller, Withdrawal, node::Node};
 use cascade_engine::manage::{
     CapabilityAnswers, CapabilityService, CapabilitySession, DeviceId,
     token::{CapabilityToken, MAX_TOKEN_JSON_BYTES},
@@ -181,14 +181,18 @@ impl Worker {
                     ),
                 ));
             }
-            let grant = match token.as_deref() {
-                Some(json) => Some(self.verify(json)?),
-                None => None,
+            let (grant, withdrawal) = match token.as_deref() {
+                Some(json) => {
+                    let (grant, withdrawal) = self.verify(json)?;
+                    (Some(grant), Some(withdrawal))
+                }
+                None => (None, None),
             };
             let caller = Caller {
                 device: self.peer.clone(),
                 token: grant,
                 owner: false,
+                withdrawal,
             };
             let principal = Principal::new(self.peer.as_str())
                 .map_err(|error| (ErrorCode::Unauthenticated, error.to_string()))?
@@ -206,8 +210,11 @@ impl Worker {
             .ok_or_else(|| (ErrorCode::Store, "the session was lost".to_owned()))
     }
 
-    /// The grant `json` carries, once the token verifies for the peer.
-    fn verify(&self, json: &str) -> Result<cascade_engine::manage::Grant, (ErrorCode, String)> {
+    /// The grant `json` carries, once the token verifies for the peer, with the means of learning that any token in its chain has been revoked since: the session outlives the verification.
+    fn verify(
+        &self,
+        json: &str,
+    ) -> Result<(cascade_engine::manage::Grant, Withdrawal), (ErrorCode, String)> {
         let rejected = |message: String| (ErrorCode::Unauthenticated, message);
         if json.len() > MAX_TOKEN_JSON_BYTES {
             return Err(rejected(format!(
@@ -228,10 +235,21 @@ impl Worker {
                     .map_err(|error| crate::schema::Failure::store(&error))
             })
             .map_err(|failure| (ErrorCode::Store, failure.message))?;
-        token
+        let grant = token
             .verify(&node, &self.peer, Utc::now(), &|id| revoked.contains(id))
             .map(cascade_engine::manage::TokenClaims::to_grant)
-            .map_err(|error| rejected(format!("the presented token is rejected: {error}")))
+            .map_err(|error| rejected(format!("the presented token is rejected: {error}")))?;
+        let chain: Vec<String> = std::iter::successors(Some(&token), |link| link.parent.as_deref())
+            .map(|link| link.claims.token_id.clone())
+            .collect();
+        let node = Arc::clone(&self.node);
+        let withdrawal = Withdrawal::new(move || {
+            node.open_db()
+                .ok()
+                .and_then(|db| db.revoked_token_ids().ok())
+                .is_none_or(|revoked| chain.iter().any(|id| revoked.contains(id)))
+        });
+        Ok((grant, withdrawal))
     }
 }
 

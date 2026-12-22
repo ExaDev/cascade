@@ -53,6 +53,7 @@ fn device(id: &str) -> Caller {
         device: DeviceId::new(id),
         token: None,
         owner: false,
+        withdrawal: None,
     }
 }
 
@@ -118,6 +119,7 @@ async fn an_expired_grant_confers_nothing_and_a_token_grant_is_folded_in() {
         device: DeviceId::new("phone"),
         token: Some(grant("phone", Capability::StatusRead, Scope::Node)),
         owner: false,
+        withdrawal: None,
     };
     assert!(matches!(
         run(&node, request(Some(token), "phone", "node.status")).await,
@@ -223,6 +225,7 @@ async fn a_verified_owner_has_the_authority_of_the_node_and_nobody_else_does() {
         device: DeviceId::new("browser"),
         token: None,
         owner: true,
+        withdrawal: None,
     };
     for name in ["node.status", "pin.add"] {
         let mut request = request(Some(owner.clone()), "browser", name);

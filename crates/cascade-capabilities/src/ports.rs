@@ -34,6 +34,25 @@ pub struct Caller {
     pub token: Option<Grant>,
     /// The caller is the node's owner, logged in: a session this node issued to someone who proved control of it. Only an authenticator that has checked the owner-session registry sets this. The owner has the authority of the node itself, as the local operator does, so grants do not limit it.
     pub owner: bool,
+    /// How to learn that the authority this caller was verified on has since been withdrawn, asked at every decision. A caller verified once may be decided on later (a stream's ticket is redeemed after it is issued, and a recorded operation is replayed), so a token revoked in between must stop counting, which only the authenticator that read the revocation list can tell.
+    pub withdrawal: Option<Withdrawal>,
+}
+
+/// Whether what a caller was verified on has been withdrawn: true when it has, and also when that cannot be read, since authority that cannot be confirmed is not authority.
+#[derive(Clone)]
+pub struct Withdrawal(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl Withdrawal {
+    /// Asks `withdrawn` each time a decision is made about the caller. It may read the node's state, and is run off the async executor.
+    pub fn new(withdrawn: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(withdrawn))
+    }
+}
+
+impl std::fmt::Debug for Withdrawal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Withdrawal")
+    }
 }
 
 /// Cascade's ports over a node.
@@ -138,6 +157,14 @@ impl Ports {
             // No verified caller: only the local operator.
             return request.identity == LOCAL_OWNER;
         };
+        if let Some(withdrawal) = caller.withdrawal.clone() {
+            let withdrawn = tokio::task::spawn_blocking(move || (withdrawal.0)())
+                .await
+                .unwrap_or(true);
+            if withdrawn {
+                return false;
+            }
+        }
         if caller.owner {
             return true;
         }

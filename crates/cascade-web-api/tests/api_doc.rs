@@ -12,7 +12,12 @@ use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use tower::ServiceExt as _;
 
 /// The paths Herald serves for the capability registry.
-const REGISTRY_ROUTES: &[&str] = &["/v1/capabilities", "/v1/operations", "/v1/openapi.json"];
+const REGISTRY_ROUTES: &[&str] = &[
+    "/v1/capabilities",
+    "/v1/operations",
+    "/v1/streams",
+    "/v1/openapi.json",
+];
 
 fn crate_path(relative: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative)

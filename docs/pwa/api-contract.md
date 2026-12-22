@@ -81,7 +81,7 @@ device id the transport authenticated. The HTTP transport does not
 authenticate a device id, so the HTTP equivalent is the
 `X-Cascade-Bearer-Device` header: the daemon compares the header to
 the verified claim. Mismatch is `401` with `code: "bearer_mismatch"`.
-The header is mandatory for every authenticated request. The only routes that need no session are `/v1/health`, `/v1/bundle`, the logins (`POST /v1/auth/pair`, `POST /v1/auth/secret`, `POST /v1/auth/device`, `POST /v1/auth/device/poll`), and the terminal websocket `/v1/exec/ws`, which a single-use ticket from the authenticated `POST /v1/exec/ticket` authorises. A test in `crates/cascade-web-api/tests/routes.rs` enumerates every route and fails when any other route answers a request that carries no session.
+The header is mandatory for every authenticated request. The only routes that need no session are `/v1/health`, `/v1/bundle`, the logins (`POST /v1/auth/pair`, `POST /v1/auth/secret`, `POST /v1/auth/device`, `POST /v1/auth/device/poll`), and the stream upgrade `GET /v1/streams`, which a single-use ticket from the authenticated `POST /v1/capabilities/{name}/1/stream` authorises. A test in `crates/cascade-web-api/tests/routes.rs` enumerates every route and fails when any other route answers a request that carries no session.
 
 `MAX_TOKEN_JSON_BYTES` (64 KiB) and `MAX_DELEGATION_DEPTH` (8) from
 `cascade-engine::manage::token` apply unchanged. A larger or deeper
@@ -234,16 +234,16 @@ File content moves through the content capabilities `file.read` (`data:read`), `
 
 ### Terminals
 
-A terminal is opened in two steps, because a browser cannot set headers on a websocket.
+The capability registry offers sessions as streams, `terminal.open` (`exec:pty`) and `process.open` (`exec:proc`), each authorised over the folder they run in, which must be a real subdirectory (a dangerous capability is never satisfied node-wide). A stream is opened in two steps, because a browser cannot set headers on a WebSocket.
 
-- `POST /v1/exec/ticket` — capability: `exec:pty` over the folder the terminal opens in, which must be a real subdirectory (a dangerous capability is never satisfied node-wide). Body `{ "folder": "..." }`. Returns an opaque ticket bound to the verified bearer and the folder, valid for about 30 seconds and redeemable once.
-- `GET /v1/exec/ws?folder=&ticket=&shell=&cols=&rows=` — websocket upgrade, authorised by the ticket alone. The client sends spawn, write, resize and signal messages and receives spawned, output, exit and error messages.
+- `POST /v1/capabilities/{name}/1/stream` with the capability's input (for a terminal `{ "folder": "...", "shell"?, "cols"?, "rows"? }`) answers `201` with `{ "ticket", "protocol", "expires_in" }`. The ticket is bound to the verified caller and the input, lives for seconds and opens one stream.
+- `GET /v1/streams` is the WebSocket upgrade, offering the subprotocol in `protocol` and no credential. The caller is authorised again when the ticket is used, so a token revoked in between is refused (as not found).
 
-The capability registry offers the same sessions as streams, `terminal.open` (`exec:pty`) and `process.open` (`exec:proc`), each authorised over the folder they run in and opened through `/v1/streams` with Herald's single-use ticket. Frames from the caller: binary is the terminal's input, text is a control message (`resize`, `signal`). Frames from the node: text `ready`, `exited` and `error` messages, and binary output led by one tag byte (0 standard output, 1 standard error). The stream ends with the session, and closing it ends the session.
+Frames from the caller: binary is the terminal's input, text is a control message (`resize`, `signal`). Frames from the node: text `ready`, `exited` and `error` messages, and binary output led by one tag byte (0 standard output, 1 standard error). The stream ends with the session, and closing it ends the session.
 
 ### Capability registry
 
-The verbs that have moved into the capability registry are served by one set of routes and documented by two generated artefacts, so the hand-written routes above (health, authentication and terminals) are the ones that have not moved yet:
+The verbs that have moved into the capability registry are served by one set of routes and documented by two generated artefacts, so the hand-written routes above (health and authentication) are the ones that have not moved yet:
 
 - `GET /v1/capabilities` lists the capabilities the caller may use, `POST /v1/capabilities/{name}/{version}/call` runs a query or an operation, `POST /v1/capabilities/{name}/{version}/start` starts one as a recorded operation, and `GET /v1/operations/{id}` reads it. A capability that asks for confirmation is first answered with a challenge, which the client resubmits.
 - `GET /v1/openapi.json` is the machine-readable contract of every capability the node serves.

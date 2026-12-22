@@ -124,6 +124,7 @@ async fn an_owner_session_confers_with_the_nodes_own_authority() {
         device: DeviceId::new("browser"),
         token: None,
         owner: true,
+        withdrawal: None,
     };
     succeeded(
         run(

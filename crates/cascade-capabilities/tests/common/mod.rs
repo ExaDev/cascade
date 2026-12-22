@@ -90,6 +90,7 @@ pub fn device(id: &str) -> Caller {
         device: DeviceId::new(id),
         token: None,
         owner: false,
+        withdrawal: None,
     }
 }
 

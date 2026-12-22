@@ -111,10 +111,7 @@ impl Served {
 }
 
 const fn not_found<T>(outcome: &Result<T, ContentError>) -> bool {
-    matches!(
-        outcome,
-        Err(ContentError::Failed(ContentFailure::NotFound))
-    )
+    matches!(outcome, Err(ContentError::Failed(ContentFailure::NotFound)))
 }
 
 /// A non-P2P backend is served under its own name: a file is written into a directory and read back.

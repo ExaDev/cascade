@@ -5,7 +5,7 @@
 use crate::auth::Session;
 use crate::state::AppState;
 use axum::http::HeaderMap;
-use cascade_capabilities::Caller;
+use cascade_capabilities::{Caller, Withdrawal};
 use herald::{
     Context, PortFuture,
     service::{Principal, Service},
@@ -60,10 +60,22 @@ impl Authenticator for SessionAuthenticator {
                 Err(error) if error.is_server_fault() => return Authentication::Unavailable,
                 Err(_) => return Authentication::Rejected,
             };
+            // A stream's ticket is redeemed, and a recorded operation replayed, after this verification, so every decision asks again whether any token in the presented chain has been revoked since.
+            let (engine, chain) = (
+                Arc::clone(&self.state.engine),
+                session.chain_token_ids.clone(),
+            );
             let caller = Caller {
                 device: session.caller().clone(),
                 token: Some(session.claims.to_grant()),
                 owner: session.is_owner(),
+                withdrawal: Some(Withdrawal::new(move || {
+                    engine
+                        .db()
+                        .revoked_token_ids()
+                        .ok()
+                        .is_none_or(|revoked| chain.iter().any(|id| revoked.contains(id)))
+                })),
             };
             Principal::new(session.caller().as_str()).map_or(
                 Authentication::Rejected,

@@ -943,12 +943,7 @@ async fn a_token_signed_by_another_node_is_refused() {
         Utc::now() + Duration::days(1),
     )
     .unwrap();
-    let (status, _, body) = h
-        .send(authed_probe(
-            &token,
-            &node,
-        ))
-        .await;
+    let (status, _, body) = h.send(authed_probe(&token, &node)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
     assert_error_code(&body, "unauthorised");
 }
@@ -960,12 +955,7 @@ async fn an_owner_token_with_altered_claims_is_refused() {
     let (mut token, owner) = h.owner_session().await;
     token.claims.capability = Capability::GrantAdmin;
     token.claims.scope = Scope::folder("p2p-shared");
-    let (status, _, body) = h
-        .send(authed_probe(
-            &token,
-            &owner,
-        ))
-        .await;
+    let (status, _, body) = h.send(authed_probe(&token, &owner)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
     assert_error_code(&body, "unauthorised");
 }
@@ -988,12 +978,7 @@ async fn expired_token_is_rejected() {
     )
     .unwrap();
 
-    let (status, _, body) = h
-        .send(authed_probe(
-            &token,
-            &node,
-        ))
-        .await;
+    let (status, _, body) = h.send(authed_probe(&token, &node)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
     assert_error_code(&body, "unauthorised");
 }
@@ -1062,303 +1047,9 @@ async fn revoked_token_is_rejected() {
     let token_id = &token.claims.token_id;
     db.revoke_token(token_id, Utc::now()).unwrap();
 
-    let (status, _, body) = h
-        .send(authed_probe(
-            &token,
-            &node,
-        ))
-        .await;
+    let (status, _, body) = h.send(authed_probe(&token, &node)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
     assert_error_code(&body, "unauthorised");
-}
-
-// ── Exec websocket route tests ────────────────────────────────────────────────
-//
-// The websocket upgrade (`WebSocketUpgrade`) needs a live connection's
-// `OnUpgrade` extension, which a request driven through `oneshot` lacks, so a
-// request that gets past the ticket check is answered `426` by the upgrade.
-// The handler checks the ticket first, so a request without a valid ticket is
-// `401` whether or not it is a well-formed upgrade, and a request that reaches
-// `426` has passed every authority check.
-
-/// A well-formed websocket upgrade request for `uri`.
-fn upgrade_request(uri: &str) -> Request<Body> {
-    Request::builder()
-        .method("GET")
-        .uri(uri)
-        .header(header::UPGRADE, "websocket")
-        .header(header::CONNECTION, "upgrade")
-        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
-        .header(header::SEC_WEBSOCKET_VERSION, "13")
-        .body(Body::empty())
-        .unwrap()
-}
-
-#[tokio::test]
-async fn exec_ws_refuses_an_upgrade_without_a_valid_ticket() {
-    let h = Harness::new();
-    for uri in [
-        "/v1/exec/ws?folder=work",
-        "/v1/exec/ws?folder=work&ticket=",
-        "/v1/exec/ws?folder=work&ticket=not-a-ticket-this-node-issued",
-    ] {
-        let (status, _, body) = h.send(upgrade_request(uri)).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {body}");
-        assert_error_code(&body, "unauthorised");
-    }
-}
-
-/// A ticket for an `exec:pty` session over `work`, issued to a token that carries the capability itself (no on-node grant).
-async fn exec_ticket(h: &Harness) -> (String, CapabilityToken) {
-    let node = h.node_id();
-    let token = h.issue("exec", &node, Capability::ExecPty, Scope::folder("work"));
-    let (status, _, body) = h
-        .send(authed_post(
-            "/v1/exec/ticket",
-            &token,
-            &node,
-            &serde_json::json!({"folder": "work"}),
-        ))
-        .await;
-    assert_eq!(status, StatusCode::OK, "ticket: {body}");
-    let ticket = body
-        .get("ticket")
-        .and_then(Value::as_str)
-        .unwrap()
-        .to_owned();
-    (ticket, token)
-}
-
-#[tokio::test]
-async fn exec_ws_redeems_a_ticket_on_the_authority_it_was_issued_on() {
-    // The token alone carries `exec:pty`, as at issue, so the redeem passes every check and reaches the upgrade.
-    let h = Harness::new();
-    let (ticket, _) = exec_ticket(&h).await;
-    let (status, _, body) = h
-        .send(upgrade_request(&format!(
-            "/v1/exec/ws?folder=work&ticket={ticket}"
-        )))
-        .await;
-    assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "body: {body}");
-    // The ticket is single-use.
-    let (status, _, _) = h
-        .send(upgrade_request(&format!(
-            "/v1/exec/ws?folder=work&ticket={ticket}"
-        )))
-        .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn exec_ws_refuses_a_ticket_whose_token_was_revoked_after_issue() {
-    let h = Harness::new();
-    let (ticket, token) = exec_ticket(&h).await;
-    h.state
-        .engine
-        .db()
-        .revoke_token(&token.claims.token_id, Utc::now())
-        .unwrap();
-    let (status, _, body) = h
-        .send(upgrade_request(&format!(
-            "/v1/exec/ws?folder=work&ticket={ticket}"
-        )))
-        .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-}
-
-#[tokio::test]
-async fn exec_ws_refuses_a_ticket_once_a_token_it_was_delegated_from_is_revoked() {
-    // The session presents a delegated token; revoking its parent after issue must refuse the ticket, though the leaf itself is not revoked.
-    let h = Harness::new();
-    let delegator = DeviceIdentity::generate().unwrap();
-    let delegator_id = DeviceId::new(delegator.device_id.clone());
-    let parent = h.issue(
-        "exec-parent",
-        &delegator_id,
-        Capability::ExecPty,
-        Scope::folder("work"),
-    );
-    let leaf_bearer = DeviceId::new("leaf-device".to_owned());
-    let leaf = parent
-        .delegate(
-            "exec-leaf",
-            &delegator,
-            &leaf_bearer,
-            Capability::ExecPty,
-            Scope::folder("work"),
-            Utc::now() + Duration::days(1),
-        )
-        .unwrap();
-    let (status, _, body) = h
-        .send(authed_post(
-            "/v1/exec/ticket",
-            &leaf,
-            &leaf_bearer,
-            &serde_json::json!({"folder": "work"}),
-        ))
-        .await;
-    assert_eq!(status, StatusCode::OK, "ticket: {body}");
-    let ticket = body
-        .get("ticket")
-        .and_then(Value::as_str)
-        .unwrap()
-        .to_owned();
-    h.state
-        .engine
-        .db()
-        .revoke_token(&parent.claims.token_id, Utc::now())
-        .unwrap();
-    let (status, _, body) = h
-        .send(upgrade_request(&format!(
-            "/v1/exec/ws?folder=work&ticket={ticket}"
-        )))
-        .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-}
-
-// ── Exec ticket route tests ──────────────────────────────────────────────────
-
-#[tokio::test]
-async fn exec_ticket_without_auth_returns_401() {
-    let h = Harness::new();
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/exec/ticket")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"folder":"work"}"#))
-        .unwrap();
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-    assert_error_code(&body, "unauthorised");
-}
-
-#[tokio::test]
-async fn exec_ticket_without_folder_returns_422() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("exec", &node, Capability::ExecPty, Scope::folder("work"));
-    let req = authed_post("/v1/exec/ticket", &token, &node, &serde_json::json!({}));
-    let (status, _, body) = h.send(req).await;
-    // Missing folder field: axum's Json extractor returns 422 for a missing
-    // required field before the handler runs.
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
-}
-
-#[tokio::test]
-async fn exec_ticket_without_exec_capability_returns_401() {
-    let h = Harness::new();
-    let node = h.node_id();
-    // A token with only status:read cannot satisfy exec:pty.
-    let token = h.issue("sr", &node, Capability::StatusRead, Scope::Node);
-    let req = authed_post(
-        "/v1/exec/ticket",
-        &token,
-        &node,
-        &serde_json::json!({"folder": "work"}),
-    );
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-    assert_error_code(&body, "unauthorised");
-}
-
-#[tokio::test]
-async fn exec_ticket_with_node_wide_exec_returns_403() {
-    // A dangerous capability is never satisfied node-wide, even if the bearer
-    // holds a node-wide exec:pty grant. The folder must be a real subdirectory.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("exec-node", &node, Capability::ExecPty, Scope::Node);
-    let req = authed_post(
-        "/v1/exec/ticket",
-        &token,
-        &node,
-        &serde_json::json!({"folder": "/"}),
-    );
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
-    assert_error_code(&body, "forbidden");
-}
-
-#[tokio::test]
-async fn exec_ticket_with_right_capability_and_folder_succeeds() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("exec", &node, Capability::ExecPty, Scope::folder("work"));
-    let req = authed_post(
-        "/v1/exec/ticket",
-        &token,
-        &node,
-        &serde_json::json!({"folder": "work"}),
-    );
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert!(
-        body.get("ticket").and_then(Value::as_str).is_some(),
-        "expected ticket in body: {body}"
-    );
-    assert!(
-        body.get("expires_at").and_then(Value::as_str).is_some(),
-        "expected expires_at in body: {body}"
-    );
-}
-
-#[tokio::test]
-async fn exec_ticket_wrong_folder_scope_returns_403() {
-    // The bearer holds exec:pty over "work" but asks for a ticket for "other".
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("exec", &node, Capability::ExecPty, Scope::folder("work"));
-    let req = authed_post(
-        "/v1/exec/ticket",
-        &token,
-        &node,
-        &serde_json::json!({"folder": "other"}),
-    );
-    let (status, _, body) = h.send(req).await;
-    // Holds the capability but not over "other" -> forbidden.
-    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
-    assert_error_code(&body, "forbidden");
-}
-
-#[tokio::test]
-async fn exec_ticket_is_stored_and_single_use() {
-    // Issue a ticket via the HTTP route, then redeem it twice through the
-    // store on AppState. The first redeem succeeds; the second fails because
-    // the ticket is single-use.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("exec", &node, Capability::ExecPty, Scope::folder("work"));
-    let req = authed_post(
-        "/v1/exec/ticket",
-        &token,
-        &node,
-        &serde_json::json!({"folder": "work"}),
-    );
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    let ticket = body
-        .get("ticket")
-        .and_then(Value::as_str)
-        .expect("ticket in body")
-        .to_owned();
-
-    let first = h.state.exec_tickets.redeem(&ticket);
-    assert!(first.is_ok(), "first redeem should succeed");
-    let second = h.state.exec_tickets.redeem(&ticket);
-    assert!(second.is_err(), "second redeem should fail (single-use)");
-}
-
-#[tokio::test]
-async fn exec_ticket_route_is_registered() {
-    let h = Harness::new();
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/exec/ticket")
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, _body) = h.send(req).await;
-    // Not 404: the route is wired. (401 or 422 is fine.)
-    assert_ne!(status, StatusCode::NOT_FOUND, "route should be registered");
 }
 
 // ── Route authentication guard ────────────────────────────────────────────────
@@ -1379,9 +1070,6 @@ enum Guard {
     /// Answers without a session: health, the bundle manifest, and the logins,
     /// each of which issues an owner session only on proof of control of the node.
     Public,
-    /// Authorised by a single-use ticket from the authenticated
-    /// `POST /v1/exec/ticket` instead of a session.
-    Ticket,
     /// Needs a verified session, then the capability the route names.
     Session,
     /// Needs an owner session: the routes that confer or end owner authority.
@@ -1398,8 +1086,6 @@ const ROUTE_GUARDS: &[(&str, &str, Guard)] = &[
     ("POST", "/v1/auth/device", Guard::Public),
     ("POST", "/v1/auth/device/poll", Guard::Public),
     ("POST", "/v1/auth/device/{code}/authorize", Guard::Owner),
-    ("POST", "/v1/exec/ticket", Guard::Session),
-    ("GET", "/v1/exec/ws", Guard::Ticket),
 ];
 
 /// The HTTP methods a method router can register.
@@ -1683,7 +1369,7 @@ async fn every_route_is_guarded_as_its_class_requires() {
                     wrong.push(format!("public {method} {path} -> {status}"));
                 }
             }
-            Guard::Ticket | Guard::Session | Guard::Owner => {
+            Guard::Session | Guard::Owner => {
                 if status != StatusCode::UNAUTHORIZED {
                     wrong.push(format!("{method} {path} without a session -> {status}"));
                 }
@@ -1706,39 +1392,4 @@ async fn every_route_is_guarded_as_its_class_requires() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
-/// The redeem step re-checks the authority the issue step checked: authority held only by a token redeems the ticket it was issued, and a token revoked in between is refused.
-#[tokio::test]
-async fn exec_ticket_redeem_rechecks_the_token_grant_and_its_revocation() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue("exec", &node, Capability::ExecPty, Scope::folder("work"));
-    let request = authed_post(
-        "/v1/exec/ticket",
-        &token,
-        &node,
-        &serde_json::json!({"folder": "work"}),
-    );
-    let (status, _, body) = h.send(request).await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    let issued = body["ticket"].as_str().unwrap().to_owned();
-    let authority = h.state.exec_tickets.redeem(&issued).unwrap();
-    let scope = Scope::folder("work");
-
-    // No on-node grant exists: only the token carries exec:pty, and that is enough.
-    cascade_web_api::routes::exec::recheck_ticket_authority(&h.state, &authority, "work", &scope)
-        .expect("token-only authority redeems the ticket it was issued");
-
-    // Revoke the token between issue and redeem.
-    h.state
-        .engine
-        .db()
-        .revoke_token(&authority.claims.token_id, chrono::Utc::now())
-        .unwrap();
-    let refused = cascade_web_api::routes::exec::recheck_ticket_authority(
-        &h.state, &authority, "work", &scope,
-    )
-    .expect_err("a revoked token no longer redeems");
-    assert_eq!(refused.code.status(), StatusCode::UNAUTHORIZED);
 }

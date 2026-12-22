@@ -3,20 +3,14 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { ErrorBanner, Spinner } from '@/components';
-import { getApiBase, loadToken } from '@/auth';
+import { api } from '@/api/client';
+import { ApiError } from '@/api/types';
 
 interface ServerMessage {
   type: string;
-  session?: number;
-  stream?: string;
-  bytes?: number[];
   code?: number | null;
   signal?: number | null;
   message?: string;
-}
-
-interface TicketResponse {
-  ticket: string;
 }
 
 function isServerMessage(value: unknown): value is ServerMessage {
@@ -24,10 +18,13 @@ function isServerMessage(value: unknown): value is ServerMessage {
   return 'type' in value && typeof value.type === 'string';
 }
 
-function isTicketResponse(value: unknown): value is TicketResponse {
-  if (typeof value !== 'object' || value === null) return false;
-  return 'ticket' in value && typeof value.ticket === 'string';
+/** The text of a control message the page sends the node. */
+function control(message: { type: 'resize'; cols: number; rows: number } | { type: 'signal'; signal: number }): string {
+  return JSON.stringify(message);
 }
+
+/** The signal that asks a session to end: SIGTERM. */
+const TERMINATE = 15;
 
 export function TerminalPage() {
   const [folder, setFolder] = useState('');
@@ -70,49 +67,8 @@ export function TerminalPage() {
       setError('Enter a specific folder to open the terminal in.');
       return;
     }
-    const token = loadToken();
-    if (token === null) {
-      setError('No capability token found. Log in first.');
-      return;
-    }
-
     setConnecting(true);
     setError(null);
-
-    // Exchange the long-lived token (which grants remote code execution) for a
-    // short-lived, single-use ticket over a normal fetch — the browser can set
-    // headers on fetch, unlike on a WebSocket. The ticket is the only thing
-    // that ever appears in the websocket URL, so the real credential never
-    // reaches access/proxy logs or history.
-    let ticket: string;
-    try {
-      const base = getApiBase();
-      const res = await fetch(`${base}/v1/exec/ticket`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${btoa(JSON.stringify(token))}`,
-          'X-Cascade-Bearer-Device': token.bearer,
-        },
-        body: JSON.stringify({ folder: trimmed }),
-      });
-      if (!res.ok) {
-        setError(`The daemon refused to authorise the terminal (${String(res.status)}).`);
-        setConnecting(false);
-        return;
-      }
-      const body: unknown = await res.json();
-      if (!isTicketResponse(body) || body.ticket === '') {
-        setError('The daemon did not issue a terminal ticket.');
-        setConnecting(false);
-        return;
-      }
-      ticket = body.ticket;
-    } catch {
-      setError('Could not reach the daemon to authorise the terminal.');
-      setConnecting(false);
-      return;
-    }
 
     const term = new Terminal({
       cursorBlink: true,
@@ -128,17 +84,26 @@ export function TerminalPage() {
     term.open(containerRef.current);
     fitAddon.fit();
 
-    const wsBase = getApiBase().replace(/^http/, 'ws');
-    const params = new URLSearchParams({ ticket, folder: trimmed });
-    const ws = new WebSocket(`${wsBase}/v1/exec/ws?${params}`);
+    // The terminal capability issues a single-use ticket for the stream, so the real credential, which grants code
+    // execution, never reaches the WebSocket URL, access logs or proxy history.
+    let ws: WebSocket;
+    try {
+      ws = await api.openStream('terminal.open', { folder: trimmed, cols: term.cols, rows: term.rows });
+    } catch (err) {
+      term.dispose();
+      termRef.current = null;
+      setError(err instanceof ApiError ? err.message : 'Could not reach the daemon to open the terminal.');
+      setConnecting(false);
+      return;
+    }
     wsRef.current = ws;
-    ws.binaryType = 'arraybuffer';
-
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'spawn', shell: null, cols: term.cols, rows: term.rows }));
-    };
 
     ws.onmessage = (event) => {
+      if (event.data instanceof ArrayBuffer) {
+        // Output: one byte names the stream (0 standard output, 1 standard error), then the bytes.
+        term.write(new Uint8Array(event.data, 1));
+        return;
+      }
       if (typeof event.data !== 'string') return;
       let msg: unknown;
       try {
@@ -152,13 +117,6 @@ export function TerminalPage() {
         case 'ready':
           setConnected(true);
           break;
-        case 'output': {
-          const bytes = msg.bytes;
-          if (bytes !== undefined) {
-            term.write(new Uint8Array(bytes));
-          }
-          break;
-        }
         case 'exited':
           setExited(true);
           term.write(`\r\n[process exited${msg.code !== null && msg.code !== undefined ? ` code ${String(msg.code)}` : ''}]\r\n`);
@@ -172,7 +130,7 @@ export function TerminalPage() {
     };
 
     ws.onerror = () => {
-      setError('WebSocket connection failed. The daemon may not have exec enabled, or the ticket was rejected.');
+      setError('The terminal stream failed. The daemon may not have exec enabled, or the ticket was rejected.');
     };
 
     ws.onclose = () => {
@@ -182,13 +140,13 @@ export function TerminalPage() {
 
     const disposable = term.onData((data) => {
       if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'input', bytes: Array.from(new TextEncoder().encode(data)) }));
+        ws.send(new TextEncoder().encode(data));
       }
     });
 
     const resizeDisposable = term.onResize(({ cols, rows }) => {
       if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+        ws.send(control({ type: 'resize', cols, rows }));
       }
     });
 
@@ -212,7 +170,7 @@ export function TerminalPage() {
 
   function handleDisconnect() {
     if (wsRef.current !== null && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'signal', signal: 15 }));
+      wsRef.current.send(control({ type: 'signal', signal: TERMINATE }));
     }
     teardown();
   }

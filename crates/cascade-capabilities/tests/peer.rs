@@ -219,3 +219,38 @@ async fn a_token_the_node_issued_to_the_peer_authorises_it_and_a_revoked_one_doe
         "{frame:?}"
     );
 }
+
+#[tokio::test]
+async fn a_token_revoked_while_a_connection_is_open_stops_authorising_it() {
+    let dir = TempDir::new().unwrap();
+    let node = node(dir.path());
+    let service = service(&node).await;
+    let db = cascade_engine::db::StateDb::open(&dir.path().join("state.db")).unwrap();
+    let token = cascade_engine::manage::token::CapabilityToken::issue(
+        "held",
+        &common::node_identity(),
+        &DeviceId::new("holder"),
+        Capability::StatusRead,
+        Scope::Node,
+        chrono::Utc::now() + chrono::Duration::hours(1),
+    )
+    .unwrap();
+    db.insert_token(&token, chrono::Utc::now()).unwrap();
+
+    let (session, mut inbox) = open(&service, "holder", true);
+    let presented = serde_json::to_string(&token).unwrap();
+    session.handle(Some(presented.clone()), status_call(1));
+    assert!(matches!(
+        answer(&mut inbox).await,
+        ServerFrame::Result { id: 1, .. }
+    ));
+
+    // The same connection asks again after the revocation.
+    db.revoke_token("held", chrono::Utc::now()).unwrap();
+    session.handle(Some(presented), status_call(2));
+    let frame = answer(&mut inbox).await;
+    assert!(
+        matches!(&frame, ServerFrame::Error { id: 2, .. }),
+        "{frame:?}"
+    );
+}
