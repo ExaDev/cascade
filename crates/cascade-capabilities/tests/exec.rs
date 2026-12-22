@@ -144,7 +144,7 @@ async fn a_terminal_takes_keystrokes_and_ends_when_its_shell_does() {
     connection
         .to_handler
         .send(StreamMessage::Binary(
-            b"echo marker-$((20+22))\nexit 0\n".to_vec(),
+            b"echo marker-$((20+22))\rexit 0\r".to_vec(),
         ))
         .await
         .unwrap();

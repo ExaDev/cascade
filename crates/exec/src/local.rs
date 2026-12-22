@@ -50,14 +50,15 @@ struct PtySession {
     master: Box<dyn portable_pty::MasterPty + Send>,
     /// The writable half of the master — used for stdin writes.
     writer: Box<dyn std::io::Write + Send>,
-    /// The spawned child running on the slave side.
+    /// Kills the child running on the slave side. The child itself is owned by
+    /// the session's exit-wait thread, which must hold it to `wait`.
     ///
-    /// Retained so the session owns the child's lifetime: dropping the session
-    /// kills the child (see the [`Drop`] impl), which closes the slave and so
-    /// returns EOF to the master-reader pump's blocking `read`, letting that
-    /// thread exit. Without this the child would outlive the session, hold the
-    /// PTY open, and park the pump thread forever.
-    child: Box<dyn portable_pty::Child + Send>,
+    /// Dropping the session kills the child (see the [`Drop`] impl), which
+    /// closes the slave and so returns EOF to the master-reader pump's
+    /// blocking `read`, letting that thread exit. Without this the child would
+    /// outlive the session, hold the PTY open, and park the pump thread
+    /// forever.
+    killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
 }
 
 impl Drop for PtySession {
@@ -65,7 +66,7 @@ impl Drop for PtySession {
         // Best-effort kill: if the child has already exited, `kill` returns an
         // error we can ignore — the goal is only to guarantee the slave end is
         // closed so the master-reader pump observes EOF and unparks.
-        let _ = self.child.kill();
+        let _ = self.killer.kill();
     }
 }
 
@@ -211,10 +212,11 @@ impl ExecProvider for LocalExecProvider {
         // Spawn the child on the slave side. The slave is consumed here. The
         // child handle is retained in the session (below) so the session owns
         // its lifetime and tears it down on drop.
-        let child = pair
+        let mut child = pair
             .slave
             .spawn_command(cmd)
             .map_err(|e| ExecError::Spawn(anyhow::anyhow!("{e}")))?;
+        let killer = child.clone_killer();
 
         // Split the master: writer for stdin/resize, reader for the pump task.
         // `take_writer` must be called before `try_clone_reader` on some
@@ -254,11 +256,37 @@ impl ExecProvider for LocalExecProvider {
                 PtySession {
                     master: pair.master,
                     writer,
-                    child,
+                    killer,
                 },
             );
             id
         };
+
+        // Exit-wait thread: owns the child and waits for it, because the
+        // master's end of file is not a reliable sign that the shell has
+        // exited (a Windows pseudo-console reports none until it is closed).
+        // It tells the pump how the shell ended, then drops the session, which
+        // closes the master and so ends the pump's read wherever the
+        // platform needs that.
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel::<Option<i32>>();
+        {
+            let inner_arc = Arc::clone(&self.inner);
+            std::thread::Builder::new()
+                .name(format!("cascade-exec-pty-wait-{}", id.0))
+                .spawn(move || {
+                    let code = child
+                        .wait()
+                        .ok()
+                        .and_then(|status| i32::try_from(status.exit_code()).ok());
+                    let _ = exit_tx.send(code);
+                    let session = inner_arc
+                        .lock()
+                        .ok()
+                        .and_then(|mut inner| inner.pty_sessions.remove(&id));
+                    drop(session);
+                })
+                .map_err(ExecError::Io)?;
+        }
 
         // Pump thread: the synchronous master read is an unbounded-lifetime
         // blocking call (it returns only when the PTY closes), so it runs on a
@@ -296,17 +324,13 @@ impl ExecProvider for LocalExecProvider {
                             }
                         }
                     }
-                    let session = inner_arc.lock().ok().and_then(|mut inner| {
+                    if let Ok(mut inner) = inner_arc.lock() {
                         inner.senders.remove(&id);
-                        inner.pty_sessions.remove(&id)
-                    });
-                    // End of file on the master means every slave descriptor is closed, so the shell has exited or is about to: waiting for it reports how it ended. A pseudo-terminal's status carries no signal number, so a signalled shell reports the code the library derives and no signal. `Exited` is the last event, as for a headless process.
-                    if let (true, Some(mut session)) = (listening, session) {
-                        let code = session.child.wait().ok().map(|status| status.exit_code());
-                        let _ = pump_tx.blocking_send(ExecEvent::Exited {
-                            code: code.and_then(|code| i32::try_from(code).ok()),
-                            signal: None,
-                        });
+                    }
+                    // End of file on the master means the shell has exited or is about to, so waiting for the exit thread reports how it ended. A pseudo-terminal's status carries no signal number, so a signalled shell reports the code the library derives and no signal. `Exited` is the last event, as for a headless process.
+                    if listening {
+                        let code = exit_rx.recv().ok().flatten();
+                        let _ = pump_tx.blocking_send(ExecEvent::Exited { code, signal: None });
                     }
                     // The parked output receiver is deliberately left in place: a consumer that subscribes after the session ends must still receive the buffered output. It is reclaimed when subscribed or when the provider is dropped.
                 })
