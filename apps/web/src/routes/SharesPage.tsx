@@ -15,16 +15,20 @@ export function SharesPage() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    api.shares()
+    api.call('share.list', {})
       .then((r) => { setShares(r.shares); })
       .catch((err: unknown) => { setError(err instanceof Error ? err.message : String(err)); })
       .finally(() => { setLoading(false); });
   }, []);
 
-  async function revoke(id: number) {
+  async function revoke(share: ShareEntry, folder: string) {
     try {
-      await api.deleteShare(id);
-      setShares((prev) => prev.filter((s) => !s.grant_ids.includes(id)));
+      await api.call(
+        'share.revoke',
+        { folder, peer: share.peer },
+        { consent: `Withdraw everything ${share.peer} was shared over ${folder}?` },
+      );
+      setShares((prev) => prev.filter((s) => s !== share));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -45,31 +49,25 @@ export function SharesPage() {
               <th>Peer</th>
               <th>Folder</th>
               <th>Posture</th>
-              <th>Expires</th>
               <th></th>
             </tr>
           </thead>
           <tbody>
             {shares.map((s) => (
-              <tr key={`${s.peer_device_id}/${s.folder_id}`}>
-                <td><code>{s.peer_device_id}</code></td>
-                <td>
-                  <span title={s.folder_id}>{s.folder}</span>
-                </td>
+              <tr key={`${s.peer}/${s.scope}`}>
+                <td><code>{s.peer}</code></td>
+                <td><code>{s.folder ?? s.scope}</code></td>
                 <td>
                   <span class={postureBadgeClass(s.posture)}>{s.posture}</span>
                 </td>
-                <td>{s.expires !== null ? new Date(s.expires).toLocaleString() : 'never'}</td>
                 <td>
-                  {s.grant_ids.map((id) => (
-                    <button
-                      key={id}
-                      class="danger"
-                      onClick={() => void revoke(id)}
-                    >
+                  {s.folder === undefined || s.folder === null ? (
+                    <span class="muted">Revoke on the Grants page</span>
+                  ) : (
+                    <button class="danger" onClick={() => void revoke(s, s.folder ?? s.scope)}>
                       Revoke
                     </button>
-                  ))}
+                  )}
                 </td>
               </tr>
             ))}

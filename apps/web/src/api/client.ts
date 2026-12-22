@@ -1,68 +1,33 @@
 import type {
   CapabilityToken,
-  SessionResponse,
-  HealthResponse,
-  ReadyResponse,
-  FolderChildrenResponse,
-  EntryMetaResponse,
-  CreateDirBody,
-  MoveEntryBody,
-  ShareEntry,
-  SharesResponse,
-  CreateShareBody,
-  TokensResponse,
-  RevokeTokenResponse,
-  CreateTokenBody,
-  GrantEntry,
-  GrantsResponse,
-  CreateGrantBody,
-  AuditResponse,
-  PeersResponse,
-  PinsResponse,
-  PinEntry,
-  CreatePinBody,
-  PoliciesResponse,
-  PolicyEntry,
-  CreatePolicyBody,
-  BackendsResponse,
-  CacheWarmBody,
-  CacheActionResponse,
-  ConfigPushBody,
   PaginationParams,
-  ApiErrorResponse,
   ApiErrorDetail,
-  ErrorCode,
+  FileEntry,
+  HealthResponse,
+  SessionResponse,
 } from './types';
 import { ApiError } from './types';
 import {
+  isRecord,
   isCapabilityToken,
-  isSessionResponse,
   isHealthResponse,
-  isReadyResponse,
-  isFolderChildrenResponse,
-  isEntryMetaResponse,
-  isSharesResponse,
-  isShareEntry,
-  isTokensResponse,
-  isRevokeTokenResponse,
-  isGrantsResponse,
-  isGrantEntry,
-  isAuditResponse,
-  isPeersResponse,
-  isPinsResponse,
-  isPinEntry,
-  isPoliciesResponse,
-  isPolicyEntry,
-  isBackendsResponse,
-  isCacheActionResponse,
   isDeviceCodeResponse,
   isDevicePollResponse,
 } from './guards';
+import {
+  capabilityKinds,
+  type CapabilityInput,
+  type CapabilityName,
+  type CapabilityOutput,
+} from './generated/capabilities';
 import { createClient as createBridgeClient, type ApiClient as BridgeApiClient, type FileInput, RuntimeMode } from '@/wasm';
 import { downloadDriveFile, uploadDriveFile, deleteDriveFile } from '@/wasm/gdrive';
 
 export const API_BASE_KEY = 'cascade-api-base';
 export const TOKEN_KEY = 'cascade-token';
+
+/** The version of every capability the page calls. */
+const CAPABILITY_VERSION = 1;
 
 function getBase(): string {
   return localStorage.getItem(API_BASE_KEY) ?? '';
@@ -84,42 +49,42 @@ function isBridgeMethod(m: string): m is 'GET' | 'POST' | 'PUT' | 'DELETE' {
   return m === 'GET' || m === 'POST' || m === 'PUT' || m === 'DELETE';
 }
 
-function isApiErrorResponse(body: unknown): body is ApiErrorResponse {
-  if (typeof body !== 'object' || body === null) return false;
-  if (!('error' in body) || typeof body.error !== 'object' || body.error === null) return false;
-  const e = body.error;
-  return 'code' in e && 'message' in e && 'request_id' in e;
-}
-
-const INTERNAL_ERROR: ErrorCode = 'internal';
-
-function isErrorCode(code: unknown): code is ErrorCode {
-  const codes: readonly string[] = [
-    'unauthorised', 'forbidden', 'not_found', 'conflict', 'gone',
-    'payload_too_large', 'unprocessable', 'unsupported_media_type', 'rate_limited', 'internal',
-    'unavailable', 'timeout', 'bearer_mismatch', 'token_too_large',
-    'chain_too_deep', 'data_verb_node_wide_forbidden',
-    'delegation_exceeds_parent', 'data_plane_not_ready', 'precondition_failed',
-    'authorization_pending',
-  ];
-  return typeof code === 'string' && codes.includes(code);
-}
-
+/** Reads an error body of either shape: the daemon's hand-written routes (`request_id`, `details`) or a capability call's (`detail`). */
 function parseApiError(body: unknown): ApiErrorDetail {
-  if (isApiErrorResponse(body)) {
-    const e = body.error;
-    const code = isErrorCode(e.code) ? e.code : INTERNAL_ERROR;
-    const result: ApiErrorDetail = {
-      code,
-      message: e.message,
-      request_id: e.request_id,
-    };
-    if (e.details !== undefined) {
-      result.details = e.details;
+  if (isRecord(body) && isRecord(body.error)) {
+    const { code, message, request_id: requestId, details, detail } = body.error;
+    if (typeof code === 'string' && typeof message === 'string') {
+      const result: ApiErrorDetail = { code, message };
+      if (typeof requestId === 'string') result.request_id = requestId;
+      const extra = details ?? detail;
+      if (extra !== undefined) result.details = extra;
+      return result;
     }
-    return result;
   }
-  return { code: INTERNAL_ERROR, message: 'Unknown error', request_id: '' };
+  return { code: 'internal', message: 'Unknown error' };
+}
+
+/** The challenge a `confirmation_required` answer carries, which the retry presents to confirm that exact request. */
+function challengeOf(error: ApiError): string | undefined {
+  if (isRecord(error.details) && typeof error.details.challenge === 'string') return error.details.challenge;
+  return undefined;
+}
+
+/** The value of a capability call's successful outcome. An error outcome is thrown with the capability's own code, and an unknown one says the operation may or may not have run. */
+function successOf(raw: unknown): unknown {
+  if (!isRecord(raw) || !isRecord(raw.outcome)) throw new Error('Invalid capability response');
+  const { outcome } = raw;
+  if ('Success' in outcome) return outcome.Success;
+  if ('Error' in outcome) {
+    const failure = outcome.Error;
+    const code = isRecord(failure) && typeof failure.code === 'string' ? failure.code : 'failed';
+    const message = isRecord(failure) && typeof failure.message === 'string' ? failure.message : 'The capability failed';
+    throw new ApiError({ code, message });
+  }
+  throw new ApiError({
+    code: 'outcome_unknown',
+    message: 'The outcome is unknown: the operation may or may not have taken effect.',
+  });
 }
 
 /** Validate that a raw JSON value matches the expected type, throwing on mismatch. */
@@ -128,11 +93,24 @@ function validated<T>(value: unknown, guard: (v: unknown) => v is T, label: stri
   return value;
 }
 
+/** What a capability that needs consent is told: `true` when the caller has already asked the person, or the question to ask. */
+export interface CallOptions {
+  consent?: true | string;
+}
+
+/** Asks the person to confirm a capability that needs consent. */
+export type Confirmer = (question: string) => boolean | Promise<boolean>;
+
+function askWindow(question: string): boolean {
+  return window.confirm(question);
+}
+
 export class ApiClient {
   private token: CapabilityToken | null = null;
   private on401: (() => void) | null = null;
   private bridgeClient: BridgeApiClient | null = null;
   private currentMode: RuntimeMode = RuntimeMode.Connected;
+  private confirmer: Confirmer = askWindow;
 
   setMode(mode: RuntimeMode): void {
     if (mode === this.currentMode) return;
@@ -166,6 +144,11 @@ export class ApiClient {
     this.on401 = handler;
   }
 
+  /** Replaces how the page asks a person to confirm a capability that needs consent. */
+  setConfirmer(confirmer: Confirmer): void {
+    this.confirmer = confirmer;
+  }
+
   /** Low-level request returning raw JSON (unknown) or null for 204. */
   private async request(
     method: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'HEAD',
@@ -177,7 +160,7 @@ export class ApiClient {
       if (!isBridgeMethod(method)) {
         throw new Error(`WASM bridge does not support HTTP method: ${method}`);
       }
-      const result = await this.bridgeClient.request(method, path, body);
+      const result = await this.bridgeClient.request(method, `/v1${path}`, body);
       if (result.status === 204) return null;
       if (result.status === 401) {
         this.token = null;
@@ -310,18 +293,42 @@ export class ApiClient {
     });
   }
 
-  ready(): Promise<ReadyResponse> {
-    return this.request('GET', '/ready').then((raw) => validated(raw, isReadyResponse, 'ready'));
-  }
+  // ─── Capabilities ─────────────────────────────────────────────────────────
 
-  // ─── Session ──────────────────────────────────────────────────────────────
+  /**
+   * Calls a capability by name. The input and output types come from the daemon's contracts, which also
+   * validate the input before the handler runs and the output before it is returned, so a payload that
+   * reaches here already matches its declaration.
+   *
+   * An operation carries a fresh idempotency key, so a retry of the same call is not applied twice. A
+   * capability that needs consent answers with a challenge; the person is asked (see {@link setConfirmer}
+   * and {@link CallOptions}) and the call is repeated with the challenge, so consent is bound to this request.
+   */
+  async call<N extends CapabilityName>(
+    name: N,
+    input: CapabilityInput<N>,
+    options: CallOptions = {},
+  ): Promise<CapabilityOutput<N>> {
+    const isOutput = (value: unknown): value is CapabilityOutput<N> => isRecord(value);
+    const key = capabilityKinds[name] === 'operation' ? crypto.randomUUID() : undefined;
+    const path = `/capabilities/${name}/${String(CAPABILITY_VERSION)}/call`;
+    const body = key === undefined ? { input } : { input, idempotency_key: key };
+    try {
+      return validated(successOf(await this.request('POST', path, body)), isOutput, name);
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.code !== 'confirmation_required') throw err;
+      const consent = options.consent;
+      const given = consent === true || (await this.confirmer(consent ?? `Confirm ${name}?`));
+      if (!given) throw new ApiError({ code: 'cancelled', message: 'Not confirmed' });
+      const challenge = challengeOf(err);
+      // The daemon issues a challenge; the in-browser node has none and takes the page's own word.
+      const confirmed = challenge === undefined ? { confirmed: true } : { confirmation: challenge };
+      return validated(successOf(await this.request('POST', path, { ...body, ...confirmed })), isOutput, name);
+    }
+  }
 
   session(): Promise<SessionResponse> {
-    return this.request('GET', '/session').then((raw) => validated(raw, isSessionResponse, 'session'));
-  }
-
-  revokeSession(): Promise<SessionResponse> {
-    return this.request('POST', '/session/revoke').then((raw) => validated(raw, isSessionResponse, 'revoke session'));
+    return this.call('session.describe', {});
   }
 
   // ─── Folders ──────────────────────────────────────────────────────────────
@@ -330,17 +337,13 @@ export class ApiClient {
     folder: string,
     path: string,
     pagination?: PaginationParams,
-  ): Promise<FolderChildrenResponse> {
-    const params = new URLSearchParams({ path });
-    if (pagination?.limit !== undefined) params.set('limit', String(pagination.limit));
-    if (pagination?.cursor !== undefined) params.set('cursor', pagination.cursor);
-    return this.request('GET', `/folders/${encodeURIComponent(folder)}/children?${params}`)
-      .then((raw) => validated(raw, isFolderChildrenResponse, 'folder children'));
-  }
-
-  entryMeta(folder: string, path: string): Promise<EntryMetaResponse> {
-    return this.request('GET', `/folders/${encodeURIComponent(folder)}/entries/${encodeURIComponent(path)}`)
-      .then((raw) => validated(raw, isEntryMetaResponse, 'entry meta'));
+  ): Promise<CapabilityOutput<'folder.children'>> {
+    return this.call('folder.children', {
+      folder,
+      path,
+      ...(pagination?.limit !== undefined && { limit: pagination.limit }),
+      ...(pagination?.cursor !== undefined && { cursor: pagination.cursor }),
+    });
   }
 
   // ─── Files ─────────────────────────────────────────────────────────────────
@@ -362,19 +365,13 @@ export class ApiClient {
 
   /** Upload a new file. In WASM mode, `folder` is the backend ID and `path` is
    *  interpreted as the parent folder ID. */
-  uploadFile(folder: string, path: string, content: Blob, etag?: string): Promise<EntryMetaResponse> {
+  uploadFile(folder: string, path: string, content: Blob, etag?: string): Promise<void> {
     if (this.bridgeClient !== null) {
       // WASM mode: upload directly to Drive API. `folder` is backend ID,
       // `path` is the parent Drive folder ID. The file name comes from the
       // Blob if available, or is generated.
       const name = content instanceof File ? content.name : `upload-${String(Date.now())}`;
-      return uploadDriveFile(folder, path, name, content, content.type).then(() => ({
-        name,
-        kind: 'file' as const,
-        size: content.size,
-        mtime: null,
-        etag: null,
-      }));
+      return uploadDriveFile(folder, path, name, content, content.type).then(() => undefined);
     }
     const token = this.getToken();
     const headers: Record<string, string> = {};
@@ -386,123 +383,36 @@ export class ApiClient {
     return fetch(
       `${getBase()}/v1/files/${encodeURIComponent(folder)}/entries/${encodeURIComponent(path)}`,
       { method: 'PUT', headers, body: content },
-    ).then((r) => r.json()).then((raw: unknown) => validated(raw, isEntryMetaResponse, 'upload'));
+    ).then(async (r) => {
+      if (!r.ok) throw new ApiError(parseApiError(await r.json().catch(() => null)));
+    });
   }
 
-  /** Delete a file. In WASM mode, `path` is the Drive file ID. */
-  deleteFile(folder: string, path: string): Promise<void> {
+  /** Delete a file. In WASM mode, `path` is the Drive file ID. The caller has asked the person already. */
+  async deleteFile(folder: string, path: string): Promise<void> {
     const bridge = this.bridgeClient;
     if (bridge !== null) {
-      return deleteDriveFile(folder, path)
-        .then(() => bridge.deleteFiles(folder, [path]));
+      await deleteDriveFile(folder, path);
+      await bridge.deleteFiles(folder, [path]);
+      return;
     }
-    return this.request('DELETE', `/files/${encodeURIComponent(folder)}/entries/${encodeURIComponent(path)}`).then(() => undefined);
+    await this.call('file.remove', { folder, path }, { consent: true });
   }
 
   /** Create a directory. Connected mode only. */
-  createDir(folder: string, path: string, body?: CreateDirBody): Promise<EntryMetaResponse> {
-    return this.request('POST', `/folders/${encodeURIComponent(folder)}/dirs/${encodeURIComponent(path)}`, body ?? {})
-      .then((raw) => validated(raw, isEntryMetaResponse, 'create dir'));
+  createDir(folder: string, path: string): Promise<FileEntry> {
+    return this.call('file.mkdir', { folder, path });
   }
 
   /** Move or rename an entry. Connected mode only. */
-  moveEntry(folder: string, body: MoveEntryBody): Promise<EntryMetaResponse> {
-    return this.request('POST', `/folders/${encodeURIComponent(folder)}/move`, body)
-      .then((raw) => validated(raw, isEntryMetaResponse, 'move entry'));
-  }
-
-  // ─── Shares ───────────────────────────────────────────────────────────────
-
-  shares(): Promise<SharesResponse> {
-    return this.request('GET', '/shares').then((raw) => validated(raw, isSharesResponse, 'shares'));
-  }
-
-  createShare(body: CreateShareBody): Promise<ShareEntry> {
-    return this.request('POST', '/shares', body).then((raw) => validated(raw, isShareEntry, 'create share'));
-  }
-
-  deleteShare(id: number): Promise<void> {
-    return this.request('DELETE', `/shares/${String(id)}`).then(() => undefined);
-  }
-
-  // ─── Tokens ───────────────────────────────────────────────────────────────
-
-  tokens(): Promise<TokensResponse> {
-    return this.request('GET', '/tokens').then((raw) => validated(raw, isTokensResponse, 'tokens'));
-  }
-
-  createToken(body: CreateTokenBody): Promise<CapabilityToken> {
-    return this.request('POST', '/tokens', body).then((raw) => validated(raw, isCapabilityToken, 'create token'));
-  }
-
-  revokeToken(id: string): Promise<RevokeTokenResponse> {
-    return this.request('POST', `/tokens/${encodeURIComponent(id)}/revoke`)
-      .then((raw) => validated(raw, isRevokeTokenResponse, 'revoke token'));
-  }
-
-  // ─── Grants ───────────────────────────────────────────────────────────────
-
-  grants(): Promise<GrantsResponse> {
-    return this.request('GET', '/grants').then((raw) => validated(raw, isGrantsResponse, 'grants'));
-  }
-
-  createGrant(body: CreateGrantBody): Promise<GrantEntry> {
-    return this.request('POST', '/grants', body).then((raw) => validated(raw, isGrantEntry, 'create grant'));
-  }
-
-  deleteGrant(id: number): Promise<void> {
-    return this.request('DELETE', `/grants/${String(id)}`).then(() => undefined);
-  }
-
-  // ─── Audit ────────────────────────────────────────────────────────────────
-
-  audit(params?: { since?: string } & PaginationParams): Promise<AuditResponse> {
-    const qs = new URLSearchParams();
-    if (params?.since !== undefined) qs.set('since', params.since);
-    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
-    if (params?.cursor !== undefined) qs.set('cursor', params.cursor);
-    const suffix = qs.toString() ? `?${qs}` : '';
-    return this.request('GET', `/audit${suffix}`).then((raw) => validated(raw, isAuditResponse, 'audit'));
-  }
-
-  // ─── Peers ────────────────────────────────────────────────────────────────
-
-  peers(): Promise<PeersResponse> {
-    return this.request('GET', '/peers').then((raw) => validated(raw, isPeersResponse, 'peers'));
-  }
-
-  // ─── Pins ─────────────────────────────────────────────────────────────────
-
-  pins(): Promise<PinsResponse> {
-    return this.request('GET', '/pins').then((raw) => validated(raw, isPinsResponse, 'pins'));
-  }
-
-  createPin(body: CreatePinBody): Promise<PinEntry> {
-    return this.request('POST', '/pins', body).then((raw) => validated(raw, isPinEntry, 'create pin'));
-  }
-
-  deletePin(id: number): Promise<void> {
-    return this.request('DELETE', `/pins/${String(id)}`).then(() => undefined);
-  }
-
-  // ─── Policies ─────────────────────────────────────────────────────────────
-
-  policies(): Promise<PoliciesResponse> {
-    return this.request('GET', '/policies').then((raw) => validated(raw, isPoliciesResponse, 'policies'));
-  }
-
-  createPolicy(body: CreatePolicyBody): Promise<PolicyEntry> {
-    return this.request('POST', '/policies', body).then((raw) => validated(raw, isPolicyEntry, 'create policy'));
-  }
-
-  deletePolicy(id: number): Promise<void> {
-    return this.request('DELETE', `/policies/${String(id)}`).then(() => undefined);
+  moveEntry(folder: string, from: string, to: string): Promise<FileEntry> {
+    return this.call('file.move', { folder, from, to });
   }
 
   // ─── Backends ─────────────────────────────────────────────────────────────
 
-  backends(): Promise<BackendsResponse> {
-    return this.request('GET', '/backends').then((raw) => validated(raw, isBackendsResponse, 'backends'));
+  backends(): Promise<CapabilityOutput<'backend.list'>> {
+    return this.call('backend.list', {});
   }
 
   /** Register a backend via the WASM mutator channel (or POST in Connected mode). */
@@ -558,22 +468,6 @@ export class ApiClient {
         }
         return { status: 500, body: { error: String(err) } };
       });
-  }
-
-  // ─── Cache ────────────────────────────────────────────────────────────────
-
-  cacheEvict(): Promise<CacheActionResponse> {
-    return this.request('POST', '/cache/evict').then((raw) => validated(raw, isCacheActionResponse, 'cache evict'));
-  }
-
-  cacheWarm(body: CacheWarmBody): Promise<CacheActionResponse> {
-    return this.request('POST', '/cache/warm', body).then((raw) => validated(raw, isCacheActionResponse, 'cache warm'));
-  }
-
-  // ─── Config ───────────────────────────────────────────────────────────────
-
-  configPush(body: ConfigPushBody): Promise<void> {
-    return this.request('POST', '/config/push', body).then(() => undefined);
   }
 }
 
