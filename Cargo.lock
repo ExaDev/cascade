@@ -15,7 +15,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -2204,8 +2203,8 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "herald"
-version = "0.1.3"
-source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
+version = "0.1.4"
+source = "git+https://github.com/ExaDev/herald?tag=herald-cli-v0.1.4#bb0ef3fa5a03eaadbd4cafe0ffd80b7fde1bb88d"
 dependencies = [
  "hmac",
  "jsonschema",
@@ -2219,7 +2218,7 @@ dependencies = [
 [[package]]
 name = "herald-boundary"
 version = "0.1.2"
-source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
+source = "git+https://github.com/ExaDev/herald?tag=herald-cli-v0.1.4#bb0ef3fa5a03eaadbd4cafe0ffd80b7fde1bb88d"
 dependencies = [
  "axum",
  "herald",
@@ -2229,8 +2228,8 @@ dependencies = [
 
 [[package]]
 name = "herald-cli"
-version = "0.1.2"
-source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
+version = "0.1.4"
+source = "git+https://github.com/ExaDev/herald?tag=herald-cli-v0.1.4#bb0ef3fa5a03eaadbd4cafe0ffd80b7fde1bb88d"
 dependencies = [
  "clap",
  "herald",
@@ -2240,7 +2239,7 @@ dependencies = [
 [[package]]
 name = "herald-conformance"
 version = "0.1.2"
-source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
+source = "git+https://github.com/ExaDev/herald?tag=herald-cli-v0.1.4#bb0ef3fa5a03eaadbd4cafe0ffd80b7fde1bb88d"
 dependencies = [
  "axum",
  "herald",
@@ -2256,7 +2255,7 @@ dependencies = [
 [[package]]
 name = "herald-http"
 version = "0.1.2"
-source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
+source = "git+https://github.com/ExaDev/herald?tag=herald-cli-v0.1.4#bb0ef3fa5a03eaadbd4cafe0ffd80b7fde1bb88d"
 dependencies = [
  "axum",
  "futures-util",
@@ -2271,7 +2270,7 @@ dependencies = [
 [[package]]
 name = "herald-mcp"
 version = "0.1.2"
-source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
+source = "git+https://github.com/ExaDev/herald?tag=herald-cli-v0.1.4#bb0ef3fa5a03eaadbd4cafe0ffd80b7fde1bb88d"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2287,7 +2286,7 @@ dependencies = [
 [[package]]
 name = "herald-sqlite"
 version = "0.1.1"
-source = "git+https://github.com/ExaDev/herald?tag=herald-v0.1.3#9908c16a5e6b56df8c179fe0b046bca61ce8a0db"
+source = "git+https://github.com/ExaDev/herald?tag=herald-cli-v0.1.4#bb0ef3fa5a03eaadbd4cafe0ffd80b7fde1bb88d"
 dependencies = [
  "herald",
  "rusqlite",
@@ -4886,7 +4885,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
