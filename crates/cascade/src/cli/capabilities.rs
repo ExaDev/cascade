@@ -5,8 +5,8 @@
 use super::{CliContext, is_process_alive};
 use anyhow::{Result, anyhow};
 use cascade_capabilities::{
-    EngineSource, Node, OwnerIdentity, Ports, Reach, authority, cache, config, exposure, folders,
-    grants, id, node, policy, registry, replicas, shares, tokens,
+    EngineSource, Node, OwnerIdentity, Ports, Reach, authority, cache, config, exposure, files,
+    folders, grants, id, node, policy, registry, replicas, shares, tokens,
 };
 use herald::{Dispatcher, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
@@ -117,7 +117,26 @@ fn overrides() -> Overrides {
             id("folder.replication"),
             Naming::new(["folder", "replication"]).positional("folder"),
         )
-        .group(["folder"], "Read what a folder holds")
+        .name(
+            id("file.mkdir"),
+            Naming::new(["folder", "mkdir"])
+                .positional("folder")
+                .positional("path"),
+        )
+        .name(
+            id("file.move"),
+            Naming::new(["folder", "move"])
+                .positional("folder")
+                .positional("from")
+                .positional("to"),
+        )
+        .name(
+            id("file.remove"),
+            Naming::new(["folder", "remove"])
+                .positional("folder")
+                .positional("path"),
+        )
+        .group(["folder"], "Read and change what a folder holds")
         .group(["cache"], "Cache management commands")
         .group(["policy"], "Lifecycle policy management")
         .human(id("node.status"), node::status_text)
@@ -149,6 +168,9 @@ fn overrides() -> Overrides {
         .human(id("cache.warm"), cache::warmed_text)
         .human(id("cache.clear"), cache::cleared_text)
         .human(id("folder.children"), folders::children_text)
+        .human(id("file.mkdir"), files::made_text)
+        .human(id("file.move"), files::moved_text)
+        .human(id("file.remove"), files::removed_text)
         .human(id("adopt.plan"), cascade_capabilities::adopt::human)
 }
 
@@ -604,7 +626,19 @@ mod parity {
         ("adopt manifest", "unbounded text for piping, not a result"),
         (
             "ls",
-            "takes a path in the mounted tree, which the folder capabilities name as a folder id plus a path",
+            "reads a path of the mounted tree, which the folder capabilities name as a folder id plus a path inside it",
+        ),
+        (
+            "mkdir",
+            "changes a path of the mounted tree, which file.mkdir names as a folder id plus a path inside it",
+        ),
+        (
+            "mv",
+            "moves between paths of the mounted tree, including across backends, which file.move does not",
+        ),
+        (
+            "rm",
+            "removes a path of the mounted tree, which file.remove names as a folder id plus a path inside it",
         ),
         (
             "p2p-identity",
@@ -620,10 +654,7 @@ mod parity {
         ("backend-remove", "O05 backend.remove"),
         ("adopt run", "O09 adopt.run"),
         ("cat", "W3 file content"),
-        ("mkdir", "O08 file.mkdir"),
         ("cp", "W3 file content"),
-        ("mv", "O08 file.move"),
-        ("rm", "O08 file.remove"),
         ("remote status", "M08 any capability on a peer"),
         ("remote pin", "M08 any capability on a peer"),
         ("remote unpin", "M08 any capability on a peer"),

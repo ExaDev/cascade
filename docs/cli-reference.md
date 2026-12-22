@@ -810,11 +810,61 @@ cascade config-validate [OPTIONS]
 
 ### `cascade folder`
 
-Read what a folder holds
+Read and change what a folder holds
 
 ```
 cascade folder <COMMAND>
 ```
+
+#### `cascade folder mkdir`
+
+Create a directory in a folder. Its parent must exist.
+
+```
+cascade folder mkdir [OPTIONS] [FOLDER] [PATH]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<FOLDER>` | no | The folder id `backend.list` shows. |
+| `<PATH>` | no | The path within the folder. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade folder move`
+
+Move a file or directory to another path of the same backend, or rename it. A move does not cross backends.
+
+```
+cascade folder move [OPTIONS] [FOLDER] [FROM] [TO]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<FOLDER>` | no | The folder id `backend.list` shows. |
+| `<FROM>` | no | The entry's path within the folder. |
+| `<TO>` | no | The path it takes within the folder. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade folder remove`
+
+Delete a file or a directory from a folder, in the backend itself. It asks for confirmation first.
+
+```
+cascade folder remove [OPTIONS] [FOLDER] [PATH]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<FOLDER>` | no | The folder id `backend.list` shows. |
+| `<PATH>` | no | The path within the folder. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `-y, --yes` | no | Confirm without being asked |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
 
 #### `cascade folder children`
 

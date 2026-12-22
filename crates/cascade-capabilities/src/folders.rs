@@ -137,7 +137,7 @@ pub struct Holdings {
 }
 
 /// The backend mounted as `folder` and the prefix it is mounted at in the tree.
-fn mounted(
+pub(crate) fn mounted(
     node: &Node,
     folder: &str,
 ) -> Result<(Arc<cascade_engine::engine::NativeEngine>, PathBuf), Failure> {
@@ -165,7 +165,7 @@ fn mounted(
 }
 
 /// The backend serving `path` and the path relative to it, with the tree's lock released before anything is awaited.
-fn resolve(
+pub(crate) fn resolve(
     engine: &cascade_engine::engine::NativeEngine,
     path: &Path,
 ) -> (Arc<dyn Backend>, PathBuf) {
@@ -177,7 +177,7 @@ fn resolve(
     (backend.clone(), relative)
 }
 
-fn entry_of(path: &str, entry: &EngineEntry, etag: Option<String>) -> Entry {
+pub(crate) fn entry_of(path: &str, entry: &EngineEntry, etag: Option<String>) -> Entry {
     Entry {
         name: entry.name.clone(),
         path: path.to_owned(),
@@ -195,7 +195,7 @@ fn entry_of(path: &str, entry: &EngineEntry, etag: Option<String>) -> Entry {
 }
 
 /// The version a conditional write names: the backend's committed version when it reports one, otherwise the content hash. The quotes a backend's version carries are left off.
-async fn etag(
+pub(crate) async fn etag(
     backend: &dyn Backend,
     relative: &Path,
     entry: &EngineEntry,
