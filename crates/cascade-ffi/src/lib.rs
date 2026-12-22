@@ -302,7 +302,12 @@ impl CascadeNode {
 
         let edit = self
             .served
-            .write(backend.as_ref(), &rel, &bytes, existing.is_ok())
+            .write(
+                backend.as_ref(),
+                &rel,
+                cascade_engine::content::Content::Bytes(&bytes),
+                existing.is_ok(),
+            )
             .await
             .map_err(|e| CascadeError::Write {
                 detail: format!("write {path}: {e}"),

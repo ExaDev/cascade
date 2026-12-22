@@ -34,6 +34,7 @@ use std::sync::Mutex;
 
 use super::{Commit, CommitError, CommitOutcome, ContentVersion, Precondition};
 use crate::backend::Backend;
+use crate::content::Content;
 
 /// The version served or written per backend and backend-relative path.
 #[derive(Debug, Default)]
@@ -99,7 +100,7 @@ impl ServedVersions {
         Ok(())
     }
 
-    /// Write `data` at `path` for a client that stated no precondition, as an
+    /// Write `content` at `path` for a client that stated no precondition, as an
     /// edit of the base the module documentation sets out; `listed` says
     /// whether the client's view of the folder held `path`. The write lands
     /// through [`Backend::commit_edit`], so the scope's `conflicts` policy
@@ -118,7 +119,7 @@ impl ServedVersions {
         &self,
         backend: &dyn Backend,
         path: &Path,
-        data: &[u8],
+        content: Content<'_>,
         listed: bool,
     ) -> anyhow::Result<Option<CommitOutcome>> {
         let current = match backend.committed_version(path).await {
@@ -134,7 +135,7 @@ impl ServedVersions {
         let outcome = backend
             .commit_edit(&Commit {
                 path,
-                data,
+                content,
                 precondition: base
                     .map_or(Precondition::CreateIfAbsent, Precondition::ReplaceIfVersion),
                 fence: None,

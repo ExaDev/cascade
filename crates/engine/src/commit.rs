@@ -24,6 +24,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::content::Content;
 use crate::types::FileEntry;
 
 #[cfg(any(
@@ -128,7 +129,7 @@ pub struct Commit<'a> {
     /// Backend-relative path of the file, with no leading slash.
     pub path: &'a Path,
     /// The file's whole new content.
-    pub data: &'a [u8],
+    pub content: Content<'a>,
     /// What must hold at the path for the commit to land.
     pub precondition: Precondition,
     /// The writer's lease token, for a scope with `writers = lease`.

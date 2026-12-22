@@ -464,7 +464,7 @@ async fn put_file(
         let committed = backend
             .commit(&Commit {
                 path: &backend_rel,
-                data: &body,
+                content: cascade_engine::content::Content::Bytes(&body),
                 precondition: Precondition::ReplaceIfVersion(ContentVersion::new(expected)),
                 fence: None,
                 block_size: None,
@@ -498,7 +498,12 @@ async fn put_file(
     let edit = state
         .served
         .of(session.caller())
-        .write(backend.as_ref(), &backend_rel, &body, existing.is_some())
+        .write(
+            backend.as_ref(),
+            &backend_rel,
+            cascade_engine::content::Content::Bytes(&body),
+            existing.is_some(),
+        )
         .await
         .map_err(|e| write_error(&e, "write file"))?;
     let (path, backend_rel) = match &edit {

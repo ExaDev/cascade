@@ -20,13 +20,16 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
 use cascade_engine::commit::{CommitError, ContentVersion, Fence, FencingToken, Precondition};
-use cascade_engine::digest::{ContentDigest, DigestHasher, DigestKind};
+use cascade_engine::content::Content;
+use cascade_engine::digest::{ContentDigest, DigestKind};
 use sha2::Digest;
+use tokio::io::AsyncWriteExt as _;
 
 /// The directory under the backend root holding the commit lock, the fence
 /// record and commit temporaries. The tree walk skips it.
@@ -78,12 +81,37 @@ impl CommitLock {
         Ok(())
     }
 
-    /// Write `data` at `abs` if `precondition` holds there.
-    pub fn write(
+    fn temp_path(&self, kind: &str) -> PathBuf {
+        temp_path(&self.cache, kind)
+    }
+}
+
+/// A name under `cache`'s `commit-tmp/` that no other writer, in this process or another, is using.
+fn temp_path(cache: &Path, kind: &str) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    cache.join("commit-tmp").join(format!(
+        "{kind}-{}-{nanos}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Content written to a temporary file under the root, waiting for a commit to move it into place. The file is removed when this is dropped, unless the commit moved it.
+pub struct StagedContent {
+    path: PathBuf,
+    sha256: String,
+}
+
+impl StagedContent {
+    /// Move the staged content to `abs` if `precondition` holds there. Takes the root's lock, so no cascade commit lands between the check and the move.
+    pub fn place(
         &self,
+        _held: &CommitLock,
         abs: &Path,
         relative: &str,
-        data: &[u8],
         precondition: &Precondition,
     ) -> anyhow::Result<()> {
         let actual = content_version(abs)?;
@@ -102,15 +130,11 @@ impl CommitLock {
         if let Some(parent) = abs.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temp = self.temp_path("content");
-        let mut file = File::create(&temp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        drop(file);
+        let temp = &self.path;
         match precondition {
             Precondition::CreateIfAbsent => {
-                let linked = std::fs::hard_link(&temp, abs);
-                std::fs::remove_file(&temp)?;
+                let linked = std::fs::hard_link(temp, abs);
+                std::fs::remove_file(temp)?;
                 match linked {
                     Ok(()) => Ok(()),
                     // Another program created the file after the check.
@@ -125,18 +149,53 @@ impl CommitLock {
                     Err(error) => Err(error.into()),
                 }
             }
-            Precondition::ReplaceIfVersion(_) => Ok(std::fs::rename(&temp, abs)?),
+            Precondition::ReplaceIfVersion(_) => Ok(std::fs::rename(temp, abs)?),
         }
     }
 
-    fn temp_path(&self, kind: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        self.cache
-            .join("commit-tmp")
-            .join(format!("{kind}-{}-{nanos}", std::process::id()))
+    /// The hex SHA-256 of the staged content.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
     }
+}
+
+impl Drop for StagedContent {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.path)
+            && error.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(%error, path = %self.path.display(), "could not remove a staged commit");
+        }
+    }
+}
+
+/// Write `content` to a temporary file under `root`, a piece at a time and before the commit lock is taken, so that a large write neither holds the content in memory nor the lock while it is copied.
+///
+/// # Errors
+///
+/// Any I/O error reading the content or writing the file.
+pub async fn stage(root: &Path, content: Content<'_>) -> anyhow::Result<StagedContent> {
+    let cache = root.join(CACHE_DIR);
+    tokio::fs::create_dir_all(cache.join("commit-tmp")).await?;
+    let mut staged = StagedContent {
+        path: temp_path(&cache, "content"),
+        sha256: String::new(),
+    };
+    let mut file = tokio::fs::File::create(&staged.path).await?;
+    let mut hasher = sha2::Sha256::new();
+    let (mut offset, mut buf) = (0, Vec::new());
+    loop {
+        let piece = content.piece(offset, DIGEST_CHUNK, &mut buf).await?;
+        if piece.is_empty() {
+            break;
+        }
+        hasher.update(piece);
+        file.write_all(piece).await?;
+        offset += piece.len() as u64;
+    }
+    file.sync_all().await?;
+    staged.sha256 = hex::encode(hasher.finalize());
+    Ok(staged)
 }
 
 /// Remove the file at `abs` if it holds `expected`. Call it holding the root's [`CommitLock`], so no cascade commit lands between the check and the removal.
@@ -178,21 +237,29 @@ pub fn content_digest(abs: &Path) -> anyhow::Result<Option<ContentDigest>> {
             return Err(anyhow::Error::from(error).context(format!("stat {}", abs.display())));
         }
     }
-    let mut file = File::open(abs).with_context(|| format!("open {}", abs.display()))?;
-    let mut hasher = DigestHasher::new(DigestKind::Sha256);
+    let file = File::open(abs).with_context(|| format!("open {}", abs.display()))?;
+    let value = sha256_of_file(file).with_context(|| format!("read {}", abs.display()))?;
+    Ok(Some(ContentDigest::new(DigestKind::Sha256, value)))
+}
+
+/// The SHA-256 of what `file` holds from its current position, read in pieces so that its length costs no memory.
+///
+/// # Errors
+///
+/// Any I/O error reading.
+pub fn sha256_of_file(mut file: File) -> std::io::Result<[u8; 32]> {
+    let mut hasher = sha2::Sha256::new();
     let mut chunk = vec![0_u8; DIGEST_CHUNK];
     loop {
-        let read = file
-            .read(&mut chunk)
-            .with_context(|| format!("read {}", abs.display()))?;
+        let read = file.read(&mut chunk)?;
         let Some(data) = chunk.get(..read).filter(|data| !data.is_empty()) else {
-            return Ok(Some(hasher.finish()));
+            return Ok(hasher.finalize().into());
         };
         hasher.update(data);
     }
 }
 
-/// How many bytes [`content_digest`] reads at a time.
+/// How many bytes of a file or staged content are held at once.
 const DIGEST_CHUNK: usize = 1 << 20;
 
 /// The version of the file at `abs`, `None` when nothing is there.
@@ -201,8 +268,8 @@ const DIGEST_CHUNK: usize = 1 << 20;
 ///
 /// A directory at `abs`, or any I/O error other than the file not existing.
 pub fn content_version(abs: &Path) -> anyhow::Result<Option<ContentVersion>> {
-    let data = match std::fs::read(abs) {
-        Ok(data) => data,
+    let hash = match File::open(abs).and_then(sha256_of_file) {
+        Ok(hash) => hash,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(anyhow::Error::from(error).context(format!("read {}", abs.display())));
@@ -211,11 +278,9 @@ pub fn content_version(abs: &Path) -> anyhow::Result<Option<ContentVersion>> {
     let modified = std::fs::metadata(abs)?
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)?;
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(&data);
     Ok(Some(ContentVersion::new(format!(
         "{}@{}.{:09}",
-        hex::encode(hasher.finalize()),
+        hex::encode(hash),
         modified.as_secs(),
         modified.subsec_nanos()
     ))))

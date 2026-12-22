@@ -63,6 +63,7 @@ use async_trait::async_trait;
 use cascade_config::{Reads, TargetClass, TargetRole};
 use cascade_engine::backend::{Backend, BackendError, BackendFactory};
 use cascade_engine::commit::{Commit, CommitError, Committed, ContentVersion, Fence, Precondition};
+use cascade_engine::content::Content;
 use cascade_engine::digest::ContentDigest;
 use cascade_engine::holdings::{PathHoldings, ReplicationStatus};
 use cascade_engine::replication::{ReplicationError, Target, read_order};
@@ -502,7 +503,12 @@ impl Inner {
     /// under the same `fence` as the authority's write, so a durability target
     /// that has seen a newer lease since [`Self::admit_fence`] refuses a stale
     /// holder's copy.
-    async fn acknowledge(&self, path: &Path, data: &[u8], fence: Option<&Fence>) -> Result<()> {
+    async fn acknowledge(
+        &self,
+        path: &Path,
+        content: Content<'_>,
+        fence: Option<&Fence>,
+    ) -> Result<()> {
         for child in self.durability_children(path)? {
             let precondition = child
                 .backend
@@ -513,7 +519,7 @@ impl Inner {
                 .backend
                 .commit(&Commit {
                     path,
-                    data,
+                    content,
                     precondition,
                     fence: fence.cloned(),
                     block_size: None,
@@ -672,7 +678,9 @@ impl Backend for CompositeBackend {
             .await?;
         // An unconditional write carries no fence: a `writers = lease` scope
         // admits only fenced commits (`ScopedBackend`).
-        self.inner.acknowledge(&full, data, None).await?;
+        self.inner
+            .acknowledge(&full, Content::Bytes(data), None)
+            .await?;
         Ok(self.inner.entry(&full.to_string_lossy(), &written))
     }
 
@@ -685,7 +693,9 @@ impl Backend for CompositeBackend {
             .backend
             .update(&FileId(current.id.0.clone()), data)
             .await?;
-        self.inner.acknowledge(Path::new(&path), data, None).await?;
+        self.inner
+            .acknowledge(Path::new(&path), Content::Bytes(data), None)
+            .await?;
         Ok(self.inner.entry(&path, &written))
     }
 
@@ -793,7 +803,7 @@ impl Backend for CompositeBackend {
             .await
             .map_err(|error| prefix_versions(error, &authority.name))?;
         self.inner
-            .acknowledge(commit.path, commit.data, commit.fence.as_ref())
+            .acknowledge(commit.path, commit.content, commit.fence.as_ref())
             .await?;
         Ok(Committed {
             entry: self

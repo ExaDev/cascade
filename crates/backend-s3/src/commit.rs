@@ -55,7 +55,7 @@ impl S3Backend {
             }
             .into());
         }
-        if commit.data.len() > MULTIPART_THRESHOLD {
+        if commit.content.len() > MULTIPART_THRESHOLD as u64 {
             return Err(CommitError::Unsupported {
                 backend: self.backend_id.clone(),
                 operation: "conditional commit of an object larger than one PutObject",
@@ -63,7 +63,9 @@ impl S3Backend {
             .into());
         }
         let key = self.key_for_path(commit.path);
-        let content_length = commit.data.len().to_string();
+        // This store takes one object per request, so the content is held whole.
+        let data = commit.content.to_bytes().await?;
+        let content_length = data.len().to_string();
         let condition = match &commit.precondition {
             Precondition::CreateIfAbsent => ("if-none-match", "*"),
             Precondition::ReplaceIfVersion(etag) => ("if-match", etag.as_str()),
@@ -73,7 +75,7 @@ impl S3Backend {
                 "PUT",
                 &self.object_url(&key),
                 &[],
-                commit.data,
+                &data,
                 &[("content-length", &content_length), condition],
             )
             .await?;
@@ -109,7 +111,7 @@ impl S3Backend {
             .to_owned();
         let parent_key = self.key_for_path(commit.path.parent().unwrap_or_else(|| Path::new("/")));
         let parent_id = cascade_engine::types::ItemId::new(&self.backend_id, &parent_key);
-        let size = u64::try_from(commit.data.len()).unwrap_or(u64::MAX);
+        let size = commit.content.len();
         Ok(Committed {
             entry: self.object_entry(&key, &name, size, Some(Utc::now()), &parent_id),
             version,

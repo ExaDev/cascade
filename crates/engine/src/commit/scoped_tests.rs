@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 use crate::commit::FencingToken;
+use crate::content::Content;
 use crate::digest::{DigestHasher, DigestKind};
 use crate::types::ItemId;
 
@@ -186,7 +187,7 @@ impl Backend for PathBackend {
             fence: commit.fence.clone(),
             block_size: commit.block_size,
         });
-        let entry = self.put(&path, commit.data, "commit");
+        let entry = self.put(&path, &commit.content.to_bytes().await?, "commit");
         let version = self.committed_version(commit.path).await?.unwrap();
         Ok(Committed { entry, version })
     }
@@ -443,7 +444,7 @@ async fn writing_a_volume_class_setting_is_refused() {
         backend
             .commit(&Commit {
                 path: Path::new("vol/.cascade.json"),
-                data: br#"{"policy": {"class": "volume"}}"#,
+                content: Content::Bytes(br#"{"policy": {"class": "volume"}}"#),
                 precondition: Precondition::CreateIfAbsent,
                 fence: None,
                 block_size: None,
@@ -453,7 +454,7 @@ async fn writing_a_volume_class_setting_is_refused() {
         backend
             .commit_edit(&Commit {
                 path: Path::new("vol/.cascade.yaml"),
-                data: b"policy:\n  class: volume\n",
+                content: Content::Bytes(b"policy:\n  class: volume\n"),
                 precondition: Precondition::CreateIfAbsent,
                 fence: None,
                 block_size: None,
@@ -542,7 +543,7 @@ async fn a_local_read_is_served_as_read() {
 fn conditional(path: &'static str, version: &str) -> Commit<'static> {
     Commit {
         path: Path::new(path),
-        data: b"api",
+        content: Content::Bytes(b"api"),
         precondition: Precondition::ReplaceIfVersion(ContentVersion::new(version)),
         fence: None,
         block_size: None,

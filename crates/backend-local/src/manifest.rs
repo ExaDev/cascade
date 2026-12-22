@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use crate::preset::Preset;
 use cascade_config::ResolvedConfig;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Recorded state for a single file.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -170,10 +169,12 @@ pub struct DiffResult {
 
 /// Compute the SHA-256 hash of a file's contents.
 pub async fn hash_file(path: &Path) -> anyhow::Result<String> {
-    let data = tokio::fs::read(path).await?;
-    let mut hasher = Sha256::new();
-    hasher.update(&data);
-    Ok(hex::encode(hasher.finalize()))
+    let path = path.to_path_buf();
+    let hash = tokio::task::spawn_blocking(move || {
+        std::fs::File::open(path).and_then(crate::commit::sha256_of_file)
+    })
+    .await??;
+    Ok(hex::encode(hash))
 }
 
 /// Walk a directory tree and collect `FileState` for every file found.

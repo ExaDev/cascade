@@ -8,11 +8,10 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::RwLock;
 
 use axum::Router;
-use axum::body::{Body, Bytes, HttpBody as _};
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -20,10 +19,13 @@ use cascade_engine::backend::Backend;
 use cascade_engine::backend::BackendError;
 use cascade_engine::commit::served::ServedVersions;
 use cascade_engine::commit::{Commit, CommitError, CommitOutcome, ContentVersion, Precondition};
+use cascade_engine::content::Content;
 use cascade_engine::digest;
 use cascade_engine::sync::mount_path::apply_mount_prefix;
 use cascade_engine::types::{FileId, ItemId, VfsItem};
 use tokio::net::TcpListener;
+
+use crate::spool::{PARTIAL_CACHE_PREFIX, PartialCacheFile, remove_cache_file, spool_put_body};
 
 /// Map a backend error to an appropriate HTTP status code. Backends signal
 /// permission / not-found / read-only / conflict via `BackendError`; anything
@@ -98,7 +100,7 @@ fn empty_response(status: StatusCode) -> Response {
 
 /// Largest `PUT` body the server accepts by default, in bytes (10 MiB).
 ///
-/// [`Backend::upload`] and `update` take the whole content as one slice, so the server holds each body in memory until the backend and the cache have it; this limit bounds that. Larger files need uploads streamed to the backend.
+/// A body is received into a file in the cache directory and stored from there a piece at a time, so the limit bounds the disk one upload takes there. A store that takes one whole object (one without committed versions, or S3) still holds the body in memory while storing it, and this limit bounds that too.
 pub const DEFAULT_MAX_PUT_BODY_BYTES: usize = 10 * 1024 * 1024;
 
 /// Shared state passed to all axum handlers.
@@ -181,7 +183,7 @@ impl WebDavServer {
 
     /// Start the server with `max_put_body_bytes` as the largest `PUT` body it accepts.
     ///
-    /// The server holds each body in memory until the backend and the cache have it, so the limit is also the most memory one upload takes: raise it only on a host with room for the largest file it will be sent.
+    /// The limit is the most cache-directory space one upload takes before the backend has it, and, for a store that takes one whole object, the most memory: see [`DEFAULT_MAX_PUT_BODY_BYTES`].
     ///
     /// # Errors
     ///
@@ -931,13 +933,13 @@ async fn plain_put(
     state: &AppState,
     backend: &dyn Backend,
     path: &Path,
-    data: &[u8],
+    content: Content<'_>,
     existing: Option<&FileId>,
     parent_id: &FileId,
 ) -> anyhow::Result<cascade_engine::types::FileEntry> {
     match state
         .served
-        .write(backend, path, data, existing.is_some())
+        .write(backend, path, content, existing.is_some())
         .await?
     {
         Some(CommitOutcome::Landed(committed)) => Ok(committed.entry),
@@ -951,10 +953,14 @@ async fn plain_put(
             );
             Ok(copy.entry)
         }
-        None => match existing {
-            Some(file_id) => backend.update(file_id, data).await,
-            None => backend.upload(path, data, parent_id).await,
-        },
+        // A store without committed versions takes the whole object at once.
+        None => {
+            let data = content.to_bytes().await?;
+            match existing {
+                Some(file_id) => backend.update(file_id, &data).await,
+                None => backend.upload(path, &data, parent_id).await,
+            }
+        }
     }
 }
 
@@ -1031,31 +1037,6 @@ async fn populate_cache(
     }
 }
 
-/// File-name prefix of a cache entry still being written; [`sweep_partial_cache_files`] removes any left behind.
-const PARTIAL_CACHE_PREFIX: &str = ".partial-";
-
-/// Remove `path`, logging any failure other than the file already being gone.
-fn remove_cache_file(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::error!(%error, path = %path.display(), "could not remove a cache file");
-    }
-}
-
-/// A temporary cache file that is removed when dropped, so a write that fails or is abandoned (its request dropped when the client disconnects) leaves nothing behind.
-#[derive(Debug)]
-struct PartialCacheFile {
-    path: PathBuf,
-}
-
-impl Drop for PartialCacheFile {
-    fn drop(&mut self) {
-        // Once the file has been renamed into place this path no longer exists.
-        remove_cache_file(&self.path);
-    }
-}
-
 /// Replace the cache entry at `cache_path` with the whole of `content`.
 ///
 /// `GET` serves whatever file is at that path, so the content is written to a temporary sibling and renamed into place. The temporary file is removed if the write fails or its future is dropped.
@@ -1064,28 +1045,15 @@ impl Drop for PartialCacheFile {
 ///
 /// Returns the first I/O error from writing the entry. The temporary file is removed and the entry at `cache_path` is left as it was: it may be another writer's whole content, and a `PUT` whose backend may have stored new content removes the stale entry itself (`StaleCacheEntry`).
 async fn write_cache_file(cache_path: &Path, content: &[u8]) -> std::io::Result<()> {
-    use std::hash::BuildHasher as _;
     use tokio::io::AsyncWriteExt as _;
 
-    // The process id lets the start-up sweep tell whether the writer has ended. The random part keeps the name distinct from any other writer's, including a process with the same id in another pid namespace, and `create_new` refuses a name that exists rather than truncating another writer's file.
-    static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
-    let random = std::collections::hash_map::RandomState::new()
-        .hash_one(NEXT_WRITE.fetch_add(1, Ordering::Relaxed));
-    let path = cache_path.with_file_name(format!(
-        "{PARTIAL_CACHE_PREFIX}{}-{random:016x}",
-        std::process::id()
-    ));
-    // Created before the first await, so a write dropped at any await point has a file for `temporary` to remove: a creation handed to the blocking pool would finish after the drop and leave the file behind.
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    let temporary = PartialCacheFile { path };
+    let dir = cache_path.parent().unwrap_or_else(|| Path::new("."));
+    let (temporary, created) = PartialCacheFile::create_in(dir)?;
     let mut file = tokio::fs::File::from_std(created);
     file.write_all(content).await?;
     file.flush().await?;
     drop(file);
-    tokio::fs::rename(&temporary.path, cache_path).await
+    temporary.rename_to(cache_path).await
 }
 
 /// Remove the temporary files of cache writes whose process has ended, left by a process that was killed while writing.
@@ -1249,67 +1217,6 @@ fn parse_range(header: &str, total: u64) -> std::result::Result<(u64, u64), ()> 
     Ok((start, end))
 }
 
-/// Read the whole of a `PUT` body, which may be at most `limit` bytes.
-///
-/// Each frame is copied into one buffer as it arrives and then released, so a body sent in many small frames holds its own bytes rather than every frame's allocation. A declared length within the limit sizes the buffer up front, up to [`PUT_BODY_INITIAL_CAPACITY`].
-///
-/// # Errors
-///
-/// Returns the status to answer with: `413` when the body is larger than `limit`, or `400` when it cannot be read to its end. A partial body is never returned. A body refused as too large is read on and discarded up to [`refused_body_read_limit`] bytes in all, so a client that has finished sending receives the `413`: answering before the body is read leaves unread bytes when the connection closes, which some clients (on Windows) see as a reset instead of the response. A declared length past that is refused without reading the body.
-async fn read_put_body(mut body: Body, limit: usize) -> std::result::Result<Bytes, StatusCode> {
-    use http_body_util::BodyExt as _;
-
-    let read_limit = refused_body_read_limit(limit);
-    let declared = usize::try_from(body.size_hint().lower()).unwrap_or(usize::MAX);
-    if declared > read_limit {
-        tracing::warn!(limit, "PUT body declares more bytes than the limit");
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    // A declared length is only a claim, so it sizes the buffer only up to a small amount; the rest grows as bytes arrive.
-    let mut content = if declared > limit {
-        Vec::new()
-    } else {
-        Vec::with_capacity(declared.min(PUT_BODY_INITIAL_CAPACITY))
-    };
-    let mut length = 0_usize;
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|error| {
-            tracing::warn!(%error, limit, "could not read the PUT body");
-            StatusCode::BAD_REQUEST
-        })?;
-        let Ok(data) = frame.into_data() else {
-            continue; // Trailers carry no content.
-        };
-        length = length.saturating_add(data.len());
-        if length > read_limit {
-            tracing::warn!(
-                limit,
-                "PUT body is larger than the limit; closing without reading the rest"
-            );
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-        if length <= limit {
-            content.extend_from_slice(&data);
-        } else if !content.is_empty() {
-            // Over the limit: the rest is read only to be discarded.
-            content = Vec::new();
-        }
-    }
-    if length > limit {
-        tracing::warn!(limit, "PUT body is larger than the limit");
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    Ok(Bytes::from(content))
-}
-
-/// Most bytes a `PUT` body's declared length reserves before any of the body has arrived (64 KiB).
-const PUT_BODY_INITIAL_CAPACITY: usize = 64 * 1024;
-
-/// How much of a `PUT` body refused as larger than `limit` is read before answering: twice the limit, so a body somewhat over it is read to its end, while a much larger one is cut off rather than read in full.
-const fn refused_body_read_limit(limit: usize) -> usize {
-    limit.saturating_mul(2)
-}
-
 /// Handle `PUT` — store file contents to the cache.
 async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
     let normalised = normalise_path(path);
@@ -1346,10 +1253,12 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
         Err(status) => return empty_response(status),
     };
 
-    let bytes = match read_put_body(req.into_body(), state.max_body_bytes).await {
-        Ok(bytes) => bytes,
+    // The body goes to a file in the cache directory, so what the server holds of it does not grow with its length.
+    let body = match spool_put_body(req.into_body(), state.max_body_bytes, &state.cache_dir).await {
+        Ok(body) => body,
         Err(status) => return empty_response(status),
     };
+    let content = Content::Source(&body);
 
     // Resolve the parent directory's native ID.
     let relative = relative_parts.as_slice();
@@ -1392,7 +1301,6 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
 
     let parent_id_str = parent_id.0.clone();
     let relative_path_owned = relative_path.to_path_buf();
-    let upload_bytes = bytes.clone();
     let upload_path_for_log = normalised.clone();
     tracing::debug!(
         path = %normalised,
@@ -1420,7 +1328,7 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
             backend
                 .commit(&Commit {
                     path: relative_path,
-                    data: &upload_bytes,
+                    content,
                     precondition,
                     fence: None,
                     block_size: None,
@@ -1441,7 +1349,7 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
                 state,
                 backend.as_ref(),
                 &relative_path_owned,
-                &upload_bytes,
+                content,
                 existing_file_id.as_ref(),
                 &parent_id,
             ),
@@ -1472,10 +1380,7 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
             let key = entry.id.0.clone();
             let vfs_item = VfsItem::from(entry);
             let cache_path = state.cache_dir.join(safe_filename(&key));
-            if let Some(parent) = cache_path.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            let cached = write_cache_file(&cache_path, bytes.as_ref()).await;
+            let cached = body.into_cache_entry(&cache_path).await;
             if let Err(error) = &cached {
                 // The backend holds the content, so the PUT stands and the next GET downloads it.
                 tracing::warn!(%error, "stored the upload but could not cache it");

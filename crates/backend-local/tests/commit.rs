@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use cascade_engine::backend::Backend;
 use cascade_engine::commit::{Commit, CommitError, Fence, FencingToken, Precondition};
+use cascade_engine::content::Content;
 use tokio::sync::Barrier;
 
 fn backend(root: &Path) -> Arc<dyn Backend> {
@@ -27,7 +28,7 @@ fn backend(root: &Path) -> Arc<dyn Backend> {
 fn commit<'a>(path: &'a str, data: &'a [u8], precondition: Precondition) -> Commit<'a> {
     Commit {
         path: Path::new(path),
-        data,
+        content: Content::Bytes(data),
         precondition,
         fence: None,
         block_size: None,

@@ -24,8 +24,9 @@ use anyhow::Result;
 use cascade_engine::commit::{
     Commit, CommitError, Committed, ContentVersion, Fence, FencingToken, Precondition,
 };
+use cascade_engine::content::Content;
 use cascade_engine::digest::ContentDigest;
-use cascade_p2p::block::{MAX_BLOCK_SIZE, split_data_into};
+use cascade_p2p::block::{BlockHash, MAX_BLOCK_SIZE, block_size_for_file};
 use cascade_p2p::protocol::Version;
 
 use crate::P2pBackend;
@@ -67,7 +68,7 @@ pub fn index_path(path: &Path) -> Result<String> {
 }
 
 impl P2pBackend {
-    /// Store `data`'s blocks, then write the row for `path_str` in one index
+    /// Store `content`'s blocks, holding one block at a time, then write the row for `path_str` in one index
     /// transaction once `check` accepts the row it replaces (`None` when the
     /// path has never had one). The version vector extends the prior row's,
     /// a tombstone's included, so peers see the write as newer than a delete
@@ -75,34 +76,31 @@ impl P2pBackend {
     pub(super) async fn write_content(
         &self,
         path_str: &str,
-        data: &[u8],
+        content: Content<'_>,
         block_size: Option<u32>,
         check: impl FnOnce(&AtomicWrite<'_>, Option<&IndexEntry>) -> Result<()>,
     ) -> Result<IndexEntry> {
-        let blocks_info = match block_size {
-            Some(size) => {
-                if size == 0 || size > MAX_BLOCK_SIZE {
-                    anyhow::bail!(
-                        "block size {size} for {path_str} is outside 1 to {MAX_BLOCK_SIZE} bytes"
-                    );
-                }
-                split_data_into(data, size)
-            }
-            None => cascade_p2p::block::split_data(data),
+        let size = content.len();
+        let block_size = match block_size {
+            Some(chosen) if chosen == 0 || chosen > MAX_BLOCK_SIZE => anyhow::bail!(
+                "block size {chosen} for {path_str} is outside 1 to {MAX_BLOCK_SIZE} bytes"
+            ),
+            Some(chosen) => chosen,
+            None => block_size_for_file(size),
         };
-        let mut hash_blob = Vec::with_capacity(blocks_info.blocks.len() * 32);
-        for (hash, slice) in blocks_info
-            .blocks
-            .iter()
-            .zip(data.chunks(blocks_info.block_size as usize))
-        {
-            self.blocks.store_block(hash, slice).await?;
+        let mut hash_blob = Vec::new();
+        let mut buf = Vec::new();
+        let mut offset = 0;
+        while offset < size {
+            let block = content.piece(offset, block_size as usize, &mut buf).await?;
+            let hash = BlockHash::from_data(block);
+            self.blocks.store_block(&hash, block).await?;
             hash_blob.extend_from_slice(&hash.0);
+            offset += block.len() as u64;
         }
 
         let short_id = self.sync.device_short_id();
         let modified = chrono::Utc::now().timestamp();
-        let size = data.len() as u64;
         // The prior row is read and the new one written in one step, so a
         // peer row merged in between is extended rather than overwritten.
         // Each peer session's index sender picks the row up from the index.
@@ -127,9 +125,7 @@ impl P2pBackend {
                 version: version.counters,
                 // The size-adaptive choice is stored as `None` whichever way
                 // it was reached, so rows compare and travel the same.
-                block_size: (blocks_info.block_size
-                    != cascade_p2p::block::block_size_for_file(size))
-                .then_some(blocks_info.block_size),
+                block_size: (block_size != block_size_for_file(size)).then_some(block_size),
             };
             // A row no index frame can carry would never reach a peer, so
             // the write is refused rather than kept here alone.
@@ -148,26 +144,31 @@ impl P2pBackend {
             fence.check_covers(commit.path)?;
         }
         let entry = self
-            .write_content(&path_str, commit.data, commit.block_size, |write, prior| {
-                let actual = prior.and_then(content_version);
-                let expected = match &commit.precondition {
-                    Precondition::CreateIfAbsent => None,
-                    Precondition::ReplaceIfVersion(expected) => Some(expected.clone()),
-                };
-                if actual != expected {
-                    return Err(CommitError::PreconditionFailed {
-                        path: commit.path.to_path_buf(),
-                        expected,
-                        actual,
+            .write_content(
+                &path_str,
+                commit.content,
+                commit.block_size,
+                |write, prior| {
+                    let actual = prior.and_then(content_version);
+                    let expected = match &commit.precondition {
+                        Precondition::CreateIfAbsent => None,
+                        Precondition::ReplaceIfVersion(expected) => Some(expected.clone()),
+                    };
+                    if actual != expected {
+                        return Err(CommitError::PreconditionFailed {
+                            path: commit.path.to_path_buf(),
+                            expected,
+                            actual,
+                        }
+                        .into());
                     }
-                    .into());
-                }
-                if let Some(fence) = &commit.fence {
-                    check_fence(write.fence(&fence.scope)?, fence)?;
-                    write.set_fence(&fence.scope, fence.token.0)?;
-                }
-                Ok(())
-            })
+                    if let Some(fence) = &commit.fence {
+                        check_fence(write.fence(&fence.scope)?, fence)?;
+                        write.set_fence(&fence.scope, fence.token.0)?;
+                    }
+                    Ok(())
+                },
+            )
             .await?;
         // A fenced commit may raise the mark past any advance; peers learn
         // the new mark now rather than at their next session.
