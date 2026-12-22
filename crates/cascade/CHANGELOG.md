@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.181](https://github.com/ExaDev/cascade/compare/cascade-v0.1.180...cascade-v0.1.181) - 2026-12-22
+
+### Added
+
+- *(capabilities)* terminal and process sessions as stream capabilities
+- *(capabilities)* file.read, file.write and file.archive as content capabilities
+- *(capabilities)* daemon.stop, daemon.restart, backend.add and backend.remove
+- *(capabilities)* file.mkdir, file.move and file.remove
+- *(capabilities)* folder reads as capabilities
+- *(capabilities)* config.show and config.validate as capabilities
+- *(capabilities)* replicas as capabilities
+- *(capabilities)* share and token management as capabilities
+
+### Other
+
+- *(cascade)* follow the exec crate's released version
+- move the node's config.toml into its own crate
+
 ## [0.1.180](https://github.com/ExaDev/cascade/compare/cascade-v0.1.179...cascade-v0.1.180) - 2026-12-22
 
 ### Added

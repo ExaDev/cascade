@@ -10,7 +10,7 @@ anyhow.workspace = true
 cascade-backend-local = { path = "../backend-local" }
 cascade-config = { path = "../cascade-config" }
 cascade-engine = { path = "../engine", features = ["schemars"] }
-cascade-exec = { version = "0.1.180", path = "../exec" }
+cascade-exec = { version = "0.1.181", path = "../exec" }
 cascade-node-config = { path = "../node-config" }
 cascade-p2p = { path = "../p2p" }
 cascade-replica = { path = "../replica" }

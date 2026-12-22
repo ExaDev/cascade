@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.181](https://github.com/ExaDev/cascade/compare/cascade-replica-v0.1.180...cascade-replica-v0.1.181) - 2026-12-22
+
+### Added
+
+- *(replica)* sync a directory with a shared folder, forking conflicts
+- *(replica)* add a bounded, debounced change source for a directory tree
+
+### Other
+
+- release v0.1.180 [skip ci]
+- release v0.1.179 [skip ci]
+- release v0.1.178 [skip ci]
+- release v0.1.177 [skip ci]
+
 ## [0.1.180](https://github.com/ExaDev/cascade/compare/cascade-replica-v0.1.179...cascade-replica-v0.1.180) - 2026-12-22
 
 ### Added
