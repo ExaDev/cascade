@@ -34,7 +34,7 @@ use crate::db::PinRuleRecord;
 use crate::db::StateDb;
 use crate::manage::Grant;
 #[cfg(feature = "p2p")]
-use crate::manage::{DataAuthority, ManageDispatch};
+use crate::manage::{CapabilityService, DataAuthority, ManageDispatch};
 #[cfg(feature = "p2p")]
 use crate::p2p_bridge::P2pBridge;
 #[cfg(feature = "native")]
@@ -542,6 +542,30 @@ impl<R: RuntimeHandle, C: Clock> Engine<R, C> {
         for backend in backends {
             backend.set_manage_dispatch(dispatch.clone()).await;
             backend.set_data_authority(authority.clone()).await;
+        }
+    }
+
+    /// Hand the node's capability registry to every backend that runs its own
+    /// peer transport, so peers can call capabilities over the `capabilities`
+    /// domain.
+    ///
+    /// Called by the daemon after [`Self::wire_manage_dispatch`] and before its
+    /// presenter accepts connections: a peer that connects earlier is not offered
+    /// the domain, because a session advertises its domains when it opens.
+    #[cfg(feature = "p2p")]
+    pub async fn wire_capability_service(self: &Arc<Self>, service: Arc<dyn CapabilityService>) {
+        let backends: Vec<Arc<dyn Backend>> = {
+            let tree = self
+                .vfs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tree.children()
+                .iter()
+                .map(|(_, backend)| backend.clone())
+                .collect()
+        };
+        for backend in backends {
+            backend.set_capability_service(service.clone()).await;
         }
     }
 

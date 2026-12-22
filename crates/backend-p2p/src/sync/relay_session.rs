@@ -525,6 +525,9 @@ impl SyncEngine {
         }
         local_domains.push(CapabilityDomain::Fences);
         local_domains.push(CapabilityDomain::Budget);
+        if self.advertise_capabilities().await {
+            local_domains.push(CapabilityDomain::Capabilities);
+        }
 
         // Register handle with the pre-version-peer baseline domains. These
         // are overwritten below once the peer's own Handshake is received.
@@ -870,6 +873,7 @@ impl SyncEngine {
                 bridges.remove(&partner);
             }
         }
+        self.release_capability_session(&device_id, &tx).await;
         fail_waiting_requests(&pending, &manage_pending).await;
         drop(tx);
         let _ = writer_task.await;
@@ -1467,6 +1471,37 @@ impl SyncEngine {
                     peer = %peer_device_id,
                     "dropping budget frame: the budget domain was not negotiated",
                 );
+                Ok(())
+            }
+            BepMessage::CapabilityRequest { token, payload } => {
+                // Only a node that serves a registry offers the domain, and a
+                // caller needs no offer of its own, so the gate is this node's
+                // own registry: with none, the request is dropped unanswered.
+                self.serve_capability_request(
+                    peer_device_id,
+                    caller_auth,
+                    token,
+                    payload,
+                    outbound,
+                )
+                .await;
+                Ok(())
+            }
+            BepMessage::CapabilityResponse { .. }
+                if !peer_domains.contains(&CapabilityDomain::Capabilities) =>
+            {
+                // A response from a peer that never offered the domain answers
+                // nothing this node asked, so it is dropped.
+                debug!(
+                    target: "cascade::backend::p2p",
+                    peer = %peer_device_id,
+                    "dropping capability response: the peer did not offer the capabilities domain",
+                );
+                Ok(())
+            }
+            BepMessage::CapabilityResponse { payload } => {
+                self.deliver_capability_response(peer_device_id, payload)
+                    .await;
                 Ok(())
             }
             BepMessage::BudgetRequest { request_id, folder } => {

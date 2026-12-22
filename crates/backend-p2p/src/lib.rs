@@ -1452,6 +1452,15 @@ impl Backend for P2pBackend {
         self.sync.set_manage_dispatch(dispatch).await;
     }
 
+    async fn set_capability_service(
+        &self,
+        service: Arc<dyn cascade_engine::manage::CapabilityService>,
+    ) {
+        // The sessions already running share the slot, so a peer that connects
+        // after this is offered the `capabilities` domain.
+        self.sync.set_capability_service(service).await;
+    }
+
     async fn close(&self) -> Result<()> {
         // The loops started in `open` also watch this flag; the tracked
         // tasks end through the sync engine's own cancellation either way.

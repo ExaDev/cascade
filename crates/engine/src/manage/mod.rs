@@ -21,12 +21,16 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "p2p")]
+pub mod capability;
+#[cfg(feature = "p2p")]
 pub mod dispatch;
 #[cfg(feature = "p2p")]
 pub mod owner_session;
 #[cfg(feature = "p2p")]
 pub mod token;
 
+#[cfg(feature = "p2p")]
+pub use capability::{CapabilityAnswers, CapabilityService, CapabilitySession};
 #[cfg(feature = "p2p")]
 pub use dispatch::{
     ExpiryBound, ManageCommandExecutor, ManageDispatch, ManageGrantStore, delegation_bound,
