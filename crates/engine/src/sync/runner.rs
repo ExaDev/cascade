@@ -261,6 +261,7 @@ impl<R: RuntimeHandle> SyncRunner<R> {
                 }
                 Err(e) => {
                     tracing::error!(backend = %mounted.backend.id(), error = %e, "initial sync failed");
+                    self.record_failure(mounted.backend.id(), &e);
                 }
             }
         }
@@ -298,6 +299,7 @@ impl<R: RuntimeHandle> SyncRunner<R> {
                     Ok(_) => {}
                     Err(e) => {
                         tracing::warn!(backend = %mounted.backend.id(), error = %e, "sync cycle failed");
+                        self.record_failure(mounted.backend.id(), &e);
                     }
                 }
             }
@@ -353,6 +355,16 @@ impl<R: RuntimeHandle> SyncRunner<R> {
         }
 
         Ok(outcome.applied.len())
+    }
+
+    /// Tell the change feed, if one is attached, that a cycle for `backend_id` failed.
+    fn record_failure(&self, backend_id: &str, error: &anyhow::Error) {
+        #[cfg(feature = "native")]
+        if let Some(feed) = &self.change_feed {
+            feed.record_failure(backend_id, &format!("{error:#}"));
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = (backend_id, error);
     }
 
     /// Advance and return the sync cycle count of `backend_id`, starting at

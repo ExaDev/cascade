@@ -112,6 +112,15 @@ pub fn grants(dir: &Path) -> Vec<Grant> {
 
 /// A node over an engine that mounts one local directory per id in `ids`, each registered under its id as its folder id, with files `name -> contents` written into `files`' folder first.
 pub fn node_with_folders(dir: &Path, ids: &[&str], files: &[(&str, &str, &str)]) -> Arc<Node> {
+    node_and_engine_with_folders(dir, ids, files).0
+}
+
+/// [`node_with_folders`], and the engine it serves, for a test that feeds the engine itself.
+pub fn node_and_engine_with_folders(
+    dir: &Path,
+    ids: &[&str],
+    files: &[(&str, &str, &str)],
+) -> (Arc<Node>, Arc<cascade_engine::engine::NativeEngine>) {
     use cascade_engine::{
         backend::{Backend, MountedBackend},
         engine::{Engine, EngineConfig},
@@ -152,9 +161,12 @@ pub fn node_with_folders(dir: &Path, ids: &[&str], files: &[(&str, &str, &str)])
         .unwrap()
         .with_exec_provider(Arc::new(cascade_exec::LocalExecProvider::new())),
     );
-    Arc::new(
+    let node = Arc::new(
         Node::new(dir.to_path_buf(), dead)
             .with_owner(OwnerIdentity::new(|| Ok(node_identity())))
-            .with_engine(cascade_capabilities::EngineSource::running(engine)),
-    )
+            .with_engine(cascade_capabilities::EngineSource::running(Arc::clone(
+                &engine,
+            ))),
+    );
+    (node, engine)
 }

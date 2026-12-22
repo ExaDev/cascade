@@ -415,6 +415,24 @@ version 1; kind content; needs `data:write`; scoped by `/folder`; offered on the
 | `location` | string or null | no | Where a write landed when that is not the path it named, because it was kept as a conflict copy. |
 | `media_type` | string | yes | The type of the bytes. |
 
+## `folder.changes`
+
+Watch a directory for changes. What the node applies to a directory's children as it syncs, with a cursor to resume from. When it has fallen behind what the node keeps it says to list the directory again.
+
+version 1; kind subscription; needs `status:read`; scoped by `/folder`; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `cursor` | integer or null | no | Report what happened after this cursor, as an earlier event gave it. Left out, only what happens from now on is reported. |
+| `folder` | string | yes | The folder's id. |
+| `path` | string | no | The directory in the folder, the folder's root when left out. |
+
+**Output**
+
+None.
+
 ## `folder.children`
 
 List a folder's directory. The entries of one directory of a folder, a page at a time, sorted by name.
@@ -509,6 +527,22 @@ version 1; kind query; needs `status:read`; scoped by `/folder`; idempotent; off
 | `promoted_files` | integer | yes | Files placed on a lower-ranked target because a named one stalled. |
 | `stalled_targets` | array | yes | Targets placement moved files away from because they stopped confirming copies. |
 | `under_replicated` | array | yes | Files below `min_copies` verified copies, or missing a copy on a `must_hold` target. |
+
+## `folder.replication.watch`
+
+Watch a folder's replication. The folder's verified replication after each placement pass, starting with the latest one: how many files meet their minimum copies and which fall short.
+
+version 1; kind subscription; needs `status:read`; scoped by `/folder`; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `folder` | string | yes | The folder's id. |
+
+**Output**
+
+None.
 
 ## `folder.search`
 
@@ -913,6 +947,20 @@ version 1; kind operation; needs `grant:admin`; confirmation; destructive; idemp
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `revoked` | integer | yes | How many grants were withdrawn. |
+
+## `sync.progress`
+
+Watch the sync. How far each backend's sync has got, counted in cycles and changes applied, and why the latest cycle failed when it did.
+
+version 1; kind subscription; needs `status:read`; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+None.
+
+**Output**
+
+None.
 
 ## `terminal.open`
 

@@ -526,6 +526,9 @@ fn publish(inner: &Inner, status: &ReplicationStatus) {
         );
     }
     *last = Some(status.clone());
+    // Outside the lock, since a watcher reads the status when it wakes.
+    drop(last);
+    inner.replication_observers.notify();
 }
 
 /// Drop a cache's least recently read files until it is within its capacity,

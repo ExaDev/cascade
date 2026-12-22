@@ -181,6 +181,8 @@ struct Inner {
     budgets: std::sync::Mutex<HashMap<String, u64>>,
     /// The last placement pass's verified replication counts.
     replication: std::sync::Mutex<Option<ReplicationStatus>>,
+    /// Woken after each pass publishes its status.
+    replication_observers: cascade_engine::observers::Observers,
 }
 
 /// The running placement loop: the signal that stops it and its task.
@@ -276,6 +278,7 @@ impl CompositeBackend {
             ledger: std::sync::Mutex::new(verify::Ledger::default()),
             budgets: std::sync::Mutex::new(HashMap::new()),
             replication: std::sync::Mutex::new(None),
+            replication_observers: cascade_engine::observers::Observers::default(),
         };
         inner.authority()?;
         Ok(Self {
@@ -877,6 +880,11 @@ impl Backend for CompositeBackend {
 
     async fn path_holdings(&self, path: &Path) -> Result<PathHoldings> {
         placement::holdings(&self.inner, path).await
+    }
+
+    fn observe_replication(&self, listener: &Arc<cascade_engine::observers::Listener>) -> bool {
+        self.inner.replication_observers.add(listener);
+        true
     }
 
     fn replication_status(&self) -> Option<ReplicationStatus> {
