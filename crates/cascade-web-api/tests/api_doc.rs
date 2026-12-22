@@ -64,15 +64,12 @@ fn mounted() -> BTreeSet<String> {
     }
     for file in files {
         let text = std::fs::read_to_string(file).unwrap();
-        let mut rest = text.as_str();
-        while let Some(at) = rest.find(".route(") {
-            rest = &rest[at + ".route(".len()..];
-            let literal = rest.trim_start();
-            if let Some(body) = literal.strip_prefix('"')
-                && let Some(end) = body.find('"')
-                && body.starts_with("/v1/")
+        for after in text.split(".route(").skip(1) {
+            if let Some(body) = after.trim_start().strip_prefix('"')
+                && let Some((path, _)) = body.split_once('"')
+                && path.starts_with("/v1/")
             {
-                paths.insert(normal(&body[..end]));
+                paths.insert(normal(path));
             }
         }
     }
