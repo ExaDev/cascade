@@ -84,7 +84,7 @@ impl Flags {
     };
 }
 
-fn contract<I: JsonSchema, O: JsonSchema>(
+pub(crate) fn contract<I: JsonSchema, O: JsonSchema>(
     kind: Kind,
     declaration: &Declaration,
     flags: Flags,
@@ -288,6 +288,7 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
             .with_auditor(ports.clone());
     for (contract, handler) in node::capabilities(node)
         .into_iter()
+        .chain(adopt::capabilities(node))
         .chain(cache::capabilities(node))
         .chain(authority::capabilities(node))
         .chain(peers::capabilities(node))
@@ -317,9 +318,10 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
     Ok(dispatcher)
 }
 
-/// Capabilities that read or act on this host's own files and so are never offered to a network caller: planning an adoption walks a directory of the machine the daemon runs on, and a replica names one to keep in sync with the shared tree.
+/// Capabilities that read or act on this host's own files and so are never offered to a network caller: planning or running an adoption reads a directory of the machine the daemon runs on, and a run sends it to an address the caller names, and a replica names one to keep in sync with the shared tree.
 const LOCAL_ONLY: &[&str] = &[
     "adopt.plan",
+    "adopt.run",
     "config.show",
     "config.validate",
     "replica.add",

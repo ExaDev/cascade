@@ -65,6 +65,7 @@ async fn the_registry_builds_and_declares_each_capability_once() {
         names,
         [
             "adopt.plan",
+            "adopt.run",
             "audit.list",
             "backend.add",
             "backend.list",

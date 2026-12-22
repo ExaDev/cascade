@@ -1,7 +1,4 @@
 pub mod adopt;
-pub mod adopt_progress;
-mod adopt_remote;
-pub mod adopt_run;
 pub mod auth;
 mod backends;
 pub mod cache;
@@ -974,7 +971,7 @@ impl Cli {
                 interval_secs,
                 check,
             } => mount_watch::run(&url, &dir, interval_secs, check).await,
-            Commands::Adopt { command } => adopt::run(&command).await,
+            Commands::Adopt { command } => adopt::run(&command),
             Commands::Auth { command } => auth::pwa_auth(ctx, command),
             Commands::Ls { path } => files::ls(ctx, &path).await,
             Commands::Cat { path } => files::cat(ctx, &path).await,

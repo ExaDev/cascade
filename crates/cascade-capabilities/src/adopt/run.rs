@@ -11,10 +11,11 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use cascade_backend_local::manifest::{WalkEvent, walk_visit};
 use cascade_backend_local::preset::Preset;
+use herald::Cancellation;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
-use super::adopt_progress::{Progress, ProgressInterval, ProgressTracker};
+use super::progress::{Progress, ProgressInterval, ProgressTracker};
 
 /// What the shared tree holds at a path compared with a local file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,8 @@ pub struct RunReport {
     pub symlinks: u64,
     /// Entries the walk could not read, and files that could not be adopted, each with its reason.
     pub failed: Vec<(String, String)>,
+    /// The run was stopped before every file was offered, so the totals cover only the files it reached.
+    pub cancelled: bool,
 }
 
 /// Where an adoption sends its progress reports, and how often.
@@ -202,6 +205,8 @@ async fn adopt_variant(
 ///
 /// A file that fails is recorded in [`RunReport::failed`] and the rest carry on, so one unreadable file never stops an adoption; the caller decides whether failures are fatal.
 ///
+/// `cancel` is read before each file is offered: once it fires no further file is started, the ones in flight finish, and the report says it was [cancelled](RunReport::cancelled).
+///
 /// # Errors
 ///
 /// Returns an error when `origin` is not a plain name, `concurrency` is zero, the progress period is zero, the remote is not ready, or `root` cannot be walked.
@@ -213,6 +218,7 @@ pub async fn run_adoption(
     concurrency: usize,
     write: bool,
     mut progress: ProgressReports<'_>,
+    cancel: &Cancellation,
 ) -> Result<RunReport> {
     check_origin(origin)?;
     if concurrency == 0 {
@@ -263,6 +269,10 @@ pub async fn run_adoption(
     let mut running: JoinSet<(String, u64, Result<Outcome>)> = JoinSet::new();
     loop {
         while running.len() < concurrency {
+            if cancel.is_cancelled() {
+                report.cancelled = true;
+                break;
+            }
             let Some((rel, size)) = pending.next() else {
                 break;
             };
@@ -323,5 +333,5 @@ fn count(
 }
 
 #[cfg(test)]
-#[path = "adopt_run_tests.rs"]
+#[path = "run_tests.rs"]
 pub mod tests;

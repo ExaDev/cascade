@@ -1,4 +1,10 @@
-//! Test module for `adopt_progress.rs`, declared from there so it stays a child module.
+//! Test module for `progress.rs`, declared from there so it stays a child module.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice
+)]
 
 use std::time::{Duration, Instant};
 

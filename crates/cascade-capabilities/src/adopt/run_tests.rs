@@ -1,12 +1,19 @@
-//! Test module for `adopt_run.rs`, declared from there so it stays a child module.
+//! Test module for `run.rs`, declared from there so it stays a child module.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice
+)]
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use super::super::adopt_progress::{Progress, ProgressInterval};
+use super::super::progress::{Progress, ProgressInterval};
 use super::*;
 
 /// Reports that go nowhere, for the tests that do not look at progress.
+#[must_use]
 pub fn unwatched() -> ProgressReports<'static> {
     ProgressReports {
         interval: ProgressInterval::default(),
@@ -90,6 +97,7 @@ async fn adopt(
         4,
         write,
         unwatched(),
+        &herald::cancellation().1,
     )
     .await
     .unwrap()
@@ -205,6 +213,7 @@ async fn an_origin_that_could_leave_the_hosts_directory_is_refused() {
             1,
             true,
             unwatched(),
+            &herald::cancellation().1,
         )
         .await;
         assert!(result.is_err(), "origin {origin:?} must be refused");
@@ -312,9 +321,18 @@ impl Remote for Down {
 async fn an_unready_remote_stops_the_adoption_before_any_file_is_tried() {
     let dir = source(&[("a", b"a")]);
     let remote: Arc<dyn Remote> = Arc::new(Down);
-    let error = run_adoption(remote, "alpha", dir.path(), &[], 2, true, unwatched())
-        .await
-        .unwrap_err();
+    let error = run_adoption(
+        remote,
+        "alpha",
+        dir.path(),
+        &[],
+        2,
+        true,
+        unwatched(),
+        &herald::cancellation().1,
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("cannot reach"), "{error:#}");
 }
 
@@ -367,8 +385,9 @@ async fn progress_is_reported_every_n_files_against_the_totals() {
                 files: 2,
                 period: std::time::Duration::from_hours(1),
             },
-            send: Box::new(|progress| seen.push(progress.clone())),
+            send: Box::new(|progress| seen.push(*progress)),
         },
+        &herald::cancellation().1,
     )
     .await
     .unwrap();
@@ -422,8 +441,9 @@ async fn progress_is_reported_after_the_period_while_files_are_slow() {
                 files: 1000,
                 period,
             },
-            send: Box::new(|progress| seen.push(progress.clone())),
+            send: Box::new(|progress| seen.push(*progress)),
         },
+        &herald::cancellation().1,
     )
     .await
     .unwrap();
@@ -444,8 +464,40 @@ async fn a_zero_progress_period_is_refused() {
         },
         send: Box::new(|_| {}),
     };
-    let error = run_adoption(remote, "alpha", dir.path(), &[], 1, true, reports)
-        .await
-        .unwrap_err();
+    let error = run_adoption(
+        remote,
+        "alpha",
+        dir.path(),
+        &[],
+        1,
+        true,
+        reports,
+        &herald::cancellation().1,
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("period"), "{error:#}");
+}
+
+#[tokio::test]
+async fn a_cancelled_run_starts_no_further_file_and_says_so() {
+    let remote = Memory::holding(&[]);
+    let dir = source(&[("a.txt", b"a"), ("b.txt", b"b")]);
+    let (stop, cancel) = herald::cancellation();
+    stop.send(true).unwrap();
+    let report = run_adoption(
+        remote.clone(),
+        "alpha",
+        dir.path(),
+        &[],
+        4,
+        true,
+        unwatched(),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(report.cancelled);
+    assert_eq!(report.added, 0);
+    assert!(remote.paths().is_empty());
 }

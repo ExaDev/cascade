@@ -1,5 +1,12 @@
 //! Planning an adoption: what indexing a directory would cost, before a byte is read or written.
 
+mod job;
+pub mod progress;
+pub mod run;
+pub mod webdav;
+
+pub use job::{Failed, RunInput, RunOutput, capabilities, run_text};
+
 use crate::schema::Failure;
 use cascade_backend_local::{manifest::walk_plan, preset::Preset};
 use schemars::JsonSchema;

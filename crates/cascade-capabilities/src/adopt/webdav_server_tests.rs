@@ -1,6 +1,12 @@
-//! Test module for `adopt_remote.rs` against the Cascade `WebDAV` server itself, over a P2P store wrapped the way the daemon mounts it, declared from there so it stays a child module.
+//! Test module for `webdav.rs` against the Cascade `WebDAV` server itself, over a P2P store wrapped the way the daemon mounts it, declared from there so it stays a child module.
 //!
-//! The mock in `adopt_remote_tests.rs` checks the adopter against itself; these tests check that the digest the real server sends for a stored file is the one the adopter computes from the same bytes, including a file of several 128 KiB blocks whose last block is partial and an empty file.
+//! The mock in `webdav_tests.rs` checks the adopter against itself; these tests check that the digest the real server sends for a stored file is the one the adopter computes from the same bytes, including a file of several 128 KiB blocks whose last block is partial and an empty file.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice
+)]
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,7 +18,7 @@ use cascade_engine::commit::scoped::ScopedBackend;
 use cascade_engine::digest::{ContentDigest, DigestKind, HEADER};
 use cascade_presenter_webdav::server::WebDavServer;
 
-use super::super::adopt_run::{RunReport, run_adoption};
+use super::super::run::{RunReport, run_adoption};
 use super::*;
 
 /// The Cascade `WebDAV` server over one scoped P2P store mounted at its root, and the base URL it answers on.
@@ -76,7 +82,8 @@ async fn adopt(base: &str, dir: &tempfile::TempDir) -> RunReport {
         &[],
         2,
         true,
-        super::super::adopt_run::tests::unwatched(),
+        super::super::run::tests::unwatched(),
+        &herald::cancellation().1,
     )
     .await
     .unwrap()

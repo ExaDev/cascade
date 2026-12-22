@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 cascade-backend-local = { path = "../backend-local" }
 cascade-config = { path = "../cascade-config" }
 cascade-engine = { path = "../engine", features = ["schemars"] }
@@ -18,17 +19,21 @@ chrono = { workspace = true, features = ["serde"] }
 flate2 = "1"
 getrandom = "0.4.4"
 herald = { workspace = true }
+reqwest.workspace = true
 schemars = "1"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
 tar = "0.4"
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 cascade-backend-p2p = { path = "../backend-p2p" }
+cascade-presenter-webdav = { path = "../presenter-webdav" }
 flate2 = "1"
 herald-boundary = { workspace = true }
 herald-conformance = { workspace = true }
