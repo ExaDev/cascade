@@ -47,14 +47,34 @@ impl std::fmt::Debug for OwnerIdentity {
 
 /// How a node reaches its running engine, which holds the mounted backends the folder, file and daemon capabilities act on. The daemon hands over the engine it runs; the command line builds one from the node's configuration when a command needs it. It is read from where the node is composed, since building one needs the configuration and the backend crates.
 #[derive(Clone)]
-pub struct EngineSource(Arc<dyn Fn() -> Result<Arc<NativeEngine>, String> + Send + Sync>);
+pub struct EngineSource {
+    open: Arc<dyn Fn() -> Result<Arc<NativeEngine>, String> + Send + Sync>,
+    opened: Arc<std::sync::Mutex<Option<Arc<NativeEngine>>>>,
+}
 
 impl EngineSource {
-    /// Obtains the engine with `open`, which fails with the reason there is none.
+    /// Obtains the engine with `open`, which fails with the reason there is none. The engine is opened on first use and kept, since opening one reads the configuration and builds every backend; a failure is not kept, so the next call tries again.
     pub fn new(
         open: impl Fn() -> Result<Arc<NativeEngine>, String> + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(open))
+        Self {
+            open: Arc::new(open),
+            opened: Arc::default(),
+        }
+    }
+
+    /// The engine, opened if this is the first call that needs it.
+    fn get(&self) -> Result<Arc<NativeEngine>, String> {
+        let mut opened = self
+            .opened
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(engine) = opened.as_ref() {
+            return Ok(Arc::clone(engine));
+        }
+        let engine = (self.open)()?;
+        *opened = Some(Arc::clone(&engine));
+        Ok(engine)
     }
 
     /// The engine a daemon is running.
@@ -148,7 +168,7 @@ impl Node {
                 message: "this node was not given an engine to act on".to_owned(),
             });
         };
-        (engine.0)().map_err(|message| schema::Failure {
+        engine.get().map_err(|message| schema::Failure {
             code: "unavailable".to_owned(),
             message,
         })

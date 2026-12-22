@@ -6,6 +6,7 @@ pub mod adopt;
 pub mod authority;
 pub mod cache;
 pub mod config;
+pub mod files;
 pub mod folders;
 pub mod grants;
 pub mod node;
@@ -253,6 +254,7 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
         .chain(authority::capabilities(node))
         .chain(policy::capabilities(node))
         .chain(config::capabilities(node))
+        .chain(files::capabilities(node))
         .chain(folders::capabilities(node))
         .chain(grants::capabilities(node))
         .chain(replicas::capabilities(node))
