@@ -894,6 +894,58 @@ cascade unpin [OPTIONS] [PATH-GLOB]
 | `--json` | no | Print the result as JSON |
 | `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
 
+### `cascade policy`
+
+```
+cascade policy <COMMAND>
+```
+
+#### `cascade policy list`
+
+The policies that decide when the cache gives files back on its own, highest priority first.
+
+```
+cascade policy list [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+#### `cascade policy remove`
+
+Remove a lifecycle policy by the id `policy.list` shows.
+
+```
+cascade policy remove [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--id <ID>` | no | The row id `policy.list` shows. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade policy set`
+
+Add a policy for a path glob: the longest a file may sit in the cache and the largest file it keeps. It takes effect the next time the cache evicts.
+
+```
+cascade policy set [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--max-age-secs <MAX_AGE_SECS>` | no | The most seconds a file may sit in the cache before it is evicted. |
+| `--max-file-size <MAX_FILE_SIZE>` | no | The largest file, in bytes, the cache keeps. |
+| `--path-glob <PATH_GLOB>` | no | The path glob the policy applies to. |
+| `--priority <PRIORITY>` | no | Which policy wins when two match: the higher. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
 ### `cascade token`
 
 Issue, revoke, and list signed capability tokens this node confers

@@ -76,6 +76,9 @@ async fn the_registry_builds_and_declares_each_capability_once() {
             "pin.add",
             "pin.list",
             "pin.remove",
+            "policy.list",
+            "policy.remove",
+            "policy.set",
             "token.list",
         ]
     );
