@@ -714,19 +714,58 @@ mod parity {
         ("adopt run", "O09 adopt.run"),
         ("cat", "W3 file content"),
         ("cp", "W3 file content"),
-        ("remote status", "M08 any capability on a peer"),
-        ("remote pin", "M08 any capability on a peer"),
-        ("remote unpin", "M08 any capability on a peer"),
-        ("remote cache evict", "M08 any capability on a peer"),
-        ("remote cache warm", "M08 any capability on a peer"),
-        ("remote config push", "M08 any capability on a peer"),
-        ("remote policy set", "M08 any capability on a peer"),
-        ("remote backend add", "M08 any capability on a peer"),
-        ("remote backend remove", "M08 any capability on a peer"),
-        ("remote restart", "M08 any capability on a peer"),
-        ("remote stop", "M08 any capability on a peer"),
-        ("remote grant add", "M08 any capability on a peer"),
-        ("remote grant revoke", "M08 any capability on a peer"),
+        (
+            "remote status",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
+        (
+            "remote pin",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
+        (
+            "remote unpin",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
+        (
+            "remote cache evict",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
+        (
+            "remote cache warm",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
+        (
+            "remote config push",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
+        (
+            "remote policy set",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
+        (
+            "remote backend add",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
+        (
+            "remote backend remove",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
+        (
+            "remote restart",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
+        (
+            "remote stop",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
+        (
+            "remote grant add",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
+        (
+            "remote grant revoke",
+            "P7 legacy management frame; `remote call` reaches the capability",
+        ),
         ("remote exec", "W5 exec sessions"),
         ("remote shell", "W5 exec sessions"),
     ];
@@ -760,7 +799,11 @@ mod parity {
     #[test]
     fn every_command_is_derived_a_workflow_or_waiting_for_its_capability() {
         let derived = super::derived().unwrap();
-        let whole = leaves(&super::super::command(&derived));
+        // `remote <device> call` mounts every derived command again, so its leaves are the derived ones by construction.
+        let whole: BTreeSet<String> = leaves(&super::super::command(&derived))
+            .into_iter()
+            .filter(|leaf| !leaf.starts_with("remote call "))
+            .collect();
         let capability_commands = {
             let holder = derived
                 .commands()

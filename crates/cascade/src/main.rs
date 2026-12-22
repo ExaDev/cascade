@@ -43,6 +43,79 @@ fn main() -> Result<()> {
         let code = rt.block_on(cli::capabilities::run(&ctx, &derived, &call))?;
         std::process::exit(code);
     }
+    if let Some((device_id, token, call)) = remote_call(&derived, &matches)? {
+        let token_json = token
+            .as_deref()
+            .map(cli::remote::read_token_file)
+            .transpose()?;
+        let code = rt.block_on(cli::remote::call(
+            &ctx, &device_id, token_json, &derived, &call,
+        ))?;
+        std::process::exit(code);
+    }
     let args = cli::Cli::from_arg_matches(&matches)?;
     rt.block_on(args.run(&ctx))
+}
+
+/// The peer, the token file and the capability call of `remote <device> call <command>`, when that is the command line.
+fn remote_call(
+    derived: &herald_cli::Derived,
+    matches: &clap::ArgMatches,
+) -> Result<Option<(String, Option<std::path::PathBuf>, herald_cli::Invocation)>> {
+    let Some(remote) = matches.subcommand_matches("remote") else {
+        return Ok(None);
+    };
+    let Some(call) = remote.subcommand_matches("call") else {
+        return Ok(None);
+    };
+    let Some(invocation) = derived.invocation(call)? else {
+        return Ok(None);
+    };
+    let device_id = remote
+        .get_one::<String>("device_id")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("remote requires a device id"))?;
+    Ok(Some((
+        device_id,
+        remote.get_one::<std::path::PathBuf>("token").cloned(),
+        invocation,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(
+        args: &[&str],
+    ) -> Option<(String, Option<std::path::PathBuf>, herald_cli::Invocation)> {
+        let derived = cli::capabilities::derived().unwrap();
+        let matches = cli::command(&derived)
+            .try_get_matches_from(std::iter::once("cascade").chain(args.iter().copied()))
+            .unwrap();
+        remote_call(&derived, &matches).unwrap()
+    }
+
+    #[test]
+    fn a_capability_is_called_on_a_peer_as_it_is_called_here() {
+        let (device, token, call) = parse(&[
+            "remote",
+            "PEER",
+            "--token",
+            "grant.json",
+            "call",
+            "pin-list",
+            "--json",
+        ])
+        .expect("a remote call");
+        assert_eq!(device, "PEER");
+        assert_eq!(token, Some(std::path::PathBuf::from("grant.json")));
+        assert_eq!(call.capability.name.as_str(), "pin.list");
+        assert!(call.json);
+    }
+
+    #[test]
+    fn the_peer_commands_that_are_not_calls_are_left_to_the_remote_command() {
+        assert!(parse(&["remote", "PEER", "status"]).is_none());
+    }
 }

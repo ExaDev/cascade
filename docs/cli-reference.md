@@ -143,6 +143,199 @@ cascade backend-auth [OPTIONS] <NAME>
 | `--client-secret <CLIENT_SECRET>` | no | Override the OAuth client secret (takes priority over config and built-in) |
 | `--device-code` | no | Use the device code flow instead of the localhost redirect. Device code grants per-file access (drive.file scope) only |
 
+### `cascade service`
+
+Manage the Cascade daemon as an OS background service
+
+```
+cascade service [OPTIONS] <COMMAND>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--user` | no | Install into the per-user scope (no administrator rights). This is the default; the flag is accepted for explicitness |
+| `--system` | no | Install into the machine-wide scope (requires elevation). Scaffolded but not yet implemented — selecting it errors with guidance |
+| `--mount-watch-url <MOUNT_WATCH_URL>` | no | Manage the supervisor that keeps this loopback WebDAV endpoint mounted (see cascade mount-watch) instead of the daemon; needs --mount-watch-dir |
+| `--mount-watch-dir <MOUNT_WATCH_DIR>` | no | The directory the supervised endpoint is mounted at; needs --mount-watch-url |
+
+#### `cascade service install`
+
+Write the service definition and register it with the OS
+
+```
+cascade service install
+```
+
+#### `cascade service uninstall`
+
+Deregister the service and remove its definition
+
+```
+cascade service uninstall
+```
+
+#### `cascade service start`
+
+Start the registered service
+
+```
+cascade service start
+```
+
+#### `cascade service stop`
+
+Stop the registered service
+
+```
+cascade service stop
+```
+
+#### `cascade service status`
+
+Show whether the service is registered and running
+
+```
+cascade service status
+```
+
+### `cascade mount-watch`
+
+Keep a loopback WebDAV mount in place: mount it again when it goes missing
+
+```
+cascade mount-watch [OPTIONS] <URL> <DIR>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<URL>` | yes | Loopback endpoint to mount, with an explicit port and a trailing slash (for example http://localhost:8080/shared/) |
+| `<DIR>` | yes | Absolute path of the directory the endpoint is mounted at; it must be an empty directory whenever nothing is mounted there |
+| `--interval-secs <INTERVAL_SECS>` | no | Seconds between checks Default: `30`. |
+| `--check` | no | Check once and fail when the mount is missing, without mounting |
+
+### `cascade auth`
+
+PWA authentication: pairing codes, device codes, and shared secrets
+
+```
+cascade auth <COMMAND>
+```
+
+#### `cascade auth pair`
+
+Generate a pairing code for the web UI
+
+```
+cascade auth pair
+```
+
+#### `cascade auth device`
+
+Approve device codes the web UI shows
+
+```
+cascade auth device <COMMAND>
+```
+
+##### `cascade auth device approve`
+
+Approve a device code shown in the web UI, signing that browser in as this node's owner. Shows when and from where the code was requested and asks for confirmation
+
+```
+cascade auth device approve [OPTIONS] <CODE>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<CODE>` | yes | The device code shown in the web UI |
+| `--yes` | no | Approve without asking, after checking the request details yourself (required when stdin is not a terminal) |
+
+#### `cascade auth secret`
+
+Generate the shared secret the web UI signs in with, shown once; only its hash is stored
+
+```
+cascade auth secret [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--rotate` | no | Replace the shared secret with a new one and revoke every session signed in with the old one |
+
+### `cascade ls`
+
+List the immediate children of a directory (no mount required)
+
+```
+cascade ls <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Directory path |
+
+### `cascade cat`
+
+Print a file's contents to stdout (no mount required)
+
+```
+cascade cat <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | File path |
+
+### `cascade mkdir`
+
+Create a directory (no mount required)
+
+```
+cascade mkdir <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Directory path |
+
+### `cascade cp`
+
+Copy a file (no mount required)
+
+```
+cascade cp <SRC> <DST>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<SRC>` | yes | Source path |
+| `<DST>` | yes | Destination path |
+
+### `cascade mv`
+
+Move or rename an entry (no mount required)
+
+```
+cascade mv <SRC> <DST>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<SRC>` | yes | Source path |
+| `<DST>` | yes | Destination path |
+
+### `cascade rm`
+
+Delete a file or directory (no mount required)
+
+```
+cascade rm <PATH>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | yes | Path to delete |
+
 ### `cascade remote`
 
 Administer a remote node by its device ID
@@ -382,198 +575,13 @@ cascade remote shell [OPTIONS]
 | `--cwd <CWD>` | no | Working directory — the scope the exec:pty grant covers |
 | `--shell <SHELL>` | no | Shell to launch (absent uses the node's default) |
 
-### `cascade service`
+#### `cascade remote call`
 
-Manage the Cascade daemon as an OS background service
-
-```
-cascade service [OPTIONS] <COMMAND>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `--user` | no | Install into the per-user scope (no administrator rights). This is the default; the flag is accepted for explicitness |
-| `--system` | no | Install into the machine-wide scope (requires elevation). Scaffolded but not yet implemented — selecting it errors with guidance |
-| `--mount-watch-url <MOUNT_WATCH_URL>` | no | Manage the supervisor that keeps this loopback WebDAV endpoint mounted (see cascade mount-watch) instead of the daemon; needs --mount-watch-dir |
-| `--mount-watch-dir <MOUNT_WATCH_DIR>` | no | The directory the supervised endpoint is mounted at; needs --mount-watch-url |
-
-#### `cascade service install`
-
-Write the service definition and register it with the OS
+Call a capability on the remote node, as this device. Takes the capability commands listed at the top level, such as `status` or `grant add`, with the same options.
 
 ```
-cascade service install
+cascade remote call <COMMAND>
 ```
-
-#### `cascade service uninstall`
-
-Deregister the service and remove its definition
-
-```
-cascade service uninstall
-```
-
-#### `cascade service start`
-
-Start the registered service
-
-```
-cascade service start
-```
-
-#### `cascade service stop`
-
-Stop the registered service
-
-```
-cascade service stop
-```
-
-#### `cascade service status`
-
-Show whether the service is registered and running
-
-```
-cascade service status
-```
-
-### `cascade mount-watch`
-
-Keep a loopback WebDAV mount in place: mount it again when it goes missing
-
-```
-cascade mount-watch [OPTIONS] <URL> <DIR>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<URL>` | yes | Loopback endpoint to mount, with an explicit port and a trailing slash (for example http://localhost:8080/shared/) |
-| `<DIR>` | yes | Absolute path of the directory the endpoint is mounted at; it must be an empty directory whenever nothing is mounted there |
-| `--interval-secs <INTERVAL_SECS>` | no | Seconds between checks Default: `30`. |
-| `--check` | no | Check once and fail when the mount is missing, without mounting |
-
-### `cascade auth`
-
-PWA authentication: pairing codes, device codes, and shared secrets
-
-```
-cascade auth <COMMAND>
-```
-
-#### `cascade auth pair`
-
-Generate a pairing code for the web UI
-
-```
-cascade auth pair
-```
-
-#### `cascade auth device`
-
-Approve device codes the web UI shows
-
-```
-cascade auth device <COMMAND>
-```
-
-##### `cascade auth device approve`
-
-Approve a device code shown in the web UI, signing that browser in as this node's owner. Shows when and from where the code was requested and asks for confirmation
-
-```
-cascade auth device approve [OPTIONS] <CODE>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<CODE>` | yes | The device code shown in the web UI |
-| `--yes` | no | Approve without asking, after checking the request details yourself (required when stdin is not a terminal) |
-
-#### `cascade auth secret`
-
-Generate the shared secret the web UI signs in with, shown once; only its hash is stored
-
-```
-cascade auth secret [OPTIONS]
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `--rotate` | no | Replace the shared secret with a new one and revoke every session signed in with the old one |
-
-### `cascade ls`
-
-List the immediate children of a directory (no mount required)
-
-```
-cascade ls <PATH>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<PATH>` | yes | Directory path |
-
-### `cascade cat`
-
-Print a file's contents to stdout (no mount required)
-
-```
-cascade cat <PATH>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<PATH>` | yes | File path |
-
-### `cascade mkdir`
-
-Create a directory (no mount required)
-
-```
-cascade mkdir <PATH>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<PATH>` | yes | Directory path |
-
-### `cascade cp`
-
-Copy a file (no mount required)
-
-```
-cascade cp <SRC> <DST>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<SRC>` | yes | Source path |
-| `<DST>` | yes | Destination path |
-
-### `cascade mv`
-
-Move or rename an entry (no mount required)
-
-```
-cascade mv <SRC> <DST>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<SRC>` | yes | Source path |
-| `<DST>` | yes | Destination path |
-
-### `cascade rm`
-
-Delete a file or directory (no mount required)
-
-```
-cascade rm <PATH>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<PATH>` | yes | Path to delete |
 
 ### `cascade adopt`
 
