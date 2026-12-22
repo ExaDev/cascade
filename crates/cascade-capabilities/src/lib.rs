@@ -5,6 +5,7 @@
 pub mod adopt;
 pub mod authority;
 pub mod cache;
+pub mod config;
 pub mod grants;
 pub mod node;
 pub mod policy;
@@ -250,6 +251,7 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
         .chain(cache::capabilities(node))
         .chain(authority::capabilities(node))
         .chain(policy::capabilities(node))
+        .chain(config::capabilities(node))
         .chain(grants::capabilities(node))
         .chain(replicas::capabilities(node))
         .chain(shares::capabilities(node))
@@ -263,6 +265,8 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
 /// Capabilities that read or act on this host's own files and so are never offered to a network caller: planning an adoption walks a directory of the machine the daemon runs on, and a replica names one to keep in sync with the shared tree.
 const LOCAL_ONLY: &[&str] = &[
     "adopt.plan",
+    "config.show",
+    "config.validate",
     "replica.add",
     "replica.remove",
     "replica.list",

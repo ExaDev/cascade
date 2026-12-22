@@ -6,7 +6,6 @@ pub mod auth;
 mod backends;
 pub mod cache;
 pub mod capabilities;
-pub mod config;
 pub mod files;
 mod identity;
 pub mod init;
@@ -308,17 +307,6 @@ pub enum Commands {
 
     /// Open an interactive terminal UI (status + file browser + pin)
     Tui,
-
-    /// Show the resolved .cascade config for a directory
-    #[command(name = "config-show")]
-    ConfigShow {
-        /// Directory path
-        path: String,
-    },
-
-    /// Validate all .cascade files in the tree
-    #[command(name = "config-validate")]
-    ConfigValidate,
 
     /// Add a backend
     #[command(name = "backend-add")]
@@ -910,8 +898,6 @@ impl Cli {
                 mount::start(ctx, None, false, None, false, mount::WebFlags::default()).await
             }
             Commands::Tui => tui::run(ctx).await,
-            Commands::ConfigShow { path } => config::show(&path),
-            Commands::ConfigValidate => config::validate(),
             Commands::BackendAdd {
                 backend_type,
                 name,

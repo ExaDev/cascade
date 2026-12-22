@@ -86,26 +86,6 @@ Open an interactive terminal UI (status + file browser + pin)
 cascade tui
 ```
 
-### `cascade config-show`
-
-Show the resolved .cascade config for a directory
-
-```
-cascade config-show <PATH>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<PATH>` | yes | Directory path |
-
-### `cascade config-validate`
-
-Validate all .cascade files in the tree
-
-```
-cascade config-validate
-```
-
 ### `cascade backend-add`
 
 Add a backend
@@ -799,6 +779,34 @@ cascade cache warm [OPTIONS] [PATH-GLOB]
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 | `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+### `cascade config-show`
+
+What the `.cascade` files that apply to a directory resolve to: its ignore rules, pins and cache limits.
+
+```
+cascade config-show [OPTIONS] [PATH]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | no | The directory. Its own files and those of the directories above it apply. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+### `cascade config-validate`
+
+Check every `.cascade` file under a directory in each format the daemon reads. It fails on the first file the daemon would refuse.
+
+```
+cascade config-validate [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--path <PATH>` | no | The directory the tree starts at, the current directory when left out. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
 
 ### `cascade status`
 

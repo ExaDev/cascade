@@ -5,8 +5,8 @@
 use super::{CliContext, is_process_alive};
 use anyhow::{Result, anyhow};
 use cascade_capabilities::{
-    Node, OwnerIdentity, Ports, Reach, authority, cache, exposure, grants, id, node, policy,
-    registry, replicas, shares, tokens,
+    Node, OwnerIdentity, Ports, Reach, authority, cache, config, exposure, grants, id, node,
+    policy, registry, replicas, shares, tokens,
 };
 use herald::{Dispatcher, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
@@ -70,6 +70,11 @@ fn overrides() -> Overrides {
             id("replica.status"),
             Naming::new(["replica", "status"]).positional("name"),
         )
+        .name(
+            id("config.show"),
+            Naming::new(["config-show"]).positional("path"),
+        )
+        .name(id("config.validate"), Naming::new(["config-validate"]))
         .name(id("pin.add"), Naming::new(["pin"]).positional("path_glob"))
         .name(
             id("pin.remove"),
@@ -96,6 +101,8 @@ fn overrides() -> Overrides {
         .human(id("audit.list"), authority::audit_text)
         .human(id("grant.add"), grants::conferred_text)
         .human(id("grant.revoke"), grants::revoked_text)
+        .human(id("config.show"), config::show_text)
+        .human(id("config.validate"), config::validate_text)
         .human(id("replica.add"), replicas::added_text)
         .human(id("replica.remove"), replicas::removed_text)
         .human(id("replica.list"), replicas::list_text)
@@ -559,8 +566,6 @@ mod parity {
     const PENDING: &[(&str, &str)] = &[
         ("stop", "O07 daemon.stop"),
         ("restart", "O07 daemon.restart"),
-        ("config-show", "Q11 config.show"),
-        ("config-validate", "Q11 config.validate"),
         ("backend-add", "O05 backend.add"),
         ("backend-remove", "O05 backend.remove"),
         ("adopt run", "O09 adopt.run"),

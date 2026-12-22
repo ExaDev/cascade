@@ -16,7 +16,7 @@ fn a_tree_of_valid_cascade_files_validates() {
         (".cascade", "*.tmp\n:policy class=sync\n"),
         ("work/.cascade.toml", "[policy]\nwriters = \"lease\"\n"),
     ]);
-    validate_tree(root.path()).unwrap();
+    validate_tree(root.path(), &mut Vec::new()).unwrap();
 }
 
 /// A volume scope is the configure-time error while the class is disabled,
@@ -30,7 +30,7 @@ fn a_volume_class_setting_fails_validation() {
         (".cascade.json", r#"{"policy": {"class": "volume"}}"#),
     ] {
         let root = tree(&[(&format!("db/{name}"), body)]);
-        let error = validate_tree(root.path()).unwrap_err();
+        let error = validate_tree(root.path(), &mut Vec::new()).unwrap_err();
         assert!(
             format!("{error:#}").contains("volume class is disabled"),
             "{name}: {error:#}"
@@ -44,6 +44,6 @@ fn a_volume_class_setting_fails_validation() {
 #[test]
 fn an_unparseable_cascade_file_fails_validation() {
     let root = tree(&[("db/.cascade", ":policy writers=sometimes\n")]);
-    let error = validate_tree(root.path()).unwrap_err();
+    let error = validate_tree(root.path(), &mut Vec::new()).unwrap_err();
     assert!(format!("{error:#}").contains(".cascade"), "{error:#}");
 }

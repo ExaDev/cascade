@@ -71,6 +71,8 @@ async fn the_registry_builds_and_declares_each_capability_once() {
             "cache.evict",
             "cache.stats",
             "cache.warm",
+            "config.show",
+            "config.validate",
             "grant.add",
             "grant.list",
             "grant.revoke",
