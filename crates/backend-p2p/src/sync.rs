@@ -843,6 +843,9 @@ pub struct SyncEngine {
     holdings: Arc<holdings_exchange::HoldingsState>,
     /// The budget exchange: requests awaiting an answer.
     budget: Arc<budget_exchange::BudgetState>,
+    /// The capability exchange: the registry served to peers and the sessions
+    /// and channels built on it.
+    capability: Arc<capability_exchange::CapabilityState>,
     /// The fence exchange: advances awaiting a peer's answer.
     fences: Arc<fence_exchange::FenceState>,
 }
@@ -926,6 +929,7 @@ impl SyncEngine {
             exec_stream_consumers: Arc::new(Mutex::new(HashMap::new())),
             holdings: Arc::new(holdings_exchange::HoldingsState::default()),
             budget: Arc::new(budget_exchange::BudgetState::default()),
+            capability: Arc::new(capability_exchange::CapabilityState::default()),
             fences: Arc::new(fence_exchange::FenceState::default()),
         }
     }
@@ -2383,8 +2387,12 @@ mod holdings_exchange;
 // its own.
 mod budget_exchange;
 
+// The capability exchange: Herald frames carried between peers.
+mod capability_exchange;
+
 mod fence_exchange;
 pub use block_fetch::{BlockFetchStats, FETCH_WINDOW_BYTES, fetch_window};
+pub use capability_exchange::{CapabilityChannel, CapabilityChannelError};
 use index_sender::IndexSession;
 
 #[cfg(test)]

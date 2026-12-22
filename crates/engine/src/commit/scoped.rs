@@ -637,6 +637,11 @@ impl Backend for ScopedBackend {
     }
 
     #[cfg(feature = "p2p")]
+    async fn set_capability_service(&self, service: Arc<dyn crate::manage::CapabilityService>) {
+        self.inner.set_capability_service(service).await;
+    }
+
+    #[cfg(feature = "p2p")]
     async fn set_data_authority(&self, authority: Arc<dyn crate::manage::DataAuthority>) {
         self.inner.set_data_authority(authority).await;
     }

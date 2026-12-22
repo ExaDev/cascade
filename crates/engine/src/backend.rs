@@ -10,7 +10,7 @@ use crate::commit::{Commit, CommitError, CommitOutcome, Committed, ContentVersio
 use crate::digest::ContentDigest;
 use crate::holdings::{BlockHolder, HolderBlocks, PathHoldings};
 #[cfg(feature = "p2p")]
-use crate::manage::{DataAuthority, ManageDispatch};
+use crate::manage::{CapabilityService, DataAuthority, ManageDispatch};
 use crate::types::{Change, Cursor, FileEntry, FileId, Quota};
 
 /// A backend-level error category that presenters can map to specific
@@ -438,6 +438,18 @@ pub trait Backend: Send + Sync {
     #[cfg(feature = "p2p")]
     async fn set_manage_dispatch(&self, dispatch: Arc<dyn ManageDispatch>) {
         let _ = dispatch;
+    }
+
+    /// Give a backend that runs its own peer transport the node's capability
+    /// registry, so a peer can call any registered capability over the
+    /// `capabilities` domain with its mutual-TLS device id as the caller.
+    ///
+    /// Wired at the same point, and with the same lifetime, as
+    /// [`Self::set_manage_dispatch`]; the default is a no-op for backends with
+    /// no peer transport.
+    #[cfg(feature = "p2p")]
+    async fn set_capability_service(&self, service: Arc<dyn CapabilityService>) {
+        let _ = service;
     }
 
     /// Stop every background task this backend started and wait until all of
