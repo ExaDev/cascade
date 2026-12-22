@@ -149,7 +149,8 @@ pub fn node_with_folders(dir: &Path, ids: &[&str], files: &[(&str, &str, &str)])
             p2p_relay_shared_secret: None,
             backend_factory: None,
         })
-        .unwrap(),
+        .unwrap()
+        .with_exec_provider(Arc::new(cascade_exec::LocalExecProvider::new())),
     );
     Arc::new(
         Node::new(dir.to_path_buf(), dead)

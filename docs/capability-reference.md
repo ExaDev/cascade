@@ -699,6 +699,24 @@ version 1; kind operation; needs `policy:set`; offered on the command line, MCP 
 | `path_glob` | string | yes | The path glob the policy applies to. |
 | `priority` | integer | yes | Which policy wins when two match: the higher. |
 
+## `process.open`
+
+Run a process. A headless process on this node, in a folder, for as long as the stream lasts. Binary frames from the node are its output, each led by a byte that is 0 for standard output and 1 for standard error. Text frames carry JSON: signal from the caller, ready, exited and error from the node. Closing the stream ends the process.
+
+version 1; kind stream; needs `exec:proc`; scoped by `/folder`; destructive; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `argv` | array | yes | The command and its arguments. The first is the program. |
+| `env` | object | no | Variables set in addition to the node's own environment. |
+| `folder` | string | yes | The folder the process runs in, which is its working directory and the scope the caller must hold `exec:proc` over. The root is refused. |
+
+**Output**
+
+None.
+
 ## `replica.add`
 
 Keep a directory in sync with a shared folder. Add a replica: an ordinary directory kept in sync, both ways, with a folder of the shared tree. It takes effect at the next start of the daemon.
@@ -841,6 +859,25 @@ version 1; kind operation; needs `grant:admin`; confirmation; destructive; idemp
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `revoked` | integer | yes | How many grants were withdrawn. |
+
+## `terminal.open`
+
+Open a terminal. An interactive terminal on this node, in a folder, for as long as the stream lasts. Binary frames from the caller are keystrokes, and binary frames from the node are output, each led by a byte naming its stream. Text frames carry JSON: resize and signal from the caller, ready, exited and error from the node. Closing the stream ends the session.
+
+version 1; kind stream; needs `exec:pty`; scoped by `/folder`; destructive; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `cols` | integer or null | no | The width in columns, 80 when left out. |
+| `folder` | string | yes | The folder the terminal opens in, which is its working directory and the scope the caller must hold `exec:pty` over. The root is refused. |
+| `rows` | integer or null | no | The height in rows, 24 when left out. |
+| `shell` | string or null | no | The shell to run. The node's default when left out. |
+
+**Output**
+
+None.
 
 ## `token.issue`
 

@@ -323,6 +323,8 @@ A terminal is opened in two steps, because a browser cannot set headers on a web
 - `POST /v1/exec/ticket` — capability: `exec:pty` over the folder the terminal opens in, which must be a real subdirectory (a dangerous capability is never satisfied node-wide). Body `{ "folder": "..." }`. Returns an opaque ticket bound to the verified bearer and the folder, valid for about 30 seconds and redeemable once.
 - `GET /v1/exec/ws?folder=&ticket=&shell=&cols=&rows=` — websocket upgrade, authorised by the ticket alone. The client sends spawn, write, resize and signal messages and receives spawned, output, exit and error messages.
 
+The capability registry offers the same sessions as streams, `terminal.open` (`exec:pty`) and `process.open` (`exec:proc`), each authorised over the folder they run in and opened through `/v1/streams` with Herald's single-use ticket. Frames from the caller: binary is the terminal's input, text is a control message (`resize`, `signal`). Frames from the node: text `ready`, `exited` and `error` messages, and binary output led by one tag byte (0 standard output, 1 standard error). The stream ends with the session, and closing it ends the session.
+
 ### Shares (data-verb grants)
 
 - `GET /v1/shares` — capability: any verified session. Returns the

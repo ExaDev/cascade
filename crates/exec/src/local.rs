@@ -276,6 +276,8 @@ impl ExecProvider for LocalExecProvider {
                 .name(format!("cascade-exec-pty-{}", id.0))
                 .spawn(move || {
                     let mut buf = [0u8; 4096];
+                    // Whether the consumer is still listening: only then is the exit worth reporting.
+                    let mut listening = true;
                     loop {
                         match std::io::Read::read(&mut *master_reader, &mut buf) {
                             Ok(0) | Err(_) => break,
@@ -288,20 +290,25 @@ impl ExecProvider for LocalExecProvider {
                                     })
                                     .is_err()
                                 {
+                                    listening = false;
                                     break;
                                 }
                             }
                         }
                     }
-                    if let Ok(mut inner) = inner_arc.lock() {
-                        inner.pty_sessions.remove(&id);
+                    let session = inner_arc.lock().ok().and_then(|mut inner| {
                         inner.senders.remove(&id);
-                        // The parked output receiver is deliberately left in
-                        // place: a consumer that subscribes after the session
-                        // ends must still receive the buffered output. It is
-                        // reclaimed when subscribed or when the provider is
-                        // dropped.
+                        inner.pty_sessions.remove(&id)
+                    });
+                    // End of file on the master means every slave descriptor is closed, so the shell has exited or is about to: waiting for it reports how it ended. A pseudo-terminal's status carries no signal number, so a signalled shell reports the code the library derives and no signal. `Exited` is the last event, as for a headless process.
+                    if let (true, Some(mut session)) = (listening, session) {
+                        let code = session.child.wait().ok().map(|status| status.exit_code());
+                        let _ = pump_tx.blocking_send(ExecEvent::Exited {
+                            code: code.and_then(|code| i32::try_from(code).ok()),
+                            signal: None,
+                        });
                     }
+                    // The parked output receiver is deliberately left in place: a consumer that subscribes after the session ends must still receive the buffered output. It is reclaimed when subscribed or when the provider is dropped.
                 })
                 .map_err(ExecError::Io)?;
         }
@@ -878,5 +885,37 @@ mod tests {
                 .iter()
                 .any(|r| r.id == id && r.kind == ExecKind::Pty)
         );
+    }
+
+    /// A pseudo-terminal session ends like a headless one: every byte of output, then one `Exited` carrying the shell's code.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pty_session_reports_its_exit_code_after_its_output() {
+        let provider = LocalExecProvider::new();
+        let spec = PtySpec {
+            shell: Some("/bin/sh".to_owned()),
+            argv: vec!["-c".to_owned(), "echo done; exit 5".to_owned()],
+            cwd: None,
+            env: vec![],
+            cols: 80,
+            rows: 24,
+        };
+        let id = provider.pty_spawn(spec).await.unwrap();
+        let mut rx = provider.subscribe(id).unwrap();
+        let mut collected = Vec::new();
+        let exit = tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(event) = rx.recv().await {
+                match event {
+                    ExecEvent::Output { bytes, .. } => collected.extend_from_slice(&bytes),
+                    ExecEvent::Exited { code, signal } => return Some((code, signal)),
+                }
+            }
+            None
+        })
+        .await
+        .expect("the session should end");
+        assert_eq!(exit, Some((Some(5), None)));
+        assert!(String::from_utf8_lossy(&collected).contains("done"));
+        assert!(rx.recv().await.is_none(), "Exited is the last event");
     }
 }
