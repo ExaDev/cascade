@@ -58,3 +58,8 @@ pub(super) const MSG_FENCE_ACK: u32 = 27;
 pub(super) const MSG_BUDGET_REQUEST: u32 = 28;
 /// Answer a [`MSG_BUDGET_REQUEST`]. FROZEN at 29.
 pub(super) const MSG_BUDGET_RESPONSE: u32 = 29;
+/// A capability frame from a client: one Herald request, as JSON, with the
+/// capability token its caller presents, if any. FROZEN at 30.
+pub(super) const MSG_CAPABILITY_REQUEST: u32 = 30;
+/// A capability frame from a node: one Herald answer, as JSON. FROZEN at 31.
+pub(super) const MSG_CAPABILITY_RESPONSE: u32 = 31;
