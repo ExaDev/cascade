@@ -137,19 +137,36 @@ pub trait Backend: Send + Sync {
     /// Create a directory.
     async fn create_dir(&self, path: &Path) -> anyhow::Result<FileEntry>;
 
-    /// Create a directory given the parent's known `FileId` and the new name.
+    /// Create a directory named `name` inside the directory `parent_id`.
     ///
-    /// Backends that can create a directory without re-walking the path (e.g.
-    /// Google Drive, which addresses nodes by opaque ID) should override this
-    /// to avoid a round-trip Drive API walk. The default falls back to
-    /// `create_dir`.
+    /// The default is for a backend whose ids are paths: it creates the directory at the parent's path joined with `name` through [`Self::create_dir`], at the top level when `parent_id` is the root. A backend whose ids are opaque (Google Drive) overrides this to create the directory under the parent's id.
+    ///
+    /// # Errors
+    ///
+    /// The default fails when `parent_id` names no path (the backend's ids are opaque and it has not overridden this), since creating the directory anywhere else would put it at the wrong path; otherwise any error of [`Self::create_dir`].
     async fn create_dir_with_parent(
         &self,
         name: &str,
         parent_id: &FileId,
     ) -> anyhow::Result<FileEntry> {
-        let _ = parent_id;
-        self.create_dir(Path::new(name)).await
+        let parent = parent_id.native_id();
+        if self.is_root_native_id(parent) {
+            return self.create_dir(Path::new(name)).await;
+        }
+        let parent_path = self.path_of_native_id(parent).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} cannot create {name} in {parent}: its ids name no paths",
+                self.id()
+            )
+        })?;
+        // Backends name paths with `/` on every platform.
+        let parent_path = parent_path.to_string_lossy();
+        let parent_path = parent_path.trim_matches('/');
+        if parent_path.is_empty() {
+            return self.create_dir(Path::new(name)).await;
+        }
+        self.create_dir(Path::new(&format!("{parent_path}/{name}")))
+            .await
     }
 
     /// Delete a file or directory.
