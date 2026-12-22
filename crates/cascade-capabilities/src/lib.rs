@@ -13,11 +13,14 @@ pub mod files;
 pub mod folders;
 pub mod grants;
 pub mod node;
+pub mod peers;
 pub mod policy;
 pub mod ports;
+pub mod push;
 pub mod replicas;
 mod schema;
 pub mod served;
+pub mod session;
 pub mod shares;
 pub mod tokens;
 
@@ -243,6 +246,28 @@ where
     )
 }
 
+/// A read whose answer depends on who is asking, such as a caller describing its own authority.
+pub(crate) fn query_as<I, O, F, Fut>(
+    node: &Arc<Node>,
+    declaration: &Declaration,
+    run: F,
+) -> (Contract, Arc<dyn Handler>)
+where
+    I: JsonSchema,
+    O: JsonSchema,
+    F: Fn(Arc<Node>, Value, Acting) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, schema::Failure>> + Send + 'static,
+{
+    let handler: Arc<dyn Handler> = Arc::new(ActAs {
+        node: Arc::clone(node),
+        run,
+    });
+    (
+        contract::<I, O>(Kind::Query, declaration, Flags::READ),
+        handler,
+    )
+}
+
 /// Every capability the node offers, with its handler.
 ///
 /// # Errors
@@ -256,7 +281,10 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
         .into_iter()
         .chain(cache::capabilities(node))
         .chain(authority::capabilities(node))
+        .chain(peers::capabilities(node))
         .chain(policy::capabilities(node))
+        .chain(push::capabilities(node))
+        .chain(session::capabilities(node))
         .chain(config::capabilities(node))
         .chain(daemon::capabilities(node))
         .chain(files::capabilities(node))

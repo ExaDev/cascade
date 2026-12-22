@@ -185,6 +185,26 @@ version 1; kind operation; needs `cache:manage`; idempotent; offered on the comm
 | --- | --- | --- | --- |
 | `path_glob` | string | yes | The path that is now pinned so its files download. |
 
+## `config.push`
+
+Merge a configuration fragment into a folder. Merge a fragment of `.cascade` rules into a folder: the pins and lifecycle policies it declares are applied, and a fragment with a rule outside the folder is refused whole.
+
+version 1; kind operation; needs `config:push`; scoped by `/folder`; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `body` | string | yes | The fragment itself. |
+| `folder` | string | yes | The folder the fragment is rooted at. |
+| `format` | any | yes | How the fragment is written. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `summary` | string | yes | The engine's account of the merge. |
+
 ## `config.show`
 
 Show a directory's resolved configuration. What the `.cascade` files that apply to a directory resolve to: its ignore rules, pins and cache limits.
@@ -585,6 +605,22 @@ None.
 | `pid` | integer or null | no | Its process id, when it is running. |
 | `running` | boolean | yes | The daemon is running. |
 
+## `peer.list`
+
+List known peers. Every peer this node knows, whether it is online, and what each may read and write in each folder.
+
+version 1; kind query; needs `status:read`; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+None.
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `peers` | array | yes |  |
+
 ## `pin.add`
 
 Pin a path. Keep a path available offline: its files are downloaded and kept until it is unpinned.
@@ -796,6 +832,24 @@ version 1; kind query; needs `status:read`; idempotent; offered on the command l
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `replicas` | array | yes |  |
+
+## `session.describe`
+
+Describe the calling session. Who is calling, the token it presented, and what it may do, as a hint for what to offer. It decides nothing: each capability checks the caller again.
+
+version 1; kind query; needs `status:read`; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+None.
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `abilities` | object | yes | What the caller may do. |
+| `session` | object | yes | How the caller came to be here. |
+| `token` | object or null | no | The authority of the token it presented, when it presented one. |
 
 ## `share.add`
 

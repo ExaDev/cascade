@@ -780,6 +780,31 @@ cascade cache warm [OPTIONS] [PATH-GLOB]
 | `--json` | no | Print the result as JSON |
 | `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
 
+### `cascade config`
+
+Merge configuration into a folder
+
+```
+cascade config <COMMAND>
+```
+
+#### `cascade config push`
+
+Merge a fragment of `.cascade` rules into a folder: the pins and lifecycle policies it declares are applied, and a fragment with a rule outside the folder is refused whole.
+
+```
+cascade config push [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--body <BODY>` | no | The fragment itself. |
+| `--folder <FOLDER>` | no | The folder the fragment is rooted at. |
+| `--format <FORMAT>` | no | How the fragment is written. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
 ### `cascade config-show`
 
 What the `.cascade` files that apply to a directory resolve to: its ignore rules, pins and cache limits.
@@ -956,6 +981,27 @@ cascade status [OPTIONS]
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 
+### `cascade peer`
+
+The peers this node knows
+
+```
+cascade peer <COMMAND>
+```
+
+#### `cascade peer list`
+
+Every peer this node knows, whether it is online, and what each may read and write in each folder.
+
+```
+cascade peer list [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
 ### `cascade pin`
 
 Keep a path available offline: its files are downloaded and kept until it is unpinned.
@@ -1120,6 +1166,27 @@ cascade replica status [OPTIONS] [NAME]
 | Argument | Required | Description |
 | --- | --- | --- |
 | `<NAME>` | no | Only this replica. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+### `cascade session`
+
+The calling session
+
+```
+cascade session <COMMAND>
+```
+
+#### `cascade session describe`
+
+Who is calling, the token it presented, and what it may do, as a hint for what to offer. It decides nothing: each capability checks the caller again.
+
+```
+cascade session describe [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 
