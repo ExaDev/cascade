@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.180](https://github.com/ExaDev/cascade/compare/cascade-v0.1.179...cascade-v0.1.180) - 2026-12-22
+
+### Added
+
+- *(cli)* report adopt run progress while it runs
+- *(cli)* compare a stored file by its digest instead of reading it
+- *(cli)* derive `grant add` and `grant revoke` from their capabilities
+- *(cli)* describe the cache and policy groups and pin Herald to its main
+- *(web-api)* serve the capability registry beside the hand-written routes
+- *(capabilities)* lifecycle policies as capabilities
+- *(capabilities)* list grants, tokens and the audit log as capabilities
+- *(capabilities)* pin and cache as capabilities, and derive their commands
+- *(capabilities)* authorise by the node's grants and audit before the effect
+- *(capabilities)* declare the first reads once and derive their commands
+
+### Fixed
+
+- *(cli)* take the directory of `adopt plan` as a positional argument
+- *(capabilities)* let the parity test run without the mcp feature
+- *(cascade)* show a device code's request and confirm before approving it
+- *(engine)* record who approved each owner session and audit the logins
+- *(web-api)* refuse requests naming a foreign host and narrow CORS origins
+- *(web-api)* rate-limit the logins and take only JSON bodies
+
+### Other
+
+- depend on Herald's release tag through one workspace entry
+- compare the reference with line endings normalised
+- generate the command line reference and fix the design document
+- *(cli)* format the adopt plan test
+- *(capabilities)* account for the replica commands in the parity test
+
 ## [0.1.179](https://github.com/ExaDev/cascade/compare/cascade-v0.1.178...cascade-v0.1.179) - 2026-12-22
 
 ### Added
