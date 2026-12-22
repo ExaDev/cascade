@@ -4,7 +4,7 @@
 
 use super::{CliContext, is_process_alive};
 use anyhow::{Result, anyhow};
-use cascade_capabilities::{Node, Ports, authority, cache, exposure, id, node, registry};
+use cascade_capabilities::{Node, Ports, authority, cache, exposure, id, node, policy, registry};
 use herald::{Dispatcher, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
 use std::{path::PathBuf, sync::Arc};
@@ -37,6 +37,9 @@ fn overrides() -> Overrides {
         .human(id("node.status"), node::status_text)
         .human(id("backend.list"), node::backends_text)
         .human(id("pin.list"), node::pins_text)
+        .human(id("policy.list"), policy::policies_text)
+        .human(id("policy.set"), policy::set_text)
+        .human(id("policy.remove"), policy::removed_text)
         .human(id("grant.list"), authority::grants_text)
         .human(id("audit.list"), authority::audit_text)
         .human(id("token.list"), authority::tokens_text)

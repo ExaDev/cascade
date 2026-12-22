@@ -6,6 +6,7 @@ pub mod adopt;
 pub mod authority;
 pub mod cache;
 pub mod node;
+pub mod policy;
 pub mod ports;
 mod schema;
 
@@ -179,6 +180,7 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
         .into_iter()
         .chain(cache::capabilities(node))
         .chain(authority::capabilities(node))
+        .chain(policy::capabilities(node))
     {
         dispatcher.register(contract, handler)?;
     }
