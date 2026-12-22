@@ -27,7 +27,7 @@ pub mod tokens;
 pub mod watch;
 
 pub use node::{EngineSource, Liveness, Node, OwnerIdentity};
-pub use ports::{Caller, LOCAL_OWNER, Ports};
+pub use ports::{Caller, LOCAL_OWNER, Ports, Withdrawal};
 
 use herald::{
     Cancellation, CapabilityId, Contract, DispatchError, Dispatcher, Handler, Kind, Metadata,

@@ -48,7 +48,6 @@ pub fn try_build_router(state: AppState) -> Result<Router, String> {
     let app = Router::new()
         .merge(routes::auth::routes())
         .merge(routes::health::routes())
-        .merge(routes::exec::routes())
         .with_state(state.clone());
     // The registry's routes join before the layers, so CORS, the request id and the body limit cover them too.
     let app = crate::capabilities::mount(app, &state)?;

@@ -346,6 +346,26 @@ export class ApiClient {
     });
   }
 
+  // ─── Streams ───────────────────────────────────────────────────────────────
+
+  /**
+   * Opens the stream a stream capability serves, as a WebSocket. A browser cannot set headers on a WebSocket, so the page asks
+   * with its credentials for a single-use ticket and offers only that, in the subprotocol, when it connects: the credential
+   * never appears in the URL. The node authorises the stream when the ticket is issued and again when it is used.
+   */
+  async openStream<N extends 'terminal.open' | 'process.open'>(name: N, input: CapabilityInput<N>): Promise<WebSocket> {
+    if (this.bridgeClient !== null) {
+      throw new Error('The in-browser node has no streams to open');
+    }
+    const issued = await this.request('POST', `/capabilities/${name}/${String(CAPABILITY_VERSION)}/stream`, input);
+    if (!isRecord(issued) || typeof issued.protocol !== 'string') {
+      throw new ApiError({ code: 'invalid_response', message: 'The daemon did not issue a stream ticket' });
+    }
+    const socket = new WebSocket(`${getBase().replace(/^http/, 'ws')}/v1/streams`, [issued.protocol]);
+    socket.binaryType = 'arraybuffer';
+    return socket;
+  }
+
   // ─── Files ─────────────────────────────────────────────────────────────────
 
   /** The credential headers of a request the page sends itself, because its body is not JSON. */

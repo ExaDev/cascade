@@ -50,7 +50,8 @@ impl Served {
                 backend,
             )],
         );
-        let dispatcher = Arc::new(registry(&node, &Arc::new(Ports::new(Arc::clone(&node)))).unwrap());
+        let dispatcher =
+            Arc::new(registry(&node, &Arc::new(Ports::new(Arc::clone(&node)))).unwrap());
         Self {
             dispatcher,
             folder,
@@ -181,6 +182,10 @@ async fn a_stale_or_absent_version_is_refused() {
     let stale = first.etag.unwrap();
     let second = folder.write("doc.txt", "two", Some(&stale)).await.unwrap();
     assert_ne!(second.etag.as_deref(), Some(stale.as_str()));
-    assert!(refused(&folder.write("doc.txt", "late", Some(&stale)).await));
-    assert!(refused(&folder.write("absent.txt", "x", Some(&stale)).await));
+    assert!(refused(
+        &folder.write("doc.txt", "late", Some(&stale)).await
+    ));
+    assert!(refused(
+        &folder.write("absent.txt", "x", Some(&stale)).await
+    ));
 }

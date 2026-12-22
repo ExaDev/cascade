@@ -138,3 +138,27 @@ describe('ApiClient file content', () => {
     await expect(failure).rejects.toMatchObject({ code: 'precondition_failed' });
   });
 });
+
+describe('ApiClient.openStream', () => {
+  it('asks for a ticket with the stream input and offers only the ticket when it connects', async () => {
+    const opened: { url: string; protocols: string | string[] | undefined }[] = [];
+    class FakeSocket {
+      binaryType = 'blob';
+      constructor(url: string, protocols?: string | string[]) {
+        opened.push({ url, protocols });
+      }
+    }
+    vi.stubGlobal('WebSocket', FakeSocket);
+    respond(201, { ticket: 't1', protocol: 'herald.ticket.t1', expires_in: 30 });
+    const socket = await new ApiClient().openStream('terminal.open', { folder: 'work', cols: 80, rows: 24 });
+    expect(sent[0]?.url).toBe('/v1/capabilities/terminal.open/1/stream');
+    expect(sent[0]?.body).toEqual({ folder: 'work', cols: 80, rows: 24 });
+    expect(opened).toEqual([{ url: '/v1/streams', protocols: ['herald.ticket.t1'] }]);
+    expect(socket.binaryType).toBe('arraybuffer');
+  });
+
+  it('reports a daemon that issued no ticket', async () => {
+    respond(201, {});
+    await expect(new ApiClient().openStream('terminal.open', { folder: 'work' })).rejects.toBeInstanceOf(ApiError);
+  });
+});
