@@ -4,6 +4,7 @@
 //! module with full access to the parent's private items.
 
 use super::*;
+use cascade_engine::commit::Precondition;
 use tempfile::tempdir;
 
 fn make_backend() -> (tempfile::TempDir, P2pBackend) {
@@ -1111,4 +1112,97 @@ async fn deleting_a_non_empty_directory_is_refused() {
         Some(cascade_engine::backend::BackendError::Conflict(_))
     ));
     assert!(backend.metadata(Path::new("album/a.txt")).await.is_ok());
+}
+
+/// What a client computes from its own copy of `data` in `kind`, fed in
+/// pieces that do not line up with any block size.
+fn client_digest(
+    kind: cascade_engine::digest::DigestKind,
+    data: &[u8],
+) -> cascade_engine::digest::ContentDigest {
+    let mut hasher = cascade_engine::digest::DigestHasher::new(kind);
+    for piece in data.chunks(100_003) {
+        hasher.update(piece);
+    }
+    hasher.finish()
+}
+
+/// The digest of a stored file is derived from its row's block hashes, at the
+/// row's block size, and equals what a client computes from the same bytes:
+/// a multi-block file whose last block is partial, and an empty file.
+#[tokio::test]
+async fn a_files_content_digest_is_the_one_a_client_computes_from_its_bytes() {
+    let (_dir, backend) = make_backend();
+    let root = FileId("p2p-test:root".to_string());
+    // The size-adaptive block size of a file this small: 128 KiB.
+    let block = cascade_p2p::block::block_size_for_file(0);
+    for (name, data) in [
+        ("big.bin", multi_block_payload(3 * block as usize + 17)),
+        ("empty.bin", Vec::new()),
+    ] {
+        backend.upload(Path::new(name), &data, &root).await.unwrap();
+        let digest = backend
+            .content_digest(Path::new(name))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            digest.kind(),
+            cascade_engine::digest::DigestKind::BlockSha256 {
+                block_size: std::num::NonZeroU32::new(block).unwrap()
+            },
+            "{name}"
+        );
+        assert_eq!(digest, client_digest(digest.kind(), &data), "{name}");
+    }
+}
+
+/// A file committed under a scope's block size reports a digest at that size,
+/// so a client still computes the same value.
+#[tokio::test]
+async fn a_digest_follows_a_committed_block_size() {
+    let (_dir, backend) = make_backend();
+    let data = multi_block_payload(10_000);
+    backend
+        .commit(&Commit {
+            path: Path::new("sized.bin"),
+            data: &data,
+            precondition: Precondition::CreateIfAbsent,
+            fence: None,
+            block_size: Some(4096),
+        })
+        .await
+        .unwrap();
+    let digest = backend
+        .content_digest(Path::new("sized.bin"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        digest.kind(),
+        cascade_engine::digest::DigestKind::BlockSha256 {
+            block_size: std::num::NonZeroU32::new(4096).unwrap()
+        }
+    );
+    assert_eq!(digest, client_digest(digest.kind(), &data));
+}
+
+/// Nothing at the path, a deleted file and a directory have no digest.
+#[tokio::test]
+async fn absent_deleted_and_directory_paths_have_no_digest() {
+    let (_dir, backend) = make_backend();
+    let root = FileId("p2p-test:root".to_string());
+    let gone = backend
+        .upload(Path::new("gone.txt"), b"x", &root)
+        .await
+        .unwrap();
+    backend.delete(&gone).await.unwrap();
+    backend.create_dir(Path::new("dir")).await.unwrap();
+    for path in ["missing.txt", "gone.txt", "dir"] {
+        assert_eq!(
+            backend.content_digest(Path::new(path)).await.unwrap(),
+            None,
+            "{path}"
+        );
+    }
 }
