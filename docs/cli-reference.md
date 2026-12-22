@@ -85,82 +85,6 @@ Open an interactive terminal UI (status + file browser + pin)
 cascade tui
 ```
 
-### `cascade pin`
-
-Pin a file or directory (always available offline)
-
-```
-cascade pin <PATH>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<PATH>` | yes | Path to pin |
-
-### `cascade unpin`
-
-Unpin a file or directory
-
-```
-cascade unpin <PATH>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<PATH>` | yes | Path to unpin |
-
-### `cascade cache`
-
-Cache management commands
-
-```
-cascade cache <COMMAND>
-```
-
-#### `cascade cache status`
-
-Show cache usage: pinned vs cached vs online
-
-```
-cascade cache status
-```
-
-#### `cascade cache evict`
-
-Manually run lifecycle eviction
-
-```
-cascade cache evict [OPTIONS]
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `--all` | no | Evict all non-pinned files |
-
-#### `cascade cache warm`
-
-Pre-download a directory tree
-
-```
-cascade cache warm <PATH>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<PATH>` | yes | Path to warm |
-
-#### `cascade cache clear`
-
-Evict specific files from cache
-
-```
-cascade cache clear <PATH>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<PATH>` | yes | Path to clear |
-
 ### `cascade config-show`
 
 Show the resolved .cascade config for a directory
@@ -882,6 +806,70 @@ cascade backend-list [OPTIONS]
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 
+### `cascade cache`
+
+```
+cascade cache <COMMAND>
+```
+
+#### `cascade cache clear`
+
+Unpin a path and revert its cached files to online-only. They stay on their backend.
+
+```
+cascade cache clear [OPTIONS] [PATH]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | no | The path whose cached files revert to online-only. A file is matched when its name is the path or is beneath it. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade cache evict`
+
+Give back cached files that lifecycle policy or the size limit selects, or with `all`, every file that is not pinned. Evicted files stay on their backend and download again when needed.
+
+```
+cascade cache evict [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--all <ALL>` | no | Give back every file that is not pinned, instead of only what lifecycle policy and the size limit select. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade cache status`
+
+How many files are online-only, cached and pinned, and how many bytes are held locally.
+
+```
+cascade cache status [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+#### `cascade cache warm`
+
+Pin a path so its files download on the next sync.
+
+```
+cascade cache warm [OPTIONS] [PATH-GLOB]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH-GLOB>` | no | The path or glob to download on the next sync. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
 ### `cascade status`
 
 Whether the Cascade daemon is running, and the backends it serves.
@@ -895,6 +883,22 @@ cascade status [OPTIONS]
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 
+### `cascade pin`
+
+Keep a path available offline: its files are downloaded and kept until it is unpinned.
+
+```
+cascade pin [OPTIONS] [PATH-GLOB]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH-GLOB>` | no | The path or glob to keep offline. |
+| `--recursive <RECURSIVE>` | no | Pin everything beneath it too. On unless turned off. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
 ### `cascade pin-list`
 
 The paths this node keeps downloaded.
@@ -907,4 +911,19 @@ cascade pin-list [OPTIONS]
 | --- | --- | --- |
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
+
+### `cascade unpin`
+
+Stop keeping a path offline. Its cached files stay until the cache gives them back.
+
+```
+cascade unpin [OPTIONS] [PATH-GLOB]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH-GLOB>` | no | The path or glob that was pinned. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
 

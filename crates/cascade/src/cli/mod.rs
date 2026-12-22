@@ -311,24 +311,6 @@ pub enum Commands {
     /// Open an interactive terminal UI (status + file browser + pin)
     Tui,
 
-    /// Pin a file or directory (always available offline)
-    Pin {
-        /// Path to pin
-        path: String,
-    },
-
-    /// Unpin a file or directory
-    Unpin {
-        /// Path to unpin
-        path: String,
-    },
-
-    /// Cache management commands
-    Cache {
-        #[command(subcommand)]
-        command: CacheCommands,
-    },
-
     /// Show the resolved .cascade config for a directory
     #[command(name = "config-show")]
     ConfigShow {
@@ -1009,31 +991,6 @@ impl RemoteCommands {
     }
 }
 
-#[derive(Subcommand)]
-pub enum CacheCommands {
-    /// Show cache usage: pinned vs cached vs online
-    Status,
-
-    /// Manually run lifecycle eviction
-    Evict {
-        /// Evict all non-pinned files
-        #[arg(long)]
-        all: bool,
-    },
-
-    /// Pre-download a directory tree
-    Warm {
-        /// Path to warm
-        path: String,
-    },
-
-    /// Evict specific files from cache
-    Clear {
-        /// Path to clear
-        path: String,
-    },
-}
-
 impl Cli {
     pub async fn run(self, ctx: &CliContext) -> Result<()> {
         match self.command {
@@ -1104,14 +1061,6 @@ impl Cli {
                 mount::start(ctx, None, false, None, false, mount::WebFlags::default()).await
             }
             Commands::Tui => tui::run(ctx).await,
-            Commands::Pin { path } => cache::pin(ctx, &path).await,
-            Commands::Unpin { path } => cache::unpin(ctx, &path).await,
-            Commands::Cache { command } => match command {
-                CacheCommands::Status => cache::cache_status(ctx).await,
-                CacheCommands::Evict { all } => cache::evict(ctx, all).await,
-                CacheCommands::Warm { path } => cache::warm(ctx, &path).await,
-                CacheCommands::Clear { path } => cache::clear(ctx, &path).await,
-            },
             Commands::ConfigShow { path } => config::show(&path),
             Commands::ConfigValidate => config::validate(),
             Commands::BackendAdd {

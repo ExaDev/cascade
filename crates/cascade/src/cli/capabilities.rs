@@ -4,7 +4,7 @@
 
 use super::{CliContext, is_process_alive};
 use anyhow::{Result, anyhow};
-use cascade_capabilities::{Node, Ports, exposure, id, node, registry};
+use cascade_capabilities::{Node, Ports, cache, exposure, id, node, registry};
 use herald::{Dispatcher, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
 use std::{path::PathBuf, sync::Arc};
@@ -19,9 +19,29 @@ fn overrides() -> Overrides {
             id("adopt.plan"),
             Naming::new(["adopt", "plan"]).positional("dir"),
         )
+        .name(id("pin.add"), Naming::new(["pin"]).positional("path_glob"))
+        .name(
+            id("pin.remove"),
+            Naming::new(["unpin"]).positional("path_glob"),
+        )
+        .name(id("cache.stats"), Naming::new(["cache", "status"]))
+        .name(
+            id("cache.warm"),
+            Naming::new(["cache", "warm"]).positional("path_glob"),
+        )
+        .name(
+            id("cache.clear"),
+            Naming::new(["cache", "clear"]).positional("path"),
+        )
         .human(id("node.status"), node::status_text)
         .human(id("backend.list"), node::backends_text)
         .human(id("pin.list"), node::pins_text)
+        .human(id("pin.add"), cache::pinned_text)
+        .human(id("pin.remove"), cache::unpinned_text)
+        .human(id("cache.stats"), cache::usage_text)
+        .human(id("cache.evict"), cache::evicted_text)
+        .human(id("cache.warm"), cache::warmed_text)
+        .human(id("cache.clear"), cache::cleared_text)
         .human(id("adopt.plan"), cascade_capabilities::adopt::human)
 }
 
@@ -220,12 +240,6 @@ mod parity {
     const PENDING: &[(&str, &str)] = &[
         ("stop", "O07 daemon.stop"),
         ("restart", "O07 daemon.restart"),
-        ("pin", "O01 pin.add"),
-        ("unpin", "O01 pin.remove"),
-        ("cache status", "Q08 cache.stats"),
-        ("cache evict", "O02 cache.evict"),
-        ("cache warm", "O02 cache.warm"),
-        ("cache clear", "O02 cache.clear"),
         ("config-show", "Q11 config.show"),
         ("config-validate", "Q11 config.validate"),
         ("backend-add", "O05 backend.add"),

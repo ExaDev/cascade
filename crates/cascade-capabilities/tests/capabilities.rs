@@ -59,7 +59,7 @@ fn success(outcome: Result<Outcome, DispatchError>) -> Value {
 }
 
 #[tokio::test]
-async fn the_registry_builds_and_declares_each_read_once() {
+async fn the_registry_builds_and_declares_each_capability_once() {
     let dir = TempDir::new().unwrap();
     let node = seeded(dir.path());
     let dispatcher = registry(&node, &Arc::new(Ports::new(Arc::clone(&node)))).unwrap();
@@ -67,7 +67,18 @@ async fn the_registry_builds_and_declares_each_read_once() {
     names.sort();
     assert_eq!(
         names,
-        ["adopt.plan", "backend.list", "node.status", "pin.list"]
+        [
+            "adopt.plan",
+            "backend.list",
+            "cache.clear",
+            "cache.evict",
+            "cache.stats",
+            "cache.warm",
+            "node.status",
+            "pin.add",
+            "pin.list",
+            "pin.remove",
+        ]
     );
     for contract in dispatcher.contracts() {
         assert_eq!(contract.id.version, 1);

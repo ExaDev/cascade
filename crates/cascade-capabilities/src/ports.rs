@@ -108,11 +108,14 @@ impl Ports {
                     &Scope::folder(path),
                     now,
                 ),
-                Target::Anything => grants.iter().any(|grant| {
-                    grant.grantee == caller.device
-                        && grant.capability == need.capability
-                        && !grant.is_expired(now)
-                }),
+                Target::Anything => {
+                    let (device, wanted) = (&caller.device, need.capability);
+                    grants.iter().any(|grant| {
+                        grant.grantee == *device
+                            && grant.capability == wanted
+                            && !grant.is_expired(now)
+                    })
+                }
                 Target::Unresolved => false,
             })
         })
