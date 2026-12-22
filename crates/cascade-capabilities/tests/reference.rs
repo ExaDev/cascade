@@ -134,7 +134,10 @@ fn the_capability_reference_matches_the_registry() {
     if std::env::var_os("UPDATE_CAPABILITY_REFERENCE").is_some() {
         std::fs::write(&path, &rendered).unwrap();
     }
-    let committed = std::fs::read_to_string(&path).unwrap_or_default();
+    // A Windows checkout may have converted the line endings.
+    let committed = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
     assert!(
         committed == rendered,
         "docs/capability-reference.md is out of date: run `UPDATE_CAPABILITY_REFERENCE=1 cargo test -p cascade-capabilities --test reference` and commit the result"
