@@ -182,6 +182,6 @@ async fn a_put_holds_a_small_part_of_its_body_however_it_is_stored() {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(entries.len(), 1, "{name}: {entries:?}");
-        server.stop().unwrap();
+        server.stop().await.unwrap();
     }
 }

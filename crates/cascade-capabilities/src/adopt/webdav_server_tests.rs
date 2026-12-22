@@ -125,7 +125,7 @@ async fn the_servers_digest_is_the_one_the_adopter_computes_from_the_same_bytes(
             "{rel}"
         );
     }
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -142,5 +142,5 @@ async fn a_rerun_finds_every_file_already_stored() {
         "{rerun:?}"
     );
     assert!(rerun.failed.is_empty(), "{:?}", rerun.failed);
-    server.stop().unwrap();
+    server.stop().await.unwrap();
 }

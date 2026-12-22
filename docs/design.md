@@ -1744,6 +1744,10 @@ The `System` scope is part of the `ServiceScope` enum and the `ServiceManager` c
 
 The Homebrew formula ships a `service do` block so `brew services start cascade` works without any manual configuration: it delegates to `cascade start`, sets `keep_alive true`, and routes logs to `$(brew --prefix)/var/log/cascade.log`. This path is independent of `cascade service install`; both result in the daemon running as a launchd agent, but `brew services` manages the plist inside the Homebrew prefix while `cascade service install` writes to `~/Library/LaunchAgents`.
 
+### Stopping
+
+On `SIGTERM` or `SIGINT` the daemon unmounts, then stops the WebDAV server, which accepts no more connections and answers every request in flight, and only then closes the backends, so an upload that was acknowledged is stored. The drain ends as soon as the last request does; its upper bound is the largest body the server accepts (`CASCADE_WEBDAV_MAX_PUT_BYTES`) arriving at 1 MiB a second plus the two minutes the backend call may take. Whatever supervises the daemon has to wait at least that long before killing it. The daemon records its figure beside its PID file, where `cascade stop` reads it, and `cascade service install` writes it to the unit (`TimeoutStopSec`) or agent (`ExitTimeOut`) from the environment it is run in, so reinstall the service after changing the limit, and set the same in a hand-written unit. The Windows `cascade stop` does not drain: it ends the process after a few seconds.
+
 ### Graceful empty start
 
 The daemon exits cleanly with a log message and exit code 0 when no backends are configured. This means a freshly-installed service does not crash-loop before `cascade backend add` has been run.

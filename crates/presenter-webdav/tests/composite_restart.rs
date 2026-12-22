@@ -222,7 +222,7 @@ async fn a_file_written_before_a_restart_is_served_without_a_listing() {
         let backend = store.backend();
         let dav = store.serve(&backend).await;
         write_nested(&dav).await;
-        dav.server.stop().unwrap();
+        dav.server.stop().await.unwrap();
     }
     store.node.restart("mesh").await;
     let backend = store.backend();

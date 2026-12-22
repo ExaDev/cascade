@@ -135,6 +135,8 @@ pub struct ServiceSpec {
     pub keep_alive: bool,
     /// Start the daemon automatically at service load / user logon.
     pub run_at_load: bool,
+    /// How long the service manager waits after asking the program to stop before it kills it; `None` keeps the manager's default.
+    pub stop_timeout: Option<std::time::Duration>,
 }
 
 impl ServiceSpec {
@@ -161,6 +163,7 @@ impl ServiceSpec {
             working_dir: ctx.config_dir.clone(),
             keep_alive: true,
             run_at_load: true,
+            stop_timeout: Some(super::mount::daemon_stop_timeout()?),
         })
     }
 }
@@ -211,6 +214,7 @@ impl ServiceSpec {
             working_dir: ctx.config_dir.clone(),
             keep_alive: true,
             run_at_load: true,
+            stop_timeout: None,
         })
     }
 }

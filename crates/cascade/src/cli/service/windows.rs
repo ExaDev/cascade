@@ -332,6 +332,7 @@ mod tests {
             working_dir: PathBuf::from(r"C:\Users\u\AppData\Roaming\cascade"),
             keep_alive: true,
             run_at_load: true,
+            stop_timeout: None,
         }
     }
 
