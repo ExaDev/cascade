@@ -472,63 +472,6 @@ cascade mount-watch [OPTIONS] <URL> <DIR>
 | `--interval-secs <INTERVAL_SECS>` | no | Seconds between checks Default: `30`. |
 | `--check` | no | Check once and fail when the mount is missing, without mounting |
 
-### `cascade replica`
-
-Keep an ordinary directory in sync both ways with a shared folder
-
-```
-cascade replica <COMMAND>
-```
-
-#### `cascade replica add`
-
-Keep a directory in sync with a shared folder; takes effect at the next `cascade start`
-
-```
-cascade replica add [OPTIONS] --folder <FOLDER> <PATH>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<PATH>` | yes | The directory to keep in sync |
-| `--folder <FOLDER>` | yes | The shared folder, as a path in the mounted tree (`<backend mount>/<folder>`) |
-| `--name <NAME>` | no | The replica's name (default: the directory's name) |
-| `--exclude <EXCLUDE>` | no | Exclusion presets, comma-separated (default: every preset); `secrets` applies whether named or not |
-| `--conflicts <CONFLICTS>` | no | What a file changed on both sides does Default: `fork`. One of `fork`, `reject`. |
-| `--poll-secs <POLL_SECS>` | no | Seconds between listings of the shared folder |
-
-#### `cascade replica list`
-
-List the configured replicas
-
-```
-cascade replica list
-```
-
-#### `cascade replica status`
-
-Show what the running daemon last reported for each replica, or for one
-
-```
-cascade replica status [NAME]
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<NAME>` | no | Only this replica |
-
-#### `cascade replica remove`
-
-Stop keeping a directory in sync; deletes the replica's entry and state, not the directory or the shared folder
-
-```
-cascade replica remove <NAME>
-```
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `<NAME>` | yes | The replica's name |
-
 ### `cascade auth`
 
 PWA authentication: pairing codes, device codes, and shared secrets
@@ -967,6 +910,75 @@ cascade policy set [OPTIONS]
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 | `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+### `cascade replica`
+
+```
+cascade replica <COMMAND>
+```
+
+#### `cascade replica add`
+
+Add a replica: an ordinary directory kept in sync, both ways, with a folder of the shared tree. It takes effect at the next start of the daemon.
+
+```
+cascade replica add [OPTIONS] [PATH]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--conflicts <CONFLICTS>` | no | What a file changed on both sides does: `fork` keeps the shared version at the path and the local one beside it as a conflict copy, `reject` changes neither side and reports the conflict. One of `fork`, `reject`. |
+| `--exclude <EXCLUDE>` | no | Exclusion presets by name. Every preset applies when none is named, and `secrets` applies whether named or not. |
+| `--folder <FOLDER>` | no | The shared folder, as a path in the mounted tree (`<backend mount>/<folder>`). |
+| `--name <NAME>` | no | The replica's name. It is the directory's name when left out. |
+| `<PATH>` | no | The directory to keep in sync. It must exist. |
+| `--poll-secs <POLL_SECS>` | no | Seconds between listings of the shared folder. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade replica list`
+
+The directories this node keeps in sync with a shared folder, and how each is configured.
+
+```
+cascade replica list [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+#### `cascade replica remove`
+
+Remove a replica's entry and its state. The directory and the shared folder are left as they are.
+
+```
+cascade replica remove [OPTIONS] [NAME]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<NAME>` | no | The replica's name. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `-y, --yes` | no | Confirm without being asked |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade replica status`
+
+What the running daemon last reported for each replica, or for one. A replica the daemon has not reported on shows no progress.
+
+```
+cascade replica status [OPTIONS] [NAME]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<NAME>` | no | Only this replica. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
 
 ### `cascade share`
 

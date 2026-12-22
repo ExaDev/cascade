@@ -685,7 +685,9 @@ dependencies = [
 name = "cascade-capabilities"
 version = "0.1.180"
 dependencies = [
+ "anyhow",
  "cascade-backend-local",
+ "cascade-config",
  "cascade-engine",
  "cascade-node-config",
  "cascade-p2p",

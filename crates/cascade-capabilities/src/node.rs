@@ -18,6 +18,7 @@ pub type Liveness = fn(u32) -> bool;
 /// A node's local state: where its database and pid file are, and how to tell whether the daemon is alive.
 #[derive(Debug, Clone)]
 pub struct Node {
+    config_dir: PathBuf,
     db_path: PathBuf,
     pid_path: PathBuf,
     alive: Liveness,
@@ -98,9 +99,15 @@ impl Node {
         Self {
             db_path: config_dir.join("state.db"),
             pid_path: config_dir.join("cascade.pid"),
+            config_dir,
             alive,
             owner: None,
         }
+    }
+
+    /// The directory holding the node's configuration, state database and replica state.
+    pub(crate) fn config_dir(&self) -> &std::path::Path {
+        &self.config_dir
     }
 
     /// The same node, able to say which device it is and to sign for it.

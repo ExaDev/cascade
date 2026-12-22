@@ -87,3 +87,8 @@ pub fn remove(config_dir: &Path, name: &str) -> Result<()> {
         Err(error) => Err(error).with_context(|| format!("removing {}", state.display())),
     }
 }
+
+#[cfg(test)]
+#[path = "replicas_tests.rs"]
+#[allow(clippy::unwrap_used)]
+mod tests;
