@@ -6,7 +6,7 @@ use super::{CliContext, is_process_alive};
 use anyhow::{Result, anyhow};
 use cascade_capabilities::{
     EngineSource, Node, OwnerIdentity, Ports, Reach, authority, cache, config, exposure, files,
-    folders, grants, id, node, policy, registry, replicas, shares, tokens,
+    folders, grants, id, node, peers, policy, push, registry, replicas, shares, tokens,
 };
 use herald::{Dispatcher, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
@@ -139,10 +139,15 @@ fn overrides() -> Overrides {
         .group(["folder"], "Read and change what a folder holds")
         .group(["cache"], "Cache management commands")
         .group(["policy"], "Lifecycle policy management")
+        .group(["config"], "Merge configuration into a folder")
+        .group(["peer"], "The peers this node knows")
+        .group(["session"], "The calling session")
         .human(id("node.status"), node::status_text)
         .human(id("backend.list"), node::backends_text)
         .human(id("pin.list"), node::pins_text)
         .human(id("policy.list"), policy::policies_text)
+        .human(id("peer.list"), peers::peers_text)
+        .human(id("config.push"), push::pushed_text)
         .human(id("policy.set"), policy::set_text)
         .human(id("policy.remove"), policy::removed_text)
         .human(id("grant.list"), authority::grants_text)

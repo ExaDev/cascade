@@ -62,7 +62,13 @@ struct Need {
 }
 
 /// Capabilities whose scope is a fact about stored state the input only names by id, so the authoriser admits any caller who holds the capability somewhere and the handler bounds it by the scope it finds (a folder administrator may withdraw only grants over its folder).
-const BOUNDED_BY_HANDLER: &[&str] = &["grant.revoke", "share.add", "share.revoke", "token.revoke"];
+const BOUNDED_BY_HANDLER: &[&str] = &[
+    "grant.revoke",
+    "session.describe",
+    "share.add",
+    "share.revoke",
+    "token.revoke",
+];
 
 /// The scope that names the whole node where a capability's resource field takes a path.
 const WHOLE_NODE: &str = "*";
