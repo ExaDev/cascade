@@ -36,6 +36,7 @@
 )]
 
 pub mod auth;
+pub mod capabilities;
 pub mod error;
 pub mod origin;
 pub mod request_id;

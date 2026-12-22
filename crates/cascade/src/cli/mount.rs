@@ -155,7 +155,11 @@ fn validated_web_config(
 /// Build the HTTP API state from a live engine and spawn the server, when the
 /// `web` feature is compiled in and the operator enabled it.
 #[cfg(feature = "web")]
-async fn start_web(engine: &Arc<NativeEngine>, web: &WebOptions) -> Result<WebRuntimeOpt> {
+async fn start_web(
+    ctx: &CliContext,
+    engine: &Arc<NativeEngine>,
+    web: &WebOptions,
+) -> Result<WebRuntimeOpt> {
     use cascade_web_api::state::{AppState, NodeIdentity, Readiness};
 
     if !web.enabled {
@@ -180,7 +184,8 @@ async fn start_web(engine: &Arc<NativeEngine>, web: &WebOptions) -> Result<WebRu
         NodeIdentity::new(identity),
         bind_config,
         readiness.clone(),
-    );
+    )
+    .with_capabilities(super::capabilities::daemon_capabilities(ctx).await?);
     let handle = cascade_web_api::serve(state)
         .await
         .context("could not bind the HTTP API socket")?;
@@ -193,7 +198,11 @@ async fn start_web(engine: &Arc<NativeEngine>, web: &WebOptions) -> Result<WebRu
 /// for the API, otherwise do nothing.
 #[cfg(not(feature = "web"))]
 #[allow(clippy::unused_async)]
-async fn start_web(_engine: &Arc<NativeEngine>, web: &WebOptions) -> Result<WebRuntimeOpt> {
+async fn start_web(
+    _ctx: &CliContext,
+    _engine: &Arc<NativeEngine>,
+    web: &WebOptions,
+) -> Result<WebRuntimeOpt> {
     if web.enabled {
         anyhow::bail!(
             "the HTTP API was requested (--web or [web].enabled) but this binary was built \
@@ -822,7 +831,7 @@ async fn try_fskit(
 
     // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
     // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(&engine_for_web, web).await?;
+    let web_runtime = start_web(ctx, &engine_for_web, web).await?;
     mark_web_ready(&web_runtime);
 
     run_replicas_until_shutdown(ctx, &replica_backends).await?;
@@ -1012,7 +1021,7 @@ async fn try_fileprovider(
 
     // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
     // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(&engine_for_web, web).await?;
+    let web_runtime = start_web(ctx, &engine_for_web, web).await?;
     mark_web_ready(&web_runtime);
 
     run_replicas_until_shutdown(ctx, &replica_backends).await?;
@@ -1176,7 +1185,7 @@ async fn try_projfs(
 
     // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
     // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(&engine_for_web, web).await?;
+    let web_runtime = start_web(ctx, &engine_for_web, web).await?;
     mark_web_ready(&web_runtime);
 
     run_replicas_until_shutdown(ctx, &replica_backends).await?;
@@ -1324,7 +1333,7 @@ async fn try_webdav(
 
     // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
     // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(&engine_for_web, web).await?;
+    let web_runtime = start_web(ctx, &engine_for_web, web).await?;
     mark_web_ready(&web_runtime);
 
     run_replicas_until_shutdown(ctx, &replica_backends).await?;
@@ -1433,7 +1442,7 @@ async fn try_fuse(
 
     // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
     // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(&engine_for_web, web).await?;
+    let web_runtime = start_web(ctx, &engine_for_web, web).await?;
     mark_web_ready(&web_runtime);
 
     run_replicas_until_shutdown(ctx, &replica_backends).await?;
@@ -1553,7 +1562,7 @@ async fn try_nfs(
 
     // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
     // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(&engine_for_web, web).await?;
+    let web_runtime = start_web(ctx, &engine_for_web, web).await?;
     mark_web_ready(&web_runtime);
 
     run_replicas_until_shutdown(ctx, &replica_backends).await?;

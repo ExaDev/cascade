@@ -99,6 +99,8 @@ pub struct BindConfig {
     pub version: String,
     /// The build commit SHA reported in `/v1/bundle`, when known.
     pub build_sha: Option<String>,
+    /// Hosts the registry's routes answer to besides the bind address, such as the name a reverse proxy forwards under. Each is lower case with an optional port.
+    pub hosts: Vec<String>,
 }
 
 impl BindConfig {
@@ -129,7 +131,15 @@ impl BindConfig {
             max_body_bytes,
             version,
             build_sha,
+            hosts: Vec::new(),
         })
+    }
+
+    /// Also answer to `hosts`, for a deployment behind a reverse proxy.
+    #[must_use]
+    pub fn with_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.hosts = hosts;
+        self
     }
 }
 
@@ -195,6 +205,8 @@ pub struct AppState {
     /// The per-requester rate limit of the routes that answer without a
     /// session.
     pub login_throttle: Arc<LoginThrottle>,
+    /// The capability registry, served at `/v1/capabilities` and beside it, when the node has one.
+    pub capabilities: Option<crate::capabilities::Capabilities>,
 }
 
 /// A [`ServedVersions`] per caller: each bearer's plain write is an edit of
@@ -245,6 +257,14 @@ impl AppState {
             exec_tickets: Arc::new(TicketStore::new()),
             served: Arc::new(ServedByCaller::default()),
             login_throttle: Arc::new(LoginThrottle::default()),
+            capabilities: None,
         }
+    }
+
+    /// Also serve the capability registry.
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: crate::capabilities::Capabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
     }
 }

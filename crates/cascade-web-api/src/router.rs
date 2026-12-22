@@ -27,10 +27,25 @@ const CORS_MAX_AGE_SECS: u64 = 600;
 /// Compose the full `/v1` router over `state`, with CORS, request-id, and
 /// body-limit layers applied.
 pub fn build_router(state: AppState) -> Router {
+    match try_build_router(state) {
+        Ok(router) => router,
+        // A node without a registry cannot fail here, and one with a registry is built by a daemon that reports the same error at start: this is for a caller that has no way to report it.
+        Err(error) => panic!("the capability registry could not be mounted: {error}"),
+    }
+}
+
+/// As [`build_router`], with an error where that would panic.
+///
+/// The registry cannot be mounted when its configuration is wrong: a served host that is not a host name, or a limit of nothing.
+///
+/// # Errors
+///
+/// A message naming what could not be mounted.
+pub fn try_build_router(state: AppState) -> Result<Router, String> {
     let max_body = state.bind.max_body_bytes;
     let cors = build_cors(&state);
 
-    Router::new()
+    let app = Router::new()
         .merge(routes::auth::routes())
         .merge(routes::health::routes())
         .merge(routes::session::routes())
@@ -46,14 +61,17 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::backends::routes())
         .merge(routes::cache::routes())
         .merge(routes::config::routes())
+        .with_state(state.clone());
+    // The registry's routes join before the layers, so CORS, the request id and the body limit cover them too.
+    let app = crate::capabilities::mount(app, &state)?;
+    Ok(app
         .layer(DefaultBodyLimit::max(max_body))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             origin::host_guard,
         ))
         .layer(cors)
-        .layer(axum::middleware::from_fn(request_id::middleware))
-        .with_state(state)
+        .layer(axum::middleware::from_fn(request_id::middleware)))
 }
 
 /// Build the CORS layer over [`origin::allowed_origins`]: the operator allowlist
@@ -122,7 +140,7 @@ impl RouterHandle {
 /// presenter, exactly as the contract's process model prescribes.
 pub async fn serve(state: AppState) -> std::io::Result<RouterHandle> {
     let bind = state.bind.bind;
-    let app = build_router(state);
+    let app = try_build_router(state).map_err(std::io::Error::other)?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let local_addr = listener.local_addr()?;
 

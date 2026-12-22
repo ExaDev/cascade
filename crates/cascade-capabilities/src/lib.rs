@@ -187,16 +187,33 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
     Ok(dispatcher)
 }
 
-/// Where each capability is reachable: the local command line, the TUI, MCP and the API.
+/// Capabilities that read or act on this host's own files and so are never offered to a network caller: planning an adoption walks a directory of the machine the daemon runs on.
+const LOCAL_ONLY: &[&str] = &["adopt.plan"];
+
+/// Who is on the other end of a surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// The operator at this machine: the command line, the terminal interface and an MCP server over stdio.
+    Local,
+    /// Another device or a browser, over the HTTP API or a network MCP server. Capabilities that act on this host's own files are left out.
+    Network,
+}
+
+/// Where each capability is reachable for `reach`. The authoriser still decides who may use what a surface offers.
 #[must_use]
-pub fn exposure(dispatcher: &Dispatcher) -> Exposure {
+pub fn exposure(dispatcher: &Dispatcher, reach: Reach) -> Exposure {
+    let surfaces: &[Surface] = match reach {
+        Reach::Local => &[Surface::Cli, Surface::Tui, Surface::Mcp],
+        Reach::Network => &[Surface::Api, Surface::Mcp],
+    };
     dispatcher
         .contracts()
+        .filter(|contract| {
+            reach == Reach::Local || !LOCAL_ONLY.contains(&contract.id.name.as_str())
+        })
         .fold(Exposure::none(), |exposure, contract| {
-            [Surface::Cli, Surface::Tui, Surface::Mcp]
-                .into_iter()
-                .fold(exposure, |exposure, surface| {
-                    exposure.allow(surface, contract.id.clone())
-                })
+            surfaces.iter().fold(exposure, |exposure, surface| {
+                exposure.allow(*surface, contract.id.clone())
+            })
         })
 }
