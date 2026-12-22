@@ -36,6 +36,8 @@ fn overrides() -> Overrides {
             id("cache.clear"),
             Naming::new(["cache", "clear"]).positional("path"),
         )
+        .group(["cache"], "Cache management commands")
+        .group(["policy"], "Lifecycle policy management")
         .human(id("node.status"), node::status_text)
         .human(id("backend.list"), node::backends_text)
         .human(id("pin.list"), node::pins_text)
