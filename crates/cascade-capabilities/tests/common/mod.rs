@@ -170,3 +170,34 @@ pub fn node_and_engine_with_folders(
     );
     (node, engine)
 }
+
+/// A node over an engine that mounts `backends` as given, with peer-to-peer enabled so a mounted peer-to-peer backend has its identity, for a test that needs backends of several kinds or at chosen prefixes.
+pub fn node_over(
+    dir: &Path,
+    backends: Vec<cascade_engine::backend::MountedBackend>,
+) -> (Arc<Node>, Arc<cascade_engine::engine::NativeEngine>) {
+    use cascade_engine::engine::{Engine, EngineConfig};
+    let engine = Arc::new(
+        Engine::new(EngineConfig {
+            db_path: dir.join("state.db"),
+            mount_point: dir.join("mount"),
+            backends,
+            cache_dir: None,
+            enable_p2p: true,
+            p2p_data_dir: Some(dir.join("p2p")),
+            p2p_posture: None,
+            p2p_relay_endpoints: Vec::new(),
+            p2p_relay_shared_secret: None,
+            backend_factory: None,
+        })
+        .unwrap(),
+    );
+    let node = Arc::new(
+        Node::new(dir.to_path_buf(), dead)
+            .with_owner(OwnerIdentity::new(|| Ok(node_identity())))
+            .with_engine(cascade_capabilities::EngineSource::running(Arc::clone(
+                &engine,
+            ))),
+    );
+    (node, engine)
+}

@@ -75,6 +75,31 @@ impl Authenticator for SessionAuthenticator {
     }
 }
 
+/// The capabilities that move file bytes: the F3 rule holds them until the data plane is ready, as it held the hand-written file routes, while every other capability answers at once.
+const DATA_PLANE_CAPABILITIES: [&str; 3] = ["file.read", "file.write", "file.archive"];
+
+/// Refuses a request for file content with `503 data_plane_not_ready` until the data plane is ready.
+async fn data_plane_gate(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let moves_bytes = request
+        .uri()
+        .path()
+        .strip_prefix("/v1/capabilities/")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(|name| DATA_PLANE_CAPABILITIES.contains(&name));
+    if moves_bytes && !state.readiness.data_plane_ready() {
+        return crate::error::ApiError::data_plane_not_ready(
+            "the data plane is not yet ready to serve file content",
+        )
+        .into_response();
+    }
+    next.run(request).await
+}
+
 /// Adds the routes Herald serves to `app`, behind its boundary, when the node serves a registry, and returns `app` as it was when it does not.
 ///
 /// # Errors
@@ -124,5 +149,10 @@ pub fn mount(app: axum::Router, state: &AppState) -> Result<axum::Router, String
         herald_mcp::routes(Arc::clone(&capabilities.service), &boundary)
             .map_err(|error| error.to_string())?,
     );
+    // The gate sits inside the boundary, so a caller with no credential is refused before it learns the readiness.
+    let routes = routes.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        data_plane_gate,
+    ));
     Ok(app.merge(herald_boundary::guard_routes(routes, boundary)))
 }

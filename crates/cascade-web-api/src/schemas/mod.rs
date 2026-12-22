@@ -14,5 +14,4 @@
 //! are already the contract's wire forms (`"status:read"`, `{ "kind": "node" }`).
 
 pub mod common;
-pub mod files;
 pub mod health;

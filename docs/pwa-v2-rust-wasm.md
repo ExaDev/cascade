@@ -93,8 +93,8 @@ surface and adds the v2-only logic that the PWA needs:
 - Block encryption: `encrypt_block(plaintext, key, aad) ->
   ciphertext`, `decrypt_block(ciphertext, key, aad) -> plaintext`.
   XChaCha20-Poly1305, 192-bit nonce, AAD carries the folder id and
-  the block hash. The PWA encrypts before a `PUT /v1/files/...` and
-  decrypts after a `GET`; the daemon stores ciphertext only when the
+  the block hash. The PWA encrypts before a `file.write` content request and
+  decrypts after a `file.read`; the daemon stores ciphertext only when the
   PWA marks the request end-to-end, otherwise it stores plaintext
   via the existing backend path.
 - Schema validation: `validate_session(json) -> Result<...>`,
@@ -357,8 +357,8 @@ not break.
    submitted JSON or rejects it. The PWA no longer needs to
    carry a private key into a `POST` body that traverses a
    reverse proxy.
-8. **Move block encryption client-side.** The PWA's `PUT
-   /v1/files/...` body is now `core.encrypt_block(plaintext,
+8. **Move block encryption client-side.** The PWA's `file.write`
+   body is now `core.encrypt_block(plaintext,
    per_folder_key, aad)`. The PWA's `GET` response is
    `core.decrypt_block(ciphertext, per_folder_key, aad)`. The
    daemon stores ciphertext; the PWA derives the per-folder
@@ -425,7 +425,7 @@ sequence, v1 must respect the following design decisions.
    --web-bundle-url`. Adding more flags is a v1 surface that v2
    will not need. v2 collapses the surface into the existing
    flags plus the WASM module's configuration.
-9. **No streaming except `/v1/folders/{folder}/archive`.** v1 is
+9. **No streaming except `file.archive`.** v1 is
    request / response only. v2 introduces SSE and WebSocket;
    the v1 PWA must not introduce a polling loop or a long-poll
    endpoint as a workaround for the v1 cut.

@@ -256,27 +256,6 @@ async fn ready_is_unavailable_until_data_plane_up() {
 }
 
 #[tokio::test]
-async fn data_route_is_blocked_until_ready() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "dr",
-        &node,
-        Capability::DataRead,
-        Scope::folder("p2p-shared"),
-    );
-    let (status, request_id, body) = h
-        .send(authed_get(
-            "/v1/files/p2p-shared/entries/file.txt",
-            &token,
-            &node,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_error(&body, request_id.as_deref(), "data_plane_not_ready");
-}
-
-#[tokio::test]
 async fn request_id_is_echoed_when_valid() {
     let h = Harness::new();
     // A valid 26-char Crockford id minted by the server's own minter.
@@ -295,7 +274,8 @@ async fn request_id_is_echoed_when_valid() {
 async fn missing_token_is_unauthorised() {
     let h = Harness::new();
     let req = Request::builder()
-        .uri("/v1/files/p2p-shared/entries/probe")
+        .method("POST")
+        .uri("/v1/auth/device/probe/authorize")
         .body(Body::empty())
         .unwrap();
     let (status, request_id, body) = h.send(req).await;
@@ -310,7 +290,8 @@ async fn missing_bearer_device_header_is_unauthorised() {
     let node = h.node_id();
     let token = h.issue("sess", &node, Capability::StatusRead, Scope::Node);
     let req = Request::builder()
-        .uri("/v1/files/p2p-shared/entries/probe")
+        .method("POST")
+        .uri("/v1/auth/device/probe/authorize")
         .header(header::AUTHORIZATION, bearer(&token))
         .body(Body::empty())
         .unwrap();

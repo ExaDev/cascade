@@ -225,26 +225,13 @@ What a session may do is read with the `session.describe` capability (see "Capab
 
 ### Files and folders
 
-All routes under `/v1/files/{folder}/...` require `data:read` (read)
-or `data:write` (write) over the folder. All routes under
-`/v1/folders/{folder}/...` require `status:read` over the folder.
-`{folder}` is a P2P backend's canonical BEP folder id (`p2p-<name>`) or any other mounted backend's name (a composite, local, S3 or Drive mount), resolved to the prefix the backend is mounted at; unknown folders are `404 not_found`.
+File content moves through the content capabilities `file.read` (`data:read`), `file.write` (`data:write`) and `file.archive` (`data:read`), each over a folder. `{folder}` is a P2P backend's canonical BEP folder id (`p2p-<name>`) or any other mounted backend's name (a composite, local, S3 or Drive mount), resolved to the prefix the backend is mounted at; an unknown folder is `404 not_found`. The routes are Herald's content routes, `GET`, `HEAD`, `PUT` and `DELETE` on `/v1/capabilities/{name}/{version}/content?input=<JSON>`, where the input is `{ "folder": "...", "path": "..." }` (`file.archive` takes the directory as `path`).
 
-- `GET /v1/files/{folder}/entries/{path}` and `HEAD` — file content
-  with `Content-Type` and `ETag`.
-- `PUT /v1/files/{folder}/entries/{path}` — file content.
-  `If-Match: <etag>` optional for optimistic concurrency.
-  `X-Cascade-Mtime: <rfc3339>` optional for client mtime (clamped
-  against the server clock ± 24 h). Response carries new etag and
-  mtime. Errors: `unauthorised`, `forbidden`, `not_found`, `conflict`,
-  `payload_too_large` (body exceeds `[web].max_body_bytes`, default 1
-  GiB), `unavailable`.
-- `DELETE /v1/files/{folder}/entries/{path}` — `204` on success.
-- `GET /v1/folders/{folder}/archive` — streams `.tar.gz` of the
-  subtree as the response body. `Content-Type: application/gzip`;
-  `Content-Disposition: attachment; filename="<folder>.tar.gz"`. The
-  only v1 streaming route; server-side timeout from
-  `[web].request_timeout_secs` (default 3600).
+- `GET` and `HEAD` on `file.read` answer the file's bytes with `Content-Type` and `ETag`; `If-None-Match` answers `304` when the caller's version is current, and `If-Match` answers `412` when it is not.
+- `PUT` on `file.write` replaces or creates the file. `If-Match: <etag>` makes it land only over that version; a write that names none is an edit of the version the caller last read, and a version another device wrote since is kept as a conflict copy, whose path the result names. A body over the node's limit is `413`.
+- `GET` on `file.archive` streams a `.tar.gz` of the directory's subtree, built and sent one file at a time.
+- Moving, making a directory and removing are the metadata capabilities `file.move`, `file.mkdir` and `file.remove`; the folder's listing, search, holdings and replication are `folder.children`, `folder.entry`, `folder.search`, `folder.holdings` and `folder.replication`.
+
 ### Terminals
 
 A terminal is opened in two steps, because a browser cannot set headers on a websocket.
@@ -256,7 +243,7 @@ The capability registry offers the same sessions as streams, `terminal.open` (`e
 
 ### Capability registry
 
-The verbs that have moved into the capability registry are served by one set of routes and documented by two generated artefacts, so the hand-written routes above are the ones that have not moved yet:
+The verbs that have moved into the capability registry are served by one set of routes and documented by two generated artefacts, so the hand-written routes above (health, authentication and terminals) are the ones that have not moved yet:
 
 - `GET /v1/capabilities` lists the capabilities the caller may use, `POST /v1/capabilities/{name}/{version}/call` runs a query or an operation, `POST /v1/capabilities/{name}/{version}/start` starts one as a recorded operation, and `GET /v1/operations/{id}` reads it. A capability that asks for confirmation is first answered with a challenge, which the client resubmits.
 - `GET /v1/openapi.json` is the machine-readable contract of every capability the node serves.
@@ -312,7 +299,7 @@ Ships in v1:
 Deferred to v2:
 
 - SSE / WebSocket streams (live change feeds, sync progress).
-- `Range` support on `GET /v1/files/{folder}/entries/{path}`.
+- `Range` support on `file.read`.
 - `PATCH` verbs.
 - A `cascade web` CLI subcommand.
 - The quicktype codegen pipeline.
@@ -349,7 +336,7 @@ Deferred to v2:
    mounts at `/v2` and the v1 routes stay frozen.
 9. **No CORS credentials.** `Access-Control-Allow-Credentials` is
    always `false`.
-10. **No streaming except `/v1/folders/{folder}/archive`.** Every
+10. **No streaming except `file.archive` and the capability streams.** Every
     other route is a single request / single response.
 11. **No management commands on the data plane without a
     `data:read` / `data:write` claim.** The data-plane gate is
@@ -369,14 +356,14 @@ The HTTP API is compatible with the F1–F4 fix at every layer:
 - **F2 (explicit-control bit).** The data-plane gate consults the
   `data_explicit_control` table on every `data_access` call. The
   HTTP layer does not gate the data plane differently from the BEP
-  layer; every `GET /v1/files/{folder}/entries/{path}` and `PUT /v1/files/{folder}/entries/{path}` flows
+  layer; every `file.read` and `file.write` flows
   through the same gate. `peer.list` surfaces the table so the
   PWA can render the explicit-control badge per peer per folder.
 - **F3 (startup window).** `/v1/ready` reports the
   `data_plane_ready` bit. The HTTP server is bound before the bit
-  flips (so readiness queries work from t=0), but every data-plane
-  route (`/v1/files/...`, `/v1/folders/{folder}/archive`) returns
-  `503 unavailable` with `code: "data_plane_not_ready"` while the
+  flips (so readiness queries work from t=0), but every file-content
+  capability (`file.read`, `file.write`, `file.archive`) returns
+  `503` with `code: "data_plane_not_ready"` while the
   bit is false. Management routes are unaffected.
 - **F4 (no node-wide data verbs).** `share.add`, `grant.add` and
   `token.issue` refuse `data:read` or

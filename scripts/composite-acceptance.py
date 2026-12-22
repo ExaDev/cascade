@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fleet acceptance for the composite backend: placement, read-back and the kill-the-writer matrix on real hosts.
 
-Every host runs a daemon mounting the same composite folder (a P2P child per machine plus any store children) over one `config_root` policy tree declaring each host as a `[[target]]` with its `device`. The script talks to each daemon's HTTP API (`/v1/files/{folder}/entries/{path}` and `/v1/folders/{folder}/holdings/{path}`) and to each host over ssh for disk use and the fault commands. It never starts, stops or provisions anything not named in the hosts file.
+Every host runs a daemon mounting the same composite folder (a P2P child per machine plus any store children) over one `config_root` policy tree declaring each host as a `[[target]]` with its `device`. The script talks to each daemon's HTTP API (the `file.read`, `file.write` and `folder.holdings` capabilities) and to each host over ssh for disk use and the fault commands. It never starts, stops or provisions anything not named in the hosts file.
 
 Hosts file (JSON; it holds bearer tokens, so keep it out of the repository). Each host's bearer needs `data:read`, `data:write` and `status:read` over the folder; a token carries one capability, so the others are on-node grants to the bearer device (`cascade grant add`):
 
@@ -88,7 +88,7 @@ class Host:
                 if progress is not None:
                     progress(len(chunk))
 
-        conn.request("PUT", f"/v1/files/{self.folder}/entries/{urllib.parse.quote(path)}", body=counted(), headers=headers)
+        conn.request("PUT", f"/v1/capabilities/file.write/1/content?input=" + urllib.parse.quote(json.dumps({"folder": self.folder, "path": path})), body=counted(), headers=headers)
         response = conn.getresponse()
         response.read()
         return response.status
@@ -96,7 +96,7 @@ class Host:
     def sha256(self, path, on_chunk=None):
         """The SHA-256 of the file as this host serves it, or None when it is not served."""
         conn = self.connection()
-        conn.request("GET", f"/v1/files/{self.folder}/entries/{urllib.parse.quote(path)}", headers=self.headers())
+        conn.request("GET", f"/v1/capabilities/file.read/1/content?input=" + urllib.parse.quote(json.dumps({"folder": self.folder, "path": path})), headers=self.headers())
         response = conn.getresponse()
         if response.status != 200:
             response.read()

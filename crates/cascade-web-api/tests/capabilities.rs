@@ -446,3 +446,39 @@ async fn an_agent_over_mcp_sees_what_the_token_reaches_and_nothing_without_one()
     assert_eq!(status, StatusCode::OK, "{called}");
     assert_ne!(called["result"]["isError"], json!(true), "{called}");
 }
+
+#[tokio::test]
+async fn file_content_waits_for_the_data_plane_and_nothing_else_does() {
+    let h = Harness::new().await;
+    let owner = h.owner().await;
+    let content = "/v1/capabilities/file.read/1/content?input=%7B%22folder%22%3A%22x%22%2C%22path%22%3A%22a%22%7D";
+
+    // No credential is refused before the readiness is told.
+    let (status, _, _) = h
+        .send(Harness::request("GET", content, None, None))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, body) = h
+        .send(Harness::request("GET", content, Some(&owner), None))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], json!("data_plane_not_ready"), "{body}");
+
+    // A capability that moves no bytes answers meanwhile.
+    let (status, _, body) = h
+        .send(Harness::request(
+            "POST",
+            "/v1/capabilities/node.status/1/call",
+            Some(&owner),
+            Some(&json!({"input": {}})),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    h.state.readiness.set_data_plane_ready(true);
+    let (status, _, _) = h
+        .send(Harness::request("GET", content, Some(&owner), None))
+        .await;
+    assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE);
+}

@@ -207,10 +207,14 @@ fn bearer(token: &CapabilityToken) -> String {
     format!("Bearer {}", BASE64.encode(&json))
 }
 
-fn authed_get(uri: &str, token: &CapabilityToken, bearer_device: &DeviceId) -> Request<Body> {
+/// A route only a session may use, which the hand-written authentication edge answers with the API's error envelope: the probe for what the authenticator accepts and refuses.
+const PROBE: &str = "/v1/auth/device/probe/authorize";
+
+/// A [`PROBE`] request presenting `token` as `bearer_device`.
+fn authed_probe(token: &CapabilityToken, bearer_device: &DeviceId) -> Request<Body> {
     Request::builder()
-        .method("GET")
-        .uri(uri)
+        .method("POST")
+        .uri(PROBE)
         .header(header::AUTHORIZATION, bearer(token))
         .header(BEARER_DEVICE_HEADER, bearer_device.as_str())
         .body(Body::empty())
@@ -230,16 +234,6 @@ fn authed_post(
         .header(BEARER_DEVICE_HEADER, bearer_device.as_str())
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(body).unwrap()))
-        .unwrap()
-}
-
-fn authed_delete(uri: &str, token: &CapabilityToken, bearer_device: &DeviceId) -> Request<Body> {
-    Request::builder()
-        .method("DELETE")
-        .uri(uri)
-        .header(header::AUTHORIZATION, bearer(token))
-        .header(BEARER_DEVICE_HEADER, bearer_device.as_str())
-        .body(Body::empty())
         .unwrap()
 }
 
@@ -883,114 +877,6 @@ async fn auth_secret_refuses_the_stored_hash() {
 
 // ── Files / folders route tests ───────────────────────────────────────────────
 
-#[tokio::test]
-async fn file_get_requires_data_plane_ready() {
-    // Before the readiness bit flips, data routes return 503.
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "dr",
-        &node,
-        Capability::DataRead,
-        Scope::folder("p2p-shared"),
-    );
-    let (status, _, body) = h
-        .send(authed_get(
-            "/v1/files/p2p-shared/entries/any.txt",
-            &token,
-            &node,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
-    assert_error_code(&body, "data_plane_not_ready");
-}
-
-#[tokio::test]
-async fn file_get_requires_data_read_not_status_read() {
-    // A status:read token does not satisfy data:read.
-    let h = Harness::new();
-    let node = h.node_id();
-    h.set_ready();
-    let token = h.issue(
-        "sr",
-        &node,
-        Capability::StatusRead,
-        Scope::folder("p2p-shared"),
-    );
-    let (status, _, body) = h
-        .send(authed_get(
-            "/v1/files/p2p-shared/entries/any.txt",
-            &token,
-            &node,
-        ))
-        .await;
-    // 401 because the bearer does not hold data:read at all.
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-    assert_error_code(&body, "unauthorised");
-}
-
-#[tokio::test]
-async fn file_get_wrong_folder_scope_is_forbidden() {
-    // The token holds data:read, but only over a different folder.
-    let h = Harness::new();
-    let node = h.node_id();
-    h.set_ready();
-    let token = h.issue(
-        "dr",
-        &node,
-        Capability::DataRead,
-        Scope::folder("p2p-other"),
-    );
-    let (status, _, body) = h
-        .send(authed_get(
-            "/v1/files/p2p-shared/entries/any.txt",
-            &token,
-            &node,
-        ))
-        .await;
-    // 403 because the caller holds data:read, just not over p2p-shared.
-    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
-    assert_error_code(&body, "forbidden");
-}
-
-#[tokio::test]
-async fn file_delete_requires_data_plane_ready() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "dw",
-        &node,
-        Capability::DataWrite,
-        Scope::folder("p2p-shared"),
-    );
-    let (status, _, body) = h
-        .send(authed_delete(
-            "/v1/files/p2p-shared/entries/any.txt",
-            &token,
-            &node,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
-    assert_error_code(&body, "data_plane_not_ready");
-}
-
-#[tokio::test]
-async fn archive_requires_data_plane_ready() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "dr",
-        &node,
-        Capability::DataRead,
-        Scope::folder("p2p-shared"),
-    );
-    let (status, _, body) = h
-        .send(authed_get("/v1/folders/p2p-shared/archive", &token, &node))
-        .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
-    assert_error_code(&body, "data_plane_not_ready");
-}
-
 // ── Pins route tests ──────────────────────────────────────────────────────────
 
 // ── Grants route tests ────────────────────────────────────────────────────────
@@ -1058,8 +944,7 @@ async fn a_token_signed_by_another_node_is_refused() {
     )
     .unwrap();
     let (status, _, body) = h
-        .send(authed_get(
-            "/v1/files/p2p-shared/entries/probe",
+        .send(authed_probe(
             &token,
             &node,
         ))
@@ -1076,8 +961,7 @@ async fn an_owner_token_with_altered_claims_is_refused() {
     token.claims.capability = Capability::GrantAdmin;
     token.claims.scope = Scope::folder("p2p-shared");
     let (status, _, body) = h
-        .send(authed_get(
-            "/v1/files/p2p-shared/entries/probe",
+        .send(authed_probe(
             &token,
             &owner,
         ))
@@ -1105,8 +989,7 @@ async fn expired_token_is_rejected() {
     .unwrap();
 
     let (status, _, body) = h
-        .send(authed_get(
-            "/v1/files/p2p-shared/entries/probe",
+        .send(authed_probe(
             &token,
             &node,
         ))
@@ -1120,7 +1003,8 @@ async fn malformed_bearer_is_rejected() {
     let h = Harness::new();
     let node = h.node_id();
     let req = Request::builder()
-        .uri("/v1/files/p2p-shared/entries/probe")
+        .method("POST")
+        .uri(PROBE)
         .header(header::AUTHORIZATION, "Bearer !!not-base64!!")
         .header(BEARER_DEVICE_HEADER, node.as_str())
         .body(Body::empty())
@@ -1138,7 +1022,8 @@ async fn wrong_bearer_device_header_returns_401() {
     // The token was issued to `node` but we present a different device id.
     let wrong_device = DeviceId::new("some-other-device".to_owned());
     let req = Request::builder()
-        .uri("/v1/files/p2p-shared/entries/probe")
+        .method("POST")
+        .uri(PROBE)
         .header(header::AUTHORIZATION, bearer(&token))
         .header(BEARER_DEVICE_HEADER, wrong_device.as_str())
         .body(Body::empty())
@@ -1154,7 +1039,8 @@ async fn non_bearer_scheme_returns_401() {
     let h = Harness::new();
     let node = h.node_id();
     let req = Request::builder()
-        .uri("/v1/files/p2p-shared/entries/probe")
+        .method("POST")
+        .uri(PROBE)
         .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
         .header(BEARER_DEVICE_HEADER, node.as_str())
         .body(Body::empty())
@@ -1177,75 +1063,13 @@ async fn revoked_token_is_rejected() {
     db.revoke_token(token_id, Utc::now()).unwrap();
 
     let (status, _, body) = h
-        .send(authed_get(
-            "/v1/files/p2p-shared/entries/probe",
+        .send(authed_probe(
             &token,
             &node,
         ))
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
     assert_error_code(&body, "unauthorised");
-}
-
-// ── File write-op route tests (create-dir, move) ──────────────────────────────
-
-fn authed_put(
-    uri: &str,
-    token: &CapabilityToken,
-    bearer_device: &DeviceId,
-    body: &[u8],
-) -> Request<Body> {
-    Request::builder()
-        .method("PUT")
-        .uri(uri)
-        .header(header::AUTHORIZATION, bearer(token))
-        .header(BEARER_DEVICE_HEADER, bearer_device.as_str())
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .body(Body::from(body.to_vec()))
-        .unwrap()
-}
-
-#[tokio::test]
-async fn put_file_requires_data_write() {
-    let h = Harness::new();
-    let node = h.node_id();
-    h.set_ready();
-    let token = h.issue(
-        "sr",
-        &node,
-        Capability::StatusRead,
-        Scope::folder("p2p-shared"),
-    );
-    let req = authed_put(
-        "/v1/files/p2p-shared/entries/test.txt",
-        &token,
-        &node,
-        b"hello",
-    );
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
-    assert_error_code(&body, "unauthorised");
-}
-
-#[tokio::test]
-async fn put_file_requires_data_plane_ready() {
-    let h = Harness::new();
-    let node = h.node_id();
-    let token = h.issue(
-        "dw",
-        &node,
-        Capability::DataWrite,
-        Scope::folder("p2p-shared"),
-    );
-    let req = authed_put(
-        "/v1/files/p2p-shared/entries/test.txt",
-        &token,
-        &node,
-        b"hello",
-    );
-    let (status, _, body) = h.send(req).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
-    assert_error_code(&body, "data_plane_not_ready");
 }
 
 // ── Exec websocket route tests ────────────────────────────────────────────────
@@ -1576,15 +1400,6 @@ const ROUTE_GUARDS: &[(&str, &str, Guard)] = &[
     ("POST", "/v1/auth/device/{code}/authorize", Guard::Owner),
     ("POST", "/v1/exec/ticket", Guard::Session),
     ("GET", "/v1/exec/ws", Guard::Ticket),
-    ("GET", "/v1/folders/{folder}/archive", Guard::Session),
-    ("GET", "/v1/files/{folder}/entries/{*path}", Guard::Session),
-    ("HEAD", "/v1/files/{folder}/entries/{*path}", Guard::Session),
-    ("PUT", "/v1/files/{folder}/entries/{*path}", Guard::Session),
-    (
-        "DELETE",
-        "/v1/files/{folder}/entries/{*path}",
-        Guard::Session,
-    ),
 ];
 
 /// The HTTP methods a method router can register.
@@ -1763,8 +1578,8 @@ fn the_route_scan_reads_methods_from_every_registration_shape() {
     );
     assert!(methods_in("post(target_post)").contains(&"POST".to_owned()));
     assert_eq!(
-        concrete_uri("/v1/files/{folder}/entries/{*path}"),
-        "/v1/files/placeholder/entries/placeholder/nested"
+        concrete_uri("/v1/things/{id}/entries/{*path}"),
+        "/v1/things/placeholder/entries/placeholder/nested"
     );
 }
 
