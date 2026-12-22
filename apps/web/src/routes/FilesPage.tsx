@@ -126,10 +126,10 @@ export function FilesPage() {
     } else {
       api.backends()
         .then((r) => {
-          const p2p = r.backends.filter((b) => b.folder_id !== null);
+          const p2p = r.backends.filter((b) => b.folder_id !== undefined && b.folder_id !== null);
           setBackends(p2p);
           const first = p2p[0];
-          if (first !== undefined && first.folder_id !== null) {
+          if (first?.folder_id !== undefined && first.folder_id !== null) {
             setSelectedFolder(first.folder_id);
           }
         })
@@ -148,7 +148,7 @@ export function FilesPage() {
     api.folderChildren(selectedFolder, currentPath)
       .then((r) => {
         setEntries(r.entries);
-        setNextCursor(r.next_cursor);
+        setNextCursor(r.next_cursor ?? null);
         setError(null);
       })
       .catch((err: unknown) => { setError(err instanceof Error ? err.message : String(err)); })
@@ -225,7 +225,7 @@ export function FilesPage() {
   // ── Navigation (Connected mode) ─────────────────────────────────────────
 
   function navigate(entry: FileEntry) {
-    if (entry.kind !== 'directory') return;
+    if (entry.kind !== 'dir') return;
     const next = currentPath === '' ? entry.name : `${currentPath}/${entry.name}`;
     setBreadcrumb((prev) => [...prev, next]);
     setCurrentPath(next);
@@ -251,7 +251,7 @@ export function FilesPage() {
     try {
       const r = await api.folderChildren(selectedFolder, currentPath, { cursor: nextCursor });
       setEntries((prev) => [...prev, ...r.entries]);
-      setNextCursor(r.next_cursor);
+      setNextCursor(r.next_cursor ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -265,7 +265,7 @@ export function FilesPage() {
     api.folderChildren(selectedFolder, currentPath)
       .then((r) => {
         setEntries(r.entries);
-        setNextCursor(r.next_cursor);
+        setNextCursor(r.next_cursor ?? null);
         setError(null);
       })
       .catch((err: unknown) => { setError(err instanceof Error ? err.message : String(err)); })
@@ -359,7 +359,7 @@ export function FilesPage() {
     try {
       const fromPath = currentPath === '' ? entry.name : `${currentPath}/${entry.name}`;
       const toPath = currentPath === '' ? newName : `${currentPath}/${newName}`;
-      await api.moveEntry(selectedFolder, { from: fromPath, to: toPath });
+      await api.moveEntry(selectedFolder, fromPath, toPath);
       setRenaming(null);
       refreshEntries();
       setError(null);
@@ -421,7 +421,7 @@ export function FilesPage() {
 
   const folderLabel = isWasm
     ? (wasmBreadcrumb[0]?.name ?? '')
-    : (backends.find((b) => b.folder_id === selectedFolder)?.name ?? selectedFolder ?? '');
+    : (backends.find((b) => b.folder_id === selectedFolder)?.display_name ?? selectedFolder ?? '');
 
   return (
     <div class="files-page">
@@ -447,7 +447,7 @@ export function FilesPage() {
             <select value={selectedFolder ?? ''} onChange={handleFolderChange}>
               {backends.map((b) => (
                 <option key={b.folder_id} value={b.folder_id ?? ''}>
-                  {b.name} ({b.folder_id})
+                  {b.display_name} ({b.folder_id})
                 </option>
               ))}
             </select>
@@ -613,15 +613,15 @@ export function FilesPage() {
                           <button
                             class="name-btn"
                             onClick={() => { navigate(entry); }}
-                            disabled={entry.kind !== 'directory'}
+                            disabled={entry.kind !== 'dir'}
                           >
-                            {entry.kind === 'directory' ? '📁 ' : '📄 '}
+                            {entry.kind === 'dir' ? '📁 ' : '📄 '}
                             {entry.name}
                           </button>
                         )}
                       </td>
-                      <td>{entry.size !== null ? formatBytes(entry.size) : '—'}</td>
-                      <td>{entry.mtime !== null ? new Date(entry.mtime).toLocaleString() : '—'}</td>
+                      <td>{entry.size !== undefined && entry.size !== null ? formatBytes(entry.size) : '—'}</td>
+                      <td>{entry.mtime !== undefined && entry.mtime !== null ? new Date(entry.mtime).toLocaleString() : '—'}</td>
                       <td class="action-cell">
                         {renaming === entry.name ? null : (
                           <>

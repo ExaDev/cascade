@@ -52,14 +52,7 @@ function ConnectedDashboard() {
       <section class="dashboard-section">
         <h3>Abilities</h3>
         <ul class="abilities-list">
-          {abilities.status_read && <li><span class="badge ok">status:read</span></li>}
-          {abilities.pin_write && <li><span class="badge ok">pin:write</span></li>}
-          {abilities.cache_manage && <li><span class="badge ok">cache:manage</span></li>}
-          {abilities.config_push && <li><span class="badge ok">config:push</span></li>}
-          {abilities.policy_set && <li><span class="badge ok">policy:set</span></li>}
-          {abilities.backend_manage && <li><span class="badge ok">backend:manage</span></li>}
-          {abilities.lifecycle_control && <li><span class="badge ok">lifecycle:control</span></li>}
-          {abilities.grant_admin && <li><span class="badge ok">grant:admin</span></li>}
+          {abilities.capabilities.map((c) => <li key={c}><span class="badge ok">{c}</span></li>)}
         </ul>
 
         {abilities.data_read.length > 0 && (
@@ -80,7 +73,7 @@ function ConnectedDashboard() {
           </div>
         )}
 
-        {!abilities.status_read &&
+        {abilities.capabilities.length === 0 &&
           abilities.data_read.length === 0 &&
           abilities.data_write.length === 0 && (
           <p class="muted">No abilities granted.</p>

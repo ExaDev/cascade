@@ -161,17 +161,17 @@ describe('FilesPage in Connected mode', () => {
     const p2pBackends: BackendEntry[] = [
       {
         id: 'b1',
-        name: 'Shared',
+        backend_type: 'p2p',
+        display_name: 'Shared',
         folder_id: 'folder-1',
         mount_path: '/Shared',
-        healthy: true,
       },
       {
         id: 'b2',
-        name: 'No folder',
+        backend_type: 'p2p',
+        display_name: 'No folder',
         folder_id: null,
         mount_path: '/NoFolder',
-        healthy: true,
       },
     ];
     apiMock.backends.mockResolvedValue({ backends: p2pBackends });
@@ -208,10 +208,10 @@ describe('FilesPage in Connected mode', () => {
     const p2pBackends: BackendEntry[] = [
       {
         id: 'b1',
-        name: 'Shared',
+        backend_type: 'p2p',
+        display_name: 'Shared',
         folder_id: 'folder-1',
         mount_path: '/Shared',
-        healthy: true,
       },
     ];
     apiMock.backends.mockResolvedValue({ backends: p2pBackends });
@@ -234,10 +234,10 @@ describe('FilesPage in Connected mode', () => {
     const p2pBackends: BackendEntry[] = [
       {
         id: 'b1',
-        name: 'Shared',
+        backend_type: 'p2p',
+        display_name: 'Shared',
         folder_id: 'folder-1',
         mount_path: '/Shared',
-        healthy: true,
       },
     ];
     apiMock.backends.mockResolvedValue({ backends: p2pBackends });
@@ -247,13 +247,7 @@ describe('FilesPage in Connected mode', () => {
       entries: [],
       next_cursor: null,
     });
-    apiMock.uploadFile.mockResolvedValue({
-      name: 'test.txt',
-      kind: 'file' as const,
-      size: 5,
-      mtime: null,
-      etag: null,
-    });
+    apiMock.uploadFile.mockResolvedValue(undefined);
 
     const { container } = renderWithMode(RuntimeMode.Connected);
 

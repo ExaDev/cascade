@@ -3,18 +3,13 @@ import { api } from '@/api/client';
 import type { GrantEntry } from '@/api/types';
 import { ErrorBanner, Spinner } from '@/components';
 
-function scopeLabel(entry: GrantEntry): string {
-  if (entry.scope.kind === 'node') return '*';
-  return entry.scope.path;
-}
-
 export function GrantsPage() {
   const [grants, setGrants] = useState<GrantEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    api.grants()
+    api.call('grant.list', {})
       .then((r) => { setGrants(r.grants); })
       .catch((err: unknown) => { setError(err instanceof Error ? err.message : String(err)); })
       .finally(() => { setLoading(false); });
@@ -22,7 +17,7 @@ export function GrantsPage() {
 
   async function revoke(id: number) {
     try {
-      await api.deleteGrant(id);
+      await api.call('grant.revoke', { id }, { consent: `Revoke grant ${String(id)}?` });
       setGrants((prev) => prev.filter((g) => g.id !== id));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -54,8 +49,8 @@ export function GrantsPage() {
               <tr key={g.id}>
                 <td><code>{g.grantee}</code></td>
                 <td>{g.capability}</td>
-                <td><code>{scopeLabel(g)}</code></td>
-                <td>{g.expires !== null ? new Date(g.expires).toLocaleString() : 'never'}</td>
+                <td><code>{g.scope}</code></td>
+                <td>{g.expires !== undefined && g.expires !== null ? new Date(g.expires).toLocaleString() : 'never'}</td>
                 <td><code>{g.granted_by}</code></td>
                 <td>
                   <button class="danger" onClick={() => void revoke(g.id)}>

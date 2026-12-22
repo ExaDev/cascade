@@ -3,18 +3,13 @@ import { api } from '@/api/client';
 import type { TokenEntry } from '@/api/types';
 import { ErrorBanner, Spinner } from '@/components';
 
-function scopeLabel(entry: TokenEntry): string {
-  if (entry.scope.kind === 'node') return '*';
-  return entry.scope.path;
-}
-
 export function TokensPage() {
   const [tokens, setTokens] = useState<TokenEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    api.tokens()
+    api.call('token.list', {})
       .then((r) => { setTokens(r.tokens); })
       .catch((err: unknown) => { setError(err instanceof Error ? err.message : String(err)); })
       .finally(() => { setLoading(false); });
@@ -22,7 +17,7 @@ export function TokensPage() {
 
   async function revoke(tokenId: string) {
     try {
-      await api.revokeToken(tokenId);
+      await api.call('token.revoke', { token_id: tokenId }, { consent: 'Revoke this token and every token delegated from it?' });
       setTokens((prev) =>
         prev.map((t) => (t.token_id === tokenId ? { ...t, revoked: true } : t)),
       );
@@ -58,7 +53,7 @@ export function TokensPage() {
                 <td><code>{t.token_id.slice(0, 8)}…</code></td>
                 <td><code>{t.bearer}</code></td>
                 <td>{t.capability}</td>
-                <td><code>{scopeLabel(t)}</code></td>
+                <td><code>{t.scope}</code></td>
                 <td>{new Date(t.expires).toLocaleString()}</td>
                 <td>
                   {t.revoked ? (

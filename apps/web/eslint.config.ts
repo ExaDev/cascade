@@ -9,6 +9,7 @@ export default defineConfig(
   {
     ignores: [
       "dist/**",
+      "src/api/generated/**",
       "public/wasm/**",
       "dev-dist/**",
     ],
