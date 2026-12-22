@@ -32,6 +32,11 @@ pub enum CapabilityDomain {
     /// tell a peer how many bytes this node stores and how many its disk has
     /// free, so placement can weigh targets by what they can hold.
     Budget,
+    /// Capabilities over the peer connection: `CapabilityRequest` /
+    /// `CapabilityResponse` carry a node's declared capabilities, each call
+    /// with the schemas its contract states, so a peer runs any capability the
+    /// node registers, as the peer the TLS handshake named.
+    Capabilities,
 }
 
 /// Wire discriminant for [`CapabilityDomain::Content`]. FROZEN.
@@ -48,6 +53,8 @@ const CAP_DOMAIN_HOLDINGS: u32 = 4;
 const CAP_DOMAIN_FENCES: u32 = 5;
 /// Wire discriminant for [`CapabilityDomain::Budget`]. FROZEN.
 const CAP_DOMAIN_BUDGET: u32 = 6;
+/// Wire discriminant for [`CapabilityDomain::Capabilities`]. FROZEN.
+const CAP_DOMAIN_CAPABILITIES: u32 = 7;
 
 impl CapabilityDomain {
     /// The stable wire/storage identifier for this domain.
@@ -61,6 +68,7 @@ impl CapabilityDomain {
             Self::Holdings => "holdings",
             Self::Fences => "fences",
             Self::Budget => "budget",
+            Self::Capabilities => "capabilities",
         }
     }
 
@@ -76,6 +84,7 @@ impl CapabilityDomain {
             "holdings" => Some(Self::Holdings),
             "fences" => Some(Self::Fences),
             "budget" => Some(Self::Budget),
+            "capabilities" => Some(Self::Capabilities),
             _ => None,
         }
     }
@@ -91,6 +100,7 @@ impl CapabilityDomain {
             Self::Holdings => CAP_DOMAIN_HOLDINGS,
             Self::Fences => CAP_DOMAIN_FENCES,
             Self::Budget => CAP_DOMAIN_BUDGET,
+            Self::Capabilities => CAP_DOMAIN_CAPABILITIES,
         }
     }
 
@@ -107,6 +117,7 @@ impl CapabilityDomain {
             CAP_DOMAIN_HOLDINGS => Some(Self::Holdings),
             CAP_DOMAIN_FENCES => Some(Self::Fences),
             CAP_DOMAIN_BUDGET => Some(Self::Budget),
+            CAP_DOMAIN_CAPABILITIES => Some(Self::Capabilities),
             _ => None,
         }
     }
@@ -114,7 +125,7 @@ impl CapabilityDomain {
     /// Every domain this protocol version knows, in their frozen discriminant
     /// order. The canonical ordering for a negotiated set, so two implementations
     /// that intersect the same inputs produce the same ordered result.
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Content,
         Self::Management,
         Self::Exec,
@@ -122,6 +133,7 @@ impl CapabilityDomain {
         Self::Holdings,
         Self::Fences,
         Self::Budget,
+        Self::Capabilities,
     ];
 }
 

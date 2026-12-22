@@ -1707,3 +1707,24 @@ fn budget_frames_round_trip_and_belong_to_the_budget_domain() {
     round_trip(request);
     round_trip(response);
 }
+
+#[test]
+fn capability_frames_round_trip_and_belong_to_the_capabilities_domain() {
+    let request = BepMessage::CapabilityRequest {
+        token: Some("{\"token\":true}".into()),
+        payload: br#"{"type":"list","id":1}"#.to_vec(),
+    };
+    let tokenless = BepMessage::CapabilityRequest {
+        token: None,
+        payload: br#"{"type":"list","id":2}"#.to_vec(),
+    };
+    let response = BepMessage::CapabilityResponse {
+        payload: br#"{"type":"end","id":1}"#.to_vec(),
+    };
+    for frame in [&request, &tokenless, &response] {
+        assert_eq!(frame.frame_domain(), Some(CapabilityDomain::Capabilities));
+    }
+    round_trip(request);
+    round_trip(tokenless);
+    round_trip(response);
+}

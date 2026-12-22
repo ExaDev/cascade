@@ -12,12 +12,13 @@ use crate::candidate::{Candidate, CandidateKind};
 
 // ── Message type constants ── (see `message_types`)
 use message_types::{
-    MSG_BUDGET_REQUEST, MSG_BUDGET_RESPONSE, MSG_CANDIDATES, MSG_CLOSE, MSG_CLUSTER_CONFIG,
-    MSG_EXEC_EXIT, MSG_EXEC_STREAM, MSG_EXEC_STREAM_ACK, MSG_FENCE_ACK, MSG_FENCE_ADVANCE,
-    MSG_GOSSIP, MSG_HANDSHAKE, MSG_HOLDINGS_REQUEST, MSG_HOLDINGS_RESPONSE, MSG_INDEX,
-    MSG_INDEX_UPDATE, MSG_MANAGE_REQUEST, MSG_MANAGE_RESPONSE, MSG_OBSERVED_ADDRESS,
-    MSG_OPLOG_DATA, MSG_OPLOG_HAVE, MSG_OPLOG_REQUEST, MSG_PING, MSG_RELAY_CONNECT, MSG_RELAY_DATA,
-    MSG_RELAY_INBOUND, MSG_RELAY_OFFER, MSG_REQUEST, MSG_RESPONSE, MSG_SYNC_PUNCH,
+    MSG_BUDGET_REQUEST, MSG_BUDGET_RESPONSE, MSG_CANDIDATES, MSG_CAPABILITY_REQUEST,
+    MSG_CAPABILITY_RESPONSE, MSG_CLOSE, MSG_CLUSTER_CONFIG, MSG_EXEC_EXIT, MSG_EXEC_STREAM,
+    MSG_EXEC_STREAM_ACK, MSG_FENCE_ACK, MSG_FENCE_ADVANCE, MSG_GOSSIP, MSG_HANDSHAKE,
+    MSG_HOLDINGS_REQUEST, MSG_HOLDINGS_RESPONSE, MSG_INDEX, MSG_INDEX_UPDATE, MSG_MANAGE_REQUEST,
+    MSG_MANAGE_RESPONSE, MSG_OBSERVED_ADDRESS, MSG_OPLOG_DATA, MSG_OPLOG_HAVE, MSG_OPLOG_REQUEST,
+    MSG_PING, MSG_RELAY_CONNECT, MSG_RELAY_DATA, MSG_RELAY_INBOUND, MSG_RELAY_OFFER, MSG_REQUEST,
+    MSG_RESPONSE, MSG_SYNC_PUNCH,
 };
 
 /// The protocol version this implementation speaks. FROZEN; a version bump is
@@ -1080,6 +1081,24 @@ pub enum BepMessage {
         /// Bytes free on the disk that block store is on.
         free_bytes: u64,
     },
+    /// Run a capability on a peer: one Herald client frame, as JSON, with the
+    /// capability token the caller presents. Sent only to a peer that
+    /// advertised [`CapabilityDomain::Capabilities`]; answered with
+    /// [`BepMessage::CapabilityResponse`] frames whose Herald frames carry the
+    /// request's own id.
+    CapabilityRequest {
+        /// The signed capability token the caller presents for this request, as
+        /// the JSON the management plane takes.
+        token: Option<String>,
+        /// The Herald client frame, as JSON.
+        payload: Vec<u8>,
+    },
+    /// One Herald server frame answering a [`BepMessage::CapabilityRequest`],
+    /// as JSON. A subscription answers with several.
+    CapabilityResponse {
+        /// The Herald server frame, as JSON.
+        payload: Vec<u8>,
+    },
 }
 
 impl BepMessage {
@@ -1115,6 +1134,8 @@ impl BepMessage {
             Self::FenceAck { .. } => MSG_FENCE_ACK,
             Self::BudgetRequest { .. } => MSG_BUDGET_REQUEST,
             Self::BudgetResponse { .. } => MSG_BUDGET_RESPONSE,
+            Self::CapabilityRequest { .. } => MSG_CAPABILITY_REQUEST,
+            Self::CapabilityResponse { .. } => MSG_CAPABILITY_RESPONSE,
         }
     }
 
@@ -1161,6 +1182,9 @@ impl BepMessage {
                 Some(CapabilityDomain::Holdings)
             }
             Self::FenceAdvance { .. } | Self::FenceAck { .. } => Some(CapabilityDomain::Fences),
+            Self::CapabilityRequest { .. } | Self::CapabilityResponse { .. } => {
+                Some(CapabilityDomain::Capabilities)
+            }
             Self::BudgetRequest { .. } | Self::BudgetResponse { .. } => {
                 Some(CapabilityDomain::Budget)
             }
@@ -1414,6 +1438,12 @@ pub fn encode_message(msg: &BepMessage) -> Result<Vec<u8>> {
             stored_bytes,
             free_bytes,
         } => budget::encode_response(&mut body, *request_id, *stored_bytes, *free_bytes),
+        BepMessage::CapabilityRequest { token, payload } => {
+            capabilities::encode_request(&mut body, token.as_deref(), payload)?;
+        }
+        BepMessage::CapabilityResponse { payload } => {
+            capabilities::encode_response(&mut body, payload)?;
+        }
     }
 
     let body_len = u32::try_from(body.len())
@@ -1817,6 +1847,8 @@ pub fn decode_message(frame: &[u8]) -> Result<BepMessage> {
         MSG_FENCE_ACK => fences::decode_ack(rest),
         MSG_BUDGET_REQUEST => budget::decode_request(rest),
         MSG_BUDGET_RESPONSE => budget::decode_response(rest),
+        MSG_CAPABILITY_REQUEST => capabilities::decode_request(rest),
+        MSG_CAPABILITY_RESPONSE => capabilities::decode_response(rest),
         _ => anyhow::bail!("unknown message type: {msg_type}"),
     }
 }
@@ -2454,6 +2486,7 @@ mod holdings;
 pub use holdings::{HoldingReport, MAX_HOLDINGS_PATHS};
 
 mod budget;
+mod capabilities;
 
 mod message_types;
 

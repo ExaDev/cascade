@@ -62,14 +62,14 @@ single **Handshake** frame (message type 17) carrying:
 
 The usable capability set for the connection is the **intersection** of what the
 local node advertises and what the peer advertised, taken in the frozen domain
-discriminant order `content < management < exec < oplog < holdings < fences < budget`, so the negotiated set
+discriminant order `content < management < exec < oplog < holdings < fences < budget < capabilities`, so the negotiated set
 is independent of the order either side listed its domains. A peer must not send
 frames for a capability domain that is not in the negotiated set (one the other
 did not advertise), and must reject (or quarantine) frames it does not understand
 rather than guess. A node advertises `exec` only when it has an exec provider
 wired in, and `oplog` only when the oplog subsystem is built; the present
 implementation advertises `content`, `management`, `holdings`, and `exec` when an
-exec provider is wired in.
+exec provider is wired in, and `capabilities` when the node serves a capability registry.
 
 A peer that sends `ClusterConfig` (the content domain's opening frame) without a
 preceding Handshake is treated as a **pre-version peer** advertising only
@@ -92,6 +92,7 @@ design.
 | `holdings`      | `HoldingsRequest` / `HoldingsResponse` block holdings exchange  | 4        | frozen (v1)                  |
 | `fences`        | `FenceAdvance` / `FenceAck` fence high-water marks              | 5        | frozen (v1)                  |
 | `budget`        | `BudgetRequest` / `BudgetResponse` stored and free bytes        | 6        | frozen (v1)                  |
+| `capabilities`  | `CapabilityRequest` / `CapabilityResponse` Herald frames        | 7        | frozen (v1)                  |
 
 The `oplog` envelope is frozen; the *entry payload* it carries is opaque, so a
 node may advertise `oplog` only once it has agreed the entry schema with its
@@ -227,6 +228,8 @@ some) followed, when present, by the value.
 | 27   | `FenceAck`         | fences        | yes    |
 | 28   | `BudgetRequest`    | budget        | yes    |
 | 29   | `BudgetResponse`   | budget        | yes    |
+| 30   | `CapabilityRequest`  | capabilities | yes   |
+| 31   | `CapabilityResponse` | capabilities | yes   |
 
 Transport frames (the handshake itself, keepalive, NAT-traversal, and relay
 frames) are domain-independent: every peer speaks them regardless of the
@@ -236,6 +239,12 @@ negotiated set. (Exec *control* travels as `management` frames and is governed b
 the management domain plus the exec capability grant, not by the exec domain
 mapping; the exec domain governs only the `ExecStream`/`ExecStreamAck`/
 `ExecExit` stdio frames.)
+
+### Capability frames (types 30 and 31)
+
+The `capabilities` domain runs any capability the node registers, over the connection the TLS handshake already authenticated. A `CapabilityRequest` body is an optional string (the signed capability token the caller presents for this request, as the JSON the management plane takes) and an opaque payload; a `CapabilityResponse` body is an opaque payload. Each payload is the JSON of one Herald frame (`docs/capability-reference.md` lists the capabilities): the client sends a list, call, start, subscribe, unsubscribe, operation, events or cancel frame, each carrying a request id the client chooses, and the node answers with frames that carry the same id. Any number of requests can be in flight on one connection, and a subscription answers with one frame per event and then an end frame.
+
+The caller is the peer the mutual-TLS handshake named, fixed for the connection and never taken from a frame. On a relayed or hole-punched session the device id is asserted rather than proven, so a node refuses every capability frame there, as it refuses a management frame. A token is verified for the peer that presents it (issuer, expiry, revocation, bearer) and confers authority beside the peer's on-node grants, exactly as it does for a management request. A node that does not serve a registry does not advertise the domain, so a peer never sends it a frame.
 
 ### ClusterConfig (type 0) and the delta index exchange
 
