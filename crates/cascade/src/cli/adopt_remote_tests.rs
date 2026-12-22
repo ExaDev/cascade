@@ -421,6 +421,7 @@ async fn a_rerun_over_stored_data_reads_no_stored_content() {
             &[],
             2,
             true,
+            super::super::adopt_run::tests::unwatched(),
         )
     };
     let first = adopt().await.unwrap();

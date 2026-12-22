@@ -2,14 +2,19 @@
 //!
 //! Every file is offered to the shared tree at its own relative path with a create-only write. When the path is taken by the same bytes nothing is written; when it is taken by different bytes the file goes to `.hosts/<origin>/<relative path>` instead, so every host's original bytes stay readable and no host's adoption can replace another's. Running the same adoption again changes nothing.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use cascade_backend_local::manifest::{WalkEvent, walk_visit};
 use cascade_backend_local::preset::Preset;
 use tokio::task::JoinSet;
+use tokio::time::MissedTickBehavior;
+
+use super::adopt_progress::{Progress, ProgressInterval, ProgressTracker};
 
 /// What the shared tree holds at a path compared with a local file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +81,22 @@ pub struct RunReport {
     pub symlinks: u64,
     /// Entries the walk could not read, and files that could not be adopted, each with its reason.
     pub failed: Vec<(String, String)>,
+}
+
+/// Where an adoption sends its progress reports, and how often.
+pub struct ProgressReports<'a> {
+    /// When a report is due.
+    pub interval: ProgressInterval,
+    /// Called with each report.
+    pub send: Box<dyn FnMut(&Progress) + Send + 'a>,
+}
+
+impl fmt::Debug for ProgressReports<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProgressReports")
+            .field("interval", &self.interval)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The top-level directory that holds every origin's variants; a source file under it cannot be adopted, since its path would collide with a variant.
@@ -177,13 +198,13 @@ async fn adopt_variant(
     }
 }
 
-/// Adopt every file the walk of `root` finds, at most `concurrency` at a time.
+/// Adopt every file the walk of `root` finds, at most `concurrency` at a time, sending a progress report to `progress` whenever its interval says one is due.
 ///
 /// A file that fails is recorded in [`RunReport::failed`] and the rest carry on, so one unreadable file never stops an adoption; the caller decides whether failures are fatal.
 ///
 /// # Errors
 ///
-/// Returns an error when `origin` is not a plain name, `concurrency` is zero, the remote is not ready, or `root` cannot be walked.
+/// Returns an error when `origin` is not a plain name, `concurrency` is zero, the progress period is zero, the remote is not ready, or `root` cannot be walked.
 pub async fn run_adoption(
     remote: Arc<dyn Remote>,
     origin: &str,
@@ -191,10 +212,14 @@ pub async fn run_adoption(
     presets: &[Preset],
     concurrency: usize,
     write: bool,
+    mut progress: ProgressReports<'_>,
 ) -> Result<RunReport> {
     check_origin(origin)?;
     if concurrency == 0 {
         bail!("concurrency must be at least 1");
+    }
+    if progress.interval.period.is_zero() {
+        bail!("the progress period must be longer than zero");
     }
     remote.ready().await?;
     let (files, mut report) = {
@@ -223,45 +248,80 @@ pub async fn run_adoption(
     };
 
     let origin: Arc<str> = Arc::from(origin);
+    let mut tracker = ProgressTracker::new(
+        progress.interval,
+        files.len() as u64,
+        files.iter().map(|(_, size)| size).sum(),
+        Instant::now(),
+    );
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + progress.interval.period,
+        progress.interval.period,
+    );
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut pending = files.into_iter();
     let mut running: JoinSet<(String, u64, Result<Outcome>)> = JoinSet::new();
-    let finished =
-        |report: &mut RunReport,
-         joined: Result<(String, u64, Result<Outcome>), tokio::task::JoinError>| {
-            match joined {
-                Ok((_, size, Ok(Outcome::Added))) => {
-                    report.added += 1;
-                    report.bytes_stored += size;
-                }
-                Ok((_, _, Ok(Outcome::Identical))) => report.identical += 1,
-                Ok((_, size, Ok(Outcome::Variant))) => {
-                    report.variants += 1;
-                    report.bytes_stored += size;
-                }
-                Ok((rel, _, Err(error))) => report.failed.push((rel, format!("{error:#}"))),
-                Err(error) => report.failed.push((String::new(), error.to_string())),
-            }
-        };
-    for (rel, size) in files {
-        while running.len() >= concurrency {
-            if let Some(joined) = running.join_next().await {
-                finished(&mut report, joined);
-            }
+    loop {
+        while running.len() < concurrency {
+            let Some((rel, size)) = pending.next() else {
+                break;
+            };
+            let remote = Arc::clone(&remote);
+            let origin = Arc::clone(&origin);
+            let source: PathBuf = root.join(&rel);
+            running.spawn(async move {
+                let outcome =
+                    adopt_file(remote.as_ref(), &origin, &rel, &source, size, write).await;
+                (rel, size, outcome)
+            });
         }
-        let remote = Arc::clone(&remote);
-        let origin = Arc::clone(&origin);
-        let source: PathBuf = root.join(&rel);
-        running.spawn(async move {
-            let outcome = adopt_file(remote.as_ref(), &origin, &rel, &source, size, write).await;
-            (rel, size, outcome)
-        });
-    }
-    while let Some(joined) = running.join_next().await {
-        finished(&mut report, joined);
+        let due = tokio::select! {
+            joined = running.join_next() => {
+                // Nothing running once the queue is filled means nothing is left.
+                let Some(joined) = joined else {
+                    break;
+                };
+                let (outcome, size) = count(&mut report, joined);
+                tracker.finished(outcome, size, Instant::now())
+            }
+            _ = ticker.tick() => tracker.tick(Instant::now()),
+        };
+        if let Some(due) = due {
+            (progress.send)(&due);
+        }
     }
     report.failed.sort();
     Ok(report)
 }
 
+/// Add one finished file to `report`, returning its outcome (`None` when it failed) and size. A task that panicked has no size to report, so it counts as a failed file of 0 bytes.
+fn count(
+    report: &mut RunReport,
+    joined: Result<(String, u64, Result<Outcome>), tokio::task::JoinError>,
+) -> (Option<Outcome>, u64) {
+    match joined {
+        Ok((_, size, Ok(outcome))) => {
+            match outcome {
+                Outcome::Added => report.added += 1,
+                Outcome::Identical => report.identical += 1,
+                Outcome::Variant => report.variants += 1,
+            }
+            if outcome != Outcome::Identical {
+                report.bytes_stored += size;
+            }
+            (Some(outcome), size)
+        }
+        Ok((rel, size, Err(error))) => {
+            report.failed.push((rel, format!("{error:#}")));
+            (None, size)
+        }
+        Err(error) => {
+            report.failed.push((String::new(), error.to_string()));
+            (None, 0)
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "adopt_run_tests.rs"]
-mod tests;
+pub mod tests;

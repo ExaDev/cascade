@@ -69,9 +69,17 @@ fn source() -> (tempfile::TempDir, Vec<(&'static str, Vec<u8>)>) {
 
 async fn adopt(base: &str, dir: &tempfile::TempDir) -> RunReport {
     let remote: Arc<dyn Remote> = Arc::new(WebDavRemote::new(base).unwrap());
-    run_adoption(remote, "alpha", dir.path(), &[], 2, true)
-        .await
-        .unwrap()
+    run_adoption(
+        remote,
+        "alpha",
+        dir.path(),
+        &[],
+        2,
+        true,
+        super::super::adopt_run::tests::unwatched(),
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

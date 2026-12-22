@@ -730,6 +730,8 @@ Copy a directory's files into a shared tree over `WebDAV` without replacing anyt
 
 A file whose path holds the same bytes is skipped. A file whose path holds other bytes is stored under `.hosts/<origin>/<path>`, so every host's bytes stay readable. Running it again changes nothing. The directory itself is only read.
 
+A path that is taken is compared by the content digest the server sends, so no stored content is downloaded; only a server that sends no digest has the content read back. Progress (files and bytes done, each outcome, the rate) is reported on standard error every 1000 files or 10 seconds.
+
 ```
 cascade adopt run [OPTIONS] --url <URL> --origin <ORIGIN> <DIR>
 ```
@@ -742,6 +744,7 @@ cascade adopt run [OPTIONS] --url <URL> --origin <ORIGIN> <DIR>
 | `--keep-regenerable` | no | Index the directories a build or a package manager recreates instead of leaving them out; credential files are always left out |
 | `--concurrency <CONCURRENCY>` | no | Files stored at once Default: `8`. |
 | `--dry-run` | no | Compare against the shared tree and report what would be stored, without writing anything |
+| `--json` | no | Write each progress report to standard error, and the final report to standard output, as one JSON object per line instead of text |
 
 #### `cascade adopt plan`
 

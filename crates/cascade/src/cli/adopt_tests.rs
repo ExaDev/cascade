@@ -45,6 +45,37 @@ fn the_report_names_each_outcome_and_the_first_failures() {
     assert!(dry.contains("would be added"), "{dry}");
 }
 
+#[test]
+fn the_json_report_is_one_object_with_each_total_and_every_failure() {
+    let report = RunReport {
+        added: 3,
+        identical: 2,
+        variants: 1,
+        bytes_stored: 40,
+        skipped_dirs: 4,
+        skipped_files: 5,
+        symlinks: 6,
+        failed: vec![("a/b".to_string(), "boom".to_string())],
+    };
+    let line = render_report_json(&report, true);
+    assert!(!line.contains('\n'));
+    let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "dry_run": true,
+            "added": 3,
+            "identical": 2,
+            "variants": 1,
+            "bytes_stored": 40,
+            "skipped_dirs": 4,
+            "skipped_files": 5,
+            "symlinks": 6,
+            "failed": [{"path": "a/b", "reason": "boom"}],
+        })
+    );
+}
+
 #[tokio::test]
 async fn an_adoption_with_a_bad_url_fails() {
     let dir = tree();
@@ -55,6 +86,7 @@ async fn an_adoption_with_a_bad_url_fails() {
         keep_regenerable: false,
         concurrency: 1,
         dry_run: true,
+        json: false,
     };
     assert!(run(&command).await.is_err());
 }
@@ -117,4 +149,23 @@ fn a_name_with_a_tab_is_reported_and_the_rest_is_still_listed() {
     assert_eq!(failures, 1);
     assert!(problems.contains("tab or newline"), "{problems}");
     assert_eq!(lines.len(), 3);
+}
+
+/// The help names the progress interval the constants set, so the two cannot drift apart.
+#[test]
+fn the_help_states_the_progress_interval_of_the_constants() {
+    use super::super::adopt_progress::{PROGRESS_EVERY, PROGRESS_EVERY_FILES};
+    use clap::Subcommand;
+    let adopt = AdoptCommand::augment_subcommands(clap::Command::new("adopt"));
+    let help = adopt
+        .find_subcommand("run")
+        .unwrap()
+        .get_long_about()
+        .unwrap()
+        .to_string();
+    let interval = format!(
+        "every {PROGRESS_EVERY_FILES} files or {} seconds",
+        PROGRESS_EVERY.as_secs()
+    );
+    assert!(help.contains(&interval), "{help}");
 }
