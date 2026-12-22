@@ -14,6 +14,9 @@ crate-type = ["cdylib", "rlib"]
 # on every target. This lets the router contract be unit-tested natively.
 [dependencies]
 cascade-engine = { path = "../engine", default-features = false, features = ["portable"] }
+cascade-contracts = { path = "../cascade-contracts" }
+herald = { workspace = true }
+chrono.workspace = true
 serde_json.workspace = true
 serde = { workspace = true }
 
@@ -25,7 +28,6 @@ cascade-config = { path = "../cascade-config" }
 cascade-expr = { path = "../expr" }
 anyhow.workspace = true
 thiserror.workspace = true
-chrono.workspace = true
 wasm-bindgen.workspace = true
 js-sys.workspace = true
 wasm-bindgen-futures.workspace = true

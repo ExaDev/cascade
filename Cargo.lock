@@ -730,6 +730,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cascade-contracts"
+version = "0.1.180"
+dependencies = [
+ "cascade-capabilities",
+ "herald",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cascade-engine"
 version = "0.1.181"
 dependencies = [
@@ -1090,9 +1101,11 @@ version = "0.1.181"
 dependencies = [
  "anyhow",
  "cascade-config",
+ "cascade-contracts",
  "cascade-engine",
  "cascade-expr",
  "chrono",
+ "herald",
  "js-sys",
  "serde",
  "serde_json",

@@ -28,6 +28,7 @@ members = [
     "crates/cascade-announce-wire",
     "crates/cascade-web-api",
     "crates/cascade-capabilities",
+    "crates/cascade-contracts",
     # UniFFI bridge exposing the native engine to Swift/Kotlin mobile nodes. Built
     # without the engine's exec feature so it cross-compiles to aarch64-apple-ios;
     # verify the mobile build with:
@@ -67,7 +68,8 @@ license = "MIT"
 
 [workspace.dependencies]
 # Herald, from its release tag (the crate name on crates.io belongs to an unrelated project)
-herald = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
+# Without its default `runtime` feature, which needs a Tokio runtime with a timer and so cannot run in a browser; each crate that serves operations asks for it.
+herald = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6", default-features = false }
 herald-boundary = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
 herald-http = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
 herald-sqlite = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }

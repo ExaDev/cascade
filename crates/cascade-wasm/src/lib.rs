@@ -39,6 +39,8 @@
 // unit-tested without a wasm runtime. Only the JS-interop context handlers are
 // strictly wasm32.
 #[cfg(any(target_arch = "wasm32", test))]
+mod capability;
+#[cfg(any(target_arch = "wasm32", test))]
 mod caps;
 #[cfg(target_arch = "wasm32")]
 mod context;

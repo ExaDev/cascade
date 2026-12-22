@@ -51,7 +51,7 @@ crossterm = "0.29.0"
 ratatui = "0.30.1"
 cascade-capabilities = { path = "../cascade-capabilities" }
 herald-mcp = { workspace = true, optional = true }
-herald = { workspace = true }
+herald = { workspace = true, features = ["runtime"] }
 herald-cli = { workspace = true }
 herald-sqlite = { workspace = true }
 cascade-exec = { version = "0.1.181", path = "../exec" }

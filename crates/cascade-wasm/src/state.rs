@@ -30,7 +30,7 @@
 // targets — the value carries the live `RTCPeerConnection` transport on wasm.
 #![allow(clippy::zero_sized_map_values)]
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -71,6 +71,8 @@ pub struct EngineState {
     /// Session data with no engine representation: auth tokens, peer
     /// connections, and opaque JS handles.
     pub session: SessionStore,
+    /// The capabilities the worker serves, built on first use because registering them compiles every contract's schemas.
+    capabilities: OnceCell<Result<herald::Dispatcher, String>>,
 }
 
 impl EngineState {
@@ -79,7 +81,20 @@ impl EngineState {
         Self {
             storage: Arc::new(WasmStateStorage::new()),
             session: SessionStore::new(),
+            capabilities: OnceCell::new(),
         }
+    }
+
+    /// The dispatcher over the worker's capabilities, answering from [`EngineState::storage`].
+    ///
+    /// # Errors
+    ///
+    /// A message naming the capability the worker could not register, which is a defect in the build.
+    pub fn capabilities(&self) -> Result<&herald::Dispatcher, &str> {
+        self.capabilities
+            .get_or_init(|| crate::capability::dispatcher(&self.storage))
+            .as_ref()
+            .map_err(String::as_str)
     }
 }
 
