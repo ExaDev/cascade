@@ -1748,6 +1748,10 @@ The Homebrew formula ships a `service do` block so `brew services start cascade`
 
 On `SIGTERM` or `SIGINT` the daemon unmounts, then stops the WebDAV server, which accepts no more connections and answers every request in flight, and only then closes the backends, so an upload that was acknowledged is stored. The drain ends as soon as the last request does; its upper bound is the largest body the server accepts (`CASCADE_WEBDAV_MAX_PUT_BYTES`) arriving at 1 MiB a second plus the two minutes the backend call may take. Whatever supervises the daemon has to wait at least that long before killing it. The daemon records its figure beside its PID file, where `cascade stop` reads it, and `cascade service install` writes it to the unit (`TimeoutStopSec`) or agent (`ExitTimeOut`) from the environment it is run in, so reinstall the service after changing the limit, and set the same in a hand-written unit. The Windows `cascade stop` does not drain: it ends the process after a few seconds.
 
+### Starting after a killed daemon
+
+A daemon killed while serving a mount cannot unmount it. On Linux a FUSE mount left that way answers every request with "transport endpoint is not connected", so the next start takes down a disconnected FUSE mount of Cascade's own at the mount point (`fusermount3 -u -z`) before mounting again; a mount that answers, or one that is not Cascade's, is left alone. On macOS the next start likewise evicts stale WebDAV and NFS mounts of a loopback endpoint.
+
 ### Graceful empty start
 
 The daemon exits cleanly with a log message and exit code 0 when no backends are configured. This means a freshly-installed service does not crash-loop before `cascade backend add` has been run.
