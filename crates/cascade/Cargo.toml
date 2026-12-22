@@ -11,8 +11,8 @@ path = "src/main.rs"
 # Serve the typed HTTP JSON API for the PWA. Off by default so `axum` does not
 # build when the operator never passes `--web`.
 web = ["dep:cascade-web-api"]
-# Serve the capabilities to agents as an MCP server (`cascade mcp`). Off by default so the MCP SDK does not build for a plain node.
-mcp = ["dep:herald-mcp"]
+# Serve the capabilities to agents as an MCP server: over stdio with `cascade mcp`, and at `/mcp` on the HTTP API with `--web`. Off by default so the MCP SDK does not build for a plain node.
+mcp = ["dep:herald-mcp", "cascade-web-api?/mcp"]
 
 [dependencies]
 cascade-engine = { path = "../engine" }

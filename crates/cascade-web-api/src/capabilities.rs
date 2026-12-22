@@ -1,6 +1,6 @@
 //! The capability registry on the HTTP surface.
 //!
-//! Herald serves the registry at `/v1/capabilities`, `/v1/operations`, `/v1/streams` and `/v1/openapi.json`, next to the routes this crate defines by hand, behind Herald's boundary and not the extractor those routes use. The boundary asks `SessionAuthenticator` who the caller is, and the answer is the same one a hand-written route gets, since it is the same verification: the signed token, the bearer-device header, the revocation list and the owner-session registry. What a caller may then do is decided by the registry's authoriser, from the [`Caller`] the authenticator attaches.
+//! Herald serves the registry at `/v1/capabilities`, `/v1/operations`, `/v1/streams` and `/v1/openapi.json` (and, with the `mcp` feature, to agents at `/mcp`), next to the routes this crate defines by hand, behind Herald's boundary and not the extractor those routes use. The boundary asks `SessionAuthenticator` who the caller is, and the answer is the same one a hand-written route gets, since it is the same verification: the signed token, the bearer-device header, the revocation list and the owner-session registry. What a caller may then do is decided by the registry's authoriser, from the [`Caller`] the authenticator attaches.
 
 use crate::auth::Session;
 use crate::state::AppState;
@@ -118,5 +118,11 @@ pub fn mount(app: axum::Router, state: &AppState) -> Result<axum::Router, String
         capabilities.tickets.clone(),
     )
     .map_err(|error| error.to_string())?;
+    // Agents reach the same registry, through the same boundary, at `/mcp`.
+    #[cfg(feature = "mcp")]
+    let routes = routes.merge(
+        herald_mcp::routes(Arc::clone(&capabilities.service), &boundary)
+            .map_err(|error| error.to_string())?,
+    );
     Ok(app.merge(herald_boundary::guard_routes(routes, boundary)))
 }

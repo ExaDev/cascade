@@ -1397,7 +1397,7 @@ receive-only / write-only conflict semantics.
 
 The command line is documented in [`cli-reference.md`](cli-reference.md), which is generated from the command tree and checked against it in CI, so it lists exactly the commands and options the binary has. Run `cascade --help` or `cascade <command> --help` for the same text.
 
-Commands that read or change the node's state (`status`, `backend-list`, `pin-list`, `adopt plan`, and as they move over, the rest) are not defined by hand: each is derived from a capability in the registry that the MCP server and the other surfaces share, under the name the command line has always used. A test fails when a command is added by hand without being a workflow (such as `start` or `service`) or an entry waiting for its capability.
+Commands that read or change the node's state (`status`, `backend-list`, `pin-list`, `adopt plan`, and as they move over, the rest) are not defined by hand: each is derived from a capability in the registry that the MCP server and the other surfaces share, under the name the command line has always used. The MCP server runs over standard input and output as `cascade mcp` (the local owner), and, in a build with the `mcp` feature, at `/mcp` on the HTTP API when the node serves `--web`: there a caller is verified by the same token as the HTTP routes and sees only the tools its grants reach. A test fails when a command is added by hand without being a workflow (such as `start` or `service`) or an entry waiting for its capability.
 
 ## Adopting existing directories
 
