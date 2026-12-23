@@ -103,6 +103,11 @@ pub struct StalledTarget {
     pub cause: String,
 }
 
+/// The most under-replicated files a [`ReplicationStatus`] lists. The status is
+/// kept in memory and copied to every reader, so its size must not grow with
+/// the number of files in the folder.
+pub const MAX_LISTED_UNDER_REPLICATED: usize = 1000;
+
 /// A placement pass's verified replication counts: what a composite backend
 /// reports through [`Backend::replication_status`](crate::backend::Backend::replication_status).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -114,8 +119,11 @@ pub struct ReplicationStatus {
     pub files: usize,
     /// Files with at least `min_copies` verified copies.
     pub met_min_copies: usize,
-    /// Files below `min_copies` verified copies, or missing a copy on a
-    /// `must_hold` target.
+    /// How many files are below `min_copies` verified copies, or missing a
+    /// copy on a `must_hold` target.
+    pub under_replicated_files: usize,
+    /// The first of those files by path, at most
+    /// [`MAX_LISTED_UNDER_REPLICATED`] of them.
     pub under_replicated: Vec<UnderReplicated>,
     /// Targets placement moved files away from because they stopped
     /// confirming copies.

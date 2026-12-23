@@ -21,7 +21,7 @@ use cascade_backend_composite::IDLE_PASSES_BEFORE_PROMOTION;
 use cascade_backend_composite::{CompositeBackend, CompositeConfig, FixedPolicy, ResolvedScope};
 use cascade_config::{TargetClass, TargetRole};
 use cascade_engine::backend::Backend;
-use cascade_engine::holdings::HoldState;
+use cascade_engine::holdings::{HoldState, MAX_LISTED_UNDER_REPLICATED};
 use cascade_engine::replication::{ReplicationPolicy, Target};
 use cascade_engine::types::FileId;
 use p2p_harness::{Mesh, Node, assert_eventually, link, trust_all};
@@ -889,4 +889,32 @@ async fn a_pass_reports_the_weight_it_shared_copies_by() {
         report.replication.budgets.values().all(|w| *w > 0),
         "{report:?}"
     );
+}
+
+/// The status counts every short file but lists a bounded number of them, so
+/// what a folder keeps in memory for it does not grow with its files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_status_lists_a_bounded_number_of_short_files() {
+    let files = u64::try_from(MAX_LISTED_UNDER_REPLICATED).unwrap() + 1;
+    let mesh = Mesh::new(&["writer"]).await;
+    let [writer_node] = &mesh.nodes[..] else {
+        unreachable!()
+    };
+    // One store and two copies wanted: no file can ever meet the policy.
+    let targets = vec![machine(
+        "writer",
+        writer_node,
+        TargetClass::Fast,
+        TargetRole::Store,
+        None,
+    )];
+    let writer = composite(writer_node, &targets, policy(2, &[]), Vec::new());
+    write_all(&writer, files, 1).await;
+    let status = writer.reconcile().await.unwrap().replication;
+    assert_eq!(status.under_replicated_files, status.files);
+    assert_eq!(
+        status.under_replicated_files,
+        MAX_LISTED_UNDER_REPLICATED + 1
+    );
+    assert_eq!(status.under_replicated.len(), MAX_LISTED_UNDER_REPLICATED);
 }
