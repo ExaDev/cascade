@@ -11,7 +11,6 @@
 #[path = "../../backend-p2p/tests/p2p_harness/mod.rs"]
 mod p2p_harness;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -107,7 +106,7 @@ impl Store {
         let cache = tempfile::tempdir().unwrap();
         let server = WebDavServer::start(
             "127.0.0.1:0",
-            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(tokio::sync::RwLock::new(Default::default())),
             cache.path().to_path_buf(),
             Arc::new(tokio::sync::RwLock::new(vec![Arc::clone(backend)])),
             Arc::new(tokio::sync::RwLock::new(vec![(

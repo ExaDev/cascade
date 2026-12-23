@@ -185,6 +185,14 @@ pub struct AtomicWrite<'a> {
     deferred: Vec<IndexEntry>,
 }
 
+/// The first row after `?1` and before `?2`, in the primary key's order: the step [`FolderIndex::list_children`] walks a directory by.
+const NEXT_ROW_SQL: &str =
+    "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
+     FROM files
+     WHERE path > ?1 AND path < ?2
+     ORDER BY path
+     LIMIT 1";
+
 impl AtomicWrite<'_> {
     /// The row at `path`, as the index holds it now.
     pub fn get(&self, path: &str) -> Result<Option<IndexEntry>> {
@@ -192,20 +200,27 @@ impl AtomicWrite<'_> {
     }
 
     /// Every live row strictly under `path` (children, grandchildren and so
-    /// on). The prefix is compared byte for byte, never with `LIKE`, whose
-    /// `_` and `%` wildcards and ASCII case folding would match other paths.
+    /// on), read from the primary key's range for the subtree: paths under
+    /// `dir` sort between `dir/` and `dir0` (`0` follows `/`).
     pub fn live_descendants(&self, path: &str) -> Result<Vec<IndexEntry>> {
-        let prefix = format!("{path}/");
         let mut stmt = self.conn.prepare(
             "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
              FROM files
-             WHERE substr(path, 1, length(?1)) = ?1
+             WHERE path > ?1 AND path < ?2
                AND deleted = 0",
         )?;
         let rows = stmt
-            .query_map(params![prefix], FolderIndex::map_row)?
+            .query_map(
+                params![format!("{path}/"), format!("{path}0")],
+                FolderIndex::map_row,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Whether any live row lies strictly under `path`.
+    pub fn has_live_descendant(&self, path: &str) -> Result<bool> {
+        FolderIndex::has_live_descendant_with(self.conn, path)
     }
 
     /// Keep `loser`, at the path it lost at, waiting until its blocks are
@@ -889,28 +904,49 @@ impl FolderIndex {
 
     /// List direct children of a parent path (no recursion).
     ///
-    /// Pass `""` for the root. The parent is compared byte for byte, not with
-    /// `LIKE`, which treats `_` and `%` as wildcards and ignores ASCII case.
+    /// Pass `""` for the root. The work is in proportion to the direct
+    /// children (and to the names under the parent that hold further rows),
+    /// not to the rows beneath them: the primary key is walked in order, and
+    /// on meeting a row under a child the walk jumps past that child's whole
+    /// subtree. Paths are compared byte for byte.
     pub fn list_children(&self, parent: &str) -> Result<Vec<IndexEntry>> {
+        self.with_conn(|conn| Self::list_children_with(conn, parent))
+    }
+
+    fn list_children_with(conn: &Connection, parent: &str) -> Result<Vec<IndexEntry>> {
         let prefix = if parent.is_empty() {
             String::new()
         } else {
             format!("{parent}/")
         };
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT path, is_dir, size, modified, block_hashes, deleted, version, version_blob, block_size
-                 FROM files
-                 WHERE substr(path, 1, length(?1)) = ?1
-                   AND deleted = 0
-                   AND instr(substr(path, length(?1) + 1), '/') = 0
-                   AND length(path) > length(?1)",
-            )?;
-            let rows = stmt
-                .query_map(params![prefix], Self::map_row)?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })
+        // The end of the parent's subtree; the root's has none, and no path
+        // sorts above the highest code point.
+        let end = if parent.is_empty() {
+            char::MAX.to_string()
+        } else {
+            format!("{parent}0")
+        };
+        let mut next = conn.prepare_cached(NEXT_ROW_SQL)?;
+        let mut children = Vec::new();
+        let mut after = prefix.clone();
+        while let Some(row) = next
+            .query_row(params![after, end], Self::map_row)
+            .optional()?
+        {
+            let name = row.path.get(prefix.len()..).unwrap_or_default();
+            if let Some((child, _)) = name.split_once('/') {
+                // Everything under `child/` sorts before `child0`, and rows
+                // such as `child.txt` sort before `child/`, so none is
+                // skipped. `child0` itself may exist, so resume just below it.
+                after = format!("{prefix}{child}/\u{10ffff}");
+                continue;
+            }
+            after.clone_from(&row.path);
+            if !row.deleted {
+                children.push(row);
+            }
+        }
+        Ok(children)
     }
 
     /// All entries (including tombstones) with row sequence greater
@@ -1722,5 +1758,50 @@ mod tests {
             }
         );
         assert_ne!(idx.index_id().unwrap(), 0);
+    }
+
+    /// SQLite virtual machine steps spent walking directories since the index was opened.
+    fn listing_steps(idx: &FolderIndex) -> i32 {
+        idx.with_conn(|conn| {
+            Ok(conn
+                .prepare_cached(NEXT_ROW_SQL)?
+                .get_status(rusqlite::StatementStatus::VmStep))
+        })
+        .unwrap()
+    }
+
+    /// The work of one listing of `parent`.
+    fn listed(idx: &FolderIndex, parent: &str) -> (Vec<String>, i32) {
+        let before = listing_steps(idx);
+        let names = idx
+            .list_children(parent)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.path)
+            .collect();
+        (names, listing_steps(idx) - before)
+    }
+
+    /// A listing costs what its direct children cost, however much lies under them or elsewhere in the store.
+    #[test]
+    fn list_children_does_no_more_work_for_a_larger_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = FolderIndex::open(&dir.path().join("index.db")).unwrap();
+        for path in ["d/a.txt", "d/a/deep", "d/a0", "d/b", "z/other"] {
+            idx.upsert(&entry(path, false, 1)).unwrap();
+        }
+        let (small, small_steps) = listed(&idx, "d");
+        assert_eq!(small, ["d/a", "d/a.txt", "d/a0", "d/b"]);
+
+        for n in 0..200 {
+            idx.upsert(&entry(&format!("d/a/deep{n}/file"), false, 1))
+                .unwrap();
+            idx.upsert(&entry(&format!("z/other{n}"), false, 1))
+                .unwrap();
+        }
+        let (large, large_steps) = listed(&idx, "d");
+
+        assert_eq!(large, small);
+        assert_eq!(large_steps, small_steps);
     }
 }

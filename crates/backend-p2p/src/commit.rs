@@ -213,7 +213,7 @@ impl P2pBackend {
             let existing = existing.ok_or_else(|| anyhow::anyhow!("not in index: {native}"))?;
             // `delete` is never recursive: a directory that still has live
             // rows under it is refused, so they are never orphaned.
-            if existing.is_dir && !write.live_descendants(native)?.is_empty() {
+            if existing.is_dir && write.has_live_descendant(native)? {
                 return Err(cascade_engine::backend::BackendError::Conflict(format!(
                     "directory not empty: {native}"
                 ))
