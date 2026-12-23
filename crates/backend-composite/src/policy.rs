@@ -21,7 +21,7 @@ pub struct ResolvedScope {
 
 /// Resolves the policy for a backend-relative path.
 pub trait PolicySource: Send + Sync {
-    /// The policy that applies to `path`.
+    /// The policy that applies to `path`. It depends only on the directory the path is in, so a caller with many paths may ask once per directory.
     ///
     /// # Errors
     ///

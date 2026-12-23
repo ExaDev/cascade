@@ -740,3 +740,45 @@ async fn a_content_digest_is_the_authoritys() {
         None
     );
 }
+
+/// A policy source that counts how often it is asked.
+#[derive(Default)]
+struct CountingPolicy(std::sync::atomic::AtomicUsize);
+
+impl PolicySource for CountingPolicy {
+    fn resolve(&self, _path: &Path) -> anyhow::Result<ResolvedScope> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(ResolvedScope::default())
+    }
+}
+
+/// A placement pass reads the scope policy once for each directory, not once for each file: reading it means reading the `.cascade` files of every level.
+#[tokio::test]
+async fn a_placement_pass_resolves_policy_once_per_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = Arc::new(CountingPolicy::default());
+    let composite = CompositeBackend::new(CompositeConfig {
+        id: "all".into(),
+        display_name: "All".into(),
+        children: vec![("mesh".into(), p2p(&dir))],
+        targets: Vec::new(),
+        policy: policy.clone(),
+    })
+    .unwrap();
+    let mesh = composite.child("mesh").unwrap().backend.clone();
+    for name in ["a/1", "a/2", "a/3", "b/1", "b/2"] {
+        let (parent, file) = name.split_once('/').unwrap();
+        mesh.upload(
+            Path::new(file),
+            name.as_bytes(),
+            &FileId(format!("mesh:{parent}")),
+        )
+        .await
+        .unwrap();
+    }
+
+    let report = composite.reconcile().await.unwrap();
+
+    assert_eq!(report.replication.files, 5);
+    assert_eq!(policy.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+}

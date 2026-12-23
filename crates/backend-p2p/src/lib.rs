@@ -67,6 +67,9 @@ use cascade_p2p::protocol::{ManageCommand, ManageResult, ManageScope, Version};
 use cascade_p2p::store::BlockStore;
 use futures_util::StreamExt;
 
+/// How many rows [`P2pBackend`]'s change feed reads each time it takes the index lock.
+const CHANGES_PAGE: usize = 1000;
+
 /// Poll interval reported to the engine.
 ///
 /// The P2P backend receives updates via `IndexUpdate` push, but the sync
@@ -1127,15 +1130,26 @@ impl Backend for P2pBackend {
             .map(|(_, sequence)| sequence)
             .filter(|sequence| *sequence <= highest)
             .unwrap_or(0);
-        // The rows and the cursor come from one read: the cursor is the
-        // highest sequence among the rows returned, so a row written after
-        // the read is never passed over by the cursor this poll reports.
-        let entries = self.index.entries_since(since)?;
-        let new_cursor = entries
-            .iter()
-            .map(|entry| entry.row_version)
-            .max()
-            .unwrap_or(since);
+        // The rows are read a page at a time, so that requests reach the
+        // index between pages however many rows there are. The cursor is the
+        // highest sequence among the rows returned: a row written during or
+        // after the read has a higher one, so it is read in a later page or
+        // at the next poll, never passed over. A path written during the read
+        // may appear twice, its later state last.
+        let mut entries = Vec::new();
+        let mut new_cursor = since;
+        loop {
+            let page = self.index.entries_after(new_cursor, CHANGES_PAGE)?;
+            let short = page.len() < CHANGES_PAGE;
+            if let Some(last) = page.last() {
+                new_cursor = last.row_version;
+            }
+            entries.extend(page);
+            if short {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         let changes = entries
             .iter()
             .map(|entry| {
