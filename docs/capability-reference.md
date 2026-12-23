@@ -353,6 +353,7 @@ version 1; kind operation; needs `data:write`; scoped by `/folder`; offered on t
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `etag` | string or null | no | The version a conditional write names, when known. |
+| `id` | string or null | no | The id the node addresses the entry by, where it has one: the browser node lists a directory by passing its id as the folder. Absent on a node that addresses entries by folder and path. |
 | `kind` | string | yes | Whether an entry is a file or a directory. |
 | `mtime` | string or null | no | When it was last modified, as RFC 3339, when known. |
 | `name` | string | yes | The entry's own name. |
@@ -378,6 +379,7 @@ version 1; kind operation; needs `data:write`; scoped by `/folder`; offered on t
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `etag` | string or null | no | The version a conditional write names, when known. |
+| `id` | string or null | no | The id the node addresses the entry by, where it has one: the browser node lists a directory by passing its id as the folder. Absent on a node that addresses entries by folder and path. |
 | `kind` | string | yes | Whether an entry is a file or a directory. |
 | `mtime` | string or null | no | When it was last modified, as RFC 3339, when known. |
 | `name` | string | yes | The entry's own name. |
@@ -508,6 +510,7 @@ version 1; kind query; needs `status:read`; scoped by `/folder`; idempotent; off
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `etag` | string or null | no | The version a conditional write names, when known. |
+| `id` | string or null | no | The id the node addresses the entry by, where it has one: the browser node lists a directory by passing its id as the folder. Absent on a node that addresses entries by folder and path. |
 | `kind` | string | yes | Whether an entry is a file or a directory. |
 | `mtime` | string or null | no | When it was last modified, as RFC 3339, when known. |
 | `name` | string | yes | The entry's own name. |
@@ -653,6 +656,22 @@ version 1; kind operation; needs `grant:admin`; confirmation; destructive; idemp
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `revoked` | boolean | yes | The grant was there and is gone. |
+
+## `node.identity`
+
+Show this node's device id. The device id peers know this node by. It needs a P2P backend, and the identity is created the first time anything uses it.
+
+version 1; kind query; needs `status:read`; idempotent; offered on the command line and over local MCP only.
+
+**Input**
+
+None.
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `device_id` | string | yes | The id peers know this node by. |
 
 ## `node.status`
 

@@ -974,6 +974,19 @@ cascade folder search [OPTIONS] [FOLDER] [QUERY]
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 
+### `cascade node-identity`
+
+The device id peers know this node by. It needs a P2P backend, and the identity is created the first time anything uses it.
+
+```
+cascade node-identity [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
 ### `cascade status`
 
 Whether the Cascade daemon is running, and the backends it serves.

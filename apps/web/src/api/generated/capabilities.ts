@@ -150,6 +150,7 @@ export interface CapabilityMap {
     };
     output: {
       etag?: string | null;
+      id?: string | null;
       kind: "file" | "dir";
       mtime?: string | null;
       name: string;
@@ -166,6 +167,7 @@ export interface CapabilityMap {
     };
     output: {
       etag?: string | null;
+      id?: string | null;
       kind: "file" | "dir";
       mtime?: string | null;
       name: string;
@@ -243,6 +245,7 @@ export interface CapabilityMap {
     output: {
       entries: Array<{
         etag?: string | null;
+        id?: string | null;
         kind: "file" | "dir";
         mtime?: string | null;
         name: string;
@@ -262,6 +265,7 @@ export interface CapabilityMap {
     };
     output: {
       etag?: string | null;
+      id?: string | null;
       kind: "file" | "dir";
       mtime?: string | null;
       name: string;
@@ -371,6 +375,7 @@ export interface CapabilityMap {
     output: {
       entries: Array<{
         etag?: string | null;
+        id?: string | null;
         kind: "file" | "dir";
         mtime?: string | null;
         name: string;
