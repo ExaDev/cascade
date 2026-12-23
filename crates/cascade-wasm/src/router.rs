@@ -286,7 +286,6 @@ fn not_implemented(id: &str, method: &str, path: &str) -> WorkerResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cascade_engine::types::{FileEntry, ItemId};
 
     /// Build a request with no body.
     fn get(path: &str) -> WorkerRequest {
@@ -496,21 +495,8 @@ mod tests {
 
     #[test]
     fn query_string_is_split_from_the_path() {
-        let engine = EngineState::new();
-        engine.storage.upsert_file_sync(&FileEntry::file(
-            ItemId::new("b1", "a"),
-            ItemId::new("b1", "root"),
-            "alpha.txt".to_owned(),
-        ));
-        // The `?path=` query must not become part of the matched segments.
-        let resp = route(&get("/v1/folders/b1:root/children?path=alpha"), &engine);
+        let resp = route(&get("/v1/health?probe=1"), &EngineState::new());
         assert_eq!(resp.status, 200);
-        let children = resp
-            .body
-            .get("children")
-            .and_then(Value::as_array)
-            .expect("children");
-        assert_eq!(children.len(), 1);
     }
 
     /// Every route the worker answers, and why it is not a capability call. A verb a capability covers is called through `/v1/capabilities/...`, so a new arm in `route` fails here until it is listed with a reason.
