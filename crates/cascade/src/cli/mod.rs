@@ -400,8 +400,8 @@ pub enum Commands {
         #[arg(long, global = true, conflicts_with = "system")]
         user: bool,
 
-        /// Install into the machine-wide scope (requires elevation). Scaffolded
-        /// but not yet implemented — selecting it errors with guidance.
+        /// Install into the machine-wide scope (requires elevation). Linux only,
+        /// as a systemd system unit; macOS and Windows refuse it with guidance.
         #[arg(long, global = true)]
         system: bool,
 

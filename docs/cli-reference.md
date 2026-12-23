@@ -154,7 +154,7 @@ cascade service [OPTIONS] <COMMAND>
 | Argument | Required | Description |
 | --- | --- | --- |
 | `--user` | no | Install into the per-user scope (no administrator rights). This is the default; the flag is accepted for explicitness |
-| `--system` | no | Install into the machine-wide scope (requires elevation). Scaffolded but not yet implemented — selecting it errors with guidance |
+| `--system` | no | Install into the machine-wide scope (requires elevation). Linux only, as a systemd system unit; macOS and Windows refuse it with guidance |
 | `--mount-watch-url <MOUNT_WATCH_URL>` | no | Manage the supervisor that keeps this loopback WebDAV endpoint mounted (see cascade mount-watch) instead of the daemon; needs --mount-watch-dir |
 | `--mount-watch-dir <MOUNT_WATCH_DIR>` | no | The directory the supervised endpoint is mounted at; needs --mount-watch-url |
 

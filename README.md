@@ -96,10 +96,10 @@ make debug     # run the release binary with RUST_LOG=debug
 ### Run
 
 ```bash
-cascade backend add gdrive --name personal
+cascade backend-add gdrive --name personal
 cascade start
 cascade status
-cascade pin Documents/Accounts/
+cascade pin personal/Documents/Accounts/   # paths start with the backend's mount name
 cascade stop
 ```
 
@@ -108,10 +108,11 @@ cascade stop
 A replica keeps an ordinary directory, such as an Obsidian vault, in sync both ways with a folder of the shared tree, without a mount: the editor opens real files, and only the daemon talks to the network.
 
 ```bash
-cascade replica add ~/Notes --folder shared/notes   # every exclusion preset by default
+mkdir -p ~/Notes                                    # the directory must exist
+cascade replica add ~/Notes --folder personal/notes   # the folder starts with a backend's mount name; every exclusion preset by default
 cascade start                                       # replicas run with the daemon
 cascade replica status                              # tracked, pending, conflicts, last error
-cascade replica remove Notes                        # stops syncing; the directory is untouched
+cascade replica remove Notes                        # asks first (--yes skips); stops syncing, the directory is untouched
 ```
 
 A file changed on both sides is kept twice: the shared version at its path and the local one beside it as `<name>.sync-conflict-<time>-<device>.<ext>` (`--conflicts reject` leaves both sides as they are and reports the conflict instead). Credential files are never synced, and the other presets leave out version control metadata, coding agents' session state, Obsidian's trash and its per-device layout and cache. `docs/design.md` ("Replicas") has the details.
@@ -132,7 +133,7 @@ The scope is selected in this order: an explicit `--user` or `--system` flag, th
 
 If you installed via Homebrew, `brew services start cascade` works out of the box — the formula ships a `service` block that delegates to `cascade start`.
 
-The daemon exits cleanly with a log message when no backends are configured, so a freshly-installed service does not crash-loop before `cascade backend add` has been run.
+The daemon exits cleanly with a log message when no backends are configured, so a freshly-installed service does not crash-loop before `cascade backend-add` has been run.
 
 ### Keeping a mounted endpoint in place (macOS)
 
