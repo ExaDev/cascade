@@ -66,6 +66,10 @@ async fn files(inner: &Inner) -> Result<Vec<(String, FileEntry)>> {
         let (entry, live) = match change {
             Change::Created(entry) | Change::Updated { new: entry, .. } => (entry, true),
             Change::Deleted(entry) => (entry, false),
+            Change::Moved { from, to } => {
+                files.remove(from.id.native_id().trim_start_matches('/'));
+                (to, true)
+            }
         };
         let path = entry.id.native_id().trim_start_matches('/').to_owned();
         if live && !entry.is_dir {

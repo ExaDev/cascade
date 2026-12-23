@@ -765,7 +765,7 @@ async fn a_placement_pass_resolves_policy_once_per_directory() {
         policy: policy.clone(),
     })
     .unwrap();
-    let mesh = composite.child("mesh").unwrap().backend.clone();
+    let mesh = composite.inner.child("mesh").unwrap().backend.clone();
     for name in ["a/1", "a/2", "a/3", "b/1", "b/2"] {
         let (parent, file) = name.split_once('/').unwrap();
         mesh.upload(
