@@ -187,7 +187,7 @@ async fn handle_key(
             if let Some(path) = app.selected_path() {
                 let input = serde_json::json!({"path_glob": path});
                 match capabilities::call_local(registry, "pin.remove", input).await {
-                    Ok(result) if result["changed"] == true => {
+                    Ok(result) if result.get("changed") == Some(&serde_json::Value::Bool(true)) => {
                         app.message = format!("unpinned {path}");
                     }
                     Ok(_) => app.message = format!("not pinned: {path}"),

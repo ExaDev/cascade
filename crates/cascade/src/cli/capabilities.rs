@@ -281,7 +281,10 @@ pub async fn call_local(
         Outcome::Success(value) => Ok(value),
         Outcome::Error(error) => Err(anyhow!(
             "{}",
-            error["message"].as_str().unwrap_or("the capability failed")
+            error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("the capability failed")
         )),
         Outcome::Unknown(_) => Err(anyhow!("the outcome is unknown")),
     }
