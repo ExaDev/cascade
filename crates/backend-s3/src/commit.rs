@@ -110,7 +110,10 @@ impl S3Backend {
             .unwrap_or(&key)
             .to_owned();
         let parent_key = self.key_for_path(commit.path.parent().unwrap_or_else(|| Path::new("/")));
-        let parent_id = cascade_engine::types::ItemId::new(&self.backend_id, &parent_key);
+        let parent_id = cascade_engine::types::ItemId::new(
+            &self.backend_id,
+            cascade_engine::backend::native_id_of_path(&parent_key),
+        );
         let size = commit.content.len();
         Ok(Committed {
             entry: self.object_entry(&key, &name, size, Some(Utc::now()), &parent_id),

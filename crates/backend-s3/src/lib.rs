@@ -28,7 +28,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cascade_engine::backend::{Backend, BackendError};
+use cascade_engine::backend::{Backend, BackendError, entry_path_of_native_id, native_id_of_path};
 use cascade_engine::commit::{Commit, Committed, ContentVersion};
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use chrono::{DateTime, Utc};
@@ -649,7 +649,7 @@ impl S3Backend {
         last_modified: Option<DateTime<Utc>>,
         parent_id: &ItemId,
     ) -> FileEntry {
-        let id = ItemId::new(&self.backend_id, key);
+        let id = ItemId::new(&self.backend_id, native_id_of_path(key));
         let mut entry =
             FileEntry::file(id, parent_id.clone(), name.to_string()).with_size(Some(size));
         entry.mod_time = last_modified;
@@ -719,7 +719,7 @@ fn parse_list_response(
                 .trim_end_matches('/');
 
             if !name.is_empty() && !name.contains('/') {
-                let id = ItemId::new(backend_id, key);
+                let id = ItemId::new(backend_id, native_id_of_path(key));
                 let mut entry =
                     FileEntry::file(id, parent_id.clone(), name.to_string()).with_size(Some(size));
                 entry.mod_time = last_modified;
@@ -739,7 +739,7 @@ fn parse_list_response(
             .trim_end_matches('/');
 
         if !name.is_empty() && !name.contains('/') {
-            let id = ItemId::new(backend_id, prefix);
+            let id = ItemId::new(backend_id, native_id_of_path(prefix));
             entries.push(FileEntry::dir(id, parent_id.clone(), name.to_string()));
         }
         Ok(())
@@ -782,7 +782,7 @@ fn parse_flat_list_response(
                 .unwrap_or(relative);
 
             if !name.is_empty() {
-                let id = ItemId::new(backend_id, key);
+                let id = ItemId::new(backend_id, native_id_of_path(key));
                 let mut entry =
                     FileEntry::file(id, parent_id.clone(), name.to_string()).with_size(Some(size));
                 entry.mod_time = last_modified;
@@ -838,7 +838,7 @@ fn parse_head_response(
         .and_then(|s| DateTime::parse_from_rfc2822(s).ok())
         .map(|dt| dt.with_timezone(&Utc));
 
-    let id = ItemId::new(backend_id, key);
+    let id = ItemId::new(backend_id, native_id_of_path(key));
     let mut entry = FileEntry::file(id, parent_id.clone(), name.to_string()).with_size(Some(size));
     entry.mod_time = last_modified;
     entry
@@ -904,7 +904,7 @@ impl Backend for S3Backend {
 
         let parent_path = path.parent().unwrap_or_else(|| Path::new("/"));
         let parent_key = self.key_for_path(parent_path);
-        let parent_id = ItemId::new(&self.backend_id, &parent_key);
+        let parent_id = ItemId::new(&self.backend_id, native_id_of_path(&parent_key));
 
         let resp = self.signed_request("HEAD", &url, &[], &[], &[]).await?;
         if resp.status == 404 {
@@ -922,7 +922,7 @@ impl Backend for S3Backend {
     }
 
     async fn download(&self, file: &FileEntry) -> anyhow::Result<Vec<u8>> {
-        let key = file.id.native_id();
+        let key = entry_path_of_native_id(file.id.native_id());
         let url = self.object_url(key);
 
         let resp = self.signed_request("GET", &url, &[], &[], &[]).await?;
@@ -946,7 +946,7 @@ impl Backend for S3Backend {
             return Ok(Vec::new());
         }
 
-        let key = file.id.native_id();
+        let key = entry_path_of_native_id(file.id.native_id());
         let url = self.object_url(key);
 
         let end = offset.saturating_add(u64::from(length)).saturating_sub(1);
@@ -1021,7 +1021,7 @@ impl Backend for S3Backend {
 
         let parent_path = path.parent().unwrap_or_else(|| Path::new("/"));
         let parent_key = self.key_for_path(parent_path);
-        let parent_id = ItemId::new(&self.backend_id, &parent_key);
+        let parent_id = ItemId::new(&self.backend_id, native_id_of_path(&parent_key));
 
         let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
 
@@ -1035,6 +1035,7 @@ impl Backend for S3Backend {
     }
 
     fn path_of_native_id(&self, native_id: &str) -> Option<std::path::PathBuf> {
+        let native_id = entry_path_of_native_id(native_id);
         let key = self.config.prefix.as_ref().map_or(native_id, |prefix| {
             native_id
                 .strip_prefix(prefix.as_str())
@@ -1049,7 +1050,7 @@ impl Backend for S3Backend {
     }
 
     async fn update(&self, file_id: &FileId, data: &[u8]) -> anyhow::Result<FileEntry> {
-        let key = file_id.native_id();
+        let key = entry_path_of_native_id(file_id.native_id());
         let url = self.object_url(key);
 
         if data.len() > MULTIPART_THRESHOLD {
@@ -1072,7 +1073,7 @@ impl Backend for S3Backend {
         let parent_key = key
             .rsplit_once('/')
             .map_or_else(String::new, |(prefix, _)| prefix.to_owned());
-        let parent_id = ItemId::new(&self.backend_id, &parent_key);
+        let parent_id = ItemId::new(&self.backend_id, native_id_of_path(&parent_key));
         let name = key.rsplit('/').next().unwrap_or(key).to_string();
 
         Ok(self.object_entry(key, &name, size, Some(Utc::now()), &parent_id))
@@ -1095,19 +1096,19 @@ impl Backend for S3Backend {
 
         let parent_path = path.parent().unwrap_or_else(|| Path::new("/"));
         let parent_key = self.key_for_path(parent_path);
-        let parent_id = ItemId::new(&self.backend_id, &parent_key);
+        let parent_id = ItemId::new(&self.backend_id, native_id_of_path(&parent_key));
 
         tracing::debug!(path = %path.display(), "created S3 directory marker");
 
         Ok(FileEntry::dir(
-            ItemId::new(&self.backend_id, &key),
+            ItemId::new(&self.backend_id, native_id_of_path(&key)),
             parent_id,
             name,
         ))
     }
 
     async fn delete(&self, file: &FileEntry) -> anyhow::Result<()> {
-        let key = file.id.native_id();
+        let key = entry_path_of_native_id(file.id.native_id());
         let url = self.object_url(key);
 
         let resp = self.signed_request("DELETE", &url, &[], &[], &[]).await?;
@@ -1149,7 +1150,7 @@ impl Backend for S3Backend {
 
         let parent_path = dst.parent().unwrap_or_else(|| Path::new("/"));
         let parent_key = self.key_for_path(parent_path);
-        let parent_id = ItemId::new(&self.backend_id, &parent_key);
+        let parent_id = ItemId::new(&self.backend_id, native_id_of_path(&parent_key));
 
         let head_resp = self.signed_request("HEAD", &dst_url, &[], &[], &[]).await?;
         let head_resp = Self::check_response(head_resp)?;
@@ -1217,7 +1218,7 @@ impl S3Backend {
     pub async fn list(&self, path: &Path) -> anyhow::Result<Vec<FileEntry>> {
         let list_prefix = self.list_prefix_for_path(path);
         let parent_key = self.key_for_path(path);
-        let parent_id = ItemId::new(&self.backend_id, &parent_key);
+        let parent_id = ItemId::new(&self.backend_id, native_id_of_path(&parent_key));
 
         let base_url = self.list_base_url();
         let mut entries = Vec::new();
@@ -1334,6 +1335,15 @@ impl S3Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_named_root_never_takes_the_root_id() {
+        let xml = "<ListBucketResult><Contents><Key>root</Key><Size>1</Size></Contents></ListBucketResult>";
+        let parent = ItemId::new("s3", "/");
+        let (flat, _) = parse_flat_list_response(xml, "s3", "", &parent).unwrap();
+        assert_eq!(flat[0].id, ItemId::new("s3", "/root"));
+        assert_eq!(flat[0].name, "root");
+    }
 
     fn make_config(extra: &[(&str, &str)]) -> toml::Value {
         let mut table = toml::map::Map::new();

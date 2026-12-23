@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cascade_engine::backend::{Backend, BackendError};
+use cascade_engine::backend::{entry_path_of_native_id, native_id_of_path};
 use cascade_engine::commit::{Commit, Committed, ContentVersion, Fence};
 use cascade_engine::digest::ContentDigest;
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
@@ -259,11 +260,14 @@ impl LocalBackend {
             .unwrap_or("")
             .to_string();
 
-        let id = ItemId::new(&self.id, &state.path);
+        let id = ItemId::new(&self.id, native_id_of_path(&state.path));
         let parent_id = if parent_relative.as_os_str().is_empty() {
             ItemId::new(&self.id, "/")
         } else {
-            ItemId::new(&self.id, parent_relative.to_string_lossy().as_ref())
+            ItemId::new(
+                &self.id,
+                native_id_of_path(parent_relative.to_string_lossy().as_ref()),
+            )
         };
 
         let mut entry = if is_dir {
@@ -292,11 +296,14 @@ impl LocalBackend {
             .unwrap_or("")
             .to_string();
 
-        let id = ItemId::new(&self.id, relative_path);
+        let id = ItemId::new(&self.id, native_id_of_path(relative_path));
         let parent_id = if parent_relative.as_os_str().is_empty() {
             ItemId::new(&self.id, "/")
         } else {
-            ItemId::new(&self.id, parent_relative.to_string_lossy().as_ref())
+            ItemId::new(
+                &self.id,
+                native_id_of_path(parent_relative.to_string_lossy().as_ref()),
+            )
         };
 
         FileEntry::dir(id, parent_id, name)
@@ -469,7 +476,7 @@ impl Backend for LocalBackend {
     }
 
     async fn download(&self, file: &FileEntry) -> anyhow::Result<Vec<u8>> {
-        let relative = file.id.native_id();
+        let relative = entry_path_of_native_id(file.id.native_id());
         let abs = self.root.join(relative);
 
         if !abs.exists() {
@@ -488,7 +495,7 @@ impl Backend for LocalBackend {
         offset: u64,
         length: u32,
     ) -> anyhow::Result<Vec<u8>> {
-        let relative = file.id.native_id();
+        let relative = entry_path_of_native_id(file.id.native_id());
         let abs = self.root.join(relative);
 
         if !abs.exists() {
@@ -590,7 +597,9 @@ impl Backend for LocalBackend {
     }
 
     fn path_of_native_id(&self, native_id: &str) -> Option<PathBuf> {
-        Some(PathBuf::from(native_id.trim_start_matches('/')))
+        Some(PathBuf::from(
+            entry_path_of_native_id(native_id).trim_start_matches('/'),
+        ))
     }
 
     /// Checked and removed under the root's commit lock, as a commit is.
@@ -621,7 +630,7 @@ impl Backend for LocalBackend {
     }
 
     async fn update(&self, file_id: &FileId, data: &[u8]) -> anyhow::Result<FileEntry> {
-        let relative = file_id.native_id();
+        let relative = entry_path_of_native_id(file_id.native_id());
         let full_path = self.root.join(relative);
 
         if let Some(parent) = full_path.parent() {
@@ -649,10 +658,10 @@ impl Backend for LocalBackend {
             .and_then(|p| p.to_str())
             .unwrap_or("")
             .to_string();
-        let parent_id = ItemId::new(&self.id, &parent_relative);
+        let parent_id = ItemId::new(&self.id, native_id_of_path(&parent_relative));
 
         Ok(FileEntry {
-            id: ItemId::new(&self.id, relative),
+            id: ItemId::new(&self.id, native_id_of_path(relative)),
             parent_id,
             // Path defaults to name at this phase; later phases thread the
             // mount-prefixed VFS path through the local backend entry.
@@ -685,7 +694,7 @@ impl Backend for LocalBackend {
             anyhow::bail!("local backend is in upload-only mode");
         }
 
-        let relative = file.id.native_id();
+        let relative = entry_path_of_native_id(file.id.native_id());
         let abs = self.root.join(relative);
 
         if abs.is_dir() {
@@ -917,6 +926,38 @@ mod tests {
         let config = make_config(dir.path().to_str().unwrap(), &[("mode", "invalid")]);
         let err = create_backend(&config).err().unwrap();
         assert!(err.to_string().contains("unknown"));
+    }
+
+    #[tokio::test]
+    async fn an_entry_named_root_never_takes_the_root_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = make_config(dir.path().to_str().unwrap(), &[]);
+        let backend = create_backend(&config).unwrap();
+        let made = backend.create_dir(Path::new("root")).await.unwrap();
+        assert!(
+            !backend.is_root_native_id(made.id.native_id()),
+            "{}",
+            made.id.0
+        );
+
+        let nested = backend
+            .upload(
+                Path::new("root/a.txt"),
+                b"nested",
+                &FileId(made.id.0.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nested.parent_id, made.id);
+        assert_eq!(backend.download(&nested).await.unwrap(), b"nested");
+
+        let top = backend
+            .list_children(backend.root_native_id())
+            .await
+            .unwrap();
+        assert_eq!(top[0].id, made.id);
+        let inside = backend.list_children(made.id.native_id()).await.unwrap();
+        assert_eq!(inside[0].parent_id, made.id);
     }
 
     #[tokio::test]
