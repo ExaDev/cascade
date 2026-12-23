@@ -337,7 +337,7 @@ impl<R: RuntimeHandle> SyncRunner<R> {
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        let outcome = self.apply_changes(mounted, parked, &changes, cycle).await;
+        let outcome = self.apply_changes(mounted, parked, changes, cycle).await;
 
         self.storage
             .set_parked(backend_id, &outcome.parked)
@@ -418,7 +418,7 @@ impl<R: RuntimeHandle> SyncRunner<R> {
         &self,
         mounted: &MountedRunnerBackend,
         parked: Vec<ParkedChange>,
-        changes: &[Change],
+        changes: Vec<Change>,
         cycle: u64,
     ) -> ApplyOutcome {
         let mut pending: Vec<Pending> = parked
@@ -434,8 +434,8 @@ impl<R: RuntimeHandle> SyncRunner<R> {
                     failure: None,
                 }
             })
-            .chain(changes.iter().map(|change| Pending {
-                change: change.clone(),
+            .chain(changes.into_iter().map(|change| Pending {
+                change,
                 scheduled: true,
                 waits_for_parent: false,
                 record: None,

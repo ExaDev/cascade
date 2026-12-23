@@ -52,7 +52,7 @@
 //!   has not yet recorded its first batch. Same fallback as
 //!   [`ChangeQueryResult::Evicted`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use crate::observers::{Listener, Observers};
@@ -66,6 +66,11 @@ use crate::types::{Change, FileEntry, ItemId};
 /// per-parent cap costs ~200KB — well within the memory budget for the
 /// hundreds of parents a normal Finder window touches.
 pub const PER_PARENT_CAPACITY: usize = 1024;
+
+/// Maximum number of events retained per backend across every parent.
+///
+/// The per-parent cap alone bounds nothing on a tree with many directories: a sync that touches each of them keeps every change. Past this total the oldest event of the backend is dropped, and a caller that needed it gets [`ChangeQueryResult::Evicted`] or [`ChangeQueryResult::Unknown`], as it would past the per-parent cap.
+pub const PER_BACKEND_CAPACITY: usize = 16 * PER_PARENT_CAPACITY;
 
 /// A change event tagged with the backend-monotonic sequence number used
 /// to drive incremental delta queries.
@@ -92,8 +97,10 @@ pub struct StampedChange {
 struct BackendChangeState {
     /// Next sequence number to allocate for this backend.
     next_seq: u64,
-    /// Per-parent ring buffers, keyed by the parent's [`ItemId`].
+    /// Per-parent ring buffers, keyed by the parent's [`ItemId`]. A parent with no retained event has no entry.
     by_parent: HashMap<ItemId, VecDeque<StampedChange>>,
+    /// The parent of every retained event by sequence, so the backend's oldest is found without a scan.
+    by_seq: BTreeMap<u64, ItemId>,
     /// What the sync runner has done for this backend.
     progress: SyncProgress,
 }
@@ -190,11 +197,30 @@ impl BackendChangeState {
     }
 
     fn push_event(&mut self, parent: ItemId, event: StampedChange) {
+        self.by_seq.insert(event.seq, parent.clone());
         let buffer = self.by_parent.entry(parent).or_default();
-        if buffer.len() >= PER_PARENT_CAPACITY {
-            buffer.pop_front();
+        if buffer.len() >= PER_PARENT_CAPACITY
+            && let Some(dropped) = buffer.pop_front()
+        {
+            self.by_seq.remove(&dropped.seq);
         }
         buffer.push_back(event);
+        if self.by_seq.len() > PER_BACKEND_CAPACITY {
+            self.drop_oldest();
+        }
+    }
+
+    /// Drop the backend's oldest retained event, and its parent's buffer once that is empty.
+    fn drop_oldest(&mut self) {
+        let Some((_, parent)) = self.by_seq.pop_first() else {
+            return;
+        };
+        if let Some(buffer) = self.by_parent.get_mut(&parent) {
+            buffer.pop_front();
+            if buffer.is_empty() {
+                self.by_parent.remove(&parent);
+            }
+        }
     }
 }
 
@@ -502,6 +528,31 @@ mod tests {
             ChangeQueryResult::Delta { .. } => {}
             other => panic!("expected Delta for in-range since, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn retained_events_are_bounded_across_parents() {
+        let feed = ChangeFeed::new();
+        let changes: Vec<Change> = (0..PER_BACKEND_CAPACITY + 3)
+            .map(|index| {
+                let name = format!("file-{index}.txt");
+                let parent = format!("dir-{index}");
+                Change::Created(make_entry("scripted", &name, &parent, &name))
+            })
+            .collect();
+        feed.record("scripted", &changes);
+
+        {
+            let state = feed.read_state();
+            let backend = &state["scripted"];
+            assert_eq!(backend.by_seq.len(), PER_BACKEND_CAPACITY);
+            assert_eq!(backend.by_parent.len(), PER_BACKEND_CAPACITY);
+        }
+        let dropped = ItemId::new("scripted", "dir-0");
+        assert!(matches!(
+            feed.parent_changes_since("scripted", &dropped, None),
+            ChangeQueryResult::Unknown
+        ));
     }
 
     #[tokio::test]
