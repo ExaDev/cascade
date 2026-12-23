@@ -101,18 +101,20 @@ impl std::fmt::Debug for StateDb {
     }
 }
 
-#[cfg(feature = "native")]
 /// The query behind [`StateDb::list_children`], run for every directory listed.
+#[cfg(feature = "native")]
 const LIST_CHILDREN_SQL: &str =
     "SELECT id, parent_id, name, path, is_dir, size, mime_type, mod_time, remote_hash
              FROM files WHERE parent_id = ?1";
 
 /// The query behind [`StateDb::list_dirty_files`], run every sync cycle.
+#[cfg(feature = "native")]
 const LIST_DIRTY_SQL: &str = "SELECT id, backend_id, path, parent_id, name, is_dir, size,
                     mime_type, mod_time, remote_hash, local_path
              FROM files WHERE dirty = TRUE
              ORDER BY path ASC";
 
+#[cfg(feature = "native")]
 impl StateDb {
     /// Open (or create) the state database at the given path.
     /// Creates the directory and initialises the schema if needed.

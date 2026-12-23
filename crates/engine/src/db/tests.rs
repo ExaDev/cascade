@@ -576,10 +576,9 @@ fn per_request_queries_of_files_do_not_scan_the_table() {
             .map(Result::unwrap)
             .collect();
         // A scan of the partial index of dirty rows reads only dirty rows.
-        let scans: Vec<&String> = plan
+        let scans = plan
             .iter()
-            .filter(|step| step.starts_with("SCAN f") && !step.contains("idx_files_dirty"))
-            .collect();
-        assert!(scans.is_empty(), "{sql}: {plan:?}");
+            .any(|step| step.starts_with("SCAN f") && !step.contains("idx_files_dirty"));
+        assert!(!scans, "{sql}: {plan:?}");
     }
 }
