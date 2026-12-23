@@ -540,6 +540,9 @@ async fn handle_propfind(state: &AppState, path: &str, headers: &HeaderMap) -> R
         }
     }
 
+    // A mount point's own item carries the backend's root id. Its children are the backend's top level, which the branch for a mount path lists under the root alias.
+    let target = target.filter(|t| t.id.native_id() != "/");
+
     // Find children, expanding directories on demand if not already
     // fully hydrated this session. Trusting the in-memory items map
     // alone is unsafe: a sync cycle may have inserted a handful of
