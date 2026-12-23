@@ -19,6 +19,9 @@ TARGET_DIR="target/wasm32-unknown-unknown/release"
 WASM_INPUT="${TARGET_DIR}/cascade_wasm.wasm"
 OUT_DIR="crates/cascade-wasm/pkg"
 
+# The browser downloads and precaches this module, so it is optimised for size. Set here, not in Cargo.toml, so native release builds keep their profile.
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_LTO=true CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_STRIP=true
+
 echo "Building cascade-wasm (wasm32-unknown-unknown, release)..."
 "$CARGO" build -p cascade-wasm --target wasm32-unknown-unknown --release
 

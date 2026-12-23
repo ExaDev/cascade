@@ -36,7 +36,8 @@ jobs:
     timeout-minutes: 5
     outputs:
       web: ${{ steps.check.outputs.web }}
-      ios: ${{ steps.ios.outputs.ios }}
+      ios: ${{ steps.linked.outputs.ios }}
+      wasm: ${{ steps.linked.outputs.wasm }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -65,13 +66,14 @@ jobs:
             echo "web=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # The iOS app links cascade-ffi, so the iOS jobs (the longest on the macOS runners, which an account gets few of at once) run only for a change to that crate, a workspace crate it is built from, or the app and its build. A pull request is compared with its base. A push is compared with the last release, not the previous push, whose run may have been superseded before its iOS jobs ran. A manual run always builds them. No release job depends on them.
-      - id: ios
+      # The iOS app links cascade-ffi and the PWA loads cascade-wasm, so their jobs run only for a change to that crate, a workspace crate it is built from, or what builds it. The iOS jobs are the longest on the macOS runners, which an account gets few of at once. A pull request is compared with its base. A push is compared with the last release, not the previous push, whose run may have been superseded before these jobs ran. A manual run always builds them. No release job depends on them.
+      - id: linked
         shell: bash
         run: |
           case "${{ github.event_name }}" in
             workflow_dispatch)
               echo "ios=true" >> "$GITHUB_OUTPUT"
+              echo "wasm=true" >> "$GITHUB_OUTPUT"
               exit 0
               ;;
             pull_request)
@@ -81,18 +83,25 @@ jobs:
               range="$(git describe --tags --match 'cascade-v*' --abbrev=0)..HEAD"
               ;;
           esac
-          mapfile -t crates < <(cargo tree -p cascade-ffi --target aarch64-apple-ios --edges normal,build --prefix none --format '{p}' \
-            | sed -n "s|.*($PWD/\(crates/[^)]*\)).*|\1|p" | sort -u)
-          # An empty list would skip the jobs for a change to the crates, so it is a failure.
-          (( ${#crates[@]} > 0 ))
-          changed=$(git diff --name-only "$range" -- \
-            "${crates[@]}" swift/ tools/uniffi-bindgen/ scripts/ios-simulator-destination.py \
-            Cargo.toml Cargo.lock rust-toolchain.toml .github/workflows/ci.yml)
-          if [[ -n "$changed" ]]; then
-            echo "ios=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ios=false" >> "$GITHUB_OUTPUT"
-          fi
+          # linked <output> <package> <target> <other paths>...
+          linked() {
+            local output=$1 package=$2 target=$3 tree changed
+            shift 3
+            tree=$(cargo tree -p "$package" --target "$target" --edges normal,build --prefix none --format '{p}')
+            local -a crates
+            mapfile -t crates < <(sed -n "s|.*($PWD/\(crates/[^)]*\)).*|\1|p" <<< "$tree" | sort -u)
+            # An empty list would skip the jobs for a change to the crates, so it is a failure.
+            (( ${#crates[@]} > 0 ))
+            changed=$(git diff --name-only "$range" -- "${crates[@]}" "$@" \
+              Cargo.toml Cargo.lock rust-toolchain.toml .github/workflows/ci.yml)
+            if [[ -n "$changed" ]]; then
+              echo "$output=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "$output=false" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          linked ios cascade-ffi aarch64-apple-ios swift/ tools/uniffi-bindgen/ scripts/ios-simulator-destination.py
+          linked wasm cascade-wasm wasm32-unknown-unknown scripts/build-wasm.sh
 
   # Lints the browser crates against the wasm32 target. The host clippy in
   # `check` cannot see wasm-only code paths (and the crate-root test-cfg allow
@@ -1209,39 +1218,6 @@ jobs:
       - name: Unit tests
         run: pnpm run test:run
         working-directory: apps/web
-
-  pwa-build:
-    name: PWA build
-    needs: [changes, pwa-check]
-    if: needs.changes.outputs.web == 'true'
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
-        with:
-          version: 11
-      - name: Cache node_modules
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ~/.pnpm-store
-          key: pnpm-${{ runner.os }}-${{ hashFiles('apps/web/pnpm-lock.yaml') }}
-          restore-keys: pnpm-${{ runner.os }}-
-      - name: Install dependencies
-        run: pnpm install
-        working-directory: apps/web
-      - name: Ensure WASM placeholder
-        run: rm -f public/wasm && mkdir -p public/wasm
-        working-directory: apps/web
-      - name: Build
-        run: pnpm run build
-        working-directory: apps/web
-      - name: Upload dist artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: pwa-dist
-          path: apps/web/dist/
-          retention-days: 1
 
   release:
     name: Release
@@ -3085,9 +3061,10 @@ jobs:
   # ── GitHub Pages (was .github/workflows/pages.yml) ──────────────────
 
   pages-build:
-    name: Build PWA for Pages
+    name: PWA build
     needs: [changes]
-    if: needs.changes.outputs.web == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    # On pull requests too: only a build with the real wasm module can fail on its size.
+    if: needs.changes.outputs.web == 'true' || needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -3125,6 +3102,7 @@ jobs:
         working-directory: apps/web
         run: pnpm build
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: apps/web/dist
@@ -3132,7 +3110,7 @@ jobs:
   pages-deploy:
     name: Deploy to GitHub Pages
     needs: [pages-build]
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       pages: write
