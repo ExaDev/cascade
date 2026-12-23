@@ -181,7 +181,7 @@ async fn through_the_durable_runtime_a_retry_with_the_same_key_does_not_pin_twic
     let (runtime, _) = Runtime::open_limited(
         dispatcher,
         Arc::new(MemoryOperationStore::bounded(
-            StoreBounds::new(100, 1).unwrap(),
+            StoreBounds::new(100, 3_600).unwrap(),
             ports,
         )),
         RunningLimit::new(8, 8, Duration::from_mins(1)).unwrap(),

@@ -36,7 +36,7 @@ async fn service(node: &Arc<Node>) -> PeerService {
     let (runtime, _) = Runtime::open_limited(
         dispatcher,
         Arc::new(MemoryOperationStore::bounded(
-            StoreBounds::new(1_000, 1).unwrap(),
+            StoreBounds::new(1_000, 3_600).unwrap(),
             ports,
         )),
         RunningLimit::new(64, 64, Duration::from_mins(10)).unwrap(),

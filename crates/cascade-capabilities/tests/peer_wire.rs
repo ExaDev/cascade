@@ -49,7 +49,7 @@ async fn a_peer_calls_a_capability_over_the_node_protocol_as_the_device_it_prove
     let (runtime, _) = Runtime::open_limited(
         dispatcher,
         Arc::new(MemoryOperationStore::bounded(
-            StoreBounds::new(1_000, 1).unwrap(),
+            StoreBounds::new(1_000, 3_600).unwrap(),
             ports,
         )),
         RunningLimit::new(64, 64, Duration::from_mins(10)).unwrap(),
