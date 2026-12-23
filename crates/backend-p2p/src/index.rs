@@ -1760,7 +1760,7 @@ mod tests {
         assert_ne!(idx.index_id().unwrap(), 0);
     }
 
-    /// SQLite virtual machine steps spent walking directories since the index was opened.
+    /// `SQLite` virtual machine steps spent walking directories since the index was opened.
     fn listing_steps(idx: &FolderIndex) -> i32 {
         idx.with_conn(|conn| {
             Ok(conn
