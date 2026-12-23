@@ -550,15 +550,42 @@ mod tests {
 
     /// Every route the worker answers, and why it is not a capability call. A verb a capability covers is called through `/v1/capabilities/...`, so a new arm in `route` fails here until it is listed with a reason.
     const ROUTES_THAT_ARE_NOT_CAPABILITIES: &[(&str, &str)] = &[
-        (r#""GET", ["health"] | ["v1", "health"]"#, "liveness, answered before any caller exists"),
-        (r#""GET", ["v1", "capabilities"]"#, "what this browser supports"),
-        (r#""POST", ["v1", "capabilities", name, version, "call"]"#, "the capability route itself"),
-        (r#""GET", ["v1", "session"]"#, "the sign-ins and file handles the page holds"),
-        (r#""GET", ["v1", "backends"]"#, "which browser file handles the page holds"),
-        (r#""POST", ["v1", "backends"]"#, "registers a browser file handle"),
-        (r#""DELETE", ["v1", "backends", id]"#, "drops a browser file handle"),
-        (r#""POST", ["v1", "auth", "gdrive"]"#, "the sign-in flow the main thread runs"),
-        (r#""POST", ["v1", "fsaccess", "pick"]"#, "a file picker only the main thread can open"),
+        (
+            r#""GET", ["health"] | ["v1", "health"]"#,
+            "liveness, answered before any caller exists",
+        ),
+        (
+            r#""GET", ["v1", "capabilities"]"#,
+            "what this browser supports",
+        ),
+        (
+            r#""POST", ["v1", "capabilities", name, version, "call"]"#,
+            "the capability route itself",
+        ),
+        (
+            r#""GET", ["v1", "session"]"#,
+            "the sign-ins and file handles the page holds",
+        ),
+        (
+            r#""GET", ["v1", "backends"]"#,
+            "which browser file handles the page holds",
+        ),
+        (
+            r#""POST", ["v1", "backends"]"#,
+            "registers a browser file handle",
+        ),
+        (
+            r#""DELETE", ["v1", "backends", id]"#,
+            "drops a browser file handle",
+        ),
+        (
+            r#""POST", ["v1", "auth", "gdrive"]"#,
+            "the sign-in flow the main thread runs",
+        ),
+        (
+            r#""POST", ["v1", "fsaccess", "pick"]"#,
+            "a file picker only the main thread can open",
+        ),
     ];
 
     #[test]
