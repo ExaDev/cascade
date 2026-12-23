@@ -1,11 +1,7 @@
 //! CLI implementations for the backend commands. Pinning and the cache are capabilities, so their commands are derived from the registry in `capabilities.rs`.
 
 use anyhow::Result;
-use cascade_engine::cache::manager::CacheManager;
-use cascade_engine::cache::manager::CacheManagerConfig;
 use cascade_engine::db::StateDb;
-use cascade_engine::portable::native::{SqliteStorage, TokioRuntimeHandle};
-use std::sync::Arc;
 
 use super::CliContext;
 use cascade_node_config::{BackendConfig, CascadeConfig};
@@ -13,13 +9,6 @@ use cascade_node_config::{BackendConfig, CascadeConfig};
 /// Open the state database.
 fn open_db(ctx: &CliContext) -> Result<StateDb> {
     StateDb::open(&ctx.db_path)
-}
-
-/// Build a `CacheManager` over a freshly opened state database.
-pub fn make_manager(db: Arc<StateDb>) -> CacheManager<TokioRuntimeHandle> {
-    let runtime = TokioRuntimeHandle::current();
-    let storage = SqliteStorage::new(db, runtime.clone());
-    CacheManager::new(Arc::new(storage), runtime, CacheManagerConfig::default())
 }
 
 /// Add a backend configuration.
