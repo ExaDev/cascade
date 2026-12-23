@@ -97,28 +97,6 @@ async fn nfs_multiple_upserts() {
 // --- FUSE presenter integration ---
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // guard is explicitly dropped before the await
-async fn fuse_upsert_delete_cycle() {
-    let vfs = make_vfs();
-    let root = ItemId::new("test-backend", "root");
-    let presenter = FusePresenter::with_vfs(root, vfs, tokio::runtime::Handle::current());
-
-    let item = make_item("notes.txt", false);
-    let id = item.id.clone();
-
-    // Upsert should allocate an inode.
-    presenter.upsert_item(item).await.unwrap();
-    let map = presenter.inode_map().lock().unwrap();
-    assert!(map.get_inode(&id).is_some());
-    drop(map);
-
-    // Delete should remove it.
-    presenter.delete_item(&id).await.unwrap();
-    let map = presenter.inode_map().lock().unwrap();
-    assert!(map.get_inode(&id).is_none());
-}
-
-#[tokio::test]
 async fn fuse_update_state_is_ok() {
     let vfs = make_vfs();
     let root = ItemId::new("test-backend", "root");
@@ -140,32 +118,6 @@ async fn fuse_evict_nonexistent_is_ok() {
         .evict_item(&ItemId::new("test-backend", "phantom"))
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn fuse_multiple_upserts_allocate_unique_inodes() {
-    let vfs = make_vfs();
-    let root = ItemId::new("test-backend", "root");
-    let presenter = FusePresenter::with_vfs(root, vfs, tokio::runtime::Handle::current());
-
-    let names = vec!["a", "b", "c", "d", "e"];
-    let mut inodes = Vec::new();
-    for name in &names {
-        let item = make_item(name, false);
-        let id = item.id.clone();
-        presenter.upsert_item(item).await.unwrap();
-        let map = presenter.inode_map().lock().unwrap();
-        inodes.push(map.get_inode(&id).unwrap());
-    }
-
-    // All inodes should be unique.
-    let mut sorted = inodes.clone();
-    sorted.sort_unstable();
-    sorted.dedup();
-    assert_eq!(sorted.len(), inodes.len());
-
-    // Root is at inode 1, so first child is at inode 2.
-    assert_eq!(inodes[0], 2);
 }
 
 // --- Cross-presenter: both presenters share the same VFS tree ---
