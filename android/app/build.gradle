@@ -39,6 +39,10 @@ android {
 
     testOptions {
         unitTests.includeAndroidResources = true
+        // Robolectric downloads its Android jars itself, outside Gradle's repositories, so it needs the mirror from settings.gradle too: Maven Central rate-limits the IPs CI runners share.
+        unitTests.all {
+            systemProperty 'robolectric.dependency.repo.url', 'https://maven-central.storage-download.googleapis.com/maven2'
+        }
     }
 
     sourceSets {
