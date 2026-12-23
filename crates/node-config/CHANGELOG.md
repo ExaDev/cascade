@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.188](https://github.com/ExaDev/cascade/compare/cascade-node-config-v0.1.187...cascade-node-config-v0.1.188) - 2026-12-23
+
+### Added
+
+- *(capabilities)* replicas as capabilities
+
+### Other
+
+- release v0.1.187 [skip ci]
+- release v0.1.186 [skip ci]
+- release v0.1.185 [skip ci]
+- release v0.1.184 [skip ci]
+- release v0.1.183 [skip ci]
+- release v0.1.182 [skip ci]
+- release v0.1.181 [skip ci]
+- move the node's config.toml into its own crate
+
 ## [0.1.187](https://github.com/ExaDev/cascade/compare/cascade-node-config-v0.1.186...cascade-node-config-v0.1.187) - 2026-12-23
 
 ### Added
