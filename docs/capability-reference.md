@@ -62,6 +62,7 @@ version 1; kind operation; needs `data:write`; idempotent; offered on the comman
 | `skipped_dirs` | integer | yes | Directories the exclusions left out, never entered. |
 | `skipped_files` | integer | yes | Files the exclusions left out. |
 | `symlinks` | integer | yes | Symbolic links met and not followed. |
+| `unreachable` | string or null | no | Why the run stopped early because the shared tree stayed unreachable. Run it again once the server is back. |
 | `variants` | integer | yes | Files stored under `.hosts/<origin>/` because their path holds other bytes. |
 
 ## `audit.list`
