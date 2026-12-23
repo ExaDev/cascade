@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.189](https://github.com/ExaDev/cascade/compare/cascade-v0.1.188...cascade-v0.1.189) - 2026-12-23
+
+### Added
+
+- *(capabilities)* answer node.identity and call the registry from the TUI and the browser node
+
+### Fixed
+
+- *(presenter-fuse)* keep no per-item state in the presenter
+- *(cascade)* use mimalloc for the Linux daemon
+- *(cli)* read capability results without indexing
+- *(capabilities)* drop the helpers the removed callers left unused
+
+### Other
+
+- apply rustfmt
+
 ## [0.1.188](https://github.com/ExaDev/cascade/compare/cascade-v0.1.187...cascade-v0.1.188) - 2026-12-23
 
 ### Other
