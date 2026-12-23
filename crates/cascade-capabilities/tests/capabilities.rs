@@ -95,6 +95,7 @@ async fn the_registry_builds_and_declares_each_capability_once() {
             "grant.add",
             "grant.list",
             "grant.revoke",
+            "node.identity",
             "node.status",
             "peer.list",
             "pin.add",

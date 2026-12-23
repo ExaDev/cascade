@@ -4,8 +4,8 @@
 //! `cascade tui` opens an alternate-screen, raw-mode interface. The top pane
 //! shows daemon state and the configured backends; the bottom pane browses the
 //! VFS (descend into directories, ascend back out) and can pin or unpin the
-//! selected entry through the same `CacheManager` the `pin`/`unpin` commands
-//! use. No mount is involved — the TUI drives the engine directly, like
+//! selected entry through the capability registry, as the `pin`/`unpin` commands
+//! do. No mount is involved: browsing drives the engine directly, like
 //! `ls`/`cat`/`mkdir`.
 
 use std::io;
@@ -16,6 +16,7 @@ use anyhow::{Context as _, Result};
 use cascade_engine::db::StateDb;
 use cascade_engine::engine::NativeEngine;
 use cascade_engine::types::DirEntry;
+use herald::Dispatcher;
 use crossterm::ExecutableCommand;
 use crossterm::cursor::Hide;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
@@ -26,9 +27,8 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 
-use super::cache::make_manager;
 use super::files::{build_engine, list_dir};
-use super::{CliContext, daemon_lock};
+use super::{CliContext, capabilities, daemon_lock};
 
 type Term = io::Stdout;
 
@@ -36,6 +36,8 @@ type Term = io::Stdout;
 pub async fn run(ctx: &CliContext) -> Result<()> {
     let engine = build_engine(ctx).context("building engine for the TUI")?;
     let db = Arc::new(StateDb::open(&ctx.db_path).context("opening state database for the TUI")?);
+
+    let registry = capabilities::dispatcher(ctx.config_dir.clone())?;
 
     let mut terminal = setup_terminal()?;
     let mut app = App {
@@ -47,7 +49,7 @@ pub async fn run(ctx: &CliContext) -> Result<()> {
     };
     app.refresh(&engine).await;
 
-    let result = event_loop(&mut terminal, ctx, &engine, &db, &mut app).await;
+    let result = event_loop(&mut terminal, ctx, &engine, &db, &registry, &mut app).await;
     restore_terminal()?;
     result
 }
@@ -122,6 +124,7 @@ async fn event_loop(
     ctx: &CliContext,
     engine: &NativeEngine,
     db: &Arc<StateDb>,
+    registry: &Dispatcher,
     app: &mut App,
 ) -> Result<()> {
     while app.running {
@@ -132,7 +135,7 @@ async fn event_loop(
         let Event::Key(key) = event::read().context("reading a terminal event")? else {
             continue;
         };
-        handle_key(ctx, engine, db, app, key).await?;
+        handle_key(ctx, engine, registry, app, key).await?;
     }
     Ok(())
 }
@@ -141,7 +144,7 @@ async fn event_loop(
 async fn handle_key(
     ctx: &CliContext,
     engine: &NativeEngine,
-    db: &Arc<StateDb>,
+    registry: &Dispatcher,
     app: &mut App,
     key: KeyEvent,
 ) -> Result<()> {
@@ -173,19 +176,21 @@ async fn handle_key(
         }
         KeyCode::Char('p') => {
             if let Some(path) = app.selected_path() {
-                let manager = make_manager(db.clone());
-                match manager.pin(&path, true).await {
-                    Ok(()) => app.message = format!("pinned {path}"),
+                let input = serde_json::json!({"path_glob": path, "recursive": true});
+                match capabilities::call_local(registry, "pin.add", input).await {
+                    Ok(_) => app.message = format!("pinned {path}"),
                     Err(e) => app.message = format!("could not pin {path}: {e}"),
                 }
             }
         }
         KeyCode::Char('P') => {
             if let Some(path) = app.selected_path() {
-                let manager = make_manager(db.clone());
-                match manager.unpin(&path).await {
-                    Ok(true) => app.message = format!("unpinned {path}"),
-                    Ok(false) => app.message = format!("not pinned: {path}"),
+                let input = serde_json::json!({"path_glob": path});
+                match capabilities::call_local(registry, "pin.remove", input).await {
+                    Ok(result) if result["changed"] == true => {
+                        app.message = format!("unpinned {path}");
+                    }
+                    Ok(_) => app.message = format!("not pinned: {path}"),
                     Err(e) => app.message = format!("could not unpin {path}: {e}"),
                 }
             }

@@ -131,9 +131,9 @@ function WasmDashboard({ mode }: { mode: RuntimeMode }) {
         // The WASM engine returns different response shapes than the daemon
         // API, so we use rawRequest and validate locally.
         const [healthRes, backendsRes, capsRes] = await Promise.allSettled([
-          api.rawRequest('GET', '/health'),
-          api.rawRequest('GET', '/backends'),
-          api.rawRequest('GET', '/capabilities'),
+          api.rawRequest('GET', '/v1/health'),
+          api.rawRequest('GET', '/v1/backends'),
+          api.rawRequest('GET', '/v1/capabilities'),
         ]);
 
         if (healthRes.status === 'fulfilled' && healthRes.value.status === 200) {
