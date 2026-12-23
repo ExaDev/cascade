@@ -28,12 +28,12 @@ use cascade_engine::presenter::VfsPresenter;
 use cascade_engine::types::{CacheState, ItemId, VfsItem};
 use cascade_engine::vfs::VfsTree;
 
-use crate::inode::InodeMap;
-
 /// Directory used for cached file contents.
 const CACHE_DIR_NAME: &str = "cascade/cache";
 
-/// FUSE presenter wrapping an inode map and VFS tree reference.
+/// FUSE presenter over a VFS tree reference.
+///
+/// It keeps nothing per item: the mount resolves names through the VFS tree into its own [`ops::FuseOps`] state as the kernel asks, so what the sync runner reports has nothing to update here and would only accumulate.
 #[derive(Debug)]
 pub struct FusePresenter {
     /// The root `ItemId` for the VFS tree.
@@ -41,8 +41,6 @@ pub struct FusePresenter {
     root_id: ItemId,
     /// Mount point path.
     mount_point: PathBuf,
-    /// Inode map for translating between FUSE inodes and VFS `ItemIds`.
-    inode_map: Arc<std::sync::Mutex<InodeMap>>,
     /// VFS tree for resolving paths to backends.
     vfs: Arc<RwLock<VfsTree>>,
     /// Base directory for cached files.
@@ -72,13 +70,11 @@ impl FusePresenter {
         vfs: Arc<RwLock<VfsTree>>,
         runtime: tokio::runtime::Handle,
     ) -> Self {
-        let inode_map = Arc::new(std::sync::Mutex::new(InodeMap::new(root_id.clone())));
         let cache_dir = dirs_cache_dir();
         Self {
             root_id,
             mount_point: PathBuf::from("/mnt/cascade"),
             vfs,
-            inode_map,
             cache_dir,
             db: None,
             runtime,
@@ -118,12 +114,6 @@ impl FusePresenter {
         self
     }
 
-    /// Get a reference to the inode map (for testing).
-    #[must_use]
-    pub const fn inode_map(&self) -> &Arc<std::sync::Mutex<InodeMap>> {
-        &self.inode_map
-    }
-
     /// Compute the cached file path for an item.
     fn cache_path_for(&self, id: &ItemId) -> PathBuf {
         self.cache_dir.join(safe_filename(&id.0))
@@ -146,26 +136,11 @@ fn safe_filename(id: &str) -> String {
 impl VfsPresenter for FusePresenter {
     async fn upsert_item(&self, item: VfsItem) -> anyhow::Result<()> {
         tracing::debug!(id = %item.id, name = %item.name, "upsert_item");
-        let mut map = self
-            .inode_map
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Bind the item's `ItemId` to its VFS path in one allocation so the
-        // sync bookkeeping view and the path-keyed read view share an inode.
-        map.allocate_id_with_path(item.id, &item.path);
         Ok(())
     }
 
     async fn delete_item(&self, id: &ItemId) -> anyhow::Result<()> {
         tracing::debug!(id = %id, "delete_item");
-        // Remove from inode map.
-        {
-            let mut map = self
-                .inode_map
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.remove(id);
-        }
         // Remove any cached file on disk.
         let cache_path = self.cache_path_for(id);
         if cache_path.exists() {
@@ -440,58 +415,6 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(guard.is_none(), "session must start as None");
-    }
-
-    #[tokio::test]
-    async fn upsert_allocates_inode() -> anyhow::Result<()> {
-        let root = ItemId::new("gdrive", "root");
-        let presenter = FusePresenter::new(root, test_runtime_handle());
-        let item = VfsItem {
-            id: ItemId::new("gdrive", "file1"),
-            parent_id: ItemId::new("gdrive", "root"),
-            path: "gdrive/test.txt".to_string(),
-            name: "test.txt".to_string(),
-            is_dir: false,
-            size: Some(100),
-            mod_time: None,
-            cache_state: CacheState::Online,
-            mime_type: None,
-        };
-
-        presenter.upsert_item(item).await?;
-        let map = presenter
-            .inode_map()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(map.get_inode(&ItemId::new("gdrive", "file1")), Some(2));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn delete_removes_inode() -> anyhow::Result<()> {
-        let root = ItemId::new("gdrive", "root");
-        let presenter = FusePresenter::new(root, test_runtime_handle());
-        let id = ItemId::new("gdrive", "file1");
-
-        let item = VfsItem {
-            id: id.clone(),
-            parent_id: ItemId::new("gdrive", "root"),
-            path: "gdrive/test.txt".to_string(),
-            name: "test.txt".to_string(),
-            is_dir: false,
-            size: Some(100),
-            mod_time: None,
-            cache_state: CacheState::Online,
-            mime_type: None,
-        };
-        presenter.upsert_item(item).await?;
-        presenter.delete_item(&id).await?;
-        let map = presenter
-            .inode_map()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(map.get_inode(&id), None);
-        Ok(())
     }
 
     #[tokio::test]
