@@ -77,6 +77,7 @@ impl Home {
             .env("CASCADE_PRESENTER", "webdav")
             .env("CASCADE_WEBDAV_BIND", "127.0.0.1:0")
             .stdin(Stdio::null())
+            .env("RUST_LOG", "debug")
             .stdout(Stdio::piped())
             .stderr(log)
             .spawn()
@@ -91,15 +92,19 @@ impl Home {
                 }
             }
         });
-        let url = received.recv_timeout(DEADLINE).unwrap_or_else(|_| {
-            let log = std::fs::read_to_string(self.dir.path().join("daemon.log")).unwrap();
-            panic!("the daemon did not start:\n{log}")
-        });
+        let url = received
+            .recv_timeout(DEADLINE)
+            .unwrap_or_else(|_| panic!("the daemon did not start:\n{}", self.log()));
         Daemon {
             child,
             url: format!("{url}/files"),
             client: reqwest::Client::new(),
         }
+    }
+
+    /// What the daemons started here have logged.
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("daemon.log")).unwrap()
     }
 
     /// Stop `daemon` and throw away what it recorded of the backend, so that the next start rebuilds it.
@@ -192,11 +197,14 @@ async fn a_directory_named_root_keeps_to_itself() {
             ] {
                 daemon.await_content(path, content).await;
             }
-            assert_eq!(
-                daemon.list("").await,
-                ["a.txt", "other", "root"],
-                "{kind} {round}"
-            );
+            let top = daemon.list("").await;
+            if top != ["a.txt", "other", "root"] {
+                let (_, listing) = daemon.send("PROPFIND", "", "").await;
+                panic!(
+                    "{kind} {round}: the top level lists {top:?}\n{listing}\n{}",
+                    home.log()
+                );
+            }
             assert_eq!(daemon.list("root").await, ["a.txt"], "{kind} {round}");
             assert_eq!(
                 daemon.list("other").await,
