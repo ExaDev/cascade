@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.186](https://github.com/ExaDev/cascade/compare/cascade-contracts-v0.1.185...cascade-contracts-v0.1.186) - 2026-12-23
+
+### Added
+
+- *(contracts)* emit the PWA's capability types from the registry
+- *(wasm)* the worker answers capabilities from the registry's contracts
+
+### Fixed
+
+- *(cascade-contracts)* pass the PID file path to the liveness check
+
+### Other
+
+- release v0.1.185 [skip ci]
+- release v0.1.184 [skip ci]
+- release v0.1.183 [skip ci]
+
 ## [0.1.185](https://github.com/ExaDev/cascade/compare/cascade-contracts-v0.1.184...cascade-contracts-v0.1.185) - 2026-12-23
 
 ### Added
