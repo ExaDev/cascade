@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "af1390d652f4fe101681308ce40a299c37f44ad9" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "af1390d652f4fe101681308ce40a299c37f44ad9" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
 async-trait.workspace = true
 blake3 = "1.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast", "zeroize"] }
@@ -14,7 +14,7 @@ minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", 
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-wire-mesh-tokio = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "e7f9ec47e1552b9b94f35ba0c2a7926e5a9fad83" }
+wire-mesh-tokio = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "8fa7f24f4687cb5931dcbbd96a13a8a4d3a64324" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
