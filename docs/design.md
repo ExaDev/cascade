@@ -1577,7 +1577,7 @@ Methods:
 
 OAuth2 device code flow (no browser redirect needed for headless/CLI usage):
 
-1. `cascade backend add gdrive` — initiates device code flow
+1. `cascade backend-add gdrive` — initiates device code flow
 2. Prints a URL and code: "Visit https://google.com/device and enter ABC-DEF-GHI"
 3. User authorises in browser
 4. Backend polls for token, stores refresh token in keychain (`security` on macOS, `libsecret` on Linux, Credential Manager on Windows)
@@ -1760,16 +1760,16 @@ The `cascade.pid` it leaves behind does not count either. A running daemon holds
 
 ### Graceful empty start
 
-The daemon exits cleanly with a log message and exit code 0 when no backends are configured. This means a freshly-installed service does not crash-loop before `cascade backend add` has been run.
+The daemon exits cleanly with a log message and exit code 0 when no backends are configured. This means a freshly-installed service does not crash-loop before `cascade backend-add` has been run.
 
 ## Build and run
 
 ### Prerequisites
 
-- Rust 1.85+ (edition 2024)
+- The Rust toolchain pinned in `rust-toolchain.toml` (edition 2024)
 - On macOS: Xcode Command Line Tools (for Swift compilation of File Provider extension)
 - On Linux: `fuse3` (provides `fusermount3`, which the FUSE presenter mounts through)
-- On Windows: WinFSP installed
+- On Windows: the built-in `WebClient` service (the ProjFS presenter needs the Client-ProjFS optional feature)
 
 ### Build
 
@@ -1783,14 +1783,14 @@ cargo build --release --features presenter-fileprovider  # macOS only
 
 # Build everything including Swift extension (macOS)
 cargo build --release
-cd swift/CascadeFileProvider && xcodebuild
+xcodebuild -project swift/CascadeFileProvider.xcodeproj -scheme CascadeFileProviderHost -configuration Release -destination "platform=macOS" build
 ```
 
 ### Run
 
 ```bash
 # Configure a backend
-cascade backend add gdrive --name personal
+cascade backend-add gdrive --name personal
 
 # Start the daemon
 cascade start
@@ -1799,7 +1799,7 @@ cascade start
 cascade status
 
 # Pin a directory
-cascade pin Documents/Accounts/
+cascade pin personal/Documents/Accounts/
 
 # Stop
 cascade stop
