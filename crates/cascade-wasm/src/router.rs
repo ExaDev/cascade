@@ -42,12 +42,8 @@ pub struct WorkerResponse {
 
 /// Route a parsed request to its handler.
 pub fn route(request: &WorkerRequest, engine: &EngineState) -> WorkerResponse {
-    // Split path from query string. The worker sends "/v1/folders/id/children?path=X"
-    // as a single path string, so separate the segments from any trailing query.
-    let (path_part, query_part) = match request.path.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (request.path.as_str(), None),
-    };
+    // The worker sends the path and any query as one string, and no route reads a query.
+    let path_part = request.path.split('?').next().unwrap_or_default();
     let segments: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
 
     match (request.method.as_str(), segments.as_slice()) {
