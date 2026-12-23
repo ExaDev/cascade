@@ -548,7 +548,7 @@ async fn apply_changes_handles_each_variant() {
     ];
 
     let applied = runner
-        .apply_changes(&scr_mount(), Vec::new(), &changes, FIRST_CYCLE)
+        .apply_changes(&scr_mount(), Vec::new(), changes.clone(), FIRST_CYCLE)
         .await
         .applied;
 
@@ -601,7 +601,7 @@ async fn apply_changes_empty_set_is_noop() {
     let runner = make_native_runner(db.clone(), vec![], presenter.clone(), config);
 
     let applied = runner
-        .apply_changes(&scr_mount(), Vec::new(), &[], FIRST_CYCLE)
+        .apply_changes(&scr_mount(), Vec::new(), vec![], FIRST_CYCLE)
         .await
         .applied;
 
@@ -800,7 +800,7 @@ async fn apply_changes_skips_ignored_entry() {
         )),
     ];
     let applied = runner
-        .apply_changes(&scr_mount(), Vec::new(), &changes, FIRST_CYCLE)
+        .apply_changes(&scr_mount(), Vec::new(), changes.clone(), FIRST_CYCLE)
         .await
         .applied;
 
@@ -843,7 +843,7 @@ async fn apply_changes_skips_entry_exceeding_max_file_length() {
     );
 
     let applied = runner
-        .apply_changes(&scr_mount(), Vec::new(), &[too_big, within], FIRST_CYCLE)
+        .apply_changes(&scr_mount(), Vec::new(), vec![too_big, within], FIRST_CYCLE)
         .await
         .applied;
 
@@ -869,7 +869,7 @@ async fn apply_changes_pins_updated_and_moved_entries_matching_a_rule() {
         .apply_changes(
             &scr_mount(),
             Vec::new(),
-            &[created("scr", "p1", "pinme.txt")],
+            vec![created("scr", "p1", "pinme.txt")],
             FIRST_CYCLE,
         )
         .await;
@@ -883,7 +883,7 @@ async fn apply_changes_pins_updated_and_moved_entries_matching_a_rule() {
         new: entry.with_hash(Some("new-content".to_owned())),
     };
     runner
-        .apply_changes(&scr_mount(), Vec::new(), &[update], FIRST_CYCLE)
+        .apply_changes(&scr_mount(), Vec::new(), vec![update], FIRST_CYCLE)
         .await;
 
     assert_eq!(
@@ -896,7 +896,7 @@ async fn apply_changes_pins_updated_and_moved_entries_matching_a_rule() {
         .apply_changes(
             &scr_mount(),
             Vec::new(),
-            &[created("scr", "p2", "other.txt")],
+            vec![created("scr", "p2", "other.txt")],
             FIRST_CYCLE,
         )
         .await;
@@ -914,7 +914,7 @@ async fn apply_changes_pins_updated_and_moved_entries_matching_a_rule() {
         .apply_changes(
             &scr_mount(),
             Vec::new(),
-            &[Change::Moved { from, to }],
+            vec![Change::Moved { from, to }],
             FIRST_CYCLE,
         )
         .await;
@@ -940,7 +940,7 @@ async fn apply_changes_auto_pins_matching_created_entry() {
         created("scr", "p2", "ordinary.txt"),
     ];
     let applied = runner
-        .apply_changes(&scr_mount(), Vec::new(), &changes, FIRST_CYCLE)
+        .apply_changes(&scr_mount(), Vec::new(), changes.clone(), FIRST_CYCLE)
         .await
         .applied;
     assert_eq!(applied.len(), 2);
@@ -1115,7 +1115,7 @@ async fn restart_hydrates_mount_dir_and_root_children_at_stored_paths() {
         .apply_changes(
             &scr_mount_at("personal"),
             Vec::new(),
-            &[Change::Created(dir), Change::Created(file)],
+            vec![Change::Created(dir), Change::Created(file)],
             FIRST_CYCLE,
         )
         .await;
@@ -1371,7 +1371,7 @@ async fn apply_changes_at_root_paths_are_byte_identical() {
     let changes = vec![Change::Created(dir), Change::Created(nested)];
 
     runner
-        .apply_changes(&scr_mount(), Vec::new(), &changes, FIRST_CYCLE)
+        .apply_changes(&scr_mount(), Vec::new(), changes.clone(), FIRST_CYCLE)
         .await;
 
     // Root child: bare name. Nested child: parent/child, no mount prefix.
@@ -1414,7 +1414,12 @@ async fn apply_changes_nested_mount_prefixes_paths() {
     let changes = vec![Change::Created(dir), Change::Created(nested)];
 
     runner
-        .apply_changes(&scr_mount_at("personal"), Vec::new(), &changes, FIRST_CYCLE)
+        .apply_changes(
+            &scr_mount_at("personal"),
+            Vec::new(),
+            changes.clone(),
+            FIRST_CYCLE,
+        )
         .await;
 
     assert_eq!(
@@ -1453,7 +1458,7 @@ async fn apply_changes_parks_a_child_whose_parent_is_missing() {
         .apply_changes(
             &scr_mount(),
             Vec::new(),
-            &[Change::Created(orphan)],
+            vec![Change::Created(orphan)],
             FIRST_CYCLE,
         )
         .await;
@@ -1668,7 +1673,7 @@ async fn apply_changes_holds_a_later_change_behind_a_parked_one_to_the_same_item
         .apply_changes(
             &scr_mount(),
             Vec::new(),
-            &[Change::Created(orphan.clone()), Change::Deleted(orphan)],
+            vec![Change::Created(orphan.clone()), Change::Deleted(orphan)],
             FIRST_CYCLE,
         )
         .await;
