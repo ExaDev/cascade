@@ -13,6 +13,22 @@ use crate::holdings::{BlockHolder, HolderBlocks, PathHoldings};
 use crate::manage::{CapabilityService, DataAuthority, ManageDispatch};
 use crate::types::{Change, Cursor, FileEntry, FileId, Quota};
 
+/// The native id of the entry at `path` on a backend whose ids are paths and whose root container's id is `root`: the path itself, except that an entry called `root` at the top is given `/root`, which no relative path is, so that it is not taken for the root (cascade issue 266).
+#[must_use]
+pub fn native_id_of_path(path: &str) -> &str {
+    if path == "root" { "/root" } else { path }
+}
+
+/// The path of the entry an id made by [`native_id_of_path`] names. The root's own id is not an entry's and is the caller's to recognise first.
+#[must_use]
+pub fn entry_path_of_native_id(native_id: &str) -> &str {
+    if native_id == "/root" {
+        "root"
+    } else {
+        native_id
+    }
+}
+
 /// A backend-level error category that presenters can map to specific
 /// HTTP status codes (or equivalent OS error codes for FUSE/File Provider).
 ///

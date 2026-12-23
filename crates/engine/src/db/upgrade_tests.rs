@@ -321,3 +321,41 @@ mod permissions {
         assert_eq!(mode(&wal), 0o600);
     }
 }
+
+/// A database written while an entry called `root` took the backend root's id records what was replayed beside it under that entry, and its cursor keeps the backend from being read again. Upgrading forgets that backend's files, but for edits not yet uploaded, so that the next sync rebuilds them, and leaves every other backend alone.
+#[test]
+fn upgrade_forgets_a_backend_that_filed_entries_under_one_called_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let conn = Connection::open(&path).unwrap();
+    schema::migrate(&conn, SchemaVersion(0), SchemaVersion(14)).unwrap();
+    StateDb::set_version(&conn, SchemaVersion(14)).unwrap();
+    conn.execute_batch(
+        "INSERT INTO backends (id, backend_type, display_name) VALUES ('hit', 'p2p', 'h'), ('ok', 'p2p', 'o');
+         INSERT INTO files (id, backend_id, path, parent_id, name, is_dir, dirty) VALUES
+             ('hit:root', 'hit', 'hit/root', 'hit:root', 'root', 1, 0),
+             ('hit:other', 'hit', 'hit/root/other', 'hit:root', 'other', 1, 0),
+             ('hit:unsent', 'hit', 'hit/unsent', 'hit:root', 'unsent', 0, 1),
+             ('ok:root/x', 'ok', 'ok/x', 'ok:root', 'x', 0, 0);
+         INSERT INTO sync_cursors (backend_id, cursor) VALUES ('hit', '7'), ('ok', '9');",
+    )
+    .unwrap();
+    drop(conn);
+
+    drop(StateDb::open(&path).unwrap());
+
+    let conn = Connection::open(&path).unwrap();
+    let column = |sql: &str| -> Vec<String> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        column("SELECT id FROM files ORDER BY id"),
+        ["hit:unsent", "ok:root/x"]
+    );
+    assert_eq!(column("SELECT backend_id FROM sync_cursors"), ["ok"]);
+}

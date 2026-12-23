@@ -54,7 +54,7 @@ use crate::index::{AtomicWrite, FolderIndex, IndexEntry};
 use crate::sync::SyncEngine;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use cascade_engine::backend::{Backend, BackendError};
+use cascade_engine::backend::{Backend, BackendError, entry_path_of_native_id, native_id_of_path};
 use cascade_engine::commit::{Commit, Committed, ContentVersion, Fence};
 use cascade_engine::content::Content;
 use cascade_engine::digest::ContentDigest;
@@ -1050,12 +1050,12 @@ impl P2pBackend {
     /// path as the native ID.
     fn entry_to_file(&self, entry: &IndexEntry) -> FileEntry {
         let (parent_native, name) = match entry.path.rsplit_once('/') {
-            Some((parent, name)) => (parent.to_string(), name.to_string()),
+            Some((parent, name)) => (native_id_of_path(parent).to_string(), name.to_string()),
             None => ("root".to_string(), entry.path.clone()),
         };
         let modified = chrono::DateTime::from_timestamp(entry.modified, 0);
         FileEntry {
-            id: ItemId::new(&self.cfg.instance_id, &entry.path),
+            id: ItemId::new(&self.cfg.instance_id, native_id_of_path(&entry.path)),
             parent_id: ItemId::new(&self.cfg.instance_id, &parent_native),
             // Path defaults to name at this phase; later phases thread the
             // mount-prefixed VFS path through the P2P backend entry.
@@ -1195,7 +1195,7 @@ impl Backend for P2pBackend {
     }
 
     async fn download(&self, file: &FileEntry) -> Result<Vec<u8>> {
-        let native = file.id.native_id();
+        let native = entry_path_of_native_id(file.id.native_id());
         let entry = self
             .index
             .get(native)?
@@ -1230,7 +1230,7 @@ impl Backend for P2pBackend {
             return Ok(Vec::new());
         }
 
-        let native = file.id.native_id();
+        let native = entry_path_of_native_id(file.id.native_id());
         let entry = self
             .index
             .get(native)?
@@ -1311,7 +1311,7 @@ impl Backend for P2pBackend {
         let path_str = if parent_native == "root" || parent_native.is_empty() {
             name.to_string()
         } else {
-            format!("{parent_native}/{name}")
+            format!("{}/{name}", entry_path_of_native_id(parent_native))
         };
 
         // An upload overwrites whatever is at the path; a commit is the
@@ -1342,18 +1342,20 @@ impl Backend for P2pBackend {
         Some(if native_id == "root" {
             PathBuf::new()
         } else {
-            PathBuf::from(native_id)
+            PathBuf::from(entry_path_of_native_id(native_id))
         })
     }
 
     async fn update(&self, file_id: &FileId, data: &[u8]) -> Result<FileEntry> {
-        let native = file_id.native_id();
+        let native = entry_path_of_native_id(file_id.native_id());
         let existing = self
             .index
             .get(native)?
             .ok_or_else(|| anyhow::anyhow!("not in index: {native}"))?;
         let parent = match native.rsplit_once('/') {
-            Some((parent, _)) => format!("{}:{parent}", self.cfg.instance_id),
+            Some((parent, _)) => {
+                format!("{}:{}", self.cfg.instance_id, native_id_of_path(parent))
+            }
             None => format!("{}:root", self.cfg.instance_id),
         };
         // Re-upload using the same path.
@@ -1395,7 +1397,7 @@ impl Backend for P2pBackend {
     }
 
     async fn delete(&self, file: &FileEntry) -> Result<()> {
-        self.write_tombstone(file.id.native_id(), None)
+        self.write_tombstone(entry_path_of_native_id(file.id.native_id()), None)
     }
 
     async fn delete_if_version(&self, path: &Path, expected: &ContentVersion) -> Result<()> {
@@ -1467,7 +1469,7 @@ impl Backend for P2pBackend {
         let parent = if parent_native_id == "root" {
             ""
         } else {
-            parent_native_id
+            entry_path_of_native_id(parent_native_id)
         };
         let rows = self.index.list_children(parent)?;
         Ok(rows.iter().map(|e| self.entry_to_file(e)).collect())
