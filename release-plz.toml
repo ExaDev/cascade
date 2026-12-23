@@ -3,10 +3,15 @@
 publish = false
 # Don't run semver checks on unpublished crates.
 semver_check = false
+# Only the `cascade` package is tagged and released (it overrides these below). A tag or GitHub release for any other crate carries no assets, and the last one created is marked "latest", which breaks the `releases/latest/download` install links. These are workspace defaults so a new crate needs no entry here to stay unreleased.
+git_tag_enable = false
+git_release_enable = false
 
 [[package]]
 name = "cascade"
 release = true
+git_tag_enable = true
+git_release_enable = true
 # All workspace crates share the same version.
 version_group = "workspace"
 # Pin the tag name. release-plz defaults to a bare `v{version}` tag when only a
