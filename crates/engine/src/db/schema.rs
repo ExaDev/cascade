@@ -15,7 +15,7 @@ impl SchemaVersion {
     /// Current schema version.
     #[must_use]
     pub const fn current() -> Self {
-        Self(14)
+        Self(15)
     }
 }
 
@@ -23,7 +23,7 @@ impl SchemaVersion {
 type Step = (i32, fn(&Connection) -> Result<()>);
 
 /// Every migration step, in order.
-const STEPS: [Step; 14] = [
+const STEPS: [Step; 15] = [
     (1, v1_init),
     (2, v2_manage_plane),
     (3, v3_capability_tokens),
@@ -38,6 +38,7 @@ const STEPS: [Step; 14] = [
     (12, v12_owner_authority),
     (13, v13_owner_provenance),
     (14, v14_path_query_indexes),
+    (15, v15_forget_misfiled),
 ];
 
 /// Run the migration steps after `from` up to and including `to`, on `conn`, which the caller runs inside one transaction that also records `to` as the version.
@@ -603,4 +604,24 @@ fn v14_path_query_indexes(conn: &Connection) -> Result<()> {
         ",
     )?;
     Ok(())
+}
+
+/// Schema v15: forget the files of a backend that recorded an entry under the id of its root.
+///
+/// A user's entry called `root` used to take the id `<backend>:root`, which is the backend root's, and whatever was replayed after it was filed inside it (cascade issue 266). The sync cursor keeps those rows from ever being read again, so the backend's rows and cursor go and the next sync rebuilds them. Rows holding an edit not yet uploaded stay. It runs once ([`run_once`]).
+fn v15_forget_misfiled(conn: &Connection) -> Result<()> {
+    run_once(conn, "v15", |conn| {
+        conn.execute_batch(
+            "
+            CREATE TEMP TABLE misfiled AS
+                SELECT DISTINCT backend_id FROM files
+                WHERE name = 'root' AND id = backend_id || ':root';
+            DELETE FROM files WHERE backend_id IN (SELECT backend_id FROM misfiled) AND NOT dirty;
+            DELETE FROM sync_cursors WHERE backend_id IN (SELECT backend_id FROM misfiled);
+            DELETE FROM parked_changes WHERE backend_id IN (SELECT backend_id FROM misfiled);
+            DROP TABLE misfiled;
+            ",
+        )?;
+        Ok(())
+    })
 }

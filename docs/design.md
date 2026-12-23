@@ -1282,6 +1282,8 @@ The connectivity ladder is exercised end to end on Linux network namespaces. The
 
 ## State database
 
+A file's id is `<backend>:<native id>`. Where the native id is a path and the root container's is `root` (P2P and composite), an entry called `root` at the top takes `/root`, which no relative path is, so it is never taken for the root. Upgrading a database that recorded one under the root's id drops that backend's rows and sync cursor, keeping edits not yet uploaded, and the next sync rebuilds them.
+
 SQLite, stored at `~/.config/cascade/state.db`:
 
 ```sql

@@ -61,7 +61,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use cascade_config::{Reads, TargetClass, TargetRole};
-use cascade_engine::backend::{Backend, BackendError, BackendFactory};
+use cascade_engine::backend::{
+    Backend, BackendError, BackendFactory, entry_path_of_native_id, native_id_of_path,
+};
 use cascade_engine::commit::{Commit, CommitError, Committed, ContentVersion, Fence, Precondition};
 use cascade_engine::content::Content;
 use cascade_engine::digest::ContentDigest;
@@ -122,7 +124,7 @@ impl Child {
             Some(parent) if !parent.as_os_str().is_empty() => FileId(format!(
                 "{}:{}",
                 self.backend.id(),
-                parent.to_string_lossy()
+                native_id_of_path(&parent.to_string_lossy())
             )),
             _ => self.root(),
         }
@@ -388,8 +390,15 @@ impl Inner {
     fn entry(&self, path: &str, child: &FileEntry) -> FileEntry {
         let parent = path.rsplit_once('/').map_or("root", |(parent, _)| parent);
         FileEntry {
-            id: ItemId::new(&self.id, path),
-            parent_id: ItemId::new(&self.id, parent),
+            id: ItemId::new(&self.id, native_id_of_path(path)),
+            parent_id: ItemId::new(
+                &self.id,
+                if path.contains('/') {
+                    native_id_of_path(parent)
+                } else {
+                    parent
+                },
+            ),
             ..child.clone()
         }
     }
@@ -559,7 +568,7 @@ impl Inner {
 }
 
 fn path_of(file: &FileEntry) -> &str {
-    file.id.native_id().trim_start_matches('/')
+    entry_path_of_native_id(file.id.native_id()).trim_start_matches('/')
 }
 
 /// Whether `error` says the path does not exist.
