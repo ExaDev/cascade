@@ -1,6 +1,11 @@
 pluginManagement {
     repositories {
         google()
+        // The same mirror of Maven Central as below, tried first: plugins and their dependencies are resolved from these repositories, not those.
+        maven {
+            url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+            content { excludeGroupByRegex("com\\.android.*|androidx.*|com\\.google\\.android.*") }
+        }
         mavenCentral()
         gradlePluginPortal()
     }
