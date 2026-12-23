@@ -4,7 +4,6 @@ pluginManagement {
         // The same Maven Central mirror as dependency resolution below: plugin artefacts are rate-limited too.
         maven {
             url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
-            content { excludeGroupByRegex("com\\.android.*|androidx.*|com\\.google\\.android.*") }
         }
         mavenCentral()
         gradlePluginPortal()
@@ -20,7 +19,6 @@ dependencyResolutionManagement {
         // mavenCentral() for any artefact the mirror does not hold (the mirror answers 404 then).
         maven {
             url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
-            content { excludeGroupByRegex("com\\.android.*|androidx.*|com\\.google\\.android.*") }
         }
         mavenCentral()
     }
