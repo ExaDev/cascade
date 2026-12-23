@@ -1,18 +1,16 @@
 //! Request routing for the WASM engine.
 //!
-//! Mirrors the daemon's HTTP surface over the worker's postMessage protocol: a
+//! The browser node's surface over the worker's postMessage protocol: a
 //! [`WorkerRequest`] (method + path) routes to a handler that returns a
 //! [`WorkerResponse`] (status + body). The shapes match
 //! `apps/web/src/wasm/messages.ts` so the worker forwards them to the main
 //! thread unchanged.
 //!
-//! Routes that read engine data (backends, files, pins) go through the
-//! [`crate::state::EngineState`] storage adapter. Session data (auth tokens,
+//! Node verbs are capability calls, answered as the daemon answers them. The other routes are the browser's own: liveness, what the browser supports, and the file handles and sign-in the page holds. Session data (auth tokens,
 //! peer connections, opaque JS handles) is read from [`crate::state`]
 //! accessors. The remaining unrecognised routes return `404`; routes that
 //! depend on async browser interop return `501`.
 
-use cascade_engine::types::FileEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -63,37 +61,10 @@ pub fn route(request: &WorkerRequest, engine: &EngineState) -> WorkerResponse {
             handle_capability_call(request, engine, name, version)
         }
 
-        // ── Session ──
-        ("GET", ["v1", "session"]) => handle_session(&request.id, engine),
-
-        // ── Backends ──
+        // ── Backends: registering a browser handle, and which handles the page holds, which no capability carries ──
         ("GET", ["v1", "backends"]) => handle_list_backends(&request.id, engine),
         ("POST", ["v1", "backends"]) => handle_create_backend(request, engine),
         ("DELETE", ["v1", "backends", id]) => handle_delete_backend(&request.id, engine, id),
-
-        // ── Folders / files ──
-        ("GET", ["v1", "folders", folder_id, "children"]) => {
-            handle_list_children(&request.id, engine, folder_id, query_part)
-        }
-        ("DELETE", ["v1", "files", backend_id, "entries", ..]) => handle_delete_file_entry(
-            &request.id,
-            engine,
-            backend_id,
-            segments.get(4..).unwrap_or(&[]),
-        ),
-
-        // ── Pin rules ──
-        ("GET", ["v1", "pins"]) => handle_list_pins(&request.id, engine),
-        ("POST", ["v1", "pins"]) => handle_create_pin(request, engine),
-        ("DELETE", ["v1", "pins", id]) => handle_delete_pin(&request.id, engine, id),
-
-        // ── Lifecycle policies ──
-        ("GET", ["v1", "policies"]) => handle_list_policies(&request.id, engine),
-        ("POST", ["v1", "policies"]) => handle_create_policy(request, engine),
-        ("DELETE", ["v1", "policies", id]) => handle_delete_policy(&request.id, engine, id),
-
-        // ── Peers ──
-        ("GET", ["v1", "peers"]) => handle_list_peers(&request.id, engine),
 
         // ── Auth ──
         ("POST", ["v1", "auth", "gdrive"]) => handle_auth_gdrive(&request.id),
@@ -131,34 +102,6 @@ fn handle_capability_call(
         status,
         body,
         error: None,
-    }
-}
-
-/// `GET /v1/session` — merge engine backends with auth-token session state.
-fn handle_session(id: &str, engine: &EngineState) -> WorkerResponse {
-    let (established, session_body) = engine.session.session();
-    let backends = engine.storage.list_backends_sync();
-    let files = engine.storage.list_all_files_sync();
-
-    // Enrich session body with engine data.
-    let online = files.iter().filter(|f| !f.is_dir).count();
-    let cache_body = json!({
-        "online": online,
-        "cached": 0,
-        "pinned": 0,
-        "totalBytes": 0,
-    });
-
-    let mut body = session_body;
-    if let Some(map) = body.as_object_mut() {
-        map.insert("cache".to_owned(), cache_body);
-        map.insert("backendCount".to_owned(), json!(backends.len()));
-    }
-
-    if established || !backends.is_empty() {
-        ok(id, body)
-    } else {
-        error_response(id, 401, "no_session", "no active session")
     }
 }
 
@@ -252,256 +195,6 @@ fn handle_delete_backend(id: &str, engine: &EngineState, backend_id: &str) -> Wo
             &format!("no backend with id '{backend_id}'"),
         )
     }
-}
-
-/// `GET /v1/folders/:id/children` — list children from engine storage.
-fn handle_list_children(
-    id: &str,
-    engine: &EngineState,
-    folder_id: &str,
-    query: Option<&str>,
-) -> WorkerResponse {
-    let children = engine.storage.list_children_sync(folder_id);
-
-    // Parse optional query parameters: path, limit, cursor.
-    let path_filter = query.and_then(|q| {
-        q.split('&')
-            .find(|p| p.starts_with("path="))
-            .and_then(|p| p.get(5..))
-    });
-    let limit = query.and_then(|q| {
-        q.split('&')
-            .find(|p| p.starts_with("limit="))
-            .and_then(|p| p.get(6..).and_then(|s| s.parse::<usize>().ok()))
-    });
-
-    let mut filtered: Vec<&FileEntry> = children
-        .iter()
-        .filter(|f| path_filter.is_none_or(|pf| f.name.contains(pf)))
-        .collect();
-
-    // Cursor is not yet meaningful for in-memory storage (no ordering guarantee),
-    // but we accept it silently for API compatibility.
-    if let Some(lim) = limit {
-        filtered.truncate(lim);
-    }
-
-    let children_json: Vec<Value> = filtered
-        .iter()
-        .map(|f| {
-            json!({
-                "id": f.id.0,
-                "name": f.name,
-                "is_dir": f.is_dir,
-                "size": f.size.unwrap_or(0),
-                "mime_type": f.mime_type,
-            })
-        })
-        .collect();
-    ok(id, json!({ "children": children_json }))
-}
-
-/// `DELETE /v1/files/:backend_id/entries/*path` — remove a file entry from
-/// engine storage. The trailing path segments are joined to form the native file
-/// id, then scoped as `{backend_id}:{native_id}`.
-fn handle_delete_file_entry(
-    id: &str,
-    engine: &EngineState,
-    backend_id: &str,
-    path_segments: &[&str],
-) -> WorkerResponse {
-    let native_id = path_segments.join("/");
-    let scoped = format!("{backend_id}:{native_id}");
-    let removed = engine.storage.remove_file_sync(&scoped);
-    if removed {
-        ok(id, json!({ "deleted": true }))
-    } else {
-        error_response(
-            id,
-            404,
-            "not_found",
-            &format!("no file entry with id '{scoped}'"),
-        )
-    }
-}
-
-/// `GET /v1/pins` — list pin rules from engine storage.
-fn handle_list_pins(id: &str, engine: &EngineState) -> WorkerResponse {
-    let rules = engine.storage.list_pin_rules_sync();
-    let rules_json: Vec<Value> = rules
-        .iter()
-        .map(|r| {
-            json!({
-                "id": r.id,
-                "path": r.path_glob,
-                "recursive": r.recursive,
-                "conditions": r.conditions,
-            })
-        })
-        .collect();
-    ok(id, json!({ "pins": rules_json }))
-}
-
-/// `POST /v1/pins` — add a pin rule through engine storage.
-/// Body: `{ "path": "...", "recursive": true, "conditions": "..." }`.
-fn handle_create_pin(request: &WorkerRequest, engine: &EngineState) -> WorkerResponse {
-    let Some(ref body) = request.body else {
-        return error_response(
-            &request.id,
-            400,
-            "bad_request",
-            "POST /v1/pins requires a JSON body with 'path'",
-        );
-    };
-
-    let path = body.get("path").and_then(Value::as_str);
-    let Some(path_glob) = path else {
-        return error_response(
-            &request.id,
-            400,
-            "bad_request",
-            "body must include a string 'path' field",
-        );
-    };
-
-    let recursive = body
-        .get("recursive")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let conditions = body.get("conditions").and_then(Value::as_str);
-
-    engine
-        .storage
-        .add_pin_rule_sync(path_glob, recursive, conditions);
-    created(
-        &request.id,
-        json!({ "path": path_glob, "recursive": recursive, "conditions": conditions }),
-    )
-}
-
-/// `DELETE /v1/pins/:id` — remove a pin rule by id.
-fn handle_delete_pin(id: &str, engine: &EngineState, pin_id: &str) -> WorkerResponse {
-    let Ok(parsed_id) = pin_id.parse::<i64>() else {
-        return error_response(id, 400, "bad_request", "pin id must be an integer");
-    };
-    let removed = engine.storage.remove_pin_rule_sync(parsed_id);
-    if removed {
-        ok(id, json!({ "removed": parsed_id }))
-    } else {
-        error_response(
-            id,
-            404,
-            "not_found",
-            &format!("no pin rule with id {pin_id}"),
-        )
-    }
-}
-
-/// `GET /v1/policies` — list lifecycle policies from engine storage.
-fn handle_list_policies(id: &str, engine: &EngineState) -> WorkerResponse {
-    let policies = engine.storage.list_lifecycle_policies_sync();
-    let policies_json: Vec<Value> = policies
-        .iter()
-        .map(|p| {
-            json!({
-                "id": p.id,
-                "path": p.path_glob,
-                "max_age": p.max_age,
-                "max_file_size": p.max_file_size,
-                "priority": p.priority,
-                "conditions": p.conditions,
-            })
-        })
-        .collect();
-    ok(id, json!({ "policies": policies_json }))
-}
-
-/// `POST /v1/policies` — add a lifecycle policy through engine storage.
-/// Body: `{ "path": "...", "max_age": null, "max_file_size": null, "priority": 0, "conditions": null }`.
-fn handle_create_policy(request: &WorkerRequest, engine: &EngineState) -> WorkerResponse {
-    let Some(ref body) = request.body else {
-        return error_response(
-            &request.id,
-            400,
-            "bad_request",
-            "POST /v1/policies requires a JSON body with 'path'",
-        );
-    };
-
-    let path = body.get("path").and_then(Value::as_str);
-    let Some(path_glob) = path else {
-        return error_response(
-            &request.id,
-            400,
-            "bad_request",
-            "body must include a string 'path' field",
-        );
-    };
-
-    let max_age = body
-        .get("max_age")
-        .and_then(|v| if v.is_null() { None } else { v.as_i64() });
-    let max_file_size = body
-        .get("max_file_size")
-        .and_then(|v| if v.is_null() { None } else { v.as_i64() });
-    let priority = body.get("priority").and_then(Value::as_i64).unwrap_or(0);
-    let conditions = body
-        .get("conditions")
-        .and_then(|v| if v.is_null() { None } else { v.as_str() });
-
-    engine.storage.add_lifecycle_policy_sync(
-        path_glob,
-        max_age,
-        max_file_size,
-        i32::try_from(priority).unwrap_or(0),
-        conditions,
-    );
-    created(
-        &request.id,
-        json!({
-            "path": path_glob,
-            "max_age": max_age,
-            "max_file_size": max_file_size,
-            "priority": priority,
-            "conditions": conditions,
-        }),
-    )
-}
-
-/// `DELETE /v1/policies/:id` — remove a lifecycle policy by id.
-fn handle_delete_policy(id: &str, engine: &EngineState, policy_id: &str) -> WorkerResponse {
-    let Ok(parsed_id) = policy_id.parse::<i64>() else {
-        return error_response(id, 400, "bad_request", "policy id must be an integer");
-    };
-    let removed = engine.storage.remove_lifecycle_policy_sync(parsed_id);
-    if removed {
-        ok(id, json!({ "removed": parsed_id }))
-    } else {
-        error_response(
-            id,
-            404,
-            "not_found",
-            &format!("no policy with id {policy_id}"),
-        )
-    }
-}
-
-/// `GET /v1/peers` — list known peers from engine storage.
-fn handle_list_peers(id: &str, engine: &EngineState) -> WorkerResponse {
-    let peers = engine.storage.list_peers_sync();
-    let peers_json: Vec<Value> = peers
-        .iter()
-        .map(|p| {
-            json!({
-                "device_id": p.device_id,
-                "name": p.name,
-                "addresses": p.addresses,
-                "last_seen": p.last_seen,
-                "online": p.online,
-            })
-        })
-        .collect();
-    ok(id, json!({ "peers": peers_json }))
 }
 
 /// `POST /v1/auth/gdrive` — return the auth configuration the main thread
@@ -788,159 +481,11 @@ mod tests {
 
     // ── Folders / files ──
 
-    #[test]
-    fn list_children_returns_files_under_the_folder() {
-        let engine = EngineState::new();
-        engine.storage.upsert_file_sync(&FileEntry::file(
-            ItemId::new("b1", "child"),
-            ItemId::new("b1", "root"),
-            "child.txt".to_owned(),
-        ));
-        let resp = route(&get("/v1/folders/b1:root/children"), &engine);
-        assert_eq!(resp.status, 200);
-        let children = resp
-            .body
-            .get("children")
-            .and_then(Value::as_array)
-            .expect("children array");
-        assert_eq!(children.len(), 1);
-        assert_eq!(
-            children[0].get("name").and_then(Value::as_str),
-            Some("child.txt")
-        );
-    }
-
-    #[test]
-    fn delete_file_entry_joins_path_then_404s_when_absent() {
-        let engine = EngineState::new();
-        engine.storage.upsert_file_sync(&FileEntry::file(
-            ItemId::new("b1", "dir/file.txt"),
-            ItemId::new("b1", "dir"),
-            "file.txt".to_owned(),
-        ));
-        // The trailing segments after `entries` join into the native id.
-        let deleted = route(
-            &request("DELETE", "/v1/files/b1/entries/dir/file.txt", None),
-            &engine,
-        );
-        assert_eq!(deleted.status, 200);
-        assert_eq!(
-            deleted.body.get("deleted").and_then(Value::as_bool),
-            Some(true)
-        );
-
-        let again = route(
-            &request("DELETE", "/v1/files/b1/entries/dir/file.txt", None),
-            &engine,
-        );
-        assert_eq!(again.status, 404);
-        assert_eq!(error_code(&again), "not_found");
-    }
-
     // ── Pins ──
-
-    #[test]
-    fn create_and_list_pins() {
-        let engine = EngineState::new();
-        let created = route(
-            &request(
-                "POST",
-                "/v1/pins",
-                Some(json!({ "path": "/work/**", "recursive": true })),
-            ),
-            &engine,
-        );
-        assert_eq!(created.status, 201);
-
-        let listed = route(&get("/v1/pins"), &engine);
-        assert_eq!(listed.status, 200);
-        let pins = listed
-            .body
-            .get("pins")
-            .and_then(Value::as_array)
-            .expect("pins array");
-        assert_eq!(pins.len(), 1);
-        assert_eq!(
-            pins[0].get("path").and_then(Value::as_str),
-            Some("/work/**")
-        );
-    }
-
-    #[test]
-    fn create_pin_without_body_is_bad_request() {
-        let engine = EngineState::new();
-        let resp = route(&request("POST", "/v1/pins", None), &engine);
-        assert_eq!(resp.status, 400);
-        assert_eq!(error_code(&resp), "bad_request");
-    }
-
-    #[test]
-    fn delete_pin_with_non_integer_id_is_bad_request() {
-        let engine = EngineState::new();
-        let resp = route(&request("DELETE", "/v1/pins/not-a-number", None), &engine);
-        assert_eq!(resp.status, 400);
-        assert_eq!(error_code(&resp), "bad_request");
-    }
-
-    #[test]
-    fn delete_absent_pin_is_not_found() {
-        let engine = EngineState::new();
-        let resp = route(&request("DELETE", "/v1/pins/999", None), &engine);
-        assert_eq!(resp.status, 404);
-        assert_eq!(error_code(&resp), "not_found");
-    }
 
     // ── Policies ──
 
-    #[test]
-    fn create_and_list_policies() {
-        let engine = EngineState::new();
-        let created = route(
-            &request(
-                "POST",
-                "/v1/policies",
-                Some(json!({ "path": "/tmp/**", "priority": 5 })),
-            ),
-            &engine,
-        );
-        assert_eq!(created.status, 201);
-
-        let listed = route(&get("/v1/policies"), &engine);
-        assert_eq!(listed.status, 200);
-        let policies = listed
-            .body
-            .get("policies")
-            .and_then(Value::as_array)
-            .expect("policies array");
-        assert_eq!(policies.len(), 1);
-        assert_eq!(
-            policies[0].get("path").and_then(Value::as_str),
-            Some("/tmp/**")
-        );
-    }
-
-    #[test]
-    fn delete_policy_with_non_integer_id_is_bad_request() {
-        let engine = EngineState::new();
-        let resp = route(&request("DELETE", "/v1/policies/abc", None), &engine);
-        assert_eq!(resp.status, 400);
-        assert_eq!(error_code(&resp), "bad_request");
-    }
-
     // ── Peers ──
-
-    #[test]
-    fn list_peers_is_empty_for_a_fresh_engine() {
-        let engine = EngineState::new();
-        let resp = route(&get("/v1/peers"), &engine);
-        assert_eq!(resp.status, 200);
-        let peers = resp
-            .body
-            .get("peers")
-            .and_then(Value::as_array)
-            .expect("peers array");
-        assert!(peers.is_empty());
-    }
 
     // ── Auth ──
 
@@ -952,24 +497,6 @@ mod tests {
     }
 
     // ── Session ──
-
-    #[test]
-    fn session_is_401_until_a_token_is_stored() {
-        let engine = EngineState::new();
-        let empty = route(&get("/v1/session"), &engine);
-        assert_eq!(empty.status, 401);
-        assert_eq!(error_code(&empty), "no_session");
-
-        engine
-            .session
-            .set_token("gdrive".to_owned(), "drive.file".to_owned(), 42);
-        let active = route(&get("/v1/session"), &engine);
-        assert_eq!(active.status, 200);
-        assert_eq!(
-            active.body.get("authenticated").and_then(Value::as_bool),
-            Some(true)
-        );
-    }
 
     #[test]
     fn query_string_is_split_from_the_path() {
@@ -990,26 +517,35 @@ mod tests {
         assert_eq!(children.len(), 1);
     }
 
+    /// Every route the worker answers, and why it is not a capability call. A verb a capability covers is called through `/v1/capabilities/...`, so a new arm in `route` fails here until it is listed with a reason.
+    const ROUTES_THAT_ARE_NOT_CAPABILITIES: &[(&str, &str)] = &[
+        (r#""GET", ["health"] | ["v1", "health"]"#, "liveness, answered before any caller exists"),
+        (r#""GET", ["v1", "capabilities"]"#, "what this browser supports"),
+        (r#""POST", ["v1", "capabilities", name, version, "call"]"#, "the capability route itself"),
+        (r#""GET", ["v1", "backends"]"#, "which browser file handles the page holds"),
+        (r#""POST", ["v1", "backends"]"#, "registers a browser file handle"),
+        (r#""DELETE", ["v1", "backends", id]"#, "drops a browser file handle"),
+        (r#""POST", ["v1", "auth", "gdrive"]"#, "the sign-in flow the main thread runs"),
+        (r#""POST", ["v1", "fsaccess", "pick"]"#, "a file picker only the main thread can open"),
+    ];
+
     #[test]
-    fn limit_query_truncates_the_child_listing() {
-        let engine = EngineState::new();
-        for native in ["a", "b", "c"] {
-            engine.storage.upsert_file_sync(&FileEntry::file(
-                ItemId::new("b1", native),
-                ItemId::new("b1", "root"),
-                format!("{native}.txt"),
-            ));
-        }
-        // `limit=` is six characters, so the value begins at index 6. A
-        // limit of 1 must return exactly one child (an off-by-one here would
-        // read an empty/garbled value and fail to truncate).
-        let resp = route(&get("/v1/folders/b1:root/children?limit=1"), &engine);
-        assert_eq!(resp.status, 200);
-        let children = resp
-            .body
-            .get("children")
-            .and_then(Value::as_array)
-            .expect("children");
-        assert_eq!(children.len(), 1);
+    fn every_route_is_the_capability_route_or_a_listed_exception() {
+        let source = include_str!("router.rs");
+        let table = source
+            .split_once("match (request.method.as_str(), segments.as_slice()) {")
+            .and_then(|(_, rest)| rest.split_once("_ => not_found"))
+            .map(|(arms, _)| arms)
+            .expect("the route table");
+        let routes: Vec<&str> = table
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('(')?.split_once(") =>"))
+            .map(|(route, _)| route)
+            .collect();
+        let listed: Vec<&str> = ROUTES_THAT_ARE_NOT_CAPABILITIES
+            .iter()
+            .map(|(route, _)| *route)
+            .collect();
+        assert_eq!(routes, listed);
     }
 }

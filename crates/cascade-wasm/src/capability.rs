@@ -162,6 +162,7 @@ fn children(storage: &WasmStateStorage, input: &Value) -> Result<Value, Failure>
         .take(limit)
         .map(|entry| {
             json!({
+                "id": entry.id.0,
                 "name": entry.name,
                 "path": entry.path,
                 "kind": if entry.is_dir { "dir" } else { "file" },

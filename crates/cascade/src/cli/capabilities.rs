@@ -6,9 +6,9 @@ use super::{CliContext, daemon_lock};
 use anyhow::{Result, anyhow};
 use cascade_capabilities::{
     EngineSource, Node, OwnerIdentity, Ports, Reach, authority, cache, config, exposure, files,
-    folders, grants, id, node, peers, policy, push, registry, replicas, shares, tokens,
+    folders, grants, id, node, peers, policy, push, registry, replicas, session, shares, tokens,
 };
-use herald::{Dispatcher, cancellation};
+use herald::{Dispatcher, Outcome, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
 use std::{path::PathBuf, sync::Arc};
 
@@ -79,6 +79,7 @@ fn overrides() -> Overrides {
             Naming::new(["config-show"]).positional("path"),
         )
         .name(id("config.validate"), Naming::new(["config-validate"]))
+        .name(id("node.identity"), Naming::new(["node-identity"]))
         .name(id("pin.add"), Naming::new(["pin"]).positional("path_glob"))
         .name(
             id("pin.remove"),
@@ -160,6 +161,7 @@ fn overrides() -> Overrides {
         .human(id("grant.revoke"), grants::revoked_text)
         .human(id("config.show"), config::show_text)
         .human(id("config.validate"), config::validate_text)
+        .human(id("node.identity"), session::identity_text)
         .human(id("replica.add"), replicas::added_text)
         .human(id("replica.remove"), replicas::removed_text)
         .human(id("replica.list"), replicas::list_text)
@@ -249,6 +251,40 @@ pub async fn run(ctx: &CliContext, derived: &Derived, call: &Invocation) -> Resu
     print!("{}", rendered.stdout);
     eprint!("{}", rendered.stderr);
     Ok(rendered.code)
+}
+
+/// Runs the capability `name` for the operator of this host, for a surface that is not the command line.
+///
+/// # Errors
+///
+/// The capability's own failure, or the dispatcher's refusal.
+pub async fn call_local(
+    dispatcher: &Dispatcher,
+    name: &str,
+    input: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let call = Invocation {
+        capability: id(name),
+        input,
+        json: false,
+        yes: false,
+        key: None,
+    };
+    let outcome = invoke(
+        dispatcher,
+        &call,
+        cascade_capabilities::LOCAL_OWNER,
+        cancellation().1,
+    )
+    .await?;
+    match outcome {
+        Outcome::Success(value) => Ok(value),
+        Outcome::Error(error) => Err(anyhow!(
+            "{}",
+            error["message"].as_str().unwrap_or("the capability failed")
+        )),
+        Outcome::Unknown(_) => Err(anyhow!("the outcome is unknown")),
+    }
 }
 
 /// How many operations the daemon runs at once, and how many one caller may have running.
@@ -739,6 +775,22 @@ mod parity {
             "removes a path of the mounted tree, which file.remove names as a folder id plus a path inside it",
         ),
         (
+            "cat",
+            "prints a path of the mounted tree, which file.read names as a folder id plus a path inside it",
+        ),
+        (
+            "cp",
+            "copies between paths of the mounted tree, including local files and across backends, which file.read and file.write do one end of",
+        ),
+        (
+            "remote exec",
+            "drives a peer's execution over the node protocol's own exec frames, which carry the stream between peers; terminal.open and process.open are the capabilities for a node's own surfaces",
+        ),
+        (
+            "remote shell",
+            "drives a peer's terminal over the node protocol's own exec frames, which carry the stream between peers",
+        ),
+        (
             "p2p-identity",
             "reads and creates this host's identity files",
         ),
@@ -746,8 +798,6 @@ mod parity {
 
     /// Commands that will be capabilities, and the item in the plan that makes each one. Each leaves this table when its capability lands and the command is derived.
     const PENDING: &[(&str, &str)] = &[
-        ("cat", "W3 file content"),
-        ("cp", "W3 file content"),
         (
             "remote status",
             "P7 legacy management frame; `remote call` reaches the capability",
@@ -800,8 +850,6 @@ mod parity {
             "remote grant revoke",
             "P7 legacy management frame; `remote call` reaches the capability",
         ),
-        ("remote exec", "W5 exec sessions"),
-        ("remote shell", "W5 exec sessions"),
     ];
 
     fn leaves(command: &clap::Command) -> BTreeSet<String> {

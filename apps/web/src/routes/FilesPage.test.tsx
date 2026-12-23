@@ -100,8 +100,9 @@ describe('FilesPage in WASM mode', () => {
           },
         });
       }
-      return Promise.resolve({ status: 200, body: { children: [] } });
+      return Promise.resolve({ status: 404, body: null });
     });
+    apiMock.folderChildren.mockResolvedValue({ folder: 'root', path: '', entries: [], next_cursor: null });
 
     const { getByText, findAllByText } = renderWithMode(RuntimeMode.Standalone);
 
@@ -143,11 +144,8 @@ describe('FilesPage in WASM mode', () => {
       status: 200,
       body: { backends: [{ id: 'gdrive-1', type: 'gdrive', display_name: 'Drive', hasHandle: true }] },
     });
-    // Second call: folder children (empty list).
-    apiMock.rawRequest.mockResolvedValueOnce({
-      status: 200,
-      body: { children: [] },
-    });
+    // Then the folder's children (empty list).
+    apiMock.folderChildren.mockResolvedValue({ folder: 'root', path: '', entries: [], next_cursor: null });
 
     const { findByText } = renderWithMode(RuntimeMode.Standalone);
 

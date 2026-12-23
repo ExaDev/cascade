@@ -324,6 +324,7 @@ const LOCAL_ONLY: &[&str] = &[
     "adopt.run",
     "config.show",
     "config.validate",
+    "node.identity",
     "replica.add",
     "replica.remove",
     "replica.list",

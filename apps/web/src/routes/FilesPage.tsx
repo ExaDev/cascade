@@ -32,31 +32,32 @@ function isWasmBackend(value: unknown): value is WasmBackend {
     && 'hasHandle' in value && typeof value.hasHandle === 'boolean';
 }
 
-// WASM engine folder child shape (differs from daemon FileEntry).
+// A folder entry of the browser node, which addresses each by its own id.
 interface WasmChild {
   id: string;
   name: string;
   is_dir: boolean;
   size: number;
-  mime_type: string | null;
 }
 
-function isWasmChild(value: unknown): value is WasmChild {
-  if (typeof value !== 'object' || value === null) return false;
-  return 'id' in value && typeof value.id === 'string'
-    && 'name' in value && typeof value.name === 'string'
-    && 'is_dir' in value && typeof value.is_dir === 'boolean'
-    && 'size' in value && typeof value.size === 'number';
+/** Every entry of the browser node's folder `folder`, which is the id of the directory to list. */
+async function listWasmChildren(folder: string): Promise<WasmChild[]> {
+  const children: WasmChild[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await api.folderChildren(folder, '', { limit: 200, ...(cursor !== undefined && { cursor }) });
+    for (const entry of page.entries) {
+      if (entry.id === undefined || entry.id === null) throw new Error(`The engine listed ${entry.name} without an id`);
+      children.push({ id: entry.id, name: entry.name, is_dir: entry.kind === 'dir', size: entry.size ?? 0 });
+    }
+    cursor = page.next_cursor ?? undefined;
+  } while (cursor !== undefined);
+  return children;
 }
 
 function isWasmBackendsBody(value: unknown): value is { backends: unknown[] } {
   if (typeof value !== 'object' || value === null) return false;
   return 'backends' in value && Array.isArray(value.backends);
-}
-
-function isWasmChildrenBody(value: unknown): value is { children: unknown[] } {
-  if (typeof value !== 'object' || value === null) return false;
-  return 'children' in value && Array.isArray(value.children);
 }
 
 // Extract the native Drive ID from a full engine ItemId ("backendId:nativeId").
@@ -171,21 +172,9 @@ export function FilesPage() {
     const folderId = currentDriveFolderId;
     const backendId = selectedBackendId;
 
-    api.rawRequest('GET', `/v1/folders/${folderId}/children`)
-      .then(async (result) => {
+    listWasmChildren(folderId)
+      .then(async (children) => {
         if (stale()) return;
-
-        if (result.status !== 200) {
-          setError(`Failed to load folder: status ${String(result.status)}`);
-          return;
-        }
-
-        if (!isWasmChildrenBody(result.body)) {
-          setError('Invalid folder children response from engine');
-          return;
-        }
-
-        const children = result.body.children.filter(isWasmChild);
 
         if (children.length === 0) {
           // Engine has no entries for this folder — fetch from Drive API.
@@ -195,11 +184,9 @@ export function FilesPage() {
             const fetched = await fetchFolderChildren(backendId, driveParentId);
             if (stale()) return;
             if (fetched > 0) {
-              const retry = await api.rawRequest('GET', `/v1/folders/${folderId}/children`);
+              const retry = await listWasmChildren(folderId);
               if (stale()) return;
-              if (retry.status === 200 && isWasmChildrenBody(retry.body)) {
-                setWasmEntries(retry.body.children.filter(isWasmChild));
-              }
+              setWasmEntries(retry);
             }
           } catch (driveErr: unknown) {
             if (!stale()) {

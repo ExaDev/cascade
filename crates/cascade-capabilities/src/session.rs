@@ -3,7 +3,7 @@
 //! It is a hint for a user interface, derived from the grants the caller holds and the token it presented. It decides nothing: every capability checks the caller again when it is called.
 
 use crate::{
-    Acting, Declaration,
+    Acting, Declaration, act_query,
     grants::out,
     node::Node,
     query_as,
@@ -167,14 +167,44 @@ async fn session_describe(node: Arc<Node>, _: Value, acting: Acting) -> Result<V
 
 /// The session capability with its handler.
 pub fn capabilities(node: &Arc<Node>) -> Vec<(Contract, Arc<dyn herald::Handler>)> {
-    vec![query_as::<Nothing, SessionView, _, _>(
-        node,
-        &Declaration {
-            name: "session.describe",
-            title: "Describe the calling session",
-            description: "Who is calling, the token it presented, and what it may do, as a hint for what to offer. It decides nothing: each capability checks the caller again.",
-            needed: "status:read",
-        },
-        session_describe,
-    )]
+    vec![
+        query_as::<Nothing, SessionView, _, _>(
+            node,
+            &Declaration {
+                name: "session.describe",
+                title: "Describe the calling session",
+                description: "Who is calling, the token it presented, and what it may do, as a hint for what to offer. It decides nothing: each capability checks the caller again.",
+                needed: "status:read",
+            },
+            session_describe,
+        ),
+        act_query::<Nothing, NodeIdentity, _, _>(
+            node,
+            &Declaration {
+                name: "node.identity",
+                title: "Show this node's device id",
+                description: "The device id peers know this node by. It needs a P2P backend, and the identity is created the first time anything uses it.",
+                needed: "status:read",
+            },
+            node_identity,
+        ),
+    ]
+}
+
+/// The device this node is.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct NodeIdentity {
+    /// The id peers know this node by.
+    pub device_id: String,
+}
+
+async fn node_identity(node: Arc<Node>, _: Value) -> Result<Value, Failure> {
+    let device_id = node.owner_device()?.as_str().to_owned();
+    out(&NodeIdentity { device_id })
+}
+
+/// `node.identity` as text for a terminal: the device id alone, so it can be piped.
+#[must_use]
+pub fn identity_text(result: &Value) -> String {
+    result["device_id"].as_str().unwrap_or_default().to_owned()
 }

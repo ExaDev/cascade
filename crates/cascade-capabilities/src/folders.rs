@@ -91,6 +91,9 @@ pub enum EntryKind {
 /// One directory entry, or one file's metadata.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Entry {
+    /// The id the node addresses the entry by, where it has one: the browser node lists a directory by passing its id as the folder. Absent on a node that addresses entries by folder and path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// The entry's own name.
     pub name: String,
     /// Its path within the folder.
@@ -179,6 +182,7 @@ pub(crate) fn resolve(
 
 pub(crate) fn entry_of(path: &str, entry: &EngineEntry, etag: Option<String>) -> Entry {
     Entry {
+        id: None,
         name: entry.name.clone(),
         path: path.to_owned(),
         kind: if entry.is_dir {
@@ -253,6 +257,7 @@ fn listed_entry(sub_path: &str, (name, is_dir, size): &(String, bool, Option<u64
         format!("{}/{name}", sub_path.trim_end_matches('/'))
     };
     Entry {
+        id: None,
         name: name.clone(),
         path,
         kind: if *is_dir {
