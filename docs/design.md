@@ -1752,7 +1752,7 @@ On `SIGTERM` or `SIGINT` the daemon unmounts, then stops the WebDAV server, whic
 
 A daemon killed while serving a mount cannot unmount it. On Linux a FUSE mount left that way answers every request with "transport endpoint is not connected", so the next start takes down a disconnected FUSE mount of Cascade's own at the mount point (`fusermount3 -u -z`) before mounting again; a mount that answers, or one that is not Cascade's, is left alone. On macOS the next start likewise evicts stale WebDAV and NFS mounts of a loopback endpoint.
 
-The `cascade.pid` it leaves behind does not count either. A running daemon holds an exclusive lock on `cascade.lock` beside that file for as long as it lives, which the system releases however it ends, so `start`, `stop` and the status views take the number for the daemon's only while the lock is held: a process given the number since, after a reboot for instance, is neither mistaken for the daemon nor signalled by `stop`.
+The `cascade.pid` it leaves behind does not count either. A running daemon holds an exclusive lock on `cascade.lock` beside that file for as long as it lives, which the system releases however it ends, so `start`, `stop` and the status views take the number for the daemon's only while the lock is held: a process given the number since, after a reboot for instance, is neither mistaken for the daemon nor signalled by `stop`. A daemon of an earlier version takes no lock, so stop it before starting a newer one: `stop` and the status views still go by its PID while no lock file exists, but a newer `start` does not see it.
 
 ### Graceful empty start
 
