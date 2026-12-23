@@ -39,5 +39,5 @@ herald-boundary = { workspace = true }
 herald-conformance = { workspace = true }
 tar = "0.4"
 tempfile = "3.27.0"
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 toml.workspace = true

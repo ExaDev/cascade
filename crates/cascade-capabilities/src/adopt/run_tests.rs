@@ -501,3 +501,77 @@ async fn a_cancelled_run_starts_no_further_file_and_says_so() {
     assert_eq!(report.added, 0);
     assert!(remote.paths().is_empty());
 }
+
+/// A tree that cannot be reached for its first `outage` probes, then behaves as [`Memory`].
+struct Restarting {
+    tree: Arc<Memory>,
+    outage: u64,
+    probes: Mutex<u64>,
+}
+
+#[async_trait]
+impl Remote for Restarting {
+    async fn probe(&self, rel: &str, source: &Path, size: u64) -> Result<Probe> {
+        let probe = {
+            let mut probes = self.probes.lock().unwrap();
+            *probes += 1;
+            *probes
+        };
+        if probe <= self.outage {
+            return Err(Unreachable("connection refused".to_owned()).into());
+        }
+        self.tree.probe(rel, source, size).await
+    }
+
+    async fn put_new(&self, rel: &str, source: &Path, size: u64) -> Result<Put> {
+        self.tree.put_new(rel, source, size).await
+    }
+}
+
+async fn adopt_through(remote: Arc<Restarting>, dir: &tempfile::TempDir) -> RunReport {
+    run_adoption(
+        remote,
+        "alpha",
+        dir.path(),
+        &[],
+        1,
+        true,
+        unwatched(),
+        &herald::cancellation().1,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarting_server_is_waited_for() {
+    let remote = Arc::new(Restarting {
+        tree: Memory::holding(&[]),
+        outage: 5,
+        probes: Mutex::new(0),
+    });
+    let dir = source(&[("one.txt", b"one"), ("two.txt", b"two")]);
+    let report = adopt_through(Arc::clone(&remote), &dir).await;
+    assert_eq!(report.added, 2);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.unreachable, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_stays_away_stops_the_run_without_failing_the_rest() {
+    let remote = Arc::new(Restarting {
+        tree: Memory::holding(&[]),
+        outage: u64::MAX,
+        probes: Mutex::new(0),
+    });
+    let dir = source(&[("one.txt", b"one"), ("two.txt", b"two")]);
+    let report = adopt_through(Arc::clone(&remote), &dir).await;
+    assert_eq!(report.added, 0);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(report.unreachable.is_some());
+    // One file was tried, once and then after each pause; the other was never started.
+    assert_eq!(
+        *remote.probes.lock().unwrap(),
+        UNREACHABLE_PAUSES.len() as u64 + 1
+    );
+}

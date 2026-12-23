@@ -5,7 +5,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -36,6 +36,18 @@ pub enum Put {
     /// The path was already taken, so nothing was written.
     Exists,
 }
+
+/// A failure to reach the shared tree at all, as opposed to the tree refusing one file: the request is worth repeating once the server is back.
+#[derive(Debug)]
+pub struct Unreachable(pub String);
+
+impl fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the shared tree is unreachable: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
 
 /// The shared tree an adoption writes into.
 #[async_trait]
@@ -84,6 +96,8 @@ pub struct RunReport {
     pub failed: Vec<(String, String)>,
     /// The run was stopped before every file was offered, so the totals cover only the files it reached.
     pub cancelled: bool,
+    /// Why the run stopped early because the shared tree stayed unreachable. The files it could not store are not in [`Self::failed`].
+    pub unreachable: Option<String>,
 }
 
 /// Where an adoption sends its progress reports, and how often.
@@ -109,7 +123,36 @@ const RESERVED_PREFIX: &str = ".hosts/";
 const STORE_ATTEMPTS: u32 = 6;
 
 /// The pause before the first new probe; each later pause doubles.
-const FIRST_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(100);
+
+/// The pauses before a file is offered again after the shared tree could not be reached. Together they are about five minutes, several times what a server takes to restart over a large store.
+const UNREACHABLE_PAUSES: [u64; 10] = [1, 2, 4, 8, 16, 32, 60, 60, 60, 60];
+
+/// [`adopt_file`], repeated after each of [`UNREACHABLE_PAUSES`] while the shared tree cannot be reached. A repeat is safe: every write is create-only, so a file stored by an attempt whose answer was lost is found [`Outcome::Identical`].
+async fn adopt_when_reachable(
+    remote: &dyn Remote,
+    origin: &str,
+    rel: &str,
+    source: &Path,
+    size: u64,
+    write: bool,
+    cancel: &Cancellation,
+) -> Result<Outcome> {
+    let mut pauses = UNREACHABLE_PAUSES.iter();
+    loop {
+        let error = match adopt_file(remote, origin, rel, source, size, write).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => error,
+        };
+        if !error.is::<Unreachable>() || cancel.is_cancelled() {
+            return Err(error);
+        }
+        let Some(&pause) = pauses.next() else {
+            return Err(error);
+        };
+        tokio::time::sleep(Duration::from_secs(pause)).await;
+    }
+}
 
 /// Whether a source path is the variant directory itself or lies under it, so adopting it would collide with a variant.
 fn is_reserved(rel: &str) -> bool {
@@ -203,7 +246,7 @@ async fn adopt_variant(
 
 /// Adopt every file the walk of `root` finds, at most `concurrency` at a time, sending a progress report to `progress` whenever its interval says one is due.
 ///
-/// A file that fails is recorded in [`RunReport::failed`] and the rest carry on, so one unreadable file never stops an adoption; the caller decides whether failures are fatal.
+/// A file that fails is recorded in [`RunReport::failed`] and the rest carry on, so one unreadable file never stops an adoption; the caller decides whether failures are fatal. A shared tree that cannot be reached is different: each file in flight waits and is offered again, and if the tree stays away no further file is started and [`RunReport::unreachable`] says why.
 ///
 /// `cancel` is read before each file is offered: once it fires no further file is started, the ones in flight finish, and the report says it was [cancelled](RunReport::cancelled).
 ///
@@ -273,15 +316,27 @@ pub async fn run_adoption(
                 report.cancelled = true;
                 break;
             }
+            if report.unreachable.is_some() {
+                break;
+            }
             let Some((rel, size)) = pending.next() else {
                 break;
             };
             let remote = Arc::clone(&remote);
             let origin = Arc::clone(&origin);
             let source: PathBuf = root.join(&rel);
+            let cancel = cancel.clone();
             running.spawn(async move {
-                let outcome =
-                    adopt_file(remote.as_ref(), &origin, &rel, &source, size, write).await;
+                let outcome = adopt_when_reachable(
+                    remote.as_ref(),
+                    &origin,
+                    &rel,
+                    &source,
+                    size,
+                    write,
+                    &cancel,
+                )
+                .await;
                 (rel, size, outcome)
             });
         }
@@ -322,7 +377,11 @@ fn count(
             (Some(outcome), size)
         }
         Ok((rel, size, Err(error))) => {
-            report.failed.push((rel, format!("{error:#}")));
+            if error.is::<Unreachable>() {
+                report.unreachable = Some(format!("{error:#}"));
+            } else {
+                report.failed.push((rel, format!("{error:#}")));
+            }
             (None, size)
         }
         Err(error) => {

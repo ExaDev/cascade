@@ -12,12 +12,12 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use cascade_engine::digest::{ContentDigest, DigestHasher, DigestKind, HEADER};
 use reqwest::header::{CONTENT_LENGTH, IF_NONE_MATCH};
-use reqwest::{Body, Client, StatusCode, Url};
+use reqwest::{Body, Client, RequestBuilder, Response, StatusCode, Url};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
 
-use super::run::{Probe, Put, Remote};
+use super::run::{Probe, Put, Remote, Unreachable};
 
 /// How long a connection or a stalled transfer may wait before the request fails.
 const IO_TIMEOUT: Duration = Duration::from_mins(2);
@@ -79,7 +79,7 @@ impl WebDavRemote {
                 continue;
             }
             let method = reqwest::Method::from_bytes(b"MKCOL")?;
-            let response = self.client.request(method, self.url(&path)?).send().await?;
+            let response = send(self.client.request(method, self.url(&path)?)).await?;
             // 405 is how a server says the collection already exists.
             if !response.status().is_success()
                 && response.status() != StatusCode::METHOD_NOT_ALLOWED
@@ -95,16 +95,34 @@ impl WebDavRemote {
 impl WebDavRemote {
     /// The SHA-256 of the content stored at `url`, read with a `GET`, for a server that sends no digest on `HEAD`.
     async fn read_digest(&self, rel: &str, url: Url) -> Result<ContentDigest> {
-        let mut response = self.client.get(url).send().await?;
+        let mut response = send(self.client.get(url)).await?;
         if !response.status().is_success() {
             bail!("GET {rel} answered {}", response.status());
         }
         let mut hasher = DigestHasher::new(DigestKind::Sha256);
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
             hasher.update(&chunk);
         }
         Ok(hasher.finish())
     }
+}
+
+/// A request that got no answer, as the [`Unreachable`] that makes the run wait and repeat it.
+fn unreachable(error: reqwest::Error) -> anyhow::Error {
+    Unreachable(format!("{:#}", anyhow::Error::new(error.without_url()))).into()
+}
+
+/// Send `request`. No answer, and the answers a proxy gives while the server behind it is down, are [`Unreachable`].
+async fn send(request: RequestBuilder) -> Result<Response> {
+    let response = request.send().await.map_err(unreachable)?;
+    let status = response.status();
+    if matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        return Err(Unreachable(format!("the server answered {status}")).into());
+    }
+    Ok(response)
 }
 
 /// A URL as it may be shown: without any user name or password it carries.
@@ -164,7 +182,7 @@ impl Remote for WebDavRemote {
 
     async fn probe(&self, rel: &str, source: &Path, size: u64) -> Result<Probe> {
         let url = self.url(rel)?;
-        let head = self.client.head(url.clone()).send().await?;
+        let head = send(self.client.head(url.clone())).await?;
         if head.status() == StatusCode::NOT_FOUND {
             return Ok(Probe::Absent);
         }
@@ -205,14 +223,13 @@ impl Remote for WebDavRemote {
             .with_context(|| format!("cannot open {}", source.display()))?;
         // The size came from the walk. A file that has grown since would be sent cut to that length and stored as if it were whole, so the handle's size is checked again once the upload is done.
         let handle = file.try_clone().await?;
-        let response = self
+        let request = self
             .client
             .put(self.url(rel)?)
             .header(IF_NONE_MATCH, "*")
             .header(CONTENT_LENGTH, size)
-            .body(Body::wrap_stream(ReaderStream::new(file.take(size))))
-            .send()
-            .await?;
+            .body(Body::wrap_stream(ReaderStream::new(file.take(size))));
+        let response = send(request).await?;
         let put = match response.status() {
             StatusCode::PRECONDITION_FAILED => return Ok(Put::Exists),
             status if status.is_success() => Put::Created,

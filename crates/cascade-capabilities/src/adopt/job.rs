@@ -75,6 +75,9 @@ pub struct RunOutput {
     pub cancelled: bool,
     /// Files that could not be adopted and entries that could not be read.
     pub failed: Vec<Failed>,
+    /// Why the run stopped early because the shared tree stayed unreachable. Run it again once the server is back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable: Option<String>,
 }
 
 /// How many failures the text of an adoption names.
@@ -93,6 +96,7 @@ impl RunOutput {
             skipped_files: report.skipped_files,
             symlinks: report.symlinks,
             cancelled: report.cancelled,
+            unreachable: report.unreachable,
             failed: report
                 .failed
                 .into_iter()
@@ -105,7 +109,7 @@ impl RunOutput {
     #[must_use]
     pub fn text(&self) -> String {
         let verb = if self.dry_run { "would be" } else { "were" };
-        let state = match (self.cancelled, self.dry_run) {
+        let state = match (self.cancelled || self.unreachable.is_some(), self.dry_run) {
             (true, _) => "stopped before every file was offered",
             (false, true) => "dry run",
             (false, false) => "finished",
@@ -128,6 +132,12 @@ impl RunOutput {
             ),
             format!("Failed: {}.", self.failed.len()),
         ];
+        if let Some(reason) = &self.unreachable {
+            lines.insert(
+                1,
+                format!("Stopped: {reason}. Run it again once it is back."),
+            );
+        }
         lines.extend(
             self.failed
                 .iter()
@@ -156,6 +166,13 @@ impl Handler for Run {
         Box::pin(async move {
             match run(&request.input, &cancellation).await {
                 Ok(output) if output.cancelled => to_outcome(Outcome::Unknown, &output),
+                Ok(output) if output.unreachable.is_some() => to_outcome(
+                    Outcome::Error,
+                    &schema::Failure {
+                        code: "unreachable".to_owned(),
+                        message: output.text(),
+                    },
+                ),
                 Ok(output) if output.failed.is_empty() => to_outcome(Outcome::Success, &output),
                 // The failures are the result; the totals ride in the message so nothing is lost.
                 Ok(output) => to_outcome(
@@ -252,6 +269,7 @@ mod tests {
             skipped_files: 5,
             symlinks: 6,
             cancelled: false,
+            unreachable: None,
             failed: vec![Failed {
                 path: "a/b".to_owned(),
                 reason: "boom".to_owned(),
