@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.184](https://github.com/ExaDev/cascade/compare/cascade-contracts-v0.1.183...cascade-contracts-v0.1.184) - 2026-12-23
+
+### Added
+
+- *(wasm)* the worker answers capabilities from the registry's contracts
+
+### Other
+
+- release v0.1.183 [skip ci]
+
 ## [0.1.183](https://github.com/ExaDev/cascade/compare/cascade-contracts-v0.1.182...cascade-contracts-v0.1.183) - 2026-12-22
 
 ### Added

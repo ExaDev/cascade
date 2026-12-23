@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.184](https://github.com/ExaDev/cascade/compare/cascade-v0.1.183...cascade-v0.1.184) - 2026-12-23
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.1.183](https://github.com/ExaDev/cascade/compare/cascade-v0.1.182...cascade-v0.1.183) - 2026-12-22
 
 ### Added
