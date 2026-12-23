@@ -57,6 +57,9 @@ pub fn route(request: &WorkerRequest, engine: &EngineState) -> WorkerResponse {
             handle_capability_call(request, engine, name, version)
         }
 
+        // ── Session: the sign-ins and file handles the page holds, not the caller's abilities that `session.describe` answers ──
+        ("GET", ["v1", "session"]) => handle_session(&request.id, engine),
+
         // ── Backends: registering a browser handle, and which handles the page holds, which no capability carries ──
         ("GET", ["v1", "backends"]) => handle_list_backends(&request.id, engine),
         ("POST", ["v1", "backends"]) => handle_create_backend(request, engine),
@@ -98,6 +101,34 @@ fn handle_capability_call(
         status,
         body,
         error: None,
+    }
+}
+
+/// `GET /v1/session` — merge engine backends with auth-token session state.
+fn handle_session(id: &str, engine: &EngineState) -> WorkerResponse {
+    let (established, session_body) = engine.session.session();
+    let backends = engine.storage.list_backends_sync();
+    let files = engine.storage.list_all_files_sync();
+
+    // Enrich session body with engine data.
+    let online = files.iter().filter(|f| !f.is_dir).count();
+    let cache_body = json!({
+        "online": online,
+        "cached": 0,
+        "pinned": 0,
+        "totalBytes": 0,
+    });
+
+    let mut body = session_body;
+    if let Some(map) = body.as_object_mut() {
+        map.insert("cache".to_owned(), cache_body);
+        map.insert("backendCount".to_owned(), json!(backends.len()));
+    }
+
+    if established || !backends.is_empty() {
+        ok(id, body)
+    } else {
+        error_response(id, 401, "no_session", "no active session")
     }
 }
 
@@ -499,11 +530,30 @@ mod tests {
         assert_eq!(resp.status, 200);
     }
 
+    #[test]
+    fn session_is_401_until_a_token_is_stored() {
+        let engine = EngineState::new();
+        let empty = route(&get("/v1/session"), &engine);
+        assert_eq!(empty.status, 401);
+        assert_eq!(error_code(&empty), "no_session");
+
+        engine
+            .session
+            .set_token("gdrive".to_owned(), "drive.file".to_owned(), 42);
+        let active = route(&get("/v1/session"), &engine);
+        assert_eq!(active.status, 200);
+        assert_eq!(
+            active.body.get("authenticated").and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
     /// Every route the worker answers, and why it is not a capability call. A verb a capability covers is called through `/v1/capabilities/...`, so a new arm in `route` fails here until it is listed with a reason.
     const ROUTES_THAT_ARE_NOT_CAPABILITIES: &[(&str, &str)] = &[
         (r#""GET", ["health"] | ["v1", "health"]"#, "liveness, answered before any caller exists"),
         (r#""GET", ["v1", "capabilities"]"#, "what this browser supports"),
         (r#""POST", ["v1", "capabilities", name, version, "call"]"#, "the capability route itself"),
+        (r#""GET", ["v1", "session"]"#, "the sign-ins and file handles the page holds"),
         (r#""GET", ["v1", "backends"]"#, "which browser file handles the page holds"),
         (r#""POST", ["v1", "backends"]"#, "registers a browser file handle"),
         (r#""DELETE", ["v1", "backends", id]"#, "drops a browser file handle"),
