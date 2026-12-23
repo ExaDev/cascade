@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.187](https://github.com/ExaDev/cascade/compare/cascade-v0.1.186...cascade-v0.1.187) - 2026-12-23
+
+### Fixed
+
+- *(cascade)* keep an entry called root apart from the backend's root
+
+### Other
+
+- print the listing and the daemon log when the top level is wrong
+
 ## [0.1.186](https://github.com/ExaDev/cascade/compare/cascade-v0.1.185...cascade-v0.1.186) - 2026-12-23
 
 ### Other

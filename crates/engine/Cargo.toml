@@ -21,7 +21,7 @@ cascade-private-fs = { path = "../private-fs", optional = true }
 ring = { version = "0.17", optional = true }
 data-encoding.workspace = true
 sha2 = { workspace = true }
-cascade-exec = { version = "0.1.186", path = "../exec", optional = true }
+cascade-exec = { version = "0.1.187", path = "../exec", optional = true }
 schemars = { version = "1", optional = true }
 
 [features]
