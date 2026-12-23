@@ -155,7 +155,7 @@ pub struct WebDavServer {
 /// The slowest a body still arriving at shutdown is assumed to arrive (1 MiB a second), from which [`drain_grace`] allows the largest one time to finish.
 const MIN_DRAIN_BYTES_PER_SEC: u64 = 1024 * 1024;
 
-/// The longest [`WebDavServer::stop`] waits for requests in flight on a server that accepts `max_put_body_bytes`: the largest body arriving at [`MIN_DRAIN_BYTES_PER_SEC`], then the backend call that stores it.
+/// The longest [`WebDavServer::stop`] waits for requests in flight on a server that accepts `max_put_body_bytes`: the largest body arriving at 1 MiB a second, then the backend call that stores it.
 #[must_use]
 pub const fn drain_grace(max_put_body_bytes: usize) -> Duration {
     BACKEND_UPLOAD_TIMEOUT.saturating_add(Duration::from_secs(
