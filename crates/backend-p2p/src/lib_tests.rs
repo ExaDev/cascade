@@ -1207,3 +1207,32 @@ async fn absent_deleted_and_directory_paths_have_no_digest() {
         );
     }
 }
+
+/// The change feed is read in pages, and every row is in it however many pages it takes, with a cursor after the last.
+#[tokio::test]
+async fn the_change_feed_holds_every_row_across_its_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = P2pBackend::open(P2pBackendConfig {
+        instance_id: "mesh".into(),
+        folder_id: "shared".into(),
+        display_name: "mesh".into(),
+        index_path: dir.path().join("index.db"),
+        block_store_root: dir.path().join("blocks"),
+        identity_dir: dir.path().join("identity"),
+        ..Default::default()
+    })
+    .unwrap();
+    let count = CHANGES_PAGE * 2 + 1;
+    for n in 0..count {
+        backend
+            .create_dir(Path::new(&format!("d{n}")))
+            .await
+            .unwrap();
+    }
+
+    let (changes, cursor) = backend.changes(None).await.unwrap();
+
+    assert_eq!(changes.len(), count);
+    let (after, _) = backend.changes(Some(&cursor)).await.unwrap();
+    assert!(after.is_empty());
+}

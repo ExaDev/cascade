@@ -9,7 +9,8 @@
 //! A named machine that stops confirming copies is treated as down for the
 //! files it owes, so placement names the next-ranked target instead.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
@@ -46,19 +47,34 @@ pub struct ReconcileReport {
     pub replication: ReplicationStatus,
 }
 
+/// How many files a pass examines before it lets other tasks run.
+const FILES_PER_YIELD: usize = 256;
+
+/// Give up the worker thread every [`FILES_PER_YIELD`]th file, so that a pass over a large store does not hold up the requests sharing it.
+async fn yield_between(index: usize) {
+    if index % FILES_PER_YIELD == FILES_PER_YIELD - 1 {
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Every live file the authority child knows, with its entry.
 async fn files(inner: &Inner) -> Result<Vec<(String, FileEntry)>> {
     let (changes, _) = inner.authority()?.backend.changes(None).await?;
-    Ok(changes
-        .into_iter()
-        .filter_map(|change| match change {
-            Change::Created(entry) | Change::Updated { new: entry, .. } if !entry.is_dir => Some((
-                entry.id.native_id().trim_start_matches('/').to_owned(),
-                entry,
-            )),
-            _ => None,
-        })
-        .collect())
+    // A feed read while the store is written can name a path twice; its later state is the one that stands.
+    let mut files = BTreeMap::new();
+    for change in changes {
+        let (entry, live) = match change {
+            Change::Created(entry) | Change::Updated { new: entry, .. } => (entry, true),
+            Change::Deleted(entry) => (entry, false),
+        };
+        let path = entry.id.native_id().trim_start_matches('/').to_owned();
+        if live && !entry.is_dir {
+            files.insert(path, entry);
+        } else {
+            files.remove(&path);
+        }
+    }
+    Ok(files.into_iter().collect())
 }
 
 /// Whether `child` holds a copy of `entry` of the same size.
@@ -154,9 +170,17 @@ async fn plan<'a>(
                     .is_some_and(|d| me != Some(d) && connected.iter().any(|c| c == d))
         })
     };
+    // A path's policy is its directory's, so each directory is resolved once.
+    let mut directories = HashMap::new();
     let mut policies = Vec::with_capacity(files.len());
-    for (path, _) in files {
-        policies.push(inner.policy.resolve(Path::new(path))?.replication);
+    for (index, (path, _)) in files.iter().enumerate() {
+        let parent = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+        let policy = match directories.entry(parent) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(inner.policy.resolve(Path::new(path))?.replication),
+        };
+        policies.push(policy.clone());
+        yield_between(index).await;
     }
     // Who to ask about what, decided under the ledger as it stood.
     let asks: HashMap<String, Vec<String>> = {
@@ -239,9 +263,10 @@ async fn plan<'a>(
     }
     let mut plans = Vec::with_capacity(files.len());
     let own = inner.own_target();
-    for (((path, entry), policy), (base, mut placement, copies)) in
-        files.iter().zip(&policies).zip(seen)
+    for (index, (((path, entry), policy), (base, mut placement, copies))) in
+        files.iter().zip(&policies).zip(seen).enumerate()
     {
+        yield_between(index).await;
         let verified_peers: Vec<String> = copies
             .iter()
             .filter(|h| h.state == HoldState::Complete && peer(&h.holder).is_some())
