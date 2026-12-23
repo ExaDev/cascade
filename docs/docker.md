@@ -87,7 +87,7 @@ Two volumes are declared in the image:
 
 | Volume | Purpose |
 |--------|---------|
-| `/config` | Configuration and small persistent state: `config.toml`, per-backend `<name>.toml` files, `state.db`, `cascade.pid`, and Google Drive token files under `gdrive-tokens/`. Must survive restarts. |
+| `/config` | Configuration and small persistent state: `config.toml`, per-backend `<name>.toml` files, `state.db`, `cascade.pid` and `cascade.lock`, and Google Drive token files under `gdrive-tokens/`. Must survive restarts. |
 | `/data` | Bulky runtime state: P2P block store and index, local-backend roots, cache. Keep this on a large, fast volume — on UnRAID that is typically an array share or a cache pool disk. |
 
 Separating the two volumes means you can put `/config` on a small, reliable
@@ -110,7 +110,7 @@ never placed on the command line and will not appear in `ps` output or
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `CASCADE_CONFIG_DIR` | `/config` | Config directory passed to `cascade --config`. Holds `config.toml`, per-backend files, `state.db`, `cascade.pid`, and gdrive tokens. Must be a writable bind-mount or named volume. |
+| `CASCADE_CONFIG_DIR` | `/config` | Config directory passed to `cascade --config`. Holds `config.toml`, per-backend files, `state.db`, `cascade.pid` and `cascade.lock`, and gdrive tokens. Must be a writable bind-mount or named volume. |
 | `CASCADE_DATA_DIR` | `/data` | Root for bulky runtime state: P2P block store, local-backend roots, cache. |
 | `CASCADE_BACKEND_TYPE` | — **(required)** | Backend type to provision on first boot: `gdrive`, `s3`, `local`, or `p2p`. The daemon exits cleanly when no backends are configured, so this must be set. |
 | `CASCADE_BACKEND_NAME` | `$CASCADE_BACKEND_TYPE` | Logical name for the backend; becomes the `[backends.<name>]` table key and the per-backend `<name>.toml` filename. |
