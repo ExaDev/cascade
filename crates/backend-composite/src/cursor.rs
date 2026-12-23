@@ -9,7 +9,7 @@
 //! other than the authority that cannot answer keeps its cursor and the rest
 //! are reported without it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -64,7 +64,7 @@ pub async fn merged_changes(
     let authority = inner.authority()?;
     let mut next = BTreeMap::new();
     let mut changes = Vec::new();
-    let mut reported: Vec<String> = Vec::new();
+    let mut reported: HashSet<String> = HashSet::new();
     // The authority first, so its view of a path wins.
     let ordered = std::iter::once(authority)
         .chain(inner.children.iter().filter(|c| c.name != authority.name));
@@ -103,7 +103,7 @@ pub async fn merged_changes(
             {
                 continue;
             }
-            reported.push(path);
+            reported.insert(path);
             changes.push(remap(inner, change));
         }
     }
