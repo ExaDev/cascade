@@ -33,7 +33,8 @@ async fn service(nowhere: PathBuf) -> Arc<Service> {
     let (runtime, _) = Runtime::open_limited(
         dispatcher,
         Arc::new(MemoryOperationStore::bounded(
-            StoreBounds::new(1_000, 1).unwrap(),
+            // Records outlive the whole run: a key whose record has expired is a new key, so a short retention would turn the replay and conflict cases into reruns on a slow machine.
+            StoreBounds::new(1_000, 3_600).unwrap(),
             ports,
         )),
         RunningLimit::new(64, 64, Duration::from_mins(10)).unwrap(),
