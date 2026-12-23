@@ -1,17 +1,5 @@
-//! Request and response schemas — one module per resource.
+//! Response schemas for the routes this crate serves itself: the health probes and the version bundle.
 //!
-//! Every struct serialises `snake_case` (`#[serde(rename_all = "snake_case")]`)
-//! so the JSON field names match the contract 1:1, and the hand-maintained
-//! TypeScript types on the PWA side line up without a codegen step. The one
-//! deliberate exception is [`shares::SharePosture`], whose variants are
-//! `kebab-case` because the contract's posture values are `read-only`,
-//! `write-only`, `read-write`; it still uses a `rename_all` (not per-field
-//! renames), satisfying the contract's "no per-field rename" rule.
-//!
-//! Capability and scope fields reuse the engine's
-//! [`Capability`](cascade_engine::manage::Capability) and
-//! [`Scope`](cascade_engine::manage::Scope) types directly, whose serde forms
-//! are already the contract's wire forms (`"status:read"`, `{ "kind": "node" }`).
+//! Every struct serialises `snake_case` (`#[serde(rename_all = "snake_case")]`) so the JSON field names match the contract 1:1. Management, file and terminal shapes belong to the capability registry, not here.
 
-pub mod common;
 pub mod health;
