@@ -3,7 +3,7 @@ import preact from '@preact/preset-vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 // The wasm core must be precached for the PWA to work offline, and is larger than Workbox's default limit. The limit doubles as the module's size budget: the build fails when it is exceeded.
-const PRECACHE_FILE_LIMIT_BYTES = 5 * 1024 * 1024;
+const PRECACHE_FILE_LIMIT_BYTES = 3.5 * 1024 * 1024;
 
 export default defineConfig({
   base: '/cascade/',
