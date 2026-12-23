@@ -12,6 +12,11 @@ mod cli;
 use anyhow::Result;
 use clap::FromArgMatches as _;
 
+// The daemon allocates and frees per-file state across many threads, and glibc keeps much of the freed memory in its per-thread arenas: on a store of hundreds of thousands of files that was about half of the resident set. mimalloc returns freed pages to the system.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> Result<()> {
     // The capability commands are derived from the registry, so the command line is built from them as well as from the commands defined in `cli`.
     let derived = cli::capabilities::derived()?;
