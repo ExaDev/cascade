@@ -2231,7 +2231,7 @@ async fn expand_root(state: &AppState, backend_prefix: &str) {
 
     let prefix = mount_prefix_for_backend(state, backend_prefix).await;
 
-    match backend.list_children("root").await {
+    match backend.list_children(backend.root_native_id()).await {
         Ok(entries) => {
             let mut items = state.items.write().await;
             for entry in entries {
