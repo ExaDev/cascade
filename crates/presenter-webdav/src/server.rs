@@ -4,7 +4,6 @@
 //! standard `WebDAV` methods. Binds to `127.0.0.1:0` (random port) so
 //! macOS `mount_webdav` can connect without root.
 
-use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +25,7 @@ use cascade_engine::sync::mount_path::apply_mount_prefix;
 use cascade_engine::types::{FileId, ItemId, VfsItem};
 use tokio::net::TcpListener;
 
+use crate::items::ItemStore;
 use crate::spool::{PARTIAL_CACHE_PREFIX, PartialCacheFile, remove_cache_file, spool_put_body};
 
 /// Map a backend error to an appropriate HTTP status code. Backends signal
@@ -108,7 +108,7 @@ pub const DEFAULT_MAX_PUT_BODY_BYTES: usize = 10 * 1024 * 1024;
 #[derive(Clone)]
 pub struct AppState {
     /// In-memory VFS items keyed by `ItemId` string.
-    pub items: Arc<RwLock<HashMap<String, VfsItem>>>,
+    pub items: Arc<RwLock<ItemStore>>,
     /// On-disk cache directory.
     pub cache_dir: PathBuf,
     /// Backends for on-demand directory expansion, kept for backward
@@ -178,7 +178,7 @@ impl WebDavServer {
     /// Returns an error if the TCP listener cannot bind.
     pub async fn start(
         bind_addr: &str,
-        items: Arc<RwLock<HashMap<String, VfsItem>>>,
+        items: Arc<RwLock<ItemStore>>,
         cache_dir: PathBuf,
         backends: Arc<tokio::sync::RwLock<Vec<Arc<dyn cascade_engine::backend::Backend>>>>,
         mounts: Arc<tokio::sync::RwLock<Vec<(PathBuf, Arc<dyn cascade_engine::backend::Backend>)>>>,
@@ -206,7 +206,7 @@ impl WebDavServer {
     #[allow(clippy::too_many_arguments)]
     pub async fn start_with_max_put_body(
         bind_addr: &str,
-        items: Arc<RwLock<HashMap<String, VfsItem>>>,
+        items: Arc<RwLock<ItemStore>>,
         cache_dir: PathBuf,
         backends: Arc<tokio::sync::RwLock<Vec<Arc<dyn cascade_engine::backend::Backend>>>>,
         mounts: Arc<tokio::sync::RwLock<Vec<(PathBuf, Arc<dyn cascade_engine::backend::Backend>)>>>,
@@ -472,20 +472,12 @@ async fn handle_propfind(state: &AppState, path: &str, headers: &HeaderMap) -> R
                     expand_root(state, backend_id).await;
                 }
                 let items = read_items(&state.items).await;
-                at_root_children = items
-                    .values()
-                    .filter(|item| item.parent_id.0 == root_id)
-                    .cloned()
-                    .collect();
+                at_root_children = items.children(&root_id).cloned().collect();
                 if at_root_children.is_empty() {
                     drop(items);
                     hydrate_children_from_db(state, &root_id).await;
                     let items = read_items(&state.items).await;
-                    at_root_children = items
-                        .values()
-                        .filter(|item| item.parent_id.0 == root_id)
-                        .cloned()
-                        .collect();
+                    at_root_children = items.children(&root_id).cloned().collect();
                 }
             }
             let items = read_items(&state.items).await;
@@ -507,14 +499,7 @@ async fn handle_propfind(state: &AppState, path: &str, headers: &HeaderMap) -> R
         // backend-ID prefix of each item.
         let effective_names = {
             let items = read_items(&state.items).await;
-            let mut backends: Vec<String> = items
-                .values()
-                .filter_map(|item| item.id.0.split(':').next().map(String::from))
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-            backends.sort();
-            backends
+            items.backend_ids().into_iter().collect::<Vec<_>>()
         };
         let xml = build_root_response(&effective_names);
         return (
@@ -577,11 +562,7 @@ async fn handle_propfind(state: &AppState, path: &str, headers: &HeaderMap) -> R
         }
 
         let items = read_items(&state.items).await;
-        items
-            .values()
-            .filter(|item| item.parent_id.0 == target_id)
-            .cloned()
-            .collect()
+        items.children(&target_id).cloned().collect()
     } else {
         // target is None and the path is a top-level mount path (the
         // multi-component guard above already returned 404 for anything
@@ -614,21 +595,13 @@ async fn handle_propfind(state: &AppState, path: &str, headers: &HeaderMap) -> R
         // is still empty (e.g. completely fresh backend), try DB.
         let cached: Vec<VfsItem> = {
             let items = read_items(&state.items).await;
-            items
-                .values()
-                .filter(|item| item.parent_id.0 == root_id)
-                .cloned()
-                .collect()
+            items.children(&root_id).cloned().collect()
         };
 
         if cached.is_empty() {
             hydrate_children_from_db(state, &root_id).await;
             let items = read_items(&state.items).await;
-            items
-                .values()
-                .filter(|item| item.parent_id.0 == root_id)
-                .cloned()
-                .collect()
+            items.children(&root_id).cloned().collect()
         } else {
             cached
         }
@@ -1317,11 +1290,8 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
     let existing_file_id = {
         let items = state.items.read().await;
         items
-            .values()
-            .find(|item| {
-                let ip = item_path(item);
-                ip == normalised || ip == path
-            })
+            .at_path(&normalised)
+            .or_else(|| items.at_path(path))
             .map(|item| cascade_engine::types::FileId(item.id.0.clone()))
     };
 
@@ -1499,8 +1469,7 @@ async fn handle_delete(state: &AppState, path: &str) -> Response {
                 let mut queue = vec![item_id.clone()];
                 while let Some(parent) = queue.pop() {
                     let children: Vec<String> = items
-                        .values()
-                        .filter(|item| item.parent_id.0 == parent)
+                        .children(&parent)
                         .map(|item| item.id.0.clone())
                         .collect();
                     queue.extend(children.clone());
@@ -1805,7 +1774,7 @@ pub fn build_root_response(backends: &[String]) -> String {
 pub fn build_root_listing(
     mount_names: &[String],
     at_root_children: &[&VfsItem],
-    items: &std::collections::HashMap<String, VfsItem>,
+    items: &ItemStore,
 ) -> String {
     let mut responses = String::new();
     responses.push_str(
@@ -1856,7 +1825,7 @@ pub fn build_propfind_response(
     href: &str,
     target: Option<&VfsItem>,
     children: &[&VfsItem],
-    items: &std::collections::HashMap<String, VfsItem>,
+    items: &ItemStore,
 ) -> String {
     let mut responses = String::new();
     let root_href = xml_escape(href);
@@ -1987,10 +1956,7 @@ async fn find_item(state: &AppState, path: &str) -> Result<Option<VfsItem>, Resp
     let normalised = normalise_path(path);
     {
         let items = state.items.read().await;
-        if let Some(item) = items.values().find(|item| {
-            let ip = item_path(item);
-            ip == normalised || ip == path
-        }) {
+        if let Some(item) = items.at_path(&normalised).or_else(|| items.at_path(path)) {
             return Ok(Some(item.clone()));
         }
     }
@@ -2108,18 +2074,13 @@ async fn hydrate_children_from_db(state: &AppState, parent_id: &str) -> usize {
 /// The `items` parameter is retained for API compatibility but is no longer
 /// consulted — the path is complete in `item.path` so parent-chain walking is
 /// unnecessary.
-fn resolve_full_path(
-    item: &VfsItem,
-    _items: &std::collections::HashMap<String, VfsItem>,
-) -> String {
+fn resolve_full_path(item: &VfsItem, _items: &ItemStore) -> String {
     item_path(item)
 }
 
 /// Normalise a URL path for consistent matching.
 /// Removes trailing slashes, ensures no double slashes.
-async fn read_items(
-    items: &Arc<RwLock<HashMap<String, VfsItem>>>,
-) -> tokio::sync::RwLockReadGuard<'_, HashMap<String, VfsItem>> {
+async fn read_items(items: &Arc<RwLock<ItemStore>>) -> tokio::sync::RwLockReadGuard<'_, ItemStore> {
     items.read().await
 }
 

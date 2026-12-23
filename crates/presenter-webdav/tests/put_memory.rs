@@ -11,7 +11,6 @@
 #[path = "../../backend-p2p/tests/p2p_harness/mod.rs"]
 mod p2p_harness;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -137,7 +136,7 @@ async fn a_put_holds_a_small_part_of_its_body_however_it_is_stored() {
         let cache = tempfile::tempdir().unwrap();
         let server = WebDavServer::start_with_max_put_body(
             "127.0.0.1:0",
-            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(tokio::sync::RwLock::new(Default::default())),
             cache.path().to_path_buf(),
             Arc::new(tokio::sync::RwLock::new(vec![Arc::clone(&backend)])),
             Arc::new(tokio::sync::RwLock::new(vec![(

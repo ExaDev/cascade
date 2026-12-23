@@ -8,7 +8,6 @@
     clippy::string_slice
 )]
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -37,7 +36,7 @@ async fn server(store: &tempfile::TempDir, cache: &tempfile::TempDir) -> (WebDav
         Arc::new(ScopedBackend::reading_own_policy(Arc::new(p2p), "laptop"));
     let server = WebDavServer::start(
         "127.0.0.1:0",
-        Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        Arc::new(tokio::sync::RwLock::new(Default::default())),
         cache.path().to_path_buf(),
         Arc::new(tokio::sync::RwLock::new(vec![Arc::clone(&scoped)])),
         Arc::new(tokio::sync::RwLock::new(vec![(PathBuf::new(), scoped)])),

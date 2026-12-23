@@ -22,10 +22,12 @@
 //! - `MOVE` — rename or move a resource
 //! - `COPY` — copy a resource
 
+mod items;
 pub mod server;
 mod spool;
 
-use std::collections::HashMap;
+pub use items::ItemStore;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -51,7 +53,7 @@ pub struct WebDavPresenter {
     /// container / multi-host scenarios.
     bind_addr: String,
     /// In-memory item store keyed by `ItemId`.
-    items: Arc<RwLock<HashMap<String, VfsItem>>>,
+    items: Arc<RwLock<ItemStore>>,
     /// Running server handle (set after start).
     pub server: Arc<tokio::sync::Mutex<Option<WebDavServer>>>,
     /// Backends for on-demand directory expansion (by ID).
@@ -84,7 +86,7 @@ impl WebDavPresenter {
             mount_point: mount_point.into(),
             cache_dir: dirs_cache_dir(),
             bind_addr: "127.0.0.1:0".to_string(),
-            items: Arc::new(RwLock::new(HashMap::new())),
+            items: Arc::new(RwLock::new(ItemStore::default())),
             server: Arc::new(tokio::sync::Mutex::new(None)),
             backends: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             mounts: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -143,7 +145,7 @@ impl WebDavPresenter {
 
     /// Get the items map (for server access).
     #[must_use]
-    pub const fn items(&self) -> &Arc<RwLock<HashMap<String, VfsItem>>> {
+    pub const fn items(&self) -> &Arc<RwLock<ItemStore>> {
         &self.items
     }
 
@@ -191,9 +193,7 @@ impl VfsPresenter for WebDavPresenter {
     async fn update_state(&self, id: &ItemId, state: CacheState) -> anyhow::Result<()> {
         tracing::debug!(id = %id, state = %state, "update_state");
         let mut items = self.items.write().await;
-        if let Some(item) = items.get_mut(&id.0) {
-            item.cache_state = state;
-        }
+        items.set_cache_state(&id.0, state);
         Ok(())
     }
 

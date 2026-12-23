@@ -550,3 +550,36 @@ fn parked_changes_round_trip_per_backend_and_clear_when_empty() {
     db.set_parked("a", &[]).unwrap();
     assert!(db.get_parked("a").unwrap().is_empty());
 }
+
+/// Each query of `files` that runs for every request or every sync cycle reads through an index: a scan of the table costs in proportion to the whole tree.
+#[test]
+fn per_request_queries_of_files_do_not_scan_the_table() {
+    let db = StateDb::open_in_memory().unwrap();
+    let conn = db.conn.lock().unwrap();
+    let delete_subtree = "DELETE FROM files WHERE id IN (
+        WITH RECURSIVE subtree(id) AS (
+            SELECT id FROM files WHERE id = ?1
+            UNION ALL
+            SELECT f.id FROM files f INNER JOIN subtree s ON f.parent_id = s.id
+        )
+        SELECT id FROM subtree)";
+    for sql in [LIST_CHILDREN_SQL, LIST_DIRTY_SQL, delete_subtree] {
+        let parameters = [""; 1];
+        let bound = sql.matches('?').count();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(&parameters[..bound]), |row| {
+                row.get(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        // A scan of the partial index of dirty rows reads only dirty rows.
+        let scans: Vec<&String> = plan
+            .iter()
+            .filter(|step| step.starts_with("SCAN f") && !step.contains("idx_files_dirty"))
+            .collect();
+        assert!(scans.is_empty(), "{sql}: {plan:?}");
+    }
+}

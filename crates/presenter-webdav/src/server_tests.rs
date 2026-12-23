@@ -5,6 +5,7 @@
 
 use super::*;
 use cascade_engine::types::{CacheState, ItemId};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 #[test]
@@ -64,7 +65,7 @@ fn make_item(name: &str, is_dir: bool) -> VfsItem {
 
 #[test]
 fn propfind_xml_root_collection() {
-    let empty = HashMap::new();
+    let empty = ItemStore::default();
     let xml = build_propfind_response("/", None, &[], &empty);
     assert!(xml.contains("<?xml version=\"1.0\""));
     assert!(xml.contains("DAV:"));
@@ -75,7 +76,7 @@ fn propfind_xml_root_collection() {
 #[test]
 fn propfind_xml_with_file() {
     let item = make_item("test.txt", false);
-    let empty = HashMap::new();
+    let empty = ItemStore::default();
     let xml = build_propfind_response("/gdrive/test.txt", Some(&item), &[], &empty);
     // Item has size=None, so no content-length element.
     assert!(!xml.contains("<D:collection/>"));
@@ -86,7 +87,7 @@ fn propfind_xml_with_file() {
 fn propfind_xml_with_file_with_size() {
     let mut item = make_item("test.txt", false);
     item.size = Some(1024);
-    let empty = HashMap::new();
+    let empty = ItemStore::default();
     let xml = build_propfind_response("/gdrive/test.txt", Some(&item), &[], &empty);
     assert!(xml.contains("<D:getcontentlength>1024</D:getcontentlength>"));
     assert!(!xml.contains("<D:collection/>"));
@@ -96,7 +97,7 @@ fn propfind_xml_with_file_with_size() {
 #[test]
 fn propfind_xml_with_directory() {
     let item = make_item("Documents", true);
-    let empty = HashMap::new();
+    let empty = ItemStore::default();
     let xml = build_propfind_response("/gdrive/Documents", Some(&item), &[], &empty);
     assert!(xml.contains("<D:collection/>"));
     assert!(xml.contains("/gdrive/Documents"));
@@ -106,7 +107,7 @@ fn propfind_xml_with_directory() {
 fn propfind_xml_with_children() {
     let parent = make_item("Documents", true);
     let child = make_item("readme.txt", false);
-    let empty = HashMap::new();
+    let empty = ItemStore::default();
     let xml = build_propfind_response("/gdrive/Documents", Some(&parent), &[&child], &empty);
     assert!(xml.contains("<D:collection/>"));
     assert!(xml.contains("readme.txt"));
@@ -145,7 +146,7 @@ fn item_path_from_vfs_item() {
 
 #[tokio::test]
 async fn server_starts_and_stops() {
-    let items = Arc::new(RwLock::new(HashMap::new()));
+    let items = Arc::new(RwLock::new(ItemStore::default()));
     let cache_dir = tempfile::tempdir().unwrap();
     let server = WebDavServer::start(
         "127.0.0.1:0",
@@ -163,7 +164,7 @@ async fn server_starts_and_stops() {
 
 #[tokio::test]
 async fn server_propfind_returns_multistatus() {
-    let items = Arc::new(RwLock::new(HashMap::new()));
+    let items = Arc::new(RwLock::new(ItemStore::default()));
     let cache_dir = tempfile::tempdir().unwrap();
     let server = WebDavServer::start(
         "127.0.0.1:0",
@@ -198,7 +199,7 @@ async fn server_propfind_returns_multistatus() {
 
 #[tokio::test]
 async fn server_get_returns_not_found_for_missing() {
-    let items = Arc::new(RwLock::new(HashMap::new()));
+    let items = Arc::new(RwLock::new(ItemStore::default()));
     let cache_dir = tempfile::tempdir().unwrap();
     let server = WebDavServer::start(
         "127.0.0.1:0",
@@ -226,7 +227,7 @@ async fn server_get_returns_not_found_for_missing() {
 #[tokio::test]
 #[ignore = "requires a registered backend to route write operations"]
 async fn server_put_and_get_roundtrip() {
-    let items = Arc::new(RwLock::new(HashMap::new()));
+    let items = Arc::new(RwLock::new(ItemStore::default()));
     let cache_dir = tempfile::tempdir().unwrap();
     let server = WebDavServer::start(
         "127.0.0.1:0",
@@ -267,7 +268,7 @@ async fn server_put_and_get_roundtrip() {
 #[tokio::test]
 #[ignore = "requires a registered backend to route write operations"]
 async fn server_mkcol_creates_directory() {
-    let items = Arc::new(RwLock::new(HashMap::new()));
+    let items = Arc::new(RwLock::new(ItemStore::default()));
     let cache_dir = tempfile::tempdir().unwrap();
     let server = WebDavServer::start(
         "127.0.0.1:0",
@@ -296,8 +297,8 @@ async fn server_mkcol_creates_directory() {
     let items_guard = items.read().await;
     assert!(
         items_guard
-            .values()
-            .any(|item| item.name == "newdir" && item.is_dir)
+            .at_path("newdir")
+            .is_some_and(|item| item.is_dir)
     );
 
     server.stop().await.unwrap();
@@ -306,7 +307,7 @@ async fn server_mkcol_creates_directory() {
 #[tokio::test]
 #[ignore = "requires a registered backend to route write operations"]
 async fn server_delete_removes_item() {
-    let items = Arc::new(RwLock::new(HashMap::new()));
+    let items = Arc::new(RwLock::new(ItemStore::default()));
     let cache_dir = tempfile::tempdir().unwrap();
     let server = WebDavServer::start(
         "127.0.0.1:0",
@@ -343,7 +344,7 @@ async fn server_delete_removes_item() {
 
 #[tokio::test]
 async fn server_options_returns_dav_header() {
-    let items = Arc::new(RwLock::new(HashMap::new()));
+    let items = Arc::new(RwLock::new(ItemStore::default()));
     let cache_dir = tempfile::tempdir().unwrap();
     let server = WebDavServer::start(
         "127.0.0.1:0",
@@ -559,7 +560,7 @@ fn empty_state(
     backends: Arc<tokio::sync::RwLock<Vec<Arc<dyn Backend>>>>,
 ) -> AppState {
     AppState {
-        items: Arc::new(RwLock::new(HashMap::new())),
+        items: Arc::new(RwLock::new(ItemStore::default())),
         cache_dir: PathBuf::from("/tmp/cascade-test-cache"),
         backends,
         mounts,
@@ -626,7 +627,7 @@ async fn propfind_root_lists_custom_mount_directory() {
     let mounts = mount_table(vec![(PathBuf::from("personal"), backend.clone())]);
     let server = WebDavServer::start(
         "127.0.0.1:0",
-        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(ItemStore::default())),
         tempfile::tempdir().unwrap().path().to_path_buf(),
         backend_list(vec![backend.clone()]),
         mounts,
@@ -666,7 +667,7 @@ async fn propfind_lists_pure_intermediate_mount_ancestor() {
     let mounts = mount_table(vec![(PathBuf::from("a/b/c"), leaf.clone())]);
     let server = WebDavServer::start(
         "127.0.0.1:0",
-        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(ItemStore::default())),
         tempfile::tempdir().unwrap().path().to_path_buf(),
         backend_list(vec![leaf.clone()]),
         mounts,
@@ -740,7 +741,7 @@ async fn propfind_lists_nested_mount_in_parent_directory() {
         cache_state: CacheState::Online,
         mime_type: None,
     };
-    let mut seed = HashMap::new();
+    let mut seed = ItemStore::default();
     seed.insert(work.id.0.clone(), work);
 
     let server = WebDavServer::start(
@@ -781,7 +782,7 @@ async fn propfind_root_lists_at_root_children_inline() {
     // synthetic mount directory.
     let backend: Arc<dyn Backend> = Arc::new(RecordingBackend::new("gdrive"));
     let mounts = mount_table(vec![(PathBuf::new(), backend.clone())]);
-    let items = Arc::new(RwLock::new(HashMap::new()));
+    let items = Arc::new(RwLock::new(ItemStore::default()));
     {
         // Seed a root-level item as the sync runner would: parent is the
         // backend's `:root` alias, path has no mount prefix.
@@ -832,7 +833,7 @@ async fn put_routes_to_custom_mount_backend() {
     let mounts = mount_table(vec![(PathBuf::from("personal"), backend_dyn.clone())]);
     let server = WebDavServer::start(
         "127.0.0.1:0",
-        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(ItemStore::default())),
         tempfile::tempdir().unwrap().path().to_path_buf(),
         backend_list(vec![backend_dyn.clone()]),
         mounts,
@@ -882,7 +883,7 @@ async fn put_nested_under_custom_mount_resolves_parent_not_root() {
         cache_state: CacheState::Online,
         mime_type: None,
     };
-    let mut seed = HashMap::new();
+    let mut seed = ItemStore::default();
     seed.insert(docs.id.0.clone(), docs);
 
     let server = WebDavServer::start(
@@ -924,7 +925,7 @@ async fn put_routes_to_at_root_backend() {
     let mounts = mount_table(vec![(PathBuf::new(), backend_dyn.clone())]);
     let server = WebDavServer::start(
         "127.0.0.1:0",
-        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(ItemStore::default())),
         tempfile::tempdir().unwrap().path().to_path_buf(),
         backend_list(vec![backend_dyn.clone()]),
         mounts,
@@ -975,7 +976,7 @@ async fn expand_root_under_non_root_mount_prefixes_child_paths() {
     let mounts = mount_table(vec![(PathBuf::from("personal"), backend_dyn.clone())]);
     let server = WebDavServer::start(
         "127.0.0.1:0",
-        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(ItemStore::default())),
         tempfile::tempdir().unwrap().path().to_path_buf(),
         backend_list(vec![backend_dyn.clone()]),
         mounts,
@@ -1041,7 +1042,7 @@ async fn expand_root_at_root_mount_yields_unprefixed_child_paths() {
     let mounts = mount_table(vec![(PathBuf::new(), backend_dyn.clone())]);
     let server = WebDavServer::start(
         "127.0.0.1:0",
-        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(ItemStore::default())),
         tempfile::tempdir().unwrap().path().to_path_buf(),
         backend_list(vec![backend_dyn.clone()]),
         mounts,
@@ -1174,7 +1175,7 @@ async fn server_put_limit_is_ten_mebibytes() {
     let cache = tempfile::tempdir().unwrap();
     let server = WebDavServer::start(
         "127.0.0.1:0",
-        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(ItemStore::default())),
         cache.path().to_path_buf(),
         backend_list(vec![backend_dyn.clone()]),
         mount_table(vec![(PathBuf::from("drive"), backend_dyn)]),
@@ -1261,7 +1262,7 @@ async fn put_cut_short_on_the_wire_writes_nothing() {
     let cache = tempfile::tempdir().unwrap();
     let server = WebDavServer::start(
         "127.0.0.1:0",
-        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(ItemStore::default())),
         cache.path().to_path_buf(),
         backend_list(vec![backend_dyn.clone()]),
         mount_table(vec![(PathBuf::from("drive"), backend_dyn)]),
@@ -1394,7 +1395,7 @@ async fn put_dropped_during_the_backend_write_leaves_no_old_entry() {
 async fn cache_files_after_start(cache_dir: &Path) -> Vec<String> {
     let server = WebDavServer::start(
         "127.0.0.1:0",
-        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(ItemStore::default())),
         cache_dir.to_path_buf(),
         backend_list(vec![]),
         mount_table(vec![]),
@@ -1639,7 +1640,7 @@ async fn server_starts_when_the_cache_directory_cannot_be_swept() {
     std::fs::write(&not_a_directory, b"").unwrap();
     let server = WebDavServer::start(
         "127.0.0.1:0",
-        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(ItemStore::default())),
         not_a_directory,
         backend_list(vec![]),
         mount_table(vec![]),

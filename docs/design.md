@@ -1314,6 +1314,8 @@ CREATE INDEX idx_files_path ON files(path);
 CREATE INDEX idx_files_backend ON files(backend_id);
 CREATE INDEX idx_files_cache_state ON files(cache_state);
 CREATE INDEX idx_files_last_access ON files(last_access);
+CREATE INDEX idx_files_parent ON files(parent_id, name);
+CREATE INDEX idx_files_dirty ON files(dirty) WHERE dirty = TRUE;
 
 CREATE TABLE backends (
     id            TEXT PRIMARY KEY,

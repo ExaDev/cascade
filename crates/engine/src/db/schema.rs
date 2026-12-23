@@ -15,7 +15,7 @@ impl SchemaVersion {
     /// Current schema version.
     #[must_use]
     pub const fn current() -> Self {
-        Self(13)
+        Self(14)
     }
 }
 
@@ -23,7 +23,7 @@ impl SchemaVersion {
 type Step = (i32, fn(&Connection) -> Result<()>);
 
 /// Every migration step, in order.
-const STEPS: [Step; 13] = [
+const STEPS: [Step; 14] = [
     (1, v1_init),
     (2, v2_manage_plane),
     (3, v3_capability_tokens),
@@ -37,6 +37,7 @@ const STEPS: [Step; 13] = [
     (11, v11_hashed_auth_codes),
     (12, v12_owner_authority),
     (13, v13_owner_provenance),
+    (14, v14_path_query_indexes),
 ];
 
 /// Run the migration steps after `from` up to and including `to`, on `conn`, which the caller runs inside one transaction that also records `to` as the version.
@@ -588,6 +589,17 @@ fn v13_owner_provenance(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_auth_codes_requester ON auth_codes(requester, kind, status);
         CREATE INDEX IF NOT EXISTS idx_owner_sessions_parent ON owner_sessions(parent);
         CREATE INDEX IF NOT EXISTS idx_capability_tokens_minted_by ON capability_tokens(minted_by);
+        ",
+    )?;
+    Ok(())
+}
+
+/// Schema v14: the indexes the per-request and per-cycle queries of `files` need, so that each costs in proportion to what it returns rather than to the whole tree.
+fn v14_path_query_indexes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_files_parent ON files(parent_id, name);
+        CREATE INDEX IF NOT EXISTS idx_files_dirty ON files(dirty) WHERE dirty = TRUE;
         ",
     )?;
     Ok(())

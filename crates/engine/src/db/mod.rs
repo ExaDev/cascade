@@ -102,6 +102,17 @@ impl std::fmt::Debug for StateDb {
 }
 
 #[cfg(feature = "native")]
+/// The query behind [`StateDb::list_children`], run for every directory listed.
+const LIST_CHILDREN_SQL: &str =
+    "SELECT id, parent_id, name, path, is_dir, size, mime_type, mod_time, remote_hash
+             FROM files WHERE parent_id = ?1";
+
+/// The query behind [`StateDb::list_dirty_files`], run every sync cycle.
+const LIST_DIRTY_SQL: &str = "SELECT id, backend_id, path, parent_id, name, is_dir, size,
+                    mime_type, mod_time, remote_hash, local_path
+             FROM files WHERE dirty = TRUE
+             ORDER BY path ASC";
+
 impl StateDb {
     /// Open (or create) the state database at the given path.
     /// Creates the directory and initialises the schema if needed.
@@ -708,10 +719,7 @@ impl StateDb {
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        let mut stmt = conn.prepare(
-            "SELECT id, parent_id, name, path, is_dir, size, mime_type, mod_time, remote_hash
-             FROM files WHERE parent_id = ?1",
-        )?;
+        let mut stmt = conn.prepare_cached(LIST_CHILDREN_SQL)?;
         let entries = stmt
             .query_map([&parent_id], |row| {
                 Ok(FileEntry {
@@ -804,12 +812,7 @@ impl StateDb {
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        let mut stmt = conn.prepare(
-            "SELECT id, backend_id, path, parent_id, name, is_dir, size,
-                    mime_type, mod_time, remote_hash, local_path
-             FROM files WHERE dirty = TRUE
-             ORDER BY path ASC",
-        )?;
+        let mut stmt = conn.prepare_cached(LIST_DIRTY_SQL)?;
         let records = stmt
             .query_map([], |row| {
                 Ok(DirtyFileRecord {

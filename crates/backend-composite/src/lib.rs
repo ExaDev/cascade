@@ -52,7 +52,7 @@ mod placement;
 mod policy;
 mod verify;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -916,6 +916,7 @@ impl Backend for CompositeBackend {
     async fn list_children(&self, parent_native_id: &str) -> Result<Vec<FileEntry>> {
         let parent = self.path_of(parent_native_id);
         let mut seen: Vec<FileEntry> = Vec::new();
+        let mut names = HashSet::new();
         for child in &self.inner.children {
             let child_parent = if parent.as_os_str().is_empty() {
                 child.backend.root_native_id().to_owned()
@@ -927,7 +928,7 @@ impl Backend for CompositeBackend {
                 }
             };
             for entry in child.backend.list_children(&child_parent).await? {
-                if !seen.iter().any(|e| e.name == entry.name) {
+                if names.insert(entry.name.clone()) {
                     let path = entry.id.native_id().trim_start_matches('/').to_owned();
                     seen.push(self.inner.entry(&path, &entry));
                 }
