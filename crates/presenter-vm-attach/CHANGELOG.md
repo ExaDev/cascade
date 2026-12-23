@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.185](https://github.com/ExaDev/cascade/compare/cascade-presenter-vm-attach-v0.1.184...cascade-presenter-vm-attach-v0.1.185) - 2026-12-23
+
+### Added
+
+- *(m10)* add live /dev/fuse CAS mount and macOS FSKit virtio-fs projection
+- *(m8)* add live KVM and macOS VZ attachment bindings to presenter-vm-attach
+- *(m1)* add leasefs CasLeaseStore, presenter-vm-attach, and presenter-fuse split DAX (Spike S3)
+
+### Fixed
+
+- *(m8)* avoid blocking sync_all on ephemeral Level 0 slot staging
+- *(m7)* pin cross-OS fabric-schema/traits and cfg-gate unix cas-direct
+
+### Other
+
+- release v0.1.184 [skip ci]
+- release v0.1.183 [skip ci]
+- release v0.1.182 [skip ci]
+- release v0.1.181 [skip ci]
+- release v0.1.180 [skip ci]
+- release v0.1.179 [skip ci]
+- release v0.1.178 [skip ci]
+- release v0.1.177 [skip ci]
+- release v0.1.176 [skip ci]
+- release v0.1.175 [skip ci]
+- release v0.1.174 [skip ci]
+- *(presenter-vm-attach)* stop asserting a wall-clock bound on staging
+- release v0.1.173 [skip ci]
+- release v0.1.172 [skip ci]
+- release v0.1.171 [skip ci]
+- release v0.1.170 [skip ci]
+- release v0.1.169 [skip ci]
+
 ## [0.1.184](https://github.com/ExaDev/cascade/compare/cascade-presenter-vm-attach-v0.1.183...cascade-presenter-vm-attach-v0.1.184) - 2026-12-23
 
 ### Added

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.185](https://github.com/ExaDev/cascade/compare/cascade-v0.1.184...cascade-v0.1.185) - 2026-12-23
+
+### Fixed
+
+- *(cascade)* count a PID file only while its daemon holds the lock
+- *(cascade)* mount again over the mount a killed FUSE daemon left
+- *(cascade)* answer uploads in flight before closing the backends on stop
+
+### Other
+
+- *(cascade)* enable the paused clock in the crate's own test build
+
 ## [0.1.184](https://github.com/ExaDev/cascade/compare/cascade-v0.1.183...cascade-v0.1.184) - 2026-12-23
 
 ### Other
