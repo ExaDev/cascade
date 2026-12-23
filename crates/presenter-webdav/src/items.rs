@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use cascade_engine::types::{CacheState, VfsItem};
+use cascade_engine::types::{CacheState, ItemId, VfsItem};
 
 /// [`VfsItem`]s indexed by id, path and parent. The indexes follow every insert and remove.
 #[derive(Debug, Default)]
@@ -31,8 +31,13 @@ fn unindex(index: &mut HashMap<String, BTreeSet<String>>, key: &str, id: &str) {
 
 impl ItemStore {
     /// Hold `item` under `key`, its id, replacing what was held there.
-    pub fn insert(&mut self, key: String, item: VfsItem) {
+    ///
+    /// A parent with the native id `/`, the root of a backend whose ids are paths, is held as the `<backend>:root` alias that top-level items are listed under.
+    pub fn insert(&mut self, key: String, mut item: VfsItem) {
         self.remove(&key);
+        if item.parent_id.native_id() == "/" {
+            item.parent_id = ItemId(format!("{}:root", item.parent_id.backend_id()));
+        }
         self.paths
             .entry(path_key(&item.path).to_owned())
             .or_default()
