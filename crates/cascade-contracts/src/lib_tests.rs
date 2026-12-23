@@ -4,9 +4,10 @@
 use super::*;
 use cascade_capabilities::{Node, Ports, Reach, exposure, registry};
 use herald::exposure::Surface;
+use std::path::Path;
 use std::sync::Arc;
 
-const fn never_alive(_: u32) -> bool {
+const fn never_alive(_: &Path, _: u32) -> bool {
     false
 }
 

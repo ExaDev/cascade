@@ -5,7 +5,11 @@
 use cascade_capabilities::{Node, Ports, Reach, exposure, registry};
 use herald::exposure::Surface;
 use serde::Serialize;
-use std::{env, fs, path::PathBuf, sync::Arc};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Serialize)]
 struct Published<'a> {
@@ -14,7 +18,7 @@ struct Published<'a> {
     network: Vec<String>,
 }
 
-const fn never_alive(_: u32) -> bool {
+const fn never_alive(_: &Path, _: u32) -> bool {
     false
 }
 
