@@ -16,8 +16,8 @@ use std::path::Path;
 use anyhow::Result;
 use cascade_config::TargetRole;
 use cascade_engine::holdings::{
-    BlockHolder, HoldState, HolderBlocks, PathHoldings, PeerHoldings, ReplicationStatus,
-    StorageBudget, UnderReplicated,
+    BlockHolder, HoldState, HolderBlocks, MAX_LISTED_UNDER_REPLICATED, PathHoldings, PeerHoldings,
+    ReplicationStatus, StorageBudget, UnderReplicated,
 };
 use cascade_engine::replication::{Placement, ReplicationPolicy, Target, TargetState, place};
 use cascade_engine::types::{Change, FileEntry};
@@ -302,7 +302,13 @@ async fn plan<'a>(
         if verified.len() >= required {
             status.met_min_copies += 1;
         }
-        if verified.len() < required || missing_required {
+        let short = verified.len() < required || missing_required;
+        if short {
+            status.under_replicated_files += 1;
+        }
+        // Only the listed files are described: the status must not grow with
+        // the number of files.
+        if short && status.under_replicated.len() < MAX_LISTED_UNDER_REPLICATED {
             // Every target named now or before a stall, so a passed-over
             // target stays listed with its cause.
             let pending = placement
@@ -542,13 +548,13 @@ fn publish(inner: &Inner, status: &ReplicationStatus) {
         .replication
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let before = last.as_ref().map(|s| s.under_replicated.len());
-    if before != Some(status.under_replicated.len()) {
+    let before = last.as_ref().map(|s| s.under_replicated_files);
+    if before != Some(status.under_replicated_files) {
         tracing::info!(
             target: "cascade::backend::composite",
             files = status.files,
             met_min_copies = status.met_min_copies,
-            under_replicated = status.under_replicated.len(),
+            under_replicated = status.under_replicated_files,
             stalled_targets = status.stalled_targets.len(),
             promoted_files = status.promoted_files,
             "verified replication changed"
