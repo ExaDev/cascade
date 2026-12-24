@@ -350,6 +350,17 @@ fn set_restricted(node: &Node, value: Value, restrict: bool) -> Result<Value, Fa
         ));
     }
     let db = node.open_db()?;
+    if !restrict
+        && db
+            .peer_link(&peer)
+            .map_err(|e| Failure::store(&e))?
+            .is_some()
+    {
+        return Err(refused(
+            "linked",
+            format!("{peer} is linked to a group: `membership.unlink` it first"),
+        ));
+    }
     let changed = if restrict {
         db.restrict_peer(&peer, Utc::now())
     } else {

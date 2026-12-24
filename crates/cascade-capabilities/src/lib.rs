@@ -12,6 +12,7 @@ pub mod exec;
 pub mod files;
 pub mod folders;
 pub mod grants;
+pub mod membership;
 pub mod node;
 pub mod peer;
 pub mod peers;
@@ -300,6 +301,7 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
         .chain(files::capabilities(node))
         .chain(folders::capabilities(node))
         .chain(grants::capabilities(node))
+        .chain(membership::capabilities(node))
         .chain(replicas::capabilities(node))
         .chain(shares::capabilities(node))
         .chain(tokens::capabilities(node))

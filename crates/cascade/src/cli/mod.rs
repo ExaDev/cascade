@@ -353,6 +353,10 @@ pub enum Commands {
         /// Directory holding the P2P identity files. Created if missing.
         #[arg(long)]
         data_dir: PathBuf,
+
+        /// Print the identity's TLS certificate in PEM instead. It is public: another node's owner links this one to a group by it
+        #[arg(long)]
+        certificate: bool,
     },
 
     /// Authenticate a backend (runs `OAuth2` flow)
@@ -919,12 +923,19 @@ impl Cli {
                 client_secret.as_deref(),
             ),
             Commands::BackendRemove { name } => cache::backend_remove(ctx, &name),
-            Commands::P2pIdentity { data_dir } => {
+            Commands::P2pIdentity {
+                data_dir,
+                certificate,
+            } => {
                 let identity_dir = data_dir.join("identity");
                 let identity =
                     cascade_p2p::identity::DeviceIdentity::load_or_generate(&identity_dir)
                         .context("loading P2P identity")?;
-                println!("{}", identity.device_id);
+                if certificate {
+                    println!("{}", identity.cert_pem.trim_end());
+                } else {
+                    println!("{}", identity.device_id);
+                }
                 Ok(())
             }
             Commands::BackendAuth {

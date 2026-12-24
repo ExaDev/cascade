@@ -163,3 +163,68 @@ async fn peers_are_listed_with_what_each_may_do_in_each_folder() {
         json!([{"folder": "vault", "data_read": true, "data_write": true}])
     );
 }
+
+#[tokio::test]
+async fn a_device_its_group_does_not_admit_calls_nothing_whatever_it_was_granted() {
+    let dir = TempDir::new().unwrap();
+    let node = node_with_folders(dir.path(), &["vault"], &[("vault", "a.txt", "mine")]);
+    let guest = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
+    let id = guest.device_id.as_str();
+    let db = cascade_engine::db::StateDb::open(&dir.path().join("state.db")).unwrap();
+    for grant in [
+        held(id, Capability::StatusRead, Scope::Node),
+        held(id, Capability::DataRead, Scope::folder("vault")),
+    ] {
+        db.insert_grant(&grant).unwrap();
+    }
+    let entry = || {
+        run(
+            &node,
+            call(
+                Some(device(id)),
+                id,
+                "folder.entry",
+                json!({"folder": "vault", "path": "a.txt"}),
+            ),
+        )
+    };
+    succeeded(entry().await);
+
+    let linked = succeeded(
+        run(
+            &node,
+            call(
+                None,
+                LOCAL_OWNER,
+                "membership.link",
+                json!({"certificate": guest.cert_pem, "group": "ab".repeat(32)}),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(linked["peer"], json!(id));
+    assert_eq!(linked["admitted"], json!(false));
+    assert!(!matches!(entry().await, Ok(Outcome::Success(_))));
+
+    // Full sharing cannot be given back while the group decides.
+    let unrestricted = run(
+        &node,
+        call(None, LOCAL_OWNER, "share.unrestrict", json!({"peer": id})),
+    )
+    .await;
+    let Ok(Outcome::Error(failure)) = unrestricted else {
+        panic!("expected a failure, got {unrestricted:?}");
+    };
+    assert_eq!(failure["code"], json!("linked"));
+
+    let listed = succeeded(run(&node, call(None, LOCAL_OWNER, "membership.list", json!({}))).await);
+    assert_eq!(listed["links"][0]["peer"], json!(id));
+    succeeded(
+        run(
+            &node,
+            call(None, LOCAL_OWNER, "membership.unlink", json!({"peer": id})),
+        )
+        .await,
+    );
+    succeeded(entry().await);
+}

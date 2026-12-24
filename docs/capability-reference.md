@@ -658,9 +658,92 @@ version 1; kind operation; needs `grant:admin`; confirmation; destructive; idemp
 | --- | --- | --- | --- |
 | `revoked` | boolean | yes | The grant was there and is gone. |
 
+## `membership.import`
+
+Take over a group's records. Take over the records of a wire-mesh group, from wherever they were obtained: each proves itself. A removal among them counts from the next frame on. Import a new statement of the group's freshness signers before the last one ends, or the group's members are refused until one arrives.
+
+version 1; kind operation; needs `grant:admin`; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `group` | string | yes | The group's id: 64 lowercase hexadecimal digits. |
+| `records` | array | no | Its `group-record`s, each in base64: the admin chain and the admins' logs. The founding record has to be among them the first time. |
+| `revocations` | array | no | `revocation-entry`s, each in base64, which end device certificates. |
+| `signer_records` | array | no | Its `group-signer-record`s, each in base64: the statements that its records are the last, and what else its freshness signers sign. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `group` | object | yes | The group afterwards. |
+| `new` | integer | yes | How many records were new here. |
+| `not_taken` | array | yes | The records that were not taken over, which stopped none of the others. |
+
+## `membership.link`
+
+Link a peer to a group. Make what a peer is granted here depend on its membership of a wire-mesh group. It is restricted (`share.restrict`), so it has only what it is granted, and it can use that only while it is a member by records known to be current. Once it is removed from the group it reads, writes and calls nothing on this node.
+
+version 1; kind operation; needs `grant:admin`; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `certificate` | string | yes | The peer's TLS certificate in PEM, which `cascade p2p-identity --certificate` prints on its node for the folder's identity. Its device id and its wire-mesh id are both derived from it. |
+| `device_certificate` | string or null | no | The wire-mesh device certificate, in base64, that says which member's device the peer is. Leave it out when the peer's own key is the member's. Link the peer again with a renewed one before it lapses. |
+| `group` | string | yes | The group's id: 64 lowercase hexadecimal digits. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `admitted` | boolean | yes | Whether it may use what it is granted now. |
+| `group` | string | yes | The group it is linked to. |
+| `has_device_certificate` | boolean | yes | Whether a device certificate says whose device it is. |
+| `key_id` | string | yes | The wire-mesh id of its key, which the group's admins admit when the peer's own key is the member's. |
+| `peer` | string | yes | The peer's device id. |
+| `refusal` | string or null | no | Why it may not. |
+
+## `membership.list`
+
+List linked peers. The peers linked to a wire-mesh group, whether each is admitted now and why not, and what this node holds of their groups.
+
+version 1; kind query; needs `status:read`; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+None.
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `groups` | array | yes | The groups they are linked to whose records this node holds. |
+| `links` | array | yes |  |
+
+## `membership.unlink`
+
+End a peer's link to its group. Stop asking for a peer's membership. It stays restricted and can use what it is still granted, also when it was removed from the group, so withdraw its grants first if it should have nothing.
+
+version 1; kind operation; needs `grant:admin`; confirmation; destructive; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `peer` | string | yes | The device id of the peer. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `unlinked` | boolean | yes | Whether the peer had a link. |
+
 ## `node.identity`
 
-Show this node's device id. The device id peers know this node by. It needs a P2P backend, and the identity is created the first time anything uses it.
+Show this node's identity. The device id peers know this node by, and the certificate it is derived from. It needs a P2P backend, and the identity is created the first time anything uses it.
 
 version 1; kind query; needs `status:read`; idempotent; offered on the command line and over local MCP only.
 
@@ -672,7 +755,8 @@ None.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `device_id` | string | yes | The id peers know this node by. |
+| `certificate` | string | yes | The TLS certificate in PEM that the device id is derived from. It is public: give it to a node whose owner links this one to a group (`membership.link`). |
+| `device_id` | string | yes | The id peers know this node by in its first peer-to-peer folder. Each folder has its own. |
 
 ## `node.status`
 

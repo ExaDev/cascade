@@ -6,7 +6,8 @@ use super::{CliContext, daemon_lock};
 use anyhow::{Result, anyhow};
 use cascade_capabilities::{
     EngineSource, Node, OwnerIdentity, Ports, Reach, authority, cache, config, exposure, files,
-    folders, grants, id, node, peers, policy, push, registry, replicas, session, shares, tokens,
+    folders, grants, id, membership, node, peers, policy, push, registry, replicas, session,
+    shares, tokens,
 };
 use herald::{Dispatcher, Outcome, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
@@ -57,6 +58,18 @@ fn overrides() -> Overrides {
         .name(
             id("share.unrestrict"),
             Naming::new(["share", "unrestrict"]).positional("peer"),
+        )
+        .name(
+            id("membership.import"),
+            Naming::new(["membership", "import"])
+                .positional("group")
+                .delimited("records", ',')
+                .delimited("signer_records", ',')
+                .delimited("revocations", ','),
+        )
+        .name(
+            id("membership.unlink"),
+            Naming::new(["membership", "unlink"]).positional("peer"),
         )
         .name(
             id("token.issue"),
@@ -174,6 +187,10 @@ fn overrides() -> Overrides {
         .human(id("replica.remove"), replicas::removed_text)
         .human(id("replica.list"), replicas::list_text)
         .human(id("replica.status"), replicas::status_text)
+        .human(id("membership.import"), membership::imported_text)
+        .human(id("membership.link"), membership::linked_text)
+        .human(id("membership.unlink"), membership::unlinked_text)
+        .human(id("membership.list"), membership::list_text)
         .human(id("share.add"), shares::shared_text)
         .human(id("share.revoke"), shares::revoked_text)
         .human(id("share.restrict"), shares::restricted_text)
@@ -369,6 +386,7 @@ pub async fn daemon_registry(
             .with_engine(EngineSource::running(Arc::clone(engine)))
             .with_served(Arc::clone(&served)),
     );
+    engine.wire_membership(node.membership());
     let ports = Arc::new(Ports::new(Arc::clone(&node)));
     let dispatcher = Arc::new(
         registry(&node, &ports)

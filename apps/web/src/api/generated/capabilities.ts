@@ -427,6 +427,72 @@ export interface CapabilityMap {
       revoked: boolean;
     };
   };
+  'membership.import': {
+    kind: 'operation';
+    input: {
+      group: string;
+      records?: string[];
+      revocations?: string[];
+      signer_records?: string[];
+    };
+    output: {
+      group: {
+        current_until?: string | null;
+        group: string;
+        members: string[];
+      };
+      new: number;
+      not_taken: Array<{
+        index: number;
+        list: string;
+        reason: string;
+      }>;
+    };
+  };
+  'membership.link': {
+    kind: 'operation';
+    input: {
+      certificate: string;
+      device_certificate?: string | null;
+      group: string;
+    };
+    output: {
+      admitted: boolean;
+      group: string;
+      has_device_certificate: boolean;
+      key_id: string;
+      peer: string;
+      refusal?: string | null;
+    };
+  };
+  'membership.list': {
+    kind: 'query';
+    input: Record<string, never>;
+    output: {
+      groups: Array<{
+        current_until?: string | null;
+        group: string;
+        members: string[];
+      }>;
+      links: Array<{
+        admitted: boolean;
+        group: string;
+        has_device_certificate: boolean;
+        key_id: string;
+        peer: string;
+        refusal?: string | null;
+      }>;
+    };
+  };
+  'membership.unlink': {
+    kind: 'operation';
+    input: {
+      peer: string;
+    };
+    output: {
+      unlinked: boolean;
+    };
+  };
   'node.status': {
     kind: 'query';
     input: Record<string, never>;
@@ -743,6 +809,10 @@ export const capabilityKinds: Record<CapabilityName, CapabilityKind> = {
   'grant.add': 'operation',
   'grant.list': 'query',
   'grant.revoke': 'operation',
+  'membership.import': 'operation',
+  'membership.link': 'operation',
+  'membership.list': 'query',
+  'membership.unlink': 'operation',
   'node.status': 'query',
   'peer.list': 'query',
   'pin.add': 'operation',

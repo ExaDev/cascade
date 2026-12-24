@@ -4,8 +4,9 @@ use crate::{Declaration, query, schema};
 use cascade_engine::engine::NativeEngine;
 use cascade_engine::{
     db::{AuditEntry, StateDb},
-    manage::{DeviceId, Grant},
+    manage::{DeviceId, Grant, PeerMembership as _},
 };
+use cascade_membership::Membership;
 use cascade_p2p::identity::DeviceIdentity;
 use herald::{Cancellation, Contract, Handler, Outcome, PortFuture, Request};
 use schemars::JsonSchema;
@@ -29,6 +30,7 @@ pub struct Node {
     owner: Option<OwnerIdentity>,
     engine: Option<EngineSource>,
     served: Arc<crate::served::ServedByCaller>,
+    membership: Arc<Membership>,
 }
 
 /// How a node learns its own identity: the device id that is the principal issuing what its owner confers, and the key that signs the tokens it issues. It is read from the node's identity files by whoever composes the node, since reading them needs the peer-to-peer backend's configuration.
@@ -156,6 +158,7 @@ impl Node {
         Self {
             db_path: config_dir.join("state.db"),
             pid_path: config_dir.join("cascade.pid"),
+            membership: Arc::new(Membership::new(&config_dir)),
             config_dir,
             alive,
             owner: None,
@@ -169,6 +172,23 @@ impl Node {
     pub fn with_served(mut self, served: Arc<crate::served::ServedByCaller>) -> Self {
         self.served = served;
         self
+    }
+
+    /// Which peers are members of the groups they are linked to. The daemon gives it to its engine, so that sync and capabilities go by the same answer.
+    #[must_use]
+    pub fn membership(&self) -> Arc<Membership> {
+        Arc::clone(&self.membership)
+    }
+
+    /// Whether the node was ever started or changed, so that it has a state database.
+    pub(crate) fn has_state(&self) -> bool {
+        self.db_path.exists()
+    }
+
+    /// Whether `peer` may use what it was granted: it is linked to no group, or is a member of the one it is linked to. A failure to tell is a refusal.
+    pub(crate) async fn admits(&self, peer: &DeviceId) -> bool {
+        // A node that was never started has linked nobody, and asking must not create its database.
+        !self.has_state() || self.membership.admits(peer).await.unwrap_or(false)
     }
 
     /// The versions each caller was last served or wrote.
