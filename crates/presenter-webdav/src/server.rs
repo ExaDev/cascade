@@ -22,6 +22,7 @@ use cascade_engine::commit::{Commit, CommitError, CommitOutcome, ContentVersion,
 use cascade_engine::content::Content;
 use cascade_engine::digest;
 use cascade_engine::sync::mount_path::apply_mount_prefix;
+use cascade_engine::transfer::allowance;
 use cascade_engine::types::{FileId, ItemId, VfsItem};
 use tokio::net::TcpListener;
 
@@ -158,7 +159,7 @@ const MIN_DRAIN_BYTES_PER_SEC: u64 = 1024 * 1024;
 /// The longest [`WebDavServer::stop`] waits for requests in flight on a server that accepts `max_put_body_bytes`: the largest body arriving at 1 MiB a second, then the backend call that stores it.
 #[must_use]
 pub const fn drain_grace(max_put_body_bytes: usize) -> Duration {
-    BACKEND_UPLOAD_TIMEOUT.saturating_add(Duration::from_secs(
+    allowance(max_put_body_bytes as u64).saturating_add(Duration::from_secs(
         (max_put_body_bytes as u64).div_ceil(MIN_DRAIN_BYTES_PER_SEC),
     ))
 }
@@ -777,9 +778,6 @@ async fn handle_head(state: &AppState, path: &str) -> Response {
 /// in that window the call has almost certainly stalled.
 const BACKEND_DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 
-/// Upper bound on a `PUT` backend call (upload or update); one that outlasts it is answered `504`.
-const BACKEND_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
-
 /// Download `item_id` from its backend into `cache_path`. Returns
 /// `Err(response)` if the download failed so the caller can pass that
 /// response through unmodified.
@@ -1261,6 +1259,8 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
         Err(status) => return empty_response(status),
     };
     let content = Content::Source(&body);
+    // A backend call that outlasts the allowance for this much content is answered `504`.
+    let upload_timeout = allowance(content.len());
 
     // Resolve the parent directory's native ID.
     let relative = relative_parts.as_slice();
@@ -1323,7 +1323,7 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
     // step, so of several clients that read the same version exactly one
     // lands and the rest get 412.
     let backend_result = if let Some(precondition) = condition {
-        tokio::time::timeout(BACKEND_UPLOAD_TIMEOUT, async {
+        tokio::time::timeout(upload_timeout, async {
             backend
                 .commit(&Commit {
                     path: relative_path,
@@ -1343,7 +1343,7 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
         .await
     } else {
         tokio::time::timeout(
-            BACKEND_UPLOAD_TIMEOUT,
+            upload_timeout,
             plain_put(
                 state,
                 backend.as_ref(),
@@ -1358,7 +1358,7 @@ async fn handle_put(state: &AppState, path: &str, req: Request) -> Response {
     let Ok(result) = backend_result else {
         tracing::error!(
             path = %upload_path_for_log,
-            timeout_secs = BACKEND_UPLOAD_TIMEOUT.as_secs(),
+            timeout_secs = upload_timeout.as_secs(),
             "backend upload timed out"
         );
         return empty_response(StatusCode::GATEWAY_TIMEOUT);

@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use cascade_engine::digest::{ContentDigest, DigestHasher, DigestKind, HEADER};
+use cascade_engine::transfer::allowance;
 use futures_core::Stream;
 use reqwest::header::{CONTENT_LENGTH, IF_NONE_MATCH};
 use reqwest::{Body, Client, RequestBuilder, Response, StatusCode, Url};
@@ -32,6 +33,8 @@ const IO_TIMEOUT: Duration = Duration::from_mins(2);
 #[derive(Debug)]
 pub struct WebDavRemote {
     client: Client,
+    /// Uploads have no read timeout, which runs from the moment a request is sent and so would cover the whole upload; each carries a deadline for its size instead.
+    uploads: Client,
     base: Url,
     made: Mutex<HashSet<String>>,
 }
@@ -53,8 +56,14 @@ impl WebDavRemote {
             .read_timeout(IO_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let uploads = Client::builder()
+            .no_proxy()
+            .connect_timeout(IO_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         Ok(Self {
             client,
+            uploads,
             base,
             made: Mutex::new(HashSet::new()),
         })
@@ -275,9 +284,12 @@ impl Remote for WebDavRemote {
         let handle = file.try_clone().await?;
         let body = LocalBody::new(file, size);
         let fault = Arc::clone(&body.fault);
+        // The server may take one allowance to receive the body and another to store it.
+        let deadline = allowance(size).saturating_mul(2);
         let request = self
-            .client
+            .uploads
             .put(self.url(rel)?)
+            .timeout(deadline)
             .header(IF_NONE_MATCH, "*")
             .header(CONTENT_LENGTH, size)
             .body(Body::wrap_stream(body));

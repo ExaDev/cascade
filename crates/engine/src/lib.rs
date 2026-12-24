@@ -51,6 +51,7 @@ pub mod replication;
     all(feature = "portable", not(target_arch = "wasm32"))
 ))]
 pub mod sync;
+pub mod transfer;
 pub mod types;
 #[cfg(any(feature = "native", feature = "portable"))]
 pub mod vfs;
