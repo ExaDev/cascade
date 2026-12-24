@@ -328,6 +328,7 @@ export interface CapabilityMap {
         required_copies: number;
         verified: string[];
       }>;
+      under_replicated_files: number;
     };
   };
   'folder.replication.watch': {
@@ -363,6 +364,7 @@ export interface CapabilityMap {
         required_copies: number;
         verified: string[];
       }>;
+      under_replicated_files: number;
     };
   };
   'folder.search': {

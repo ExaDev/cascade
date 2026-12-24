@@ -543,7 +543,7 @@ version 1; kind query; needs `status:read`; scoped by `/folder`; idempotent; off
 
 ## `folder.replication`
 
-A folder's verified replication. The verified copy counts of the folder's last placement pass: files meeting the minimum, each under-replicated file with its verified and pending holders, and the targets placement passed over. It fails when the folder's backend places no copies or has not yet run a pass.
+A folder's verified replication. The verified copy counts of the folder's last placement pass: files meeting the minimum, how many are under-replicated, the first of those by path with their verified and pending holders, and the targets placement passed over. It fails when the folder's backend places no copies or has not yet run a pass.
 
 version 1; kind query; needs `status:read`; scoped by `/folder`; idempotent; offered on the command line, MCP and the HTTP API.
 
@@ -563,7 +563,8 @@ version 1; kind query; needs `status:read`; scoped by `/folder`; idempotent; off
 | `pass` | integer | yes | Placement passes run since the backend started. |
 | `promoted_files` | integer | yes | Files placed on a lower-ranked target because a named one stalled. |
 | `stalled_targets` | array | yes | Targets placement moved files away from because they stopped confirming copies. |
-| `under_replicated` | array | yes | Files below `min_copies` verified copies, or missing a copy on a `must_hold` target. |
+| `under_replicated` | array | yes | The first of those files by path, at most [`MAX_LISTED_UNDER_REPLICATED`] of them. |
+| `under_replicated_files` | integer | yes | How many files are below `min_copies` verified copies, or missing a copy on a `must_hold` target. |
 
 ## `folder.replication.watch`
 
