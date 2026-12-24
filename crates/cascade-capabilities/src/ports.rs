@@ -168,6 +168,9 @@ impl Ports {
         if caller.owner {
             return true;
         }
+        if !self.node.admits(&caller.device).await {
+            return false;
+        }
         let (node, caller) = (Arc::clone(&self.node), caller.clone());
         tokio::task::spawn_blocking(move || {
             let mut grants = node.grants().ok()?;

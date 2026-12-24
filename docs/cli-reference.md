@@ -121,12 +121,13 @@ Print (or generate) the P2P backend's device identity for a data dir.
 Used to bootstrap multi-node P2P clusters: read each node's device ID once, then write peer configs that reference them.
 
 ```
-cascade p2p-identity --data-dir <DATA_DIR>
+cascade p2p-identity [OPTIONS] --data-dir <DATA_DIR>
 ```
 
 | Argument | Required | Description |
 | --- | --- | --- |
 | `--data-dir <DATA_DIR>` | yes | Directory holding the P2P identity files. Created if missing |
+| `--certificate` | no | Print the identity's TLS certificate in PEM instead. It is public: another node's owner links this one to a group by it |
 
 ### `cascade backend-auth`
 
@@ -974,9 +975,79 @@ cascade folder search [OPTIONS] [FOLDER] [QUERY]
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 
+### `cascade membership`
+
+```
+cascade membership <COMMAND>
+```
+
+#### `cascade membership import`
+
+Take over the records of a wire-mesh group, from wherever they were obtained: each proves itself. A removal among them counts from the next frame on. Import a new statement of the group's freshness signers before the last one ends, or the group's members are refused until one arrives.
+
+```
+cascade membership import [OPTIONS] [GROUP]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<GROUP>` | no | The group's id: 64 lowercase hexadecimal digits. |
+| `--records <RECORDS>` | no | Its `group-record`s, each in base64: the admin chain and the admins' logs. The founding record has to be among them the first time. |
+| `--revocations <REVOCATIONS>` | no | `revocation-entry`s, each in base64, which end device certificates. |
+| `--signer-records <SIGNER_RECORDS>` | no | Its `group-signer-record`s, each in base64: the statements that its records are the last, and what else its freshness signers sign. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade membership link`
+
+Make what a peer is granted here depend on its membership of a wire-mesh group. It is restricted (`share.restrict`), so it has only what it is granted, and it can use that only while it is a member by records known to be current. Once it is removed from the group it reads, writes and calls nothing on this node.
+
+```
+cascade membership link [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--certificate <CERTIFICATE>` | no | The peer's TLS certificate in PEM, which `cascade p2p-identity --certificate` prints on its node for the folder's identity. Its device id and its wire-mesh id are both derived from it. |
+| `--device-certificate <DEVICE_CERTIFICATE>` | no | The wire-mesh device certificate, in base64, that says which member's device the peer is. Leave it out when the peer's own key is the member's. Link the peer again with a renewed one before it lapses. |
+| `--group <GROUP>` | no | The group's id: 64 lowercase hexadecimal digits. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade membership list`
+
+The peers linked to a wire-mesh group, whether each is admitted now and why not, and what this node holds of their groups.
+
+```
+cascade membership list [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+#### `cascade membership unlink`
+
+Stop asking for a peer's membership. It stays restricted and can use what it is still granted, also when it was removed from the group, so withdraw its grants first if it should have nothing.
+
+```
+cascade membership unlink [OPTIONS] [PEER]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PEER>` | no | The device id of the peer. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `-y, --yes` | no | Confirm without being asked |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
 ### `cascade node-identity`
 
-The device id peers know this node by. It needs a P2P backend, and the identity is created the first time anything uses it.
+The device id peers know this node by, and the certificate it is derived from. It needs a P2P backend, and the identity is created the first time anything uses it.
 
 ```
 cascade node-identity [OPTIONS]

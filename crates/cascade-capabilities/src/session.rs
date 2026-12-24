@@ -182,8 +182,8 @@ pub fn capabilities(node: &Arc<Node>) -> Vec<(Contract, Arc<dyn herald::Handler>
             node,
             &Declaration {
                 name: "node.identity",
-                title: "Show this node's device id",
-                description: "The device id peers know this node by. It needs a P2P backend, and the identity is created the first time anything uses it.",
+                title: "Show this node's identity",
+                description: "The device id peers know this node by, and the certificate it is derived from. It needs a P2P backend, and the identity is created the first time anything uses it.",
                 needed: "status:read",
             },
             node_identity,
@@ -194,13 +194,18 @@ pub fn capabilities(node: &Arc<Node>) -> Vec<(Contract, Arc<dyn herald::Handler>
 /// The device this node is.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct NodeIdentity {
-    /// The id peers know this node by.
+    /// The id peers know this node by in its first peer-to-peer folder. Each folder has its own.
     pub device_id: String,
+    /// The TLS certificate in PEM that the device id is derived from. It is public: give it to a node whose owner links this one to a group (`membership.link`).
+    pub certificate: String,
 }
 
 async fn node_identity(node: Arc<Node>, _: Value) -> Result<Value, Failure> {
-    let device_id = node.owner_device()?.as_str().to_owned();
-    out(&NodeIdentity { device_id })
+    let identity = node.owner_identity()?;
+    out(&NodeIdentity {
+        device_id: identity.device_id,
+        certificate: identity.cert_pem,
+    })
 }
 
 /// `node.identity` as text for a terminal: the device id alone, so it can be piped.

@@ -119,10 +119,10 @@ A node has a device id for each of its peer-to-peer folders: the one you list un
 
 People who share machines keep a [wire-mesh](https://github.com/ExaDev/wire-mesh) group, whose signed records say who is a member. Link a peer to that group, and what you grant it depends on its membership: once the group removes it, it reads, writes and calls nothing on your node, though its grants are still there.
 
-On the peer's node, print its certificate, which is public:
+On the peer's node, print the certificate of the folder's identity, which is public. The folder's `data_dir` is in its configuration file:
 
 ```
-cascade node-identity --json | jq -r .certificate > guest.crt
+cascade p2p-identity --data-dir <data_dir> --certificate > guest.crt
 ```
 
 On yours, link it and share as usual:
@@ -133,6 +133,8 @@ cascade share add GUEST-ZZZZ photos --direction read-only
 ```
 
 The link derives both of the peer's names from the certificate: its Cascade device id, which every connection proves by mutual TLS, and its wire-mesh id, which is the hash of the certificate's public key. It prints the wire-mesh id, for the group's admins to admit. If the group's member is a person with several devices, pass the wire-mesh device certificate that the person's key signed for this peer with `--device-certificate`, and link again with a new one before it lapses.
+
+A node has another certificate, and so another key, for each of its peer-to-peer folders. Link every one of the peer's device ids that you list under `peers`; one that is trusted and not linked goes by its own rules.
 
 A linked peer is also [restricted](#restricted-peers-closed-by-default), and has access while all of these hold:
 
@@ -148,6 +150,10 @@ cascade membership import <group id> --records <base64>,... --signer-records <ba
 ```
 
 Cascade does not fetch them. Whatever takes part in the group on your machine hands them over: a removal as soon as it hears of it, and each new statement before the last one ends. If nothing arrives, the third condition fails when the statement ends and every member is refused, so a removal your node never heard of still takes effect within the time a statement lasts. The daemon goes by an import at the next frame, also when the command line made it.
+
+A subscription, terminal or process stream that the peer had open over the HTTP API when it was removed goes on until it is closed. Restart the daemon to end it at once. Sync, management commands and calls between peers have no such exception.
+
+Membership is asked of the peer that uses a token. A token that a member passed on to another peer holds until it expires or is revoked, so revoke the member's own token to end those too.
 
 `cascade membership list` says whether each linked peer is admitted, and why not. `cascade membership unlink` stops asking the group. The peer stays restricted and can use what it is still granted, so revoke that first if it should have nothing.
 

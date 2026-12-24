@@ -8,7 +8,7 @@ use cascade_capabilities::{Node, Ports, Reach, exposure, id, peer::PeerService, 
 use cascade_engine::manage::{
     Capability, CapabilityAnswers, CapabilityService, CapabilitySession, DeviceId, Scope,
 };
-use common::{held, node};
+use common::{held, node, node_and_engine_with_folders};
 use herald::{
     frames::{ClientFrame, ServerFrame},
     runtime::{MemoryOperationStore, RunningLimit, Runtime, StoreBounds},
@@ -251,6 +251,47 @@ async fn a_token_revoked_while_a_connection_is_open_stops_authorising_it() {
     let frame = answer(&mut inbox).await;
     assert!(
         matches!(&frame, ServerFrame::Error { id: 2, .. }),
+        "{frame:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_subscription_tells_a_peer_nothing_more_once_its_group_does_not_admit_it() {
+    let dir = TempDir::new().unwrap();
+    let (node, engine) = node_and_engine_with_folders(dir.path(), &["vault"], &[]);
+    grant_status(dir.path(), "guest");
+    let service = service(&node).await;
+    let (session, mut inbox) = open(&service, "guest", true);
+    session.handle(
+        None,
+        serde_json::to_vec(&ClientFrame::Subscribe {
+            id: 3,
+            capability: id("sync.progress"),
+            input: json!({}),
+        })
+        .unwrap(),
+    );
+    assert!(matches!(
+        answer(&mut inbox).await,
+        ServerFrame::Event { id: 3, .. }
+    ));
+    engine.change_feed().record("vault", &[]);
+    assert!(matches!(
+        answer(&mut inbox).await,
+        ServerFrame::Event { id: 3, .. }
+    ));
+
+    let link = cascade_engine::db::PeerLink {
+        peer_device: "guest".to_owned(),
+        group_id: "ab".repeat(32),
+        key_id: "cd".repeat(32),
+        device_certificate: None,
+    };
+    engine.db().link_peer(&link, chrono::Utc::now()).unwrap();
+    engine.change_feed().record("vault", &[]);
+    let frame = answer(&mut inbox).await;
+    assert!(
+        matches!(&frame, ServerFrame::Error { id: 3, error } if error.code == ErrorCode::NotFound),
         "{frame:?}"
     );
 }

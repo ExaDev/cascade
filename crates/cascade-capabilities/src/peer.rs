@@ -60,8 +60,21 @@ impl CapabilityService for PeerService {
         let (out, mut replies) = mpsc::channel::<ServerFrame>(ANSWER_QUEUE);
         let (requests, inbox) = mpsc::unbounded_channel();
         let relay = Arc::clone(&answers);
+        let (node, caller) = (Arc::clone(&self.node), peer.clone());
         tokio::spawn(async move {
-            while let Some(reply) = replies.recv().await {
+            while let Some(mut reply) = replies.recv().await {
+                // The registry decides when a subscription opens and never again, so one from before the peer's group removed it would go on telling it what changes.
+                if let Some(id) = told(&reply)
+                    && !node.admits(&caller).await
+                {
+                    reply = ServerFrame::Error {
+                        id,
+                        error: WireError::new(
+                            ErrorCode::NotFound,
+                            "the group this peer is linked to does not admit it",
+                        ),
+                    };
+                }
                 // A frame that cannot be written is a bug in herald's types, not a state of the peer, so it is dropped rather than ending the conversation.
                 let Ok(bytes) = serde_json::to_vec(&reply) else {
                     continue;
@@ -83,6 +96,18 @@ impl CapabilityService for PeerService {
         Arc::new(PeerSession {
             requests: Mutex::new(Some(requests)),
         })
+    }
+}
+
+/// The request that `reply` tells the peer something of the node for, or `None` when it only says that the request failed or ended.
+const fn told(reply: &ServerFrame) -> Option<u64> {
+    match reply {
+        ServerFrame::Listed { id, .. }
+        | ServerFrame::Result { id, .. }
+        | ServerFrame::Operation { id, .. }
+        | ServerFrame::Events { id, .. }
+        | ServerFrame::Event { id, .. } => Some(*id),
+        ServerFrame::Cancelled { .. } | ServerFrame::End { .. } | ServerFrame::Error { .. } => None,
     }
 }
 
