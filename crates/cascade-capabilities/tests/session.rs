@@ -157,6 +157,7 @@ async fn peers_are_listed_with_what_each_may_do_in_each_folder() {
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0]["device_id"], "peer-a");
     assert_eq!(peers[0]["online"], true);
+    assert_eq!(peers[0]["restricted"], false);
     assert_eq!(
         peers[0]["data_verb_grants"],
         json!([{"folder": "vault", "data_read": true, "data_write": true}])

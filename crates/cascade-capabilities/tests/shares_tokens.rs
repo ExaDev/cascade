@@ -256,3 +256,71 @@ async fn a_delegate_issues_no_more_than_it_holds_and_never_past_its_own_authorit
     }
     assert_eq!(tokens(&dir).len(), 1);
 }
+
+#[tokio::test]
+async fn a_restricted_peer_is_listed_and_withdrawing_its_share_says_it_keeps_nothing() {
+    let dir = TempDir::new().unwrap();
+    register_p2p_folder(&dir, "work");
+    let node = node(dir.path());
+    let owner = |name: &'static str, input: Value| run(&node, call(None, LOCAL_OWNER, name, input));
+    // The node has never met the peer.
+    let restricted = succeeded(owner("share.restrict", json!({"peer": "guest"})).await);
+    assert_eq!(
+        restricted,
+        json!({"peer": "guest", "restricted": true, "changed": true})
+    );
+    let again = succeeded(owner("share.restrict", json!({"peer": "guest"})).await);
+    assert_eq!(again["changed"], json!(false));
+    let listed = succeeded(owner("share.list", json!({})).await);
+    assert_eq!(listed["restricted_peers"], json!(["guest"]));
+    assert!(cascade_capabilities::shares::list_text(&listed).contains("guest"));
+
+    for (peer, stays_closed) in [("guest", true), ("friend", false)] {
+        succeeded(
+            owner(
+                "share.add",
+                json!({"peer": peer, "folder": "work", "direction": "read-only"}),
+            )
+            .await,
+        );
+        let revoked =
+            succeeded(owner("share.revoke", json!({"peer": peer, "folder": "work"})).await);
+        assert_eq!(revoked["restricted"], json!(stays_closed));
+        assert_eq!(
+            cascade_capabilities::shares::revoked_text(&revoked).contains("full sharing"),
+            !stays_closed
+        );
+    }
+
+    let unrestricted = succeeded(owner("share.unrestrict", json!({"peer": "guest"})).await);
+    assert_eq!(unrestricted["restricted"], json!(false));
+    let listed = succeeded(owner("share.list", json!({})).await);
+    assert_eq!(listed["restricted_peers"], json!([]));
+}
+
+#[tokio::test]
+async fn only_the_nodes_own_authority_restricts_a_peer_or_lifts_that() {
+    let dir = TempDir::new().unwrap();
+    let folder_id = register_p2p_folder(&dir, "work");
+    let db = StateDb::open(&dir.path().join("state.db")).unwrap();
+    db.insert_grant(&held(
+        "admin",
+        Capability::GrantAdmin,
+        Scope::folder(folder_id),
+    ))
+    .unwrap();
+    db.restrict_peer("guest", Utc::now()).unwrap();
+    let node = node(dir.path());
+    for (name, peer) in [("share.unrestrict", "guest"), ("share.restrict", "friend")] {
+        let outcome = run(
+            &node,
+            call(Some(device("admin")), "admin", name, json!({"peer": peer})),
+        )
+        .await;
+        assert!(
+            !matches!(outcome, Ok(Outcome::Success(_))),
+            "{name}: {outcome:?}"
+        );
+    }
+    assert_eq!(db.list_restricted_peers().unwrap(), ["guest"]);
+}

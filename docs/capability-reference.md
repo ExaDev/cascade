@@ -979,11 +979,32 @@ version 1; kind query; needs `status:read`; idempotent; offered on the command l
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `restricted_peers` | array | yes | The device ids of the restricted peers, which have no access beyond these shares and the data tokens they present. |
 | `shares` | array | yes |  |
+
+## `share.restrict`
+
+Restrict a peer to its shares. Close a peer's data access by default: from the next frame on it reads and writes only the folders it holds a live share or data token for, and nothing once the last one is withdrawn or lapses. Restrict a guest before trusting its device, so that no folder is open to it in between.
+
+version 1; kind operation; needs `grant:admin`; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `peer` | string | yes | The device id of the peer. The node need not have met it, so a peer can be restricted before it is trusted. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `changed` | boolean | yes | Whether that is a change. |
+| `peer` | string | yes |  |
+| `restricted` | boolean | yes | Whether it is restricted now. |
 
 ## `share.revoke`
 
-Withdraw a share. Withdraw what a peer was shared over a peer-to-peer folder, in one direction or all. The peer returns to the default for a trusted peer, which is full sharing.
+Withdraw a share. Withdraw what a peer was shared over a peer-to-peer folder, in one direction or all. A peer left with no data grant over the folder returns to full sharing of it, the default for a trusted peer, unless it is restricted (`share.restrict`): then it has no access.
 
 version 1; kind operation; needs `grant:admin`; confirmation; destructive; idempotent; offered on the command line, MCP and the HTTP API.
 
@@ -999,7 +1020,28 @@ version 1; kind operation; needs `grant:admin`; confirmation; destructive; idemp
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
+| `restricted` | boolean | yes | Whether the peer is restricted, so that it has no access where it holds no live grant. A peer that is not returns to full sharing of the folder once no data grant for it is left. |
 | `revoked` | integer | yes | How many grants were withdrawn. |
+
+## `share.unrestrict`
+
+Stop restricting a peer. Give a peer the default for a trusted peer again: full sharing of every folder it holds no share of and has never presented a data token for.
+
+version 1; kind operation; needs `grant:admin`; confirmation; destructive; idempotent; offered on the command line, MCP and the HTTP API.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `peer` | string | yes | The device id of the peer. The node need not have met it, so a peer can be restricted before it is trusted. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `changed` | boolean | yes | Whether that is a change. |
+| `peer` | string | yes |  |
+| `restricted` | boolean | yes | Whether it is restricted now. |
 
 ## `sync.progress`
 

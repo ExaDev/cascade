@@ -1247,9 +1247,24 @@ cascade share list [OPTIONS]
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 
+#### `cascade share restrict`
+
+Close a peer's data access by default: from the next frame on it reads and writes only the folders it holds a live share or data token for, and nothing once the last one is withdrawn or lapses. Restrict a guest before trusting its device, so that no folder is open to it in between.
+
+```
+cascade share restrict [OPTIONS] [PEER]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PEER>` | no | The device id of the peer. The node need not have met it, so a peer can be restricted before it is trusted. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
 #### `cascade share revoke`
 
-Withdraw what a peer was shared over a peer-to-peer folder, in one direction or all. The peer returns to the default for a trusted peer, which is full sharing.
+Withdraw what a peer was shared over a peer-to-peer folder, in one direction or all. A peer left with no data grant over the folder returns to full sharing of it, the default for a trusted peer, unless it is restricted (`share.restrict`): then it has no access.
 
 ```
 cascade share revoke [OPTIONS] [PEER] [FOLDER]
@@ -1260,6 +1275,22 @@ cascade share revoke [OPTIONS] [PEER] [FOLDER]
 | `--direction <DIRECTION>` | no | Withdraw only this direction. Every data grant the peer holds over the folder is withdrawn when this is left out. One of `read-only`, `write-only`, `read-write`. |
 | `<FOLDER>` | no | The name of the peer-to-peer folder. |
 | `<PEER>` | no | The device id of the peer. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `-y, --yes` | no | Confirm without being asked |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade share unrestrict`
+
+Give a peer the default for a trusted peer again: full sharing of every folder it holds no share of and has never presented a data token for.
+
+```
+cascade share unrestrict [OPTIONS] [PEER]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PEER>` | no | The device id of the peer. The node need not have met it, so a peer can be restricted before it is trusted. |
 | `--input-json <JSON>` | no | The whole input as JSON, instead of options |
 | `--json` | no | Print the result as JSON |
 | `-y, --yes` | no | Confirm without being asked |
