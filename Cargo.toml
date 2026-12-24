@@ -76,6 +76,12 @@ herald-sqlite = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0
 herald-mcp = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
 herald-cli = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
 herald-conformance = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
+# wire-mesh, every crate from one revision: a second one would link its types twice.
+wire-mesh-core = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "0fed3a62e3a60c105c5bf6788c7ace8fac193f0d" }
+wire-mesh-group = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "0fed3a62e3a60c105c5bf6788c7ace8fac193f0d" }
+wire-mesh-invite = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "0fed3a62e3a60c105c5bf6788c7ace8fac193f0d" }
+wire-mesh-tokio = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "0fed3a62e3a60c105c5bf6788c7ace8fac193f0d" }
+wire-mesh-wire = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "0fed3a62e3a60c105c5bf6788c7ace8fac193f0d" }
 # Async
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
