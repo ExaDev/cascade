@@ -40,6 +40,8 @@ pub struct PeerView {
     pub data_verb_grants: Vec<FolderAccess>,
     /// The folders pinned into explicit control for it.
     pub explicit_control: Vec<FolderAccess>,
+    /// Whether its data access is closed by default, so that it has only what a live grant or data token gives.
+    pub restricted: bool,
 }
 
 /// Every known peer.
@@ -57,6 +59,7 @@ fn listed(node: &Node) -> Result<PeerList, Failure> {
     let peers = db.list_peers().map_err(|e| store(&e))?;
     let data_grants = db.list_data_grants().map_err(|e| store(&e))?;
     let explicit = db.list_data_explicit_control().map_err(|e| store(&e))?;
+    let restricted = db.list_restricted_peers().map_err(|e| store(&e))?;
     let views = peers
         .into_iter()
         .map(|peer| {
@@ -94,6 +97,7 @@ fn listed(node: &Node) -> Result<PeerList, Failure> {
                         data_write: row.data_write,
                     })
                     .collect(),
+                restricted: restricted.contains(&peer.device_id),
                 device_id: peer.device_id,
                 name: peer.name,
                 online: peer.online,
@@ -175,8 +179,13 @@ pub fn peers_text(list: &Value) -> String {
         } else {
             folders
         };
+        let restricted = if peer["restricted"] == Value::Bool(true) {
+            ", restricted"
+        } else {
+            ""
+        };
         format!(
-            "  {} {name} [{state}]: {folders}",
+            "  {} {name} [{state}{restricted}]: {folders}",
             peer["device_id"].as_str().unwrap_or_default()
         )
     });

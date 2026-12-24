@@ -51,6 +51,14 @@ fn overrides() -> Overrides {
                 .positional("folder"),
         )
         .name(
+            id("share.restrict"),
+            Naming::new(["share", "restrict"]).positional("peer"),
+        )
+        .name(
+            id("share.unrestrict"),
+            Naming::new(["share", "unrestrict"]).positional("peer"),
+        )
+        .name(
             id("token.issue"),
             Naming::new(["token", "issue"])
                 .positional("bearer")
@@ -168,6 +176,8 @@ fn overrides() -> Overrides {
         .human(id("replica.status"), replicas::status_text)
         .human(id("share.add"), shares::shared_text)
         .human(id("share.revoke"), shares::revoked_text)
+        .human(id("share.restrict"), shares::restricted_text)
+        .human(id("share.unrestrict"), shares::restricted_text)
         .human(id("share.list"), shares::list_text)
         .human(id("token.issue"), tokens::issued_text)
         .human(id("token.revoke"), tokens::revoked_text)

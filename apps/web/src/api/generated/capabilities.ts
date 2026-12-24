@@ -462,6 +462,7 @@ export interface CapabilityMap {
         last_seen?: string | null;
         name?: string | null;
         online: boolean;
+        restricted: boolean;
       }>;
     };
   };
@@ -594,12 +595,24 @@ export interface CapabilityMap {
       folder?: string | null;
     };
     output: {
+      restricted_peers: string[];
       shares: Array<{
         folder?: string | null;
         peer: string;
         posture: string;
         scope: string;
       }>;
+    };
+  };
+  'share.restrict': {
+    kind: 'operation';
+    input: {
+      peer: string;
+    };
+    output: {
+      changed: boolean;
+      peer: string;
+      restricted: boolean;
     };
   };
   'share.revoke': {
@@ -610,7 +623,19 @@ export interface CapabilityMap {
       peer: string;
     };
     output: {
+      restricted: boolean;
       revoked: number;
+    };
+  };
+  'share.unrestrict': {
+    kind: 'operation';
+    input: {
+      peer: string;
+    };
+    output: {
+      changed: boolean;
+      peer: string;
+      restricted: boolean;
     };
   };
   'sync.progress': {
@@ -730,7 +755,9 @@ export const capabilityKinds: Record<CapabilityName, CapabilityKind> = {
   'session.describe': 'query',
   'share.add': 'operation',
   'share.list': 'query',
+  'share.restrict': 'operation',
   'share.revoke': 'operation',
+  'share.unrestrict': 'operation',
   'sync.progress': 'subscription',
   'terminal.open': 'stream',
   'token.issue': 'operation',

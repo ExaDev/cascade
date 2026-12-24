@@ -358,7 +358,9 @@ The HTTP API is compatible with the F1–F4 fix at every layer:
   HTTP layer does not gate the data plane differently from the BEP
   layer; every `file.read` and `file.write` flows
   through the same gate. `peer.list` surfaces the table so the
-  PWA can render the explicit-control badge per peer per folder.
+  PWA can render the explicit-control badge per peer per folder,
+  and says which peers are restricted (`share.restrict`), whose
+  access is closed wherever no live grant opens it.
 - **F3 (startup window).** `/v1/ready` reports the
   `data_plane_ready` bit. The HTTP server is bound before the bit
   flips (so readiness queries work from t=0), but every file-content

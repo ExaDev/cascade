@@ -6,7 +6,7 @@ use crate::{
     Acting, Declaration, Flags, act_query,
     grants::{Conferred, confer, label, out, parse_time, refused},
     node::Node,
-    operation_as,
+    operation, operation_as,
     schema::Failure,
 };
 use cascade_engine::manage::{Capability, Scope, authorises};
@@ -93,6 +93,27 @@ pub struct ShareRevoke {
 pub struct SharesRevoked {
     /// How many grants were withdrawn.
     pub revoked: usize,
+    /// Whether the peer is restricted, so that it has no access where it holds no live grant. A peer that is not returns to full sharing of the folder once no data grant for it is left.
+    pub restricted: bool,
+}
+
+/// A peer to restrict, or to stop restricting.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Restriction {
+    /// The device id of the peer. The node need not have met it, so a peer can be restricted before it is trusted.
+    #[schemars(length(min = 1))]
+    pub peer: String,
+}
+
+/// How a peer stands after it was restricted or no longer is.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Restricted {
+    pub peer: String,
+    /// Whether it is restricted now.
+    pub restricted: bool,
+    /// Whether that is a change.
+    pub changed: bool,
 }
 
 /// Which shares to list.
@@ -119,6 +140,8 @@ pub struct Share {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ShareList {
     pub shares: Vec<Share>,
+    /// The device ids of the restricted peers, which have no access beyond these shares and the data tokens they present.
+    pub restricted_peers: Vec<String>,
 }
 
 /// The id a peer-to-peer folder goes by between peers. Directional sharing applies to those folders only, and the data-plane gate compares against that id, so a scope written under the operator-facing name would restrict nothing.
@@ -245,7 +268,13 @@ fn withdrawn(node: &Arc<Node>, acting: &Acting, revoke: ShareRevoke) -> Result<V
             revoked += 1;
         }
     }
-    out(&SharesRevoked { revoked })
+    let restricted = db
+        .is_peer_restricted(&peer)
+        .map_err(|e| Failure::store(&e))?;
+    out(&SharesRevoked {
+        revoked,
+        restricted,
+    })
 }
 
 async fn share_revoke(node: Arc<Node>, value: Value, acting: Acting) -> Result<Value, Failure> {
@@ -259,7 +288,10 @@ async fn share_list(node: Arc<Node>, value: Value) -> Result<Value, Failure> {
     let ShareFilter { folder } = crate::grants::input(value)?;
     tokio::task::spawn_blocking(move || {
         let Some(db) = node.db_if_present()? else {
-            return out(&ShareList { shares: vec![] });
+            return out(&ShareList {
+                shares: vec![],
+                restricted_peers: vec![],
+            });
         };
         let filter = folder
             .map(|name| folder_id(&node, &name).map(Scope::folder))
@@ -299,10 +331,48 @@ async fn share_list(node: Arc<Node>, value: Value) -> Result<Value, Failure> {
                 })
             })
             .collect();
-        out(&ShareList { shares })
+        out(&ShareList {
+            shares,
+            restricted_peers: db.list_restricted_peers().map_err(|e| Failure::store(&e))?,
+        })
     })
     .await
     .map_err(|e| Failure::store(&e))?
+}
+
+/// Restricts the peer, or stops restricting it. Neither names a folder, because the default covers every folder at once, so only the node's own authority reaches this: `grant:admin` is never satisfied over the whole node by a grant.
+fn set_restricted(node: &Node, value: Value, restrict: bool) -> Result<Value, Failure> {
+    let Restriction { peer } = crate::grants::input(value)?;
+    if peer.trim().is_empty() {
+        return Err(refused(
+            "invalid_input",
+            "a restriction needs a peer".to_owned(),
+        ));
+    }
+    let db = node.open_db()?;
+    let changed = if restrict {
+        db.restrict_peer(&peer, Utc::now())
+    } else {
+        db.unrestrict_peer(&peer)
+    }
+    .map_err(|e| Failure::store(&e))?;
+    out(&Restricted {
+        peer,
+        restricted: restrict,
+        changed,
+    })
+}
+
+async fn share_restrict(node: Arc<Node>, value: Value) -> Result<Value, Failure> {
+    tokio::task::spawn_blocking(move || set_restricted(&node, value, true))
+        .await
+        .map_err(|e| Failure::store(&e))?
+}
+
+async fn share_unrestrict(node: Arc<Node>, value: Value) -> Result<Value, Failure> {
+    tokio::task::spawn_blocking(move || set_restricted(&node, value, false))
+        .await
+        .map_err(|e| Failure::store(&e))?
 }
 
 /// The share capabilities with their handlers.
@@ -329,7 +399,7 @@ pub fn capabilities(node: &Arc<Node>) -> Vec<(Contract, Arc<dyn herald::Handler>
             &Declaration {
                 name: "share.revoke",
                 title: "Withdraw a share",
-                description: "Withdraw what a peer was shared over a peer-to-peer folder, in one direction or all. The peer returns to the default for a trusted peer, which is full sharing.",
+                description: "Withdraw what a peer was shared over a peer-to-peer folder, in one direction or all. A peer left with no data grant over the folder returns to full sharing of it, the default for a trusted peer, unless it is restricted (`share.restrict`): then it has no access.",
                 needed: "grant:admin",
             },
             Flags {
@@ -338,6 +408,32 @@ pub fn capabilities(node: &Arc<Node>) -> Vec<(Contract, Arc<dyn herald::Handler>
                 confirm: true,
             },
             share_revoke,
+        ),
+        operation::<Restriction, Restricted, _, _>(
+            node,
+            &Declaration {
+                name: "share.restrict",
+                title: "Restrict a peer to its shares",
+                description: "Close a peer's data access by default: from the next frame on it reads and writes only the folders it holds a live share or data token for, and nothing once the last one is withdrawn or lapses. Restrict a guest before trusting its device, so that no folder is open to it in between.",
+                needed: "grant:admin",
+            },
+            Flags::IDEMPOTENT,
+            share_restrict,
+        ),
+        operation::<Restriction, Restricted, _, _>(
+            node,
+            &Declaration {
+                name: "share.unrestrict",
+                title: "Stop restricting a peer",
+                description: "Give a peer the default for a trusted peer again: full sharing of every folder it holds no share of and has never presented a data token for.",
+                needed: "grant:admin",
+            },
+            Flags {
+                destructive: true,
+                idempotent: true,
+                confirm: true,
+            },
+            share_unrestrict,
         ),
         act_query::<ShareFilter, ShareList, _, _>(
             node,
@@ -370,11 +466,23 @@ pub fn shared_text(result: &Value) -> String {
 pub fn revoked_text(result: &Value) -> String {
     match result["revoked"].as_u64() {
         Some(0) | None => "No matching data-sharing grants found.".to_owned(),
-        Some(count) => {
-            format!(
-                "Revoked {count} grant(s). The peer returns to the trusted-peer default (full sharing)."
-            )
-        }
+        Some(count) if result["restricted"] == Value::Bool(true) => format!(
+            "Revoked {count} grant(s). The peer is restricted, so it has no access without another live grant."
+        ),
+        Some(count) => format!(
+            "Revoked {count} grant(s). The peer returns to the trusted-peer default (full sharing) once no data grant over the folder is left."
+        ),
+    }
+}
+
+/// `share.restrict` and `share.unrestrict` as text for a terminal.
+#[must_use]
+pub fn restricted_text(result: &Value) -> String {
+    let peer = result["peer"].as_str().unwrap_or_default();
+    if result["restricted"] == Value::Bool(true) {
+        format!("{peer} is restricted: it reads and writes only what it is shared.")
+    } else {
+        format!("{peer} is not restricted: it has the trusted-peer default (full sharing).")
     }
 }
 
@@ -385,8 +493,22 @@ pub fn list_text(result: &Value) -> String {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let restricted: Vec<&str> = result["restricted_peers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let restricted = if restricted.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nRestricted peers (no access beyond their shares):\n  {}",
+            restricted.join("\n  ")
+        )
+    };
     if shares.is_empty() {
-        return "No directional sharing configured.".to_owned();
+        return format!("No directional sharing configured.{restricted}");
     }
     let lines = shares.iter().map(|share| {
         format!(
@@ -397,7 +519,7 @@ pub fn list_text(result: &Value) -> String {
         )
     });
     format!(
-        "Directional data shares:\n{}",
+        "Directional data shares:\n{}{restricted}",
         lines.collect::<Vec<_>>().join("\n")
     )
 }

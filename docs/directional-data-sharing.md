@@ -77,9 +77,10 @@ cascade share revoke BOB-YYYY /work/photos
 ```
 
 ```
-Revoked data:read for BOB-YYYY over /work/photos.
-Revoked 1 grant(s). BOB-YYYY returns to the trusted-peer default (full sharing).
+Revoked 1 grant(s). The peer returns to the trusted-peer default (full sharing) once no data grant over the folder is left.
 ```
+
+For someone who should be left with nothing instead, restrict the peer first: see [Restricted peers](#restricted-peers-closed-by-default).
 
 To revoke only one direction:
 
@@ -97,6 +98,21 @@ Revoking the last data grant for a peer and folder returns them to this default.
 
 ---
 
+## Restricted peers: closed by default
+
+The default suits your own devices and people you share everything with. It is the wrong way round for a guest, whose access has to end when its grant does. Restrict such a peer, before you trust its device:
+
+```
+cascade share restrict GUEST-ZZZZ
+cascade share add GUEST-ZZZZ photos --direction read-only
+```
+
+A restricted peer reads and writes only the folders it holds a live data grant or token for, in the directions granted. Every other folder is closed to it, and when its last grant is revoked or expires it has no access at all from the next frame on, also on a session that is already open. It can be restricted before the node has ever met it, so there is no moment at which a folder is open to it.
+
+`cascade share list` names the restricted peers, and `cascade share unrestrict GUEST-ZZZZ` gives the peer the trusted-peer default again. Both changes cover every folder at once, so only the node's owner can make them: a device that administers one folder cannot.
+
+---
+
 ## How the decision is made (the grant lookup)
 
 The decision is made per frame, at the BEP session level, not at connection time. When Alice's node receives a frame from Bob, it asks: does Bob have a live data grant for this folder?
@@ -106,7 +122,9 @@ The decision is made per frame, at the BEP session level, not at connection time
 3. If Bob has *any* data grant at all for this folder — including only an expired one, or only the grant for the other direction — then the absent or lapsed direction is denied. Having any data grant opts the peer into explicit directional control for that folder.
 4. If Bob has no data grant of any verb covering the folder, both directions are allowed. This is the trusted-peer default.
 
-This is a default-open decision, the opposite of the management plane (which is default-closed). The grant set and the revocation list are consulted on every evaluation, so a revoked or expired grant stops working at the next frame — not at next restart.
+For a [restricted peer](#restricted-peers-closed-by-default) only the first two rules apply: a direction with no live grant is denied.
+
+For any other peer this is a default-open decision, the opposite of the management plane (which is default-closed). The grant set and the revocation list are consulted on every evaluation, so a revoked or expired grant stops working at the next frame — not at next restart.
 
 ---
 
@@ -124,7 +142,7 @@ This prints a JSON token file that Alice can send to Bob out-of-band. Bob places
 cascade remote ALICE-XXXX --token /path/to/token.json
 ```
 
-The token is carried on the initial `ClusterConfig` frame of the BEP session (the `data_token` field). Alice's node verifies the signature, the expiry, the revocation list, and that the bearer matches the authenticated connection, then folds the carried grant into the access decision for the session. A token that fails verification is silently ignored — it cannot widen access, and a bad token is not an error because the data path is default-open.
+The token is carried on the initial `ClusterConfig` frame of the BEP session (the `data_token` field). Alice's node verifies the signature, the expiry, the revocation list, and that the bearer matches the authenticated connection, then folds the carried grant into the access decision for the session. A token that fails verification is silently ignored: it confers nothing, so it cannot widen access.
 
 Tokens can be delegated. Bob can mint a sub-token from his token for a third device, but the child's scope and expiry must be within the parent's — delegation cannot widen authority, and a child token never outlives the parent it derived from. The chain depth is capped at eight hops.
 
@@ -166,7 +184,7 @@ Our own local changes are simply never advertised to that peer. The peer, seeing
 
 **Unauthenticated sessions are denied.** When directional enforcement is active, a session whose peer identity was not established by an end-to-end TLS handshake — a relayed or post-hole-punch session where the device id is merely asserted rather than proven — is treated as no-share in both directions for any folder under directional control. The full-trust default applies only to TLS-verified peers.
 
-**No parallel ACL system.** There is no separate access-control table. The access decision is the existing grants table (introduced for the management plane in schema v2) plus the token revocation list (schema v3), filtered to the two data verbs. Adding directional sharing to a node requires no migration and no schema change to existing tables. The only new storage is the `data_receive_quarantine` table (schema v4), which records rejected incoming file rows.
+**No parallel ACL system.** There is no separate access-control table. The access decision is the existing grants table (introduced for the management plane in schema v2) plus the token revocation list (schema v3), filtered to the two data verbs. The `restricted_peers` table (schema v16) decides only what the absence of a grant means for a peer.
 
 ---
 
@@ -190,8 +208,18 @@ cascade share revoke <peer-device-id> <folder> [--direction <read-only|write-onl
 
     Remove data grants for the peer over the folder. Without --direction, all
     data grants for that peer and folder are removed, returning the peer to the
-    trusted-peer default (full sharing while trusted). With --direction, only the
-    grants for the named direction are removed.
+    trusted-peer default (full sharing while trusted), or to no access when it is
+    restricted. With --direction, only the grants for the named direction are
+    removed.
+
+cascade share restrict <peer-device-id>
+
+    Close the peer's data access by default, for every folder: it has only what a
+    live data grant or token gives it.
+
+cascade share unrestrict <peer-device-id>
+
+    Give the peer the trusted-peer default again.
 
 cascade token issue <bearer-device-id> <data:read|data:write> <folder> <RFC 3339 expiry>
 
@@ -227,12 +255,19 @@ CREATE TABLE data_receive_quarantine (
 );
 ```
 
+`restricted_peers` (schema v16): the peers whose data access is closed by default.
+
+```sql
+CREATE TABLE restricted_peers (
+    peer_device   TEXT PRIMARY KEY,
+    restricted_at INTEGER NOT NULL  -- Unix seconds
+);
+```
+
 The `trusted` allowlist (the peer list) is unchanged. Directional sharing is a refinement within the trusted set — a peer must be trusted (TLS-authenticated) before any data grant is consulted. Directional sharing does not replace the peer list; it narrows what a listed peer may do.
 
 ---
 
-## Open questions for a future revision
-
-**Explicit no-share marker.** Revoking the last data grant for a peer and folder returns them to the full-trust default while they remain in the peer list. An operator who wants "trusted for transport but no folder data exchanged" has no row that expresses that under the default-open model. The current design assumes that "trusted but no data" means removing the peer from `trusted` (option c); if a dedicated no-share posture is needed without removing the peer, a sentinel capability or a separate flag will be required. This was not resolved in v1.
+## Open question for a future revision
 
 **Token placement on the wire.** The data-verb token is carried on the optional `data_token` field of `BepMessage::ClusterConfig` — the first frame each side sends — rather than on a dedicated data-authorisation handshake frame. This was chosen for simplicity: the management plane carries its token on `ManageRequest`; carrying the data token on `ClusterConfig` means the serving side has it before it serves anything. A dedicated frame was considered but not adopted.
