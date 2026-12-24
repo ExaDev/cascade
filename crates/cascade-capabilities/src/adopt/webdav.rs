@@ -161,7 +161,10 @@ impl Stream for LocalBody {
             }
             Some(Err(error)) => Some(format!("could not be read: {error}")),
             None => (self.remaining > 0).then(|| {
-                format!("ended {} bytes short of its size: it shrank", self.remaining)
+                format!(
+                    "ended {} bytes short of its size: it shrank",
+                    self.remaining
+                )
             }),
         };
         if let Some(fault) = fault {
