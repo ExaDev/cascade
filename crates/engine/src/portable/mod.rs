@@ -521,6 +521,12 @@ pub trait StateStorage: Send + Sync {
         folder_id: &str,
     ) -> Result<bool, StorageError>;
 
+    // ── Restricted peers ──
+
+    /// Whether `peer_device` is restricted: its data access is closed by
+    /// default, so it has only what a live data grant or token gives.
+    async fn is_peer_restricted(&self, peer_device: &str) -> Result<bool, StorageError>;
+
     // ── Backend mount lookup ──
 
     /// Look up the stored mount path for a backend by id.

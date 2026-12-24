@@ -1205,6 +1205,13 @@ impl StateStorage for WasmStateStorage {
         Ok(inner.explicit_control.len() < before)
     }
 
+    // ── Restricted peers ──
+
+    /// Always `false`: only a node's operator restricts a peer, through the native state database, so this storage never holds a restriction.
+    async fn is_peer_restricted(&self, _peer_device: &str) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
     // ── Backend mount lookup ──
 
     async fn get_backend_mount(&self, id: &str) -> Result<Option<Option<String>>, StorageError> {

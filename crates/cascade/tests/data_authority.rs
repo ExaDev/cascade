@@ -867,3 +867,92 @@ async fn quarantine_received_upsert_replaces_same_path() {
         "the later proposal's observed_at must win the upsert",
     );
 }
+
+// ── Restricted peers ──
+
+const NOTHING: DataAccess = DataAccess {
+    read: false,
+    write: false,
+};
+
+/// A restricted peer is default-closed: a grant opens the direction it names, and withdrawing it closes that again rather than returning the peer to full sharing.
+#[tokio::test]
+async fn a_restricted_peer_has_nothing_before_its_grant_and_nothing_after_it() {
+    let (_dir, engine, _issuer) = make_engine();
+    let peer = fresh_peer();
+    let access = || engine.data_access(&peer, FOLDER, None, now());
+    engine.db().restrict_peer(peer.as_str(), now()).unwrap();
+    assert_eq!(access().await.unwrap(), NOTHING);
+
+    insert_data_grant(&engine, &peer, Capability::DataRead, None);
+    assert_eq!(
+        access().await.unwrap(),
+        DataAccess {
+            read: true,
+            write: false
+        }
+    );
+    assert_eq!(
+        engine
+            .data_access(&peer, "p2p-other", None, now())
+            .await
+            .unwrap(),
+        NOTHING,
+        "a share of one folder opens no other",
+    );
+
+    let grant = engine.db().list_data_grants().unwrap().remove(0);
+    assert!(engine.db().revoke_grant(grant.id).unwrap());
+    assert_eq!(access().await.unwrap(), NOTHING);
+
+    assert!(engine.db().unrestrict_peer(peer.as_str()).unwrap());
+    assert_eq!(
+        access().await.unwrap(),
+        DataAccess {
+            read: true,
+            write: true
+        },
+        "a peer that is not restricted has the trusted-peer default",
+    );
+}
+
+/// The explicit-control bit a token leaves behind allows the direction the token gave, which is right for a trusted peer and would keep a guest reading after its token was revoked or expired.
+#[tokio::test]
+async fn a_restricted_peer_loses_a_tokens_access_with_the_token() {
+    let (_dir, engine, issuer) = make_engine();
+    let peer = fresh_peer();
+    let expires = at(2030, 1, 1);
+    let (token, json) =
+        issue_token_json(&issuer, &peer, "tok-guest", Capability::DataRead, expires);
+    engine.db().insert_token(&token, now()).unwrap();
+    engine.db().restrict_peer(peer.as_str(), now()).unwrap();
+    assert!(
+        engine
+            .data_access(&peer, FOLDER, Some(&json), now())
+            .await
+            .unwrap()
+            .read
+    );
+    assert!(
+        !engine.db().list_data_explicit_control().unwrap().is_empty(),
+        "the bit is there and has to be passed over",
+    );
+
+    for (presented, at) in [(None, now()), (Some(json.as_str()), at(2030, 1, 2))] {
+        assert_eq!(
+            engine
+                .data_access(&peer, FOLDER, presented, at)
+                .await
+                .unwrap(),
+            NOTHING
+        );
+    }
+    engine.db().revoke_token("tok-guest", now()).unwrap();
+    assert_eq!(
+        engine
+            .data_access(&peer, FOLDER, Some(&json), now())
+            .await
+            .unwrap(),
+        NOTHING
+    );
+}

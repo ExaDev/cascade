@@ -607,6 +607,14 @@ impl<R: RuntimeHandle> StateStorage for SqliteStorage<R> {
             .await
     }
 
+    // ── Restricted peers ──
+
+    async fn is_peer_restricted(&self, peer_device: &str) -> Result<bool, StorageError> {
+        let peer_device = peer_device.to_owned();
+        self.run(move |db| db.is_peer_restricted(&peer_device))
+            .await
+    }
+
     // ── Backend mount lookup ──
 
     async fn get_backend_mount(&self, id: &str) -> Result<Option<Option<String>>, StorageError> {

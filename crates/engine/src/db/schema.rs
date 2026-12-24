@@ -15,7 +15,7 @@ impl SchemaVersion {
     /// Current schema version.
     #[must_use]
     pub const fn current() -> Self {
-        Self(15)
+        Self(16)
     }
 }
 
@@ -23,7 +23,7 @@ impl SchemaVersion {
 type Step = (i32, fn(&Connection) -> Result<()>);
 
 /// Every migration step, in order.
-const STEPS: [Step; 15] = [
+const STEPS: [Step; 16] = [
     (1, v1_init),
     (2, v2_manage_plane),
     (3, v3_capability_tokens),
@@ -39,6 +39,7 @@ const STEPS: [Step; 15] = [
     (13, v13_owner_provenance),
     (14, v14_path_query_indexes),
     (15, v15_forget_misfiled),
+    (16, v16_restricted_peers),
 ];
 
 /// Run the migration steps after `from` up to and including `to`, on `conn`, which the caller runs inside one transaction that also records `to` as the version.
@@ -624,4 +625,19 @@ fn v15_forget_misfiled(conn: &Connection) -> Result<()> {
         )?;
         Ok(())
     })
+}
+
+/// Schema v16: the peers whose data access is closed by default.
+///
+/// A peer named here reads and writes only the folders it holds a live data grant or token for, so withdrawing its last one leaves it nothing. A peer that is not named keeps the default for a trusted peer. A row may name a device the node has not met, so that it can be restricted before it is trusted.
+fn v16_restricted_peers(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS restricted_peers (
+            peer_device   TEXT PRIMARY KEY,
+            restricted_at INTEGER NOT NULL
+        );
+        ",
+    )?;
+    Ok(())
 }
