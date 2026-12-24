@@ -743,6 +743,7 @@ dependencies = [
  "cascade-replica",
  "chrono",
  "flate2",
+ "futures-core",
  "getrandom 0.4.4",
  "herald",
  "herald-boundary",

@@ -6,15 +6,21 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context as TaskContext, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use cascade_engine::digest::{ContentDigest, DigestHasher, DigestKind, HEADER};
+use futures_core::Stream;
 use reqwest::header::{CONTENT_LENGTH, IF_NONE_MATCH};
 use reqwest::{Body, Client, RequestBuilder, Response, StatusCode, Url};
-use tokio::io::AsyncReadExt;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, Take};
 use tokio::sync::Mutex;
+use tokio_util::bytes::Bytes;
 use tokio_util::io::ReaderStream;
 
 use super::run::{Probe, Put, Remote, Unreachable};
@@ -125,6 +131,47 @@ async fn send(request: RequestBuilder) -> Result<Response> {
     Ok(response)
 }
 
+/// The body of a `PUT`: the first `size` bytes of a local file. A file that cannot supply them fails the request from this side, which `fault` records so that it is not taken for a server that went away.
+struct LocalBody {
+    inner: ReaderStream<Take<File>>,
+    remaining: u64,
+    fault: Arc<OnceLock<String>>,
+}
+
+impl LocalBody {
+    fn new(file: File, size: u64) -> Self {
+        Self {
+            inner: ReaderStream::new(file.take(size)),
+            remaining: size,
+            fault: Arc::default(),
+        }
+    }
+}
+
+impl Stream for LocalBody {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        let next = ready!(Pin::new(&mut self.inner).poll_next(cx));
+        let fault = match &next {
+            Some(Ok(chunk)) => {
+                let read = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                self.remaining = self.remaining.saturating_sub(read);
+                None
+            }
+            Some(Err(error)) => Some(format!("could not be read: {error}")),
+            None => (self.remaining > 0).then(|| {
+                format!("ended {} bytes short of its size: it shrank", self.remaining)
+            }),
+        };
+        if let Some(fault) = fault {
+            // The first fault is the cause; a later one only follows from it.
+            let _ = self.fault.set(fault);
+        }
+        Poll::Ready(next)
+    }
+}
+
 /// A URL as it may be shown: without any user name or password it carries.
 fn shown(url: &Url) -> String {
     let mut plain = url.clone();
@@ -223,13 +270,19 @@ impl Remote for WebDavRemote {
             .with_context(|| format!("cannot open {}", source.display()))?;
         // The size came from the walk. A file that has grown since would be sent cut to that length and stored as if it were whole, so the handle's size is checked again once the upload is done.
         let handle = file.try_clone().await?;
+        let body = LocalBody::new(file, size);
+        let fault = Arc::clone(&body.fault);
         let request = self
             .client
             .put(self.url(rel)?)
             .header(IF_NONE_MATCH, "*")
             .header(CONTENT_LENGTH, size)
-            .body(Body::wrap_stream(ReaderStream::new(file.take(size))));
-        let response = send(request).await?;
+            .body(Body::wrap_stream(body));
+        let sent = send(request).await;
+        if let Some(fault) = fault.get() {
+            bail!("{rel} {fault}, so it was not stored: adopt it again");
+        }
+        let response = sent?;
         let put = match response.status() {
             StatusCode::PRECONDITION_FAILED => return Ok(Put::Exists),
             status if status.is_success() => Put::Created,

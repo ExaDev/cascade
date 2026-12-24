@@ -143,3 +143,22 @@ async fn a_rerun_finds_every_file_already_stored() {
     assert!(rerun.failed.is_empty(), "{:?}", rerun.failed);
     server.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_file_that_cannot_fill_the_body_fails_alone_and_by_name() {
+    let store = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (server, base) = server(&store, &cache).await;
+    let (dir, _) = source();
+    let remote = WebDavRemote::new(&base).unwrap();
+    // A file shorter than the size the walk recorded, and one that cannot be read at all.
+    for (rel, path, size) in [
+        ("shrank.txt", dir.path().join("small.txt"), 737),
+        ("unreadable", dir.path().join("d"), 1),
+    ] {
+        let error = remote.put_new(rel, &path, size).await.unwrap_err();
+        assert!(!error.is::<Unreachable>(), "{error:#}");
+        assert!(format!("{error:#}").contains(rel), "{error:#}");
+    }
+    server.stop().await.unwrap();
+}
