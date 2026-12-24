@@ -270,7 +270,7 @@ impl Remote for WebDavRemote {
         self.ensure_parents(rel).await?;
         let file = tokio::fs::File::open(source)
             .await
-            .with_context(|| format!("cannot open {}", source.display()))?;
+            .with_context(|| format!("cannot open {} to store {rel}", source.display()))?;
         // The size came from the walk. A file that has grown since would be sent cut to that length and stored as if it were whole, so the handle's size is checked again once the upload is done.
         let handle = file.try_clone().await?;
         let body = LocalBody::new(file, size);
