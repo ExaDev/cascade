@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.194](https://github.com/ExaDev/cascade/compare/cascade-membership-v0.1.193...cascade-membership-v0.1.194) - 2026-12-24
+
+### Added
+
+- *(membership)* end a peer's access with its removal from a wire-mesh group
+
+### Other
+
+- release v0.1.193 [skip ci]
+
 ## [0.1.193](https://github.com/ExaDev/cascade/compare/cascade-membership-v0.1.192...cascade-membership-v0.1.193) - 2026-12-24
 
 ### Added
