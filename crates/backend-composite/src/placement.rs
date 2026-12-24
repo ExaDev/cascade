@@ -298,11 +298,17 @@ async fn plan<'a>(
         }
         let required = usize::try_from(policy.min_copies).unwrap_or(usize::MAX);
         let missing_required = policy.must_hold.iter().any(|n| !verified.contains(n));
-        let settled = settled_holders(&verified, policy.wanted_copies(), missing_required);
+        let missing_zones = policy.zones_short(&verified, &inner.targets);
+        let settled =
+            settled_holders(&verified, policy.wanted_copies(), missing_required).map(|held| {
+                // Copies short only of zones are all kept, and one is added for
+                // each missing zone placement can name.
+                policy.spread(&held, &placement.holders, &inner.targets)
+            });
         if verified.len() >= required {
             status.met_min_copies += 1;
         }
-        let short = verified.len() < required || missing_required;
+        let short = verified.len() < required || missing_required || missing_zones > 0;
         if short {
             status.under_replicated_files += 1;
         }
@@ -325,6 +331,8 @@ async fn plan<'a>(
             status.under_replicated.push(UnderReplicated {
                 path: path.clone(),
                 required_copies: policy.min_copies,
+                required_zones: policy.min_zones,
+                missing_zones,
                 verified,
                 pending,
             });
@@ -333,8 +341,8 @@ async fn plan<'a>(
         // it is: figures drifting across a band edge, or two nodes reading
         // them at different moments, never name a further target for it.
         if let Some(held) = settled {
+            placement.shortfall = policy.zones_short(&held, &inner.targets);
             placement.holders = held;
-            placement.shortfall = 0;
         }
         plans.push(Plan {
             path,
@@ -567,7 +575,8 @@ fn publish(inner: &Inner, status: &ReplicationStatus) {
 }
 
 /// Drop a cache's least recently read files until it is within its capacity,
-/// skipping any file whose verified copies elsewhere are below `min_copies`.
+/// skipping any file whose verified copies elsewhere are below `min_copies`
+/// or `min_zones`.
 async fn evict_cache(
     inner: &Inner,
     own: &Target,
@@ -603,17 +612,19 @@ async fn evict_cache(
         let policy = inner.policy.resolve(Path::new(plan.path))?.replication;
         // Copies on store children are read again: this pass may have just
         // written them.
-        let mut verified = plan.verified_peers.len();
+        let mut verified = plan.verified_peers.clone();
         for child in inner.children.iter().filter(|c| {
             c.target
                 .as_ref()
                 .is_some_and(|t| t.role == TargetRole::Store)
         }) {
             if child_holds(child, plan.path, plan.entry).await {
-                verified += 1;
+                verified.push(child.name.clone());
             }
         }
-        if verified < usize::try_from(policy.min_copies).unwrap_or(usize::MAX) {
+        if verified.len() < usize::try_from(policy.min_copies).unwrap_or(usize::MAX)
+            || policy.zones_short(&verified, &inner.targets) > 0
+        {
             continue;
         }
         let freed = holder.evict(Path::new(plan.path)).await?;

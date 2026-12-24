@@ -72,6 +72,7 @@ impl Store {
         let policy = Arc::new(FixedPolicy(ResolvedScope {
             replication: ReplicationPolicy {
                 min_copies: 1,
+                min_zones: 1,
                 max_copies: None,
                 must_hold: Vec::new(),
             },

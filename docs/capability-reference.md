@@ -564,7 +564,7 @@ version 1; kind query; needs `status:read`; scoped by `/folder`; idempotent; off
 | `promoted_files` | integer | yes | Files placed on a lower-ranked target because a named one stalled. |
 | `stalled_targets` | array | yes | Targets placement moved files away from because they stopped confirming copies. |
 | `under_replicated` | array | yes | The first of those files by path, at most [`MAX_LISTED_UNDER_REPLICATED`] of them. |
-| `under_replicated_files` | integer | yes | How many files are below `min_copies` verified copies, or missing a copy on a `must_hold` target. |
+| `under_replicated_files` | integer | yes | How many files are below `min_copies` verified copies, span fewer than `min_zones` zones, or are missing a copy on a `must_hold` target. |
 
 ## `folder.replication.watch`
 

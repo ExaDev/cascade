@@ -42,6 +42,10 @@ pub struct PolicyConfig {
     /// file in the scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_copies: Option<NonZeroU32>,
+    /// The fewest distinct zones the complete copies of every file in the
+    /// scope must span.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_zones: Option<NonZeroU32>,
     /// The most store targets placement puts a copy on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_copies: Option<NonZeroU32>,
@@ -63,6 +67,7 @@ impl PolicyConfig {
             block_size,
             class,
             min_copies,
+            min_zones,
             max_copies,
             must_hold,
         } = nearer;
@@ -86,6 +91,9 @@ impl PolicyConfig {
         }
         if min_copies.is_some() {
             self.min_copies = min_copies;
+        }
+        if min_zones.is_some() {
+            self.min_zones = min_zones;
         }
         if max_copies.is_some() {
             self.max_copies = max_copies;
@@ -111,7 +119,7 @@ impl PolicyConfig {
             "policy",
             body,
             &["durability", "must_hold"],
-            &["min_copies", "max_copies"],
+            &["min_copies", "min_zones", "max_copies"],
         )?)?)
     }
 }

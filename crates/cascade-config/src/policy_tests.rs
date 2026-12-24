@@ -15,6 +15,7 @@ fn full_policy() -> PolicyConfig {
         block_size: Some(BlockSize::new(64 * 1024).unwrap()),
         class: Some(ScopeClass::Sync),
         min_copies: NonZeroU32::new(2),
+        min_zones: NonZeroU32::new(2),
         max_copies: NonZeroU32::new(3),
         must_hold: Some(vec!["archive".into()]),
     }
@@ -23,7 +24,7 @@ fn full_policy() -> PolicyConfig {
 #[test]
 fn gitignore_policy_directive_parses_every_key() {
     let config = gitignore::parse(
-        "*.log\n:policy writers=lease durability=m1,m3 conflicts=reject reads=latest block_size=64KiB class=sync min_copies=2 max_copies=3 must_hold=archive\n",
+        "*.log\n:policy writers=lease durability=m1,m3 conflicts=reject reads=latest block_size=64KiB class=sync min_copies=2 min_zones=2 max_copies=3 must_hold=archive\n",
     )
     .unwrap();
     assert_eq!(config.policy, Some(full_policy()));
@@ -42,6 +43,7 @@ reads = "latest"
 block_size = "64KiB"
 class = "sync"
 min_copies = 2
+min_zones = 2
 max_copies = 3
 must_hold = ["archive"]
 "#,
@@ -53,7 +55,7 @@ must_hold = ["archive"]
 #[test]
 fn yaml_policy_table_parses_every_key() {
     let config = yaml::parse(
-        "policy:\n  writers: lease\n  durability: [m1, m3]\n  conflicts: reject\n  reads: latest\n  block_size: 64KiB\n  class: sync\n  min_copies: 2\n  max_copies: 3\n  must_hold: [archive]\n",
+        "policy:\n  writers: lease\n  durability: [m1, m3]\n  conflicts: reject\n  reads: latest\n  block_size: 64KiB\n  class: sync\n  min_copies: 2\n  min_zones: 2\n  max_copies: 3\n  must_hold: [archive]\n",
     )
     .unwrap();
     assert_eq!(config.policy, Some(full_policy()));
@@ -64,7 +66,7 @@ fn json_policy_table_parses_every_key() {
     let config = json::parse(
         r#"{"policy": {"writers": "lease", "durability": ["m1", "m3"], "conflicts": "reject",
             "reads": "latest", "block_size": "64KiB", "class": "sync",
-            "min_copies": 2, "max_copies": 3, "must_hold": ["archive"]}}"#,
+            "min_copies": 2, "min_zones": 2, "max_copies": 3, "must_hold": ["archive"]}}"#,
     )
     .unwrap();
     assert_eq!(config.policy, Some(full_policy()));
@@ -208,7 +210,7 @@ fn policy_round_trips_through_toml() {
 
 #[test]
 fn every_format_rejects_zero_and_non_numeric_copy_counts() {
-    for key in ["min_copies", "max_copies"] {
+    for key in ["min_copies", "min_zones", "max_copies"] {
         for bad in ["0", "two", "-1"] {
             assert!(
                 gitignore::parse(&format!(":policy {key}={bad}\n")).is_err(),

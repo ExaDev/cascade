@@ -1,7 +1,7 @@
 //! Replication policy and placement: which targets hold a complete copy of a
 //! file, decided the same way on every node.
 //!
-//! A scope's `min_copies`, `max_copies` and `must_hold` keys resolve to a
+//! A scope's `min_copies`, `min_zones`, `max_copies` and `must_hold` keys resolve to a
 //! [`ReplicationPolicy`]; the root `.cascade`'s `[[target]]` entries resolve
 //! to [`Target`]s. [`place`] then names the targets that should hold a file.
 //! It is a pure function of the path, the policy, the targets and which of
@@ -14,7 +14,7 @@
 //! path and target name first), so adding or removing one target moves only
 //! the files that target held or now wins.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use cascade_config::{PolicyConfig, TargetClass, TargetConfig, TargetRole};
@@ -26,6 +26,8 @@ use sha2::{Digest, Sha256};
 pub struct ReplicationPolicy {
     /// Store targets that must each hold a complete copy. Default 1.
     pub min_copies: u32,
+    /// Distinct zones the complete copies must span. Default 1, which any copy meets; a target with no zone adds none towards a higher figure.
+    pub min_zones: u32,
     /// The most store targets placement uses. Default unbounded.
     pub max_copies: Option<u32>,
     /// Targets that must hold a complete copy whatever the ranking says.
@@ -36,6 +38,7 @@ impl Default for ReplicationPolicy {
     fn default() -> Self {
         Self {
             min_copies: 1,
+            min_zones: 1,
             max_copies: None,
             must_hold: Vec::new(),
         }
@@ -50,6 +53,14 @@ pub enum ReplicationError {
     MinAboveMax {
         /// The resolved `min_copies`.
         min: u32,
+        /// The resolved `max_copies`.
+        max: u32,
+    },
+    /// `min_zones` is above `max_copies`.
+    #[error("min_zones {zones} is above max_copies {max}")]
+    ZonesAboveMax {
+        /// The resolved `min_zones`.
+        zones: u32,
         /// The resolved `max_copies`.
         max: u32,
     },
@@ -88,12 +99,19 @@ impl ReplicationPolicy {
     /// inherit the other.
     pub fn resolve(config: Option<&PolicyConfig>) -> Result<Self, ReplicationError> {
         let min_copies = config.and_then(|c| c.min_copies).map_or(1, NonZeroU32::get);
+        let min_zones = config.and_then(|c| c.min_zones).map_or(1, NonZeroU32::get);
         let max_copies = config.and_then(|c| c.max_copies).map(NonZeroU32::get);
         let must_hold = config.and_then(|c| c.must_hold.clone()).unwrap_or_default();
         if let Some(max) = max_copies {
             if min_copies > max {
                 return Err(ReplicationError::MinAboveMax {
                     min: min_copies,
+                    max,
+                });
+            }
+            if min_zones > max {
+                return Err(ReplicationError::ZonesAboveMax {
+                    zones: min_zones,
                     max,
                 });
             }
@@ -106,6 +124,7 @@ impl ReplicationPolicy {
         }
         Ok(Self {
             min_copies,
+            min_zones,
             max_copies,
             must_hold,
         })
@@ -132,6 +151,43 @@ impl ReplicationPolicy {
         Ok(())
     }
 
+    /// How many more zones copies on `holders` must reach to meet `min_zones`.
+    #[must_use]
+    pub fn zones_short(&self, holders: &[String], targets: &[Target]) -> usize {
+        // Any copy is in one place, so the default asks nothing of zones.
+        if self.min_zones <= 1 {
+            return 0;
+        }
+        usize::try_from(self.min_zones)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(zones_of(holders, targets).len())
+    }
+
+    /// `holders` and then those of `candidates` that each add a zone, until `min_zones` is met or `max_copies` is reached.
+    #[must_use]
+    pub fn spread(
+        &self,
+        holders: &[String],
+        candidates: &[String],
+        targets: &[Target],
+    ) -> Vec<String> {
+        let mut spread = holders.to_vec();
+        let max = self
+            .max_copies
+            .map_or(usize::MAX, |max| usize::try_from(max).unwrap_or(usize::MAX));
+        for name in candidates {
+            if spread.len() >= max || self.zones_short(&spread, targets) == 0 {
+                break;
+            }
+            let before = zones_of(&spread, targets).len();
+            spread.push(name.clone());
+            if zones_of(&spread, targets).len() == before {
+                spread.pop();
+            }
+        }
+        spread
+    }
+
     /// How many store targets placement names: `min_copies` or the size of
     /// `must_hold`, whichever is more, but never above `max_copies`.
     #[must_use]
@@ -143,6 +199,15 @@ impl ReplicationPolicy {
             wanted.min(usize::try_from(max).unwrap_or(usize::MAX))
         })
     }
+}
+
+/// The distinct zones of the targets `names` names.
+fn zones_of<'t>(names: &[String], targets: &'t [Target]) -> BTreeSet<&'t str> {
+    targets
+        .iter()
+        .filter(|t| names.contains(&t.name))
+        .filter_map(|t| t.zone.as_deref())
+        .collect()
 }
 
 /// A replication target with its settings resolved.
@@ -224,7 +289,10 @@ pub struct Placement {
 /// `must_hold` targets come first, live or not (a required target that is
 /// down still owes a copy, and counts as a shortfall until it is back). The
 /// rest are live store targets with room for the file, in rendezvous order,
-/// taking one per zone before a second in any zone. Caches are never named.
+/// taking one per zone before a second in any zone. Where `min_zones` asks for
+/// more zones than that reaches, targets that add one are named too, up to
+/// `max_copies`; a zone no live target can give is a shortfall, never met by a
+/// further copy in a zone already held. Caches are never named.
 #[must_use]
 pub fn place(
     path: &str,
@@ -260,7 +328,9 @@ pub fn place(
         })
         .collect();
     ranked.sort_by_key(|t| std::cmp::Reverse(rendezvous(path, &t.name)));
-    let need = wanted.saturating_sub(holders.len());
+    let need = wanted
+        .max(usize::try_from(policy.min_zones).unwrap_or(usize::MAX))
+        .saturating_sub(holders.len());
     let mut zones: Vec<&str> = targets
         .iter()
         .filter(|t| holders.contains(&t.name))
@@ -274,10 +344,21 @@ pub fn place(
     }
     // First pass: one target per zone not yet holding a copy (a target with no
     // zone is its own zone). Second pass: fill from what is left, in order.
+    let ranking: Vec<String> = ranked.iter().map(|t| t.name.clone()).collect();
+    let spread = policy.spread(&holders, &ranking, targets);
     let mut chosen: Vec<&str> = Vec::new();
     for target in &ranked {
-        if holders.len() + chosen.len() == wanted {
+        if spread.contains(&target.name) {
+            chosen.push(&target.name);
+            zones.extend(target.zone.as_deref());
+        }
+    }
+    for target in &ranked {
+        if holders.len() + chosen.len() >= wanted {
             break;
+        }
+        if chosen.contains(&target.name.as_str()) {
+            continue;
         }
         match target.zone.as_deref() {
             Some(zone) if zones.contains(&zone) => {}
@@ -289,7 +370,7 @@ pub fn place(
         }
     }
     for target in &ranked {
-        if holders.len() + chosen.len() == wanted {
+        if holders.len() + chosen.len() >= wanted {
             break;
         }
         if !chosen.contains(&target.name.as_str()) {
@@ -303,7 +384,9 @@ pub fn place(
             .filter(|t| chosen.contains(&t.name.as_str()))
             .map(|t| t.name.clone()),
     );
-    shortfall += wanted.saturating_sub(holders.len());
+    shortfall += wanted
+        .saturating_sub(holders.len())
+        .max(policy.zones_short(&holders, targets));
     Placement { holders, shortfall }
 }
 

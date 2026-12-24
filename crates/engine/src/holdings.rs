@@ -85,6 +85,12 @@ pub struct UnderReplicated {
     pub path: String,
     /// The complete copies the policy requires (`min_copies`).
     pub required_copies: u32,
+    /// The distinct zones the copies must span (`min_zones`).
+    #[serde(default)]
+    pub required_zones: u32,
+    /// How many of those zones the verified copies fall short of.
+    #[serde(default)]
+    pub missing_zones: usize,
     /// The store targets holding every block of the current version.
     pub verified: Vec<String>,
     /// Each store target placement names that has not confirmed a copy:
@@ -119,8 +125,8 @@ pub struct ReplicationStatus {
     pub files: usize,
     /// Files with at least `min_copies` verified copies.
     pub met_min_copies: usize,
-    /// How many files are below `min_copies` verified copies, or missing a
-    /// copy on a `must_hold` target.
+    /// How many files are below `min_copies` verified copies, span fewer
+    /// than `min_zones` zones, or are missing a copy on a `must_hold` target.
     pub under_replicated_files: usize,
     /// The first of those files by path, at most
     /// [`MAX_LISTED_UNDER_REPLICATED`] of them.
