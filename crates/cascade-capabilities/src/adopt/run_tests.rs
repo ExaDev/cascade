@@ -502,24 +502,35 @@ async fn a_cancelled_run_starts_no_further_file_and_says_so() {
     assert!(remote.paths().is_empty());
 }
 
-/// A tree that cannot be reached for its first `outage` probes, then behaves as [`Memory`].
+/// A tree that answers the run's opening readiness check, cannot be reached for the next `outage` requests, then behaves as [`Memory`].
 struct Restarting {
     tree: Arc<Memory>,
     outage: u64,
+    requests: Mutex<u64>,
     probes: Mutex<u64>,
+}
+
+impl Restarting {
+    /// Count a request, and fail it while the outage lasts.
+    fn answer(&self) -> Result<()> {
+        let mut requests = self.requests.lock().unwrap();
+        *requests += 1;
+        if *requests > 1 && *requests - 1 <= self.outage {
+            return Err(Unreachable("connection refused".to_owned()).into());
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl Remote for Restarting {
+    async fn ready(&self) -> Result<()> {
+        self.answer()
+    }
+
     async fn probe(&self, rel: &str, source: &Path, size: u64) -> Result<Probe> {
-        let probe = {
-            let mut probes = self.probes.lock().unwrap();
-            *probes += 1;
-            *probes
-        };
-        if probe <= self.outage {
-            return Err(Unreachable("connection refused".to_owned()).into());
-        }
+        *self.probes.lock().unwrap() += 1;
+        self.answer()?;
         self.tree.probe(rel, source, size).await
     }
 
@@ -548,6 +559,7 @@ async fn a_restarting_server_is_waited_for() {
     let remote = Arc::new(Restarting {
         tree: Memory::holding(&[]),
         outage: 5,
+        requests: Mutex::new(0),
         probes: Mutex::new(0),
     });
     let dir = source(&[("one.txt", b"one"), ("two.txt", b"two")]);
@@ -562,6 +574,7 @@ async fn a_server_that_stays_away_stops_the_run_without_failing_the_rest() {
     let remote = Arc::new(Restarting {
         tree: Memory::holding(&[]),
         outage: u64::MAX,
+        requests: Mutex::new(0),
         probes: Mutex::new(0),
     });
     let dir = source(&[("one.txt", b"one"), ("two.txt", b"two")]);
@@ -574,4 +587,50 @@ async fn a_server_that_stays_away_stops_the_run_without_failing_the_rest() {
         *remote.probes.lock().unwrap(),
         UNREACHABLE_PAUSES.len() as u64 + 1
     );
+}
+
+/// A tree that answers everything except the upload of one file.
+struct Swallows {
+    tree: Arc<Memory>,
+}
+
+#[async_trait]
+impl Remote for Swallows {
+    async fn probe(&self, rel: &str, source: &Path, size: u64) -> Result<Probe> {
+        self.tree.probe(rel, source, size).await
+    }
+
+    async fn put_new(&self, rel: &str, source: &Path, size: u64) -> Result<Put> {
+        if rel == "big.bin" {
+            return Err(Unreachable("operation timed out".to_owned()).into());
+        }
+        self.tree.put_new(rel, source, size).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_never_answered_by_a_live_server_fails_alone() {
+    let remote = Arc::new(Swallows {
+        tree: Memory::holding(&[]),
+    });
+    let dir = source(&[("big.bin", b"big"), ("one.txt", b"one")]);
+    let report = run_adoption(
+        remote,
+        "alpha",
+        dir.path(),
+        &[],
+        1,
+        true,
+        unwatched(),
+        &herald::cancellation().1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.added, 1);
+    assert_eq!(report.unreachable, None);
+    let [(rel, reason)] = &report.failed[..] else {
+        panic!("{:?}", report.failed)
+    };
+    assert_eq!(rel, "big.bin");
+    assert!(reason.contains("operation timed out"), "{reason}");
 }

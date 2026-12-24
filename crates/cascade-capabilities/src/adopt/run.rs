@@ -128,7 +128,10 @@ const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(100);
 /// The pauses before a file is offered again after the shared tree could not be reached. Together they are about five minutes, several times what a server takes to restart over a large store.
 const UNREACHABLE_PAUSES: [u64; 10] = [1, 2, 4, 8, 16, 32, 60, 60, 60, 60];
 
-/// [`adopt_file`], repeated after each of [`UNREACHABLE_PAUSES`] while the shared tree cannot be reached. A repeat is safe: every write is create-only, so a file stored by an attempt whose answer was lost is found [`Outcome::Identical`].
+/// How many times one file may go unanswered while the tree answers otherwise, before it is the file that fails.
+const UNANSWERED_ATTEMPTS: u32 = 3;
+
+/// [`adopt_file`], repeated after each of [`UNREACHABLE_PAUSES`] while the shared tree cannot be reached. A file that keeps going unanswered while the tree answers [`Remote::ready`] fails on its own after [`UNANSWERED_ATTEMPTS`], so it cannot stop the run. A repeat is safe: every write is create-only, so a file stored by an attempt whose answer was lost is found [`Outcome::Identical`].
 async fn adopt_when_reachable(
     remote: &dyn Remote,
     origin: &str,
@@ -139,6 +142,7 @@ async fn adopt_when_reachable(
     cancel: &Cancellation,
 ) -> Result<Outcome> {
     let mut pauses = UNREACHABLE_PAUSES.iter();
+    let mut unanswered = 0;
     loop {
         let error = match adopt_file(remote, origin, rel, source, size, write).await {
             Ok(outcome) => return Ok(outcome),
@@ -151,6 +155,14 @@ async fn adopt_when_reachable(
             return Err(error);
         };
         tokio::time::sleep(Duration::from_secs(pause)).await;
+        if remote.ready().await.is_ok() {
+            unanswered += 1;
+            if unanswered >= UNANSWERED_ATTEMPTS {
+                bail!(
+                    "not stored after {UNANSWERED_ATTEMPTS} attempts, though the server answers other requests: {error:#}"
+                );
+            }
+        }
     }
 }
 
