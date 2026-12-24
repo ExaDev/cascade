@@ -97,6 +97,7 @@ fn composite(node: &Node, vault: Arc<dyn Backend>) -> Arc<dyn Backend> {
     let mut scope = ResolvedScope {
         replication: ReplicationPolicy {
             min_copies: 1,
+            min_zones: 1,
             max_copies: None,
             must_hold: Vec::new(),
         },

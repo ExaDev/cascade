@@ -63,6 +63,7 @@ fn policy(min_copies: u32, must_hold: &[&str]) -> Arc<FixedPolicy> {
     Arc::new(FixedPolicy(ResolvedScope {
         replication: ReplicationPolicy {
             min_copies,
+            min_zones: 1,
             max_copies: None,
             must_hold: must_hold.iter().map(|s| (*s).to_owned()).collect(),
         },

@@ -314,6 +314,7 @@ export interface CapabilityMap {
         target: string;
       }>;
       under_replicated: Array<{
+        missing_zones?: number;
         path: string;
         pending: Array<{
           cache?: boolean;
@@ -326,6 +327,7 @@ export interface CapabilityMap {
           version?: string | null;
         }>;
         required_copies: number;
+        required_zones?: number;
         verified: string[];
       }>;
       under_replicated_files: number;
@@ -350,6 +352,7 @@ export interface CapabilityMap {
         target: string;
       }>;
       under_replicated: Array<{
+        missing_zones?: number;
         path: string;
         pending: Array<{
           cache?: boolean;
@@ -362,6 +365,7 @@ export interface CapabilityMap {
           version?: string | null;
         }>;
         required_copies: number;
+        required_zones?: number;
         verified: string[];
       }>;
       under_replicated_files: number;

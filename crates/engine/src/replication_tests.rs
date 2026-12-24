@@ -48,6 +48,7 @@ fn policy_table() {
             "min_copies=2 max_copies=3 must_hold=x",
             Ok(ReplicationPolicy {
                 min_copies: 2,
+                min_zones: 1,
                 max_copies: Some(3),
                 must_hold: vec!["x".into()],
             }),
@@ -64,6 +65,7 @@ fn policy_table() {
             "min_copies=1 max_copies=1",
             Ok(ReplicationPolicy {
                 min_copies: 1,
+                min_zones: 1,
                 max_copies: Some(1),
                 must_hold: Vec::new(),
             }),
@@ -390,4 +392,58 @@ fn weighted_copies_still_take_one_per_zone() {
             "{name} holds {got} of {FILES} files, expected {expected} within {TOLERANCE}"
         );
     }
+}
+
+const SITES: &str = ":target name=a zone=home\n:target name=b zone=home\n:target name=c zone=away\n:target name=d\n";
+
+/// `min_zones` names a copy in a second zone whatever the ranking prefers, and a target with no zone does not stand in for one.
+#[test]
+fn min_zones_names_a_holder_in_each_zone_asked_for() {
+    let policy = policy("min_copies=2 min_zones=2").unwrap();
+    for i in 0..64 {
+        let placed = place(&format!("f{i}"), 1, &policy, &targets(SITES), all_live);
+        assert_eq!(placed.holders.len(), 2, "{placed:?}");
+        assert!(placed.holders.contains(&"c".to_owned()), "{placed:?}");
+        assert!(!placed.holders.contains(&"d".to_owned()), "{placed:?}");
+        assert_eq!(placed.shortfall, 0);
+    }
+}
+
+/// Required targets all in one zone still get a copy in another.
+#[test]
+fn min_zones_adds_to_a_must_hold_in_one_zone() {
+    let policy = policy("min_zones=2 must_hold=a,b").unwrap();
+    let placed = place("f", 1, &policy, &targets(SITES), all_live);
+    assert_eq!(placed.holders, ["a", "b", "c"]);
+    assert_eq!(placed.shortfall, 0);
+}
+
+/// A zone nothing live can give is a shortfall, not a further copy at home.
+#[test]
+fn a_zone_that_is_down_is_a_shortfall() {
+    let policy = policy("min_zones=2").unwrap();
+    let placed = place("f", 1, &policy, &targets(SITES), live_except(&["c"]));
+    assert_eq!(placed.holders.len(), 1, "{placed:?}");
+    assert_eq!(placed.shortfall, 1);
+}
+
+/// Copies already in one zone are kept and one holder is added for the missing zone.
+#[test]
+fn spreading_keeps_verified_copies_and_adds_one_per_missing_zone() {
+    let policy = policy("min_copies=2 min_zones=2").unwrap();
+    let held = ["a".to_owned(), "b".to_owned()];
+    let named = ["b".to_owned(), "d".to_owned(), "c".to_owned()];
+    assert_eq!(policy.zones_short(&held, &targets(SITES)), 1);
+    assert_eq!(
+        policy.spread(&held, &named, &targets(SITES)),
+        ["a", "b", "c"]
+    );
+}
+
+#[test]
+fn min_zones_above_max_copies_is_refused() {
+    assert_eq!(
+        policy("min_zones=2 max_copies=1"),
+        Err(ReplicationError::ZonesAboveMax { zones: 2, max: 1 })
+    );
 }
