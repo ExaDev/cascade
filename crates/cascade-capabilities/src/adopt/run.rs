@@ -378,7 +378,7 @@ fn count(
         }
         Ok((rel, size, Err(error))) => {
             if error.is::<Unreachable>() {
-                report.unreachable = Some(format!("{error:#}"));
+                report.unreachable = Some(format!("{rel}: {error:#}"));
             } else {
                 report.failed.push((rel, format!("{error:#}")));
             }
