@@ -9,16 +9,39 @@
 mod p2p_harness;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use cascade_engine::backend::{MountedBackend, NullBackend};
+use cascade_backend_p2p::{P2pBackend, open_from_config};
+use cascade_engine::backend::{Backend, BackendFactory, MountedBackend, NullBackend};
 use cascade_engine::engine::{Engine, EngineConfig, NativeEngine};
-use cascade_engine::manage::{Capability, DeviceId, Grant, Scope};
-use p2p_harness::{FOLDER, Node, assert_eventually, link, trust_all};
+use cascade_engine::manage::{Capability, DataAccess, DeviceId, Grant, Scope};
+use cascade_p2p::folder_id::folder_id_for;
+use p2p_harness::{FOLDER, Node, assert_eventually, configuration, link, trust_all};
 
 const PRIVATE: &str = "private";
 
+/// Opens each P2P backend from its configuration, as the daemon's factory does, and keeps the last one for the test to ask.
+struct Factory {
+    dir: tempfile::TempDir,
+    opened: Mutex<Option<Arc<P2pBackend>>>,
+}
+
+impl BackendFactory for Factory {
+    fn create(&self, name: &str, _: &str, _: &str) -> anyhow::Result<Arc<dyn Backend>> {
+        let backend = Arc::new(open_from_config(&configuration(self.dir.path(), name))?);
+        *self.opened.lock().unwrap() = Some(backend.clone());
+        Ok(backend)
+    }
+}
+
 fn engine(dir: &tempfile::TempDir) -> Arc<NativeEngine> {
+    engine_with(dir, None)
+}
+
+fn engine_with(
+    dir: &tempfile::TempDir,
+    backend_factory: Option<Arc<dyn BackendFactory>>,
+) -> Arc<NativeEngine> {
     Arc::new(
         Engine::new(EngineConfig {
             db_path: dir.path().join("state.db"),
@@ -33,7 +56,7 @@ fn engine(dir: &tempfile::TempDir) -> Arc<NativeEngine> {
             p2p_posture: None,
             p2p_relay_endpoints: Vec::new(),
             p2p_relay_shared_secret: None,
-            backend_factory: None,
+            backend_factory,
         })
         .unwrap(),
     )
@@ -70,10 +93,13 @@ async fn a_restricted_peer_reads_its_one_share_until_it_is_withdrawn() {
         .restrict_peer(&guest.id(), chrono::Utc::now())
         .unwrap();
     let grant = share(&engine, &guest.id(), FOLDER);
-    trust_all(&[&owner, &guest]).await;
+    // A peer nobody restricted, whose session shows how far the owner has got.
+    let friend = Node::new("friend");
+    trust_all(&[&owner, &guest, &friend]).await;
     trust_all(&[&owner_private, &guest_private]).await;
     owner_private.put("secret.txt", "not shared").await;
     let _link = link(&guest, &mut owner).await;
+    let _friend_link = link(&friend, &mut owner).await;
     let _private_link = link(&guest_private, &mut owner_private).await;
 
     owner.put("read.txt", "shared").await;
@@ -91,9 +117,17 @@ async fn a_restricted_peer_reads_its_one_share_until_it_is_withdrawn() {
     assert!(!guest_private.has("secret.txt").await);
     // It was given one direction, so what it writes stays its own.
     guest.put("pushed.txt", "from the guest").await;
+    assert_eventually("the owner to set the guest's file aside", || async {
+        engine.db().quarantine_count(FOLDER, &guest.id()).unwrap() == 1
+    })
+    .await;
 
     assert!(engine.db().revoke_grant(grant).unwrap());
     owner.put("later.txt", "after the withdrawal").await;
+    assert_eventually("the friend to learn of the later file", || async {
+        friend.has("later.txt").await
+    })
+    .await;
     assert_eq!(guest.read("unread.txt").await, None);
     assert!(!guest.has("later.txt").await);
     assert!(!guest_private.has("secret.txt").await);
@@ -110,4 +144,74 @@ async fn a_restricted_peer_reads_its_one_share_until_it_is_withdrawn() {
             && guest_private.read("secret.txt").await.as_deref() == Some("not shared")
     })
     .await;
+}
+
+const FULL: DataAccess = DataAccess {
+    read: true,
+    write: true,
+};
+const NOTHING: DataAccess = DataAccess {
+    read: false,
+    write: false,
+};
+
+/// The daemon's backends dial before its engine exists. A session from then shares nothing, and is replaced once the engine is wired, so a peer that may read misses nothing either.
+#[tokio::test]
+async fn nobody_is_shared_anything_before_the_engine_is_wired() {
+    let state = tempfile::tempdir().unwrap();
+    let engine = engine(&state);
+    let owner = Node::configured("owner", "shared");
+    let mut friend = Node::in_folder("friend", &folder_id_for("shared"));
+    trust_all(&[&owner, &friend]).await;
+    owner.put("before.txt", "written early").await;
+    let _early = link(&owner, &mut friend).await;
+    let sync = owner.backend.sync();
+    let peer = friend.id();
+    assert_eq!(sync.data_access_for_tls_verified(&peer).await, NOTHING);
+    friend.put("pushed.txt", "early too").await;
+
+    owner.backend.set_data_authority(engine.clone()).await;
+    assert_eq!(sync.data_access_for_tls_verified(&peer).await, FULL);
+    assert_eventually("the early session to end", || async {
+        !sync.has_peer(&peer).await
+    })
+    .await;
+    assert!(!friend.has("before.txt").await);
+    assert!(!owner.has("pushed.txt").await);
+
+    let _wired = link(&owner, &mut friend).await;
+    assert_eventually("each to read the other's file", || async {
+        friend.read("before.txt").await.as_deref() == Some("written early")
+            && owner.read("pushed.txt").await.as_deref() == Some("early too")
+    })
+    .await;
+}
+
+/// A folder added to a running node goes by the same restrictions as those it started with.
+#[tokio::test]
+async fn a_folder_added_later_is_closed_to_a_restricted_peer() {
+    let state = tempfile::tempdir().unwrap();
+    let factory = Arc::new(Factory {
+        dir: tempfile::tempdir().unwrap(),
+        opened: Mutex::default(),
+    });
+    let engine = engine_with(&state, Some(factory.clone()));
+    engine.wire_manage_dispatch().await;
+    engine
+        .db()
+        .restrict_peer("GUEST", chrono::Utc::now())
+        .unwrap();
+    engine
+        .backend_add("late", "p2p", "/late", "")
+        .await
+        .unwrap();
+    let added = factory.opened.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        added.sync().data_access_for_tls_verified("GUEST").await,
+        NOTHING
+    );
+    assert_eq!(
+        added.sync().data_access_for_tls_verified("FRIEND").await,
+        FULL
+    );
 }

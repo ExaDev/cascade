@@ -800,18 +800,8 @@ pub struct SyncEngine {
     /// Wakes the conflict worker: a conflict was deferred, or a peer session
     /// started and may hold the blocks one needs.
     conflict_wake: Arc<tokio::sync::Notify>,
-    /// F3 readiness bit. Flips from `false` to `true` when the data
-    /// authority is wired (the seam the daemon drives after the engine is
-    /// constructed and before the BEP listener begins serving peers).
-    /// The BEP listener's accept loop consults this bit and closes any
-    /// inbound connection accepted while it is `false`, so the data plane
-    /// does not serve peers during the startup window between
-    /// `P2pBackend::open` and the engine's authority being installed.
-    /// A pre-feature engine that never installs an authority keeps the
-    /// bit at `false` only conceptually; the listener's port is still
-    /// bound and the bit is consulted per-accept so the gate is closed
-    /// by construction.
-    data_plane_ready: Arc<AtomicBool>,
+    /// Whether folder data and inbound connections are served. A bare engine, which has no [`DataAuthority`] and shares with every trusted peer, starts `true`. A node's backend starts `false` ([`crate::P2pBackend::open_awaiting_authority`]) until [`Self::set_data_authority`]. A watch channel, so that a session opened before then can end when it changes.
+    data_plane_ready: Arc<tokio::sync::watch::Sender<bool>>,
     /// Whether to advertise the [`CapabilityDomain::Exec`] domain in
     /// the opening [`BepMessage::Handshake`]. Flipped to `true` when the
     /// exec subsystem is wired into the engine (an `Arc<dyn ExecProvider>`
@@ -912,16 +902,7 @@ impl SyncEngine {
             tasks: tokio_util::task::TaskTracker::new(),
             shutdown: tokio_util::sync::CancellationToken::new(),
             conflict_wake: Arc::new(tokio::sync::Notify::new()),
-            // F3: the bit starts `true` (the pre-feature default — the BEP
-            // listener serves peers as soon as a stream is accepted). A
-            // deployment that wires the data authority post-construction
-            // calls `set_data_plane_ready(false)` immediately after
-            // `P2pBackend::open` and `set_data_plane_ready(true)` from
-            // `set_data_authority`, closing the startup window between
-            // those two seams. Bare engines (the pre-feature shape, and
-            // integration tests that never wire an authority) leave the
-            // bit at `true` and the listener serves as before.
-            data_plane_ready: Arc::new(AtomicBool::new(true)),
+            data_plane_ready: Arc::new(tokio::sync::watch::Sender::new(true)),
             // Exec is not wired by default: a wasm build or a node that has
             // not yet installed the exec provider leaves this false. Flip it
             // via `set_advertise_exec(true)` after the exec subsystem is ready.
@@ -970,42 +951,24 @@ impl SyncEngine {
     /// `RwLock` lets every clone of this engine — including the ones already
     /// driving spawned session loops — observe the port. The daemon calls this
     /// once, after constructing the engine that implements [`DataAuthority`],
-    /// before peers exchange sync frames. Until then the path is default-open.
+    /// before peers exchange sync frames. Until then a bare engine is
+    /// default-open, and one opened awaiting its authority shares nothing.
     pub async fn set_data_authority(&self, authority: Arc<dyn DataAuthority>) {
         let mut slot = self.data_authority.write().await;
         *slot = Some(authority);
-        // F3: installing the data authority closes the startup window.
-        // The BEP listener's accept loop consults this bit and closes any
-        // inbound connection accepted while it is `false`. Flipping it here
-        // means the daemon's existing `wire_manage_dispatch` seam — which
-        // already calls `set_data_authority` — is also the F3 readiness
-        // seam, so a future refactor that drops one will surface the other.
-        self.data_plane_ready.store(true, Ordering::Release);
+        // After the authority is in place, so that nobody finds the data plane ready and no authority to ask.
+        self.data_plane_ready.send_replace(true);
     }
 
-    /// F3 readiness accessor. Returns `true` immediately after
-    /// construction (the pre-feature default — the BEP listener serves
-    /// peers as soon as a stream is accepted). A deployment that wires
-    /// the data authority post-construction calls
-    /// [`Self::set_data_plane_ready_flag`] with `false` immediately
-    /// after `P2pBackend::open` and then with `true` from
-    /// [`Self::set_data_authority`], closing the startup window between
-    /// those two seams. The BEP listener's accept loop is the primary
-    /// consumer — it closes any stream accepted while this returns
-    /// `false`.
+    /// Whether folder data and inbound connections are served: always for a bare engine, and from [`Self::set_data_authority`] on for one opened awaiting its authority.
     #[must_use]
     pub fn data_plane_ready(&self) -> bool {
-        self.data_plane_ready.load(Ordering::Acquire)
+        *self.data_plane_ready.borrow()
     }
 
-    /// F3 opt-in / opt-out. Set the readiness bit directly. A deployment
-    /// that wires the data authority post-construction calls this with
-    /// `false` immediately after `P2pBackend::open` to close the startup
-    /// window, then [`Self::set_data_authority`] later flips it to `true`.
-    /// Bare engines and pre-feature tests leave the bit at its default
-    /// (`true`) and the listener serves as before.
+    /// Set [`Self::data_plane_ready`] directly. A backend that awaits its authority sets it to `false` before it starts anything that could reach a peer.
     pub fn set_data_plane_ready_flag(&self, ready: bool) {
-        self.data_plane_ready.store(ready, Ordering::Release);
+        self.data_plane_ready.send_replace(ready);
     }
 
     /// Returns `true` when the exec subsystem is wired and the engine should
@@ -1038,11 +1001,11 @@ impl SyncEngine {
     /// folder, as of now, for a session authenticated as `caller_auth`.
     ///
     /// When the [`DataAuthority`] port is **unset**, the access is *default-open*
-    /// — `read = true, write = true` — so a bare engine and every pre-feature
-    /// deployment keep full bidirectional sharing with trusted peers, on every
-    /// transport including relayed and post-hole-punch sessions. This is the
-    /// non-breaking default: directional enforcement only engages once the
-    /// daemon wires the port.
+    /// — `read = true, write = true` — for a bare engine, which keeps full
+    /// bidirectional sharing with trusted peers, on every
+    /// transport including relayed and post-hole-punch sessions. An engine that
+    /// awaits the port ([`Self::data_plane_ready`] is `false`) gives nobody
+    /// access until it is set.
     ///
     /// When the port is **set**, directional enforcement is active and the
     /// peer's device id is the principal the grants key on. An
@@ -1059,13 +1022,14 @@ impl SyncEngine {
     /// to no-share in both directions so a faulty store cannot leak data to a
     /// peer that should be restricted, and the error is logged.
     async fn data_access_for(&self, peer: &str, caller_auth: CallerAuthentication) -> DataAccess {
+        // Read before the authority, which is installed first: read after it, this could find no authority and then a data plane that has just become ready.
+        let open = self.data_plane_ready();
         let authority = { self.data_authority.read().await.clone() };
         let Some(authority) = authority else {
-            // Port unset: default-open on every transport — the pre-feature
-            // behaviour, preserved unconditionally.
+            // A bare engine is default-open on every transport. One that awaits its authority cannot tell yet who is restricted, so it shares with nobody.
             return DataAccess {
-                read: true,
-                write: true,
+                read: open,
+                write: open,
             };
         };
         // Directional enforcement is engaged. An unverified session has no

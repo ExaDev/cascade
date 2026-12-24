@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::*;
 use crate::backend::{MountedBackend, NullBackend};
 #[cfg(feature = "p2p")]
-use crate::manage::Capability;
+use crate::manage::{Capability, ManageDispatch as _};
 use crate::manage::{DeviceId, Grant, Scope};
 #[cfg(feature = "p2p")]
 use cascade_p2p::protocol::{ManageCommand, ManageResult, ManageScope as WireScope};

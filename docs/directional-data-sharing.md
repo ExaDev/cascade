@@ -107,7 +107,9 @@ cascade share restrict GUEST-ZZZZ
 cascade share add GUEST-ZZZZ photos --direction read-only
 ```
 
-A restricted peer reads and writes only the folders it holds a live data grant or token for, in the directions granted. Every other folder is closed to it, and when its last grant is revoked or expires it has no access at all from the next frame on, also on a session that is already open. It can be restricted before the node has ever met it, so there is no moment at which a folder is open to it.
+A restricted peer reads and writes only the folders it holds a live data grant or token for, in the directions granted. Every other folder is closed to it, and when its last grant is revoked or expires it has no access at all from the next frame on, also on a session that is already open. It can be restricted before the node has ever met it, so there is no moment at which a folder is open to it. While the daemon starts it shares nothing with anybody, until it knows who is restricted.
+
+A node has a device id for each of its peer-to-peer folders: the one you list under that folder's `peers`. `restrict` goes by device id, so restrict every one of the guest's that you trust. An id you do not list is refused the connection.
 
 `cascade share list` names the restricted peers, and `cascade share unrestrict GUEST-ZZZZ` gives the peer the trusted-peer default again. Both changes cover every folder at once, so only the node's owner can make them: a device that administers one folder cannot.
 

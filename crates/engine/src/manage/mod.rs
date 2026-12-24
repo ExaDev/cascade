@@ -615,10 +615,9 @@ pub struct ExplicitControlState {
 /// the BEP sync path can check access at the frame level without taking a
 /// direct dependency on the engine crate.
 ///
-/// When the port is **unset** (bare `SyncEngine` not yet wired, or a unit
-/// test that never injects it), the BEP path applies the default-open
-/// behaviour — every trusted peer gets full bidirectional access — matching
-/// the pre-feature behaviour exactly.
+/// When the port is **unset**, a bare `SyncEngine` is default-open: every
+/// trusted peer gets full bidirectional access. A backend that a node opens
+/// shares nothing until the port is set.
 #[async_trait]
 pub trait DataAuthority: Send + Sync {
     /// Return the read/write access for `peer` over `folder` as of `now`.

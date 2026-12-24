@@ -501,6 +501,9 @@ impl SyncEngine {
         mut reader: FramedHalfReader,
         mut writer: FramedHalfWriter,
     ) -> Result<()> {
+        let mut ready = self.data_plane_ready.subscribe();
+        let started_ready = *ready.borrow_and_update();
+
         // Outbound channel — the writer task drains this.
         let (tx, mut rx) = mpsc::unbounded_channel::<BepMessage>();
         // Index frames come from this session's index sender through a
@@ -826,7 +829,15 @@ impl SyncEngine {
 
         // Read loop.
         let result = loop {
-            let msg = match read_within_deadline(&mut reader, &device_id).await {
+            let received = tokio::select! {
+                received = read_within_deadline(&mut reader, &device_id) => received,
+                // A session from before the authority was set withheld rows in both directions, and neither side sends those again on it. A new session starts from what each really holds.
+                _ = ready.changed(), if !started_ready => {
+                    debug!("ending the session with {device_id}, opened before the data authority was set");
+                    break Ok(());
+                }
+            };
+            let msg = match received {
                 Ok(Some(m)) => m,
                 Ok(None) => break Ok(()),
                 Err(e) => break Err(e),
