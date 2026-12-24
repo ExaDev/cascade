@@ -43,10 +43,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::Mutex;
 use tokio_rustls::TlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -198,22 +198,13 @@ impl TransportWriter for TlsTransportWriter {
 
 // ── Relay adapter ──
 
+type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
 /// Adapter wrapping a [`RelayConnection`] as a [`Transport`].
 ///
-/// One WebSocket binary message carries one BEP frame. The relay
-/// client already preserves message boundaries — both the existing
-/// [`RelayConnection::send`] / [`RelayConnection::recv`] surface and
-/// the underlying tungstenite [`WebSocketStream`] do — so the
-/// adapter is a one-frame-per-call passthrough.
-///
-/// The split moves ownership of the WebSocket out of the
-/// [`RelayConnection`] wrapper and into an [`Arc<Mutex<...>>`] shared
-/// by the reader and writer halves. tungstenite needs `&mut`
-/// concurrency for `send` and `next`, so the mutex is unavoidable.
-/// Practical impact is bounded: a single read or write at a time
-/// matches the WebSocket protocol's framing requirement anyway.
+/// One WebSocket binary message carries one frame, which this adapter passes through as it is. The relay can read whatever it is given, so a session is never run over this directly: the caller seals it first.
 pub struct RelayTransport {
-    socket: Arc<Mutex<WebSocketStream<MaybeTlsStream<TcpStream>>>>,
+    socket: RelaySocket,
 }
 
 impl std::fmt::Debug for RelayTransport {
@@ -223,23 +214,10 @@ impl std::fmt::Debug for RelayTransport {
 }
 
 impl RelayTransport {
-    /// Wrap an authenticated relay connection.
-    ///
-    /// Consumes the [`RelayConnection`] so the underlying WebSocket
-    /// is owned exclusively by the transport. The relay client API
-    /// for sending the second-layer length prefix is bypassed —
-    /// each WebSocket binary message *is* one BEP frame.
+    /// Wrap an authenticated relay connection, taking its WebSocket over. The length prefix of [`RelayConnection::send`] is not used: each binary message *is* one frame.
     pub fn new(connection: RelayConnection) -> Self {
-        // RelayConnection's internal mutex is exactly the shape we
-        // want — move it out by destructuring via the public method
-        // is impossible without changing the type, so just wrap the
-        // connection itself. Sending and receiving go through
-        // RelayConnection's send/recv methods which add and strip
-        // their own length prefix; that prefix is harmless (the BEP
-        // frame already carries its own length, but the relay's
-        // prefix lives on the wire wrapper, not inside the frame).
         Self {
-            socket: Arc::new(Mutex::new(connection.into_socket())),
+            socket: connection.into_socket(),
         }
     }
 }
@@ -249,20 +227,18 @@ impl Transport for RelayTransport {
     type Writer = RelayTransportWriter;
 
     fn split(self) -> (Self::Reader, Self::Writer) {
+        // The halves share the socket only for the length of one poll, so a reader waiting for the peer does not hold up the writer.
+        let (sink, stream) = self.socket.split();
         (
-            RelayTransportReader {
-                socket: Arc::clone(&self.socket),
-            },
-            RelayTransportWriter {
-                socket: self.socket,
-            },
+            RelayTransportReader { socket: stream },
+            RelayTransportWriter { socket: sink },
         )
     }
 }
 
 /// Read half of [`RelayTransport`].
 pub struct RelayTransportReader {
-    socket: Arc<Mutex<WebSocketStream<MaybeTlsStream<TcpStream>>>>,
+    socket: SplitStream<RelaySocket>,
 }
 
 impl std::fmt::Debug for RelayTransportReader {
@@ -275,8 +251,7 @@ impl std::fmt::Debug for RelayTransportReader {
 #[async_trait]
 impl TransportReader for RelayTransportReader {
     async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>> {
-        let mut socket = self.socket.lock().await;
-        while let Some(message) = socket.next().await {
+        while let Some(message) = self.socket.next().await {
             let msg = message.context("receiving relay WebSocket message")?;
             match msg {
                 Message::Binary(bytes) => return Ok(Some(bytes.to_vec())),
@@ -296,7 +271,7 @@ impl TransportReader for RelayTransportReader {
 
 /// Write half of [`RelayTransport`].
 pub struct RelayTransportWriter {
-    socket: Arc<Mutex<WebSocketStream<MaybeTlsStream<TcpStream>>>>,
+    socket: SplitSink<RelaySocket, Message>,
 }
 
 impl std::fmt::Debug for RelayTransportWriter {
@@ -309,17 +284,15 @@ impl std::fmt::Debug for RelayTransportWriter {
 #[async_trait]
 impl TransportWriter for RelayTransportWriter {
     async fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
-        let mut socket = self.socket.lock().await;
-        socket
+        self.socket
             .send(Message::Binary(frame.to_vec().into()))
             .await
             .context("sending relay BEP frame")
     }
 
     async fn shutdown(&mut self) -> Result<()> {
-        let mut socket = self.socket.lock().await;
         // Best-effort close — dropping the WebSocket is also valid.
-        let _ = socket.close(None).await;
+        let _ = self.socket.close().await;
         Ok(())
     }
 }
@@ -695,6 +668,39 @@ mod tests {
         // Close cleanly.
         writer.shutdown().await.unwrap();
         let _ = server.await;
+    }
+
+    /// A reader that waits for the peer must not hold up the writer: both ends of a session wait for the other's first frame while they send their own.
+    #[tokio::test]
+    async fn relay_transport_sends_while_a_receive_waits() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, connect_async};
+
+        use crate::relay::RelayConnection;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            // Answers only once it has been sent something.
+            let first = ws.next().await.unwrap().unwrap();
+            ws.send(first).await.unwrap();
+        });
+        let (client, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+        let (mut reader, mut writer) =
+            RelayTransport::new(RelayConnection::from_websocket(client)).split();
+        let receiving = tokio::spawn(async move { reader.recv_frame().await.unwrap() });
+        // Long enough for the receive to be waiting on the socket.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let exchange = async {
+            writer.send_frame(b"hello").await.unwrap();
+            receiving.await.unwrap()
+        };
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), exchange).await;
+        assert_eq!(answer.unwrap().as_deref(), Some(&b"hello"[..]));
+        server.await.unwrap();
     }
 }
 
