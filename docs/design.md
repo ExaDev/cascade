@@ -125,7 +125,8 @@ cascade/
 │   │       │   ├── signing.rs    # SignedCandidates envelope — single sign/verify home, shared by announce + DHT
 │   │       │   ├── announce.rs   # Announce-server source (behind the `announce` feature)
 │   │       │   └── dht.rs        # Mainline DHT BEP44 source (behind the `dht` feature)
-│   │       ├── relay.rs          # WebSocket relay client (blind byte-pipe, TLS through the tunnel)
+│   │       ├── relay.rs          # WebSocket relay client (blind byte-pipe, sealed sessions through it)
+│   │       ├── punched.rs        # QUIC with mutual TLS over a punched UDP flow
 │   │       ├── traversal.rs      # Connectivity strategy + hole-punch state machine
 │   │       ├── nat.rs            # STUN binding requests, NAT-type detection, candidate gathering
 │   │       ├── candidate.rs      # ICE-style candidates and RFC 8445 priority arithmetic
@@ -1261,7 +1262,13 @@ when the posture permits and a server is configured.
 
 ### Device identity
 
-Each device generates a TLS certificate on first run. The device ID is the SHA-256 of the certificate, encoded as a base32 string (same as Syncthing). All P2P connections are TLS-encrypted and authenticated by device ID — trusted fingerprints are pinned at the rustls verifier so the handshake fails for any unapproved peer before a byte is exchanged.
+Each device generates a TLS certificate on first run. The device ID is the SHA-256 of the certificate, encoded as a base32 string (same as Syncthing). Every P2P session is encrypted between its two ends and has proved the peer's device ID before it starts, whichever way it goes, so grants, restrictions, group membership and management authority mean the same on each:
+
+- **Direct** — mutual TLS over TCP. Trusted fingerprints are pinned at the rustls verifier, so the handshake fails for any unapproved peer before a byte is exchanged.
+- **Punched** — QUIC on the punched UDP socket, with the same certificates pinned the same way (`punched.rs`). QUIC also delivers frames larger than a datagram, as blocks are, whole and in order.
+- **Relayed** (operated relay or volunteering peer) — a [wire-mesh](https://github.com/ExaDev/wire-mesh) secure channel through the relay, carrying the session as one flow-controlled stream (`crates/backend-p2p/src/sealed.rs`). Each end sends its certificate, which has to hash to the expected device ID, and signs the channel's handshake with that certificate's key. The relay sees the two certificates, sizes and timing, and neither content nor file names. An unsealed frame is dropped, so a relay cannot strip the protection.
+
+A relayed session gives way to a direct one and never takes one's place.
 
 ### NAT traversal
 
@@ -1272,9 +1279,11 @@ Once discovery yields candidates, the connectivity ladder climbs from the cheape
 3. **Observed (server-reflexive) direct** — a STUN binding request (`nat.rs`, RFC 5389; full NAT-type classification via the RFC 5780 two-server probe) reveals the device's externally observed mapping, advertised as a server-reflexive candidate so a peer can dial the mapping directly. STUN is a query-only echo, not a relay — but it is an operated endpoint.
 4. **Hole punch** — when both ends sit behind punchable NATs, `traversal.rs` runs a synchronised, deterministic probe burst (ICE-style pairing per RFC 8445, coordinated over the existing gossip channel à la libp2p DCUtR). Serverless apart from the STUN endpoint already used to gather candidates.
 5. **Peer relay** — an `Open`- or `FullCone`-typed device whose volunteer policy permits it advertises itself as a relay (`BepMessage::RelayOffer`); a stuck pair bridges through it (`BepMessage::RelayConnect`, `RelayRoute::Peer`). Serverless — the relay is just another participating device.
-6. **Operated relay** — last resort. Traffic tunnels through a configured relay server (`relay.rs`, `RelayRoute::Operated`) as a blind byte-pipe: the two ends negotiate TLS *through* the tunnel, so the operator sees only opaque ciphertext. This is the one rung that requires a dedicated operated server (`crates/relay-server/`).
+6. **Operated relay** — last resort. Traffic tunnels through a configured relay server (`relay.rs`, `RelayRoute::Operated`) as a blind byte-pipe: the two ends seal the session *through* the tunnel, so the operator sees only opaque ciphertext. They meet in a relay session named by a hash of both device IDs and the folder, so both must use the same relay. This is the one rung that requires a dedicated operated server (`crates/relay-server/`).
 
 `decide_connectivity` (`traversal.rs`) picks the strategy from the local and remote NAT types and the remote's advertised candidates, preferring a volunteering peer relay over an operated one whenever a punch is not viable. So the only rungs that depend on an operated server are the optional announce-server discovery source, the STUN endpoint used to observe reflexive mappings, and the operated-relay fallback; everything else — LAN multicast, static/gossip candidates, hole punching, and peer relays — is fully serverless.
+
+The daemon keeps a session to each configured peer by dialling it directly and, while that fails, meeting it at the first configured operated relay that answers. It goes on trying the direct dial, which replaces the relayed session once it works.
 
 The [`stun-rs`](https://crates.io/crates/stun-rs) crate handles STUN binding requests.
 
@@ -1872,7 +1881,7 @@ Because the dangerous capabilities are never satisfied by a node-wide or root-no
 
 `GrantAdd` carries a second, stricter gate on top of the `grant:admin` capability check: the grant being delegated must be a subset of authority the caller can *itself exercise*. `caller_can_delegate` collects the caller's own grants of the same capability whose scope covers the delegated scope and which `authorises` would permit the caller to exercise directly — reusing `authorises` folds in the dangerous + node-wide bar, so a node-wide dangerous grant the caller can never use cannot be laundered into a narrow folder-scoped delegation. Holding `grant:admin` alone is not enough; a manager can delegate only what it could already do. The delegated expiry is clamped to the latest expiry among the backing grants, so a delegate never outlives the authority it derived from, and `granted_by` is stamped with the authenticated caller rather than trusted off the wire.
 
-The managed side enforces through a shared dispatch core (`manage::dispatch::run_dispatch`). It resolves the caller's grants, derives both the scope the command's payload actually mutates (the fixed directory prefix of a pin glob) and the wire scope the caller advertised, and authorises the required capability over *both* — closing the scope-escape where a caller pins `/personal` while advertising a `/work` scope it does hold. The audit row is written **before** any side effect, so a change always leaves a trace even if the write that follows fails; a denial is audited too. Only then does it dispatch into the same internal handlers the local CLI uses, via the `ManageCommandExecutor` contract that the engine implements over its existing `pin` / `unpin` / `status` / cache-evict methods — the very ones the CLI calls. The `Backend` trait carries a manage-dispatch seam wired from the engine; the daemon injects the dispatcher into its P2P backend at startup, and a session whose peer identity was not proven by an end-to-end TLS handshake (relayed or post-hole-punch sessions, whose device ID is merely asserted) is refused before reaching the dispatch port.
+The managed side enforces through a shared dispatch core (`manage::dispatch::run_dispatch`). It resolves the caller's grants, derives both the scope the command's payload actually mutates (the fixed directory prefix of a pin glob) and the wire scope the caller advertised, and authorises the required capability over *both* — closing the scope-escape where a caller pins `/personal` while advertising a `/work` scope it does hold. The audit row is written **before** any side effect, so a change always leaves a trace even if the write that follows fails; a denial is audited too. Only then does it dispatch into the same internal handlers the local CLI uses, via the `ManageCommandExecutor` contract that the engine implements over its existing `pin` / `unpin` / `status` / cache-evict methods — the very ones the CLI calls. The `Backend` trait carries a manage-dispatch seam wired from the engine; the daemon injects the dispatcher into its P2P backend at startup. The caller it is given is the device ID the session proved before it started, on a relayed or punched session as on a direct one.
 
 The CLI exists on both sides. On the managed node, `cascade grant add|list|revoke|audit` administers the capabilities this node confers and reads its audit log. On the manager, `cascade remote <device-id>` sends the full command set to a target addressed by device ID — `status`, `pin` / `unpin`, `cache evict` / `cache warm`, `config push`, `policy set`, `backend add` / `backend remove`, `restart` / `stop`, and `grant add` / `grant revoke`. The file-bearing variants (`config push`, `backend add`) read their body from disk and carry it as a literal TOML or `.cascade` document, never an interpolated path. The target is reached over the same `DiscoveryService` and [connectivity ladder](#nat-traversal) as any other connection, so management works across NAT through the existing rungs. "One or more nodes managing one or more others" is just a many-to-many grant relationship; each node owns its own grant list, so the model stays decentralised with no fleet registry.
 
@@ -1915,6 +1924,8 @@ Grants are kept as a local list with the connection's authenticated device ID as
 | `google-drive3` | Google Drive API client | v1 |
 | `reqwest` | HTTP client (backends) | v1 |
 | `rustls` | TLS (P2P connections, HTTPS backends) | v1 |
+| `quinn` | QUIC over punched UDP flows | v9 |
+| `wire-mesh-core` | Secure channel and stream of relayed sessions | v9 |
 | `fuser` | FUSE presenter (Linux) | v8 |
 | `windows` (Win32_Storage_ProjectedFileSystem) | Native ProjFS presenter (Windows) | v8 |
 | `stun-rs` | STUN NAT traversal | v9 |

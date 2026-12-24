@@ -13,7 +13,7 @@ use cascade_engine::holdings::{PeerQueryError, StorageBudget};
 use cascade_p2p::protocol::{BepMessage, CapabilityDomain};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-use super::{BLOCK_REQUEST_TIMEOUT, CallerAuthentication, SyncEngine};
+use super::{BLOCK_REQUEST_TIMEOUT, SyncEngine};
 
 /// The budget exchange's state on one engine.
 #[derive(Debug, Default)]
@@ -81,12 +81,11 @@ impl SyncEngine {
     pub(super) async fn answer_budget(
         &self,
         peer: &str,
-        caller_auth: CallerAuthentication,
         request_id: u64,
         folder: &str,
         outbound: &mpsc::UnboundedSender<BepMessage>,
     ) {
-        if folder != self.folder_id || !self.data_access_for(peer, caller_auth).await.read {
+        if folder != self.folder_id || !self.data_access_for(peer).await.read {
             return;
         }
         match self.own_budget() {

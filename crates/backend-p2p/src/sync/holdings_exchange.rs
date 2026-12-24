@@ -16,7 +16,7 @@ use cascade_p2p::protocol::{
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-use super::{BLOCK_REQUEST_TIMEOUT, CallerAuthentication, SyncEngine};
+use super::{BLOCK_REQUEST_TIMEOUT, SyncEngine};
 
 /// An answer to one request: the answering peer's fetched-block counter and
 /// one report per path.
@@ -152,14 +152,12 @@ impl SyncEngine {
     pub(super) async fn answer_holdings(
         &self,
         peer: &str,
-        caller_auth: CallerAuthentication,
         request_id: u64,
         folder: &str,
         paths: Vec<String>,
         outbound: &mpsc::UnboundedSender<BepMessage>,
     ) {
-        let readable =
-            folder == self.folder_id && self.data_access_for(peer, caller_auth).await.read;
+        let readable = folder == self.folder_id && self.data_access_for(peer).await.read;
         let reports = paths
             .into_iter()
             .map(|path| {

@@ -1236,3 +1236,76 @@ async fn the_change_feed_holds_every_row_across_its_pages() {
     let (after, _) = backend.changes(Some(&cursor)).await.unwrap();
     assert!(after.is_empty());
 }
+
+/// Two devices that met at a relay and then hear each other on the LAN move to a direct session, which is the one that serves them from then on.
+#[tokio::test]
+async fn a_lan_announcement_moves_a_relayed_pair_to_a_direct_session() {
+    use crate::peer_relay::PeerRelayTransport;
+    use cascade_p2p::protocol::BepMessage;
+
+    async fn until_direct(a: &SyncEngine, b: &SyncEngine, wanted: bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !(a.has_peer(b.device_id()).await
+            && b.has_peer(a.device_id()).await
+            && a.has_direct_peer(b.device_id()).await == wanted
+            && b.has_direct_peer(a.device_id()).await == wanted)
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no session with direct = {wanted}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    let (_dir_a, a) = make_backend();
+    let (_dir_b, b) = make_backend();
+    let (sync_a, sync_b) = (a.sync(), b.sync());
+    let (device_a, device_b) = (sync_a.device_id().to_owned(), sync_b.device_id().to_owned());
+    sync_a.trust(device_b.clone()).await;
+    sync_b.trust(device_a.clone()).await;
+
+    let (outbound_a, mut from_a) = tokio::sync::mpsc::unbounded_channel();
+    let (outbound_b, mut from_b) = tokio::sync::mpsc::unbounded_channel();
+    let (send_a, inbound_a) = tokio::sync::mpsc::unbounded_channel();
+    let (send_b, inbound_b) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(BepMessage::RelayData { payload }) = from_a.recv().await {
+            send_b.send(payload).ok();
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(BepMessage::RelayData { payload }) = from_b.recv().await {
+            send_a.send(payload).ok();
+        }
+    });
+    tokio::spawn(sync_a.run_relayed_session(
+        device_b.clone(),
+        PeerRelayTransport::new(outbound_a, inbound_a),
+    ));
+    tokio::spawn(
+        sync_b.run_relayed_session(device_a, PeerRelayTransport::new(outbound_b, inbound_b)),
+    );
+    until_direct(sync_a, sync_b, false).await;
+
+    let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+    let (address, _) = sync_b
+        .start_listener("127.0.0.1:0".parse().unwrap(), cancelled)
+        .await
+        .unwrap();
+    let announced = cascade_p2p::discovery::DiscoveredPeer {
+        device_id: device_b,
+        address,
+    };
+    connect_to_lan_peers(sync_a, vec![announced]).await;
+    until_direct(sync_a, sync_b, true).await;
+
+    let block = b"held by b".to_vec();
+    let hash = cascade_p2p::block::BlockHash::from_data(&block);
+    b.blocks.store_block(&hash, &block).await.unwrap();
+    let fetched = sync_a
+        .fetch_block("x.bin", 0, u32::try_from(block.len()).unwrap(), hash.0)
+        .await
+        .unwrap();
+    assert_eq!(fetched, block);
+}

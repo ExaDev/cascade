@@ -4,85 +4,120 @@
 //! the same `impl SyncEngine` surface with full private access.
 
 use super::{
-    Arc, AtomicU64, BepMessage, BlockHash, ByteMeter, CallerAuthentication, CapabilityDomain,
-    ConnectionManager, Context, DeviceId, DiscoveredPeer, Folder, FramedHalfReader,
-    FramedHalfWriter, FramedPeer, FramedSession, HashMap, IndexSession, IndexState,
-    KEEPALIVE_INTERVAL, ManageCommand, ManageErrorKind, ManageResult, ManageScope, Mutex,
-    PROTOCOL_VERSION, Peer, PeerHandle, RelayTransport, Result, SESSION_READ_DEADLINE,
-    SessionReaderBoxed, SessionWriterBoxed, SocketAddr, SyncEngine, SyncPunchAgreement, Transport,
-    debug, gather_local_candidates, info, mpsc, oneshot, peer_relay, unix_timestamp_seconds,
+    Arc, AtomicU64, BepMessage, BlockHash, ByteMeter, CapabilityDomain, ConnectionManager, Context,
+    DeviceId, DiscoveredPeer, Folder, FramedHalfReader, FramedHalfWriter, FramedPeer,
+    FramedSession, HashMap, IndexSession, IndexState, KEEPALIVE_INTERVAL, ManageCommand,
+    ManageErrorKind, ManageResult, ManageScope, Mutex, PROTOCOL_VERSION, Peer, PeerHandle,
+    PunchedTransport, RelayTransport, Result, SESSION_READ_DEADLINE, SessionReaderBoxed,
+    SessionRoute, SessionWriterBoxed, SocketAddr, SyncEngine, SyncPunchAgreement, Transport, debug,
+    gather_local_candidates, info, mpsc, oneshot, peer_relay, unix_timestamp_seconds,
 };
+use crate::sealed::SealedTransport;
+use cascade_p2p::relay::{RelayClient, meeting_session_id};
+use std::collections::HashSet;
+use std::sync::PoisonError;
+
+/// Holds this node's place at the relay for one peer, from the attempt to join until the session it led to ends.
+struct Meeting {
+    meetings: Arc<std::sync::Mutex<HashSet<String>>>,
+    device_id: String,
+}
+
+impl Meeting {
+    /// `None` when a meeting with the peer is already under way.
+    fn begin(meetings: &Arc<std::sync::Mutex<HashSet<String>>>, device_id: &str) -> Option<Self> {
+        meetings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(device_id.to_owned())
+            .then(|| Self {
+                meetings: Arc::clone(meetings),
+                device_id: device_id.to_owned(),
+            })
+    }
+}
+
+impl Drop for Meeting {
+    fn drop(&mut self) {
+        self.meetings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.device_id);
+    }
+}
 
 impl SyncEngine {
-    /// Open an HMAC-authenticated relay connection to `peer` via `relay`.
+    /// Meet the peer `device_id` at the first configured relay that answers, unless that is already under way.
     ///
-    /// The relay client drives the full handshake against the
-    /// `cascade-relay-server` (see
-    /// [`cascade_p2p::relay::RelayClient::connect_with_secret`] and
-    /// `crates/relay-server/src/auth.rs`). On success the relay
-    /// WebSocket is upgraded to a full BEP session via
-    /// [`RelayTransport`] → [`FramedSession`] → [`Self::run_transport_session`].
+    /// Returns once this node has joined the meeting or no relay could be reached. The peer has to come to the same relay, so all devices of a group list their relays in the same order. Without a relay secret nothing is dialled.
+    pub async fn connect_through_relay(&self, device_id: &str) {
+        for relay in self.relay_endpoints.iter() {
+            if self.attempt_relay(device_id, *relay).await {
+                return;
+            }
+        }
+    }
+
+    /// Join the meeting with the peer `device_id` at the operated relay `relay`, and run a sealed session with it once it comes ([`Self::run_relayed_session`]).
     ///
-    /// The session id used for the rendezvous is the remote peer's
-    /// device id: that matches the legacy `RelayClient::connect` API
-    /// shape. A future round will agree the session id out of band so
-    /// both peers meet at the same URL path.
-    pub(crate) async fn attempt_relay(&self, peer: &Peer, relay: SocketAddr) -> Result<()> {
+    /// Returns whether this node is at the relay: the relay does not say whether the peer is.
+    pub(crate) async fn attempt_relay(&self, device_id: &str, relay: SocketAddr) -> bool {
         let Some(shared_secret) = self.relay_shared_secret else {
             debug!(
                 target: "cascade::backend::p2p",
-                peer = %peer.device_id,
+                peer = %device_id,
                 %relay,
                 "relay strategy chosen but no shared secret configured — skipping"
             );
-            return Ok(());
+            return false;
         };
-        let relay_url = format!("ws://{relay}");
-        info!(
-            target: "cascade::backend::p2p",
-            peer = %peer.device_id,
-            %relay,
-            "opening relay connection — upgrading to BEP transport on success"
-        );
-        match cascade_p2p::relay::RelayClient::connect_with_secret(
-            &relay_url,
-            &peer.device_id,
+        let Some(meeting) = Meeting::begin(&self.relay_meetings, device_id) else {
+            return true;
+        };
+        let session_id = meeting_session_id(&self.identity.device_id, device_id, &self.folder_id);
+        let connection = match RelayClient::connect_with_secret(
+            &format!("ws://{relay}"),
+            &session_id,
             &self.identity.device_id,
             &shared_secret,
         )
         .await
         {
-            Ok(conn) => {
-                self.record_peer(&peer.device_id, relay).await;
-                let relay_transport = RelayTransport::new(conn);
-                let engine = self.clone();
-                let device_id = peer.device_id.clone();
-                self.spawn_tracked(async move {
-                    if let Err(e) = engine
-                        .run_transport_session(device_id.clone(), relay_transport)
-                        .await
-                    {
-                        debug!(
-                            target: "cascade::backend::p2p",
-                            peer = %device_id,
-                            error = %e,
-                            "post-relay BEP session ended",
-                        );
-                    }
-                });
-                Ok(())
-            }
+            Ok(connection) => connection,
             Err(e) => {
                 debug!(
                     target: "cascade::backend::p2p",
-                    peer = %peer.device_id,
+                    peer = %device_id,
                     %relay,
                     error = ?e,
                     "relay connection attempt failed"
                 );
-                Ok(())
+                return false;
             }
-        }
+        };
+        info!(
+            target: "cascade::backend::p2p",
+            peer = %device_id,
+            %relay,
+            "waiting for the peer at the relay"
+        );
+        let engine = self.clone();
+        let device_id = device_id.to_owned();
+        self.spawn_tracked(async move {
+            let _meeting = meeting;
+            if let Err(e) = engine
+                .run_relayed_session(device_id.clone(), RelayTransport::new(connection))
+                .await
+            {
+                debug!(
+                    target: "cascade::backend::p2p",
+                    peer = %device_id,
+                    error = %format!("{e:#}"),
+                    "session through the relay ended",
+                );
+            }
+        });
+        true
     }
 
     /// Reach `peer` by tunnelling through a volunteering peer relay.
@@ -99,10 +134,9 @@ impl SyncEngine {
     /// own session cap and bridges the two carry channels, seeing only
     /// opaque payloads.
     ///
-    /// This mirrors [`Self::attempt_relay`] for the operated path: there the
-    /// requester runs the inner session over
-    /// [`cascade_p2p::transport::RelayTransport`] and the relay server is a
-    /// blind transport; here the volunteer plays that blind-transport role.
+    /// This mirrors [`Self::attempt_relay`], with the volunteer in the place of
+    /// the relay server. Either way the two ends seal the inner session
+    /// ([`Self::run_relayed_session`]).
     /// The dial and session wiring run in a spawned task and a dial failure
     /// is logged rather than propagated, so the connection loop can move on
     /// to the next peer.
@@ -262,7 +296,7 @@ impl SyncEngine {
         let inner_device_for_session = inner_device.clone();
         let inner_task = self.spawn_tracked(async move {
             if let Err(e) = engine
-                .run_transport_session(inner_device_for_session.clone(), transport)
+                .run_relayed_session(inner_device_for_session.clone(), transport)
                 .await
             {
                 debug!(
@@ -423,66 +457,72 @@ impl SyncEngine {
         framed: FramedPeer,
     ) -> Result<()> {
         let (reader, writer) = framed.split();
-        // Every `run_framed_session` caller is a direct TLS path
-        // (`handle_inbound` accept, `connect_to` dial) where the device id was
-        // derived from the peer's certificate by the `ConnectionManager`
-        // handshake. The principal is therefore cryptographically bound and may
-        // act as a management caller.
         self.run_session_loop(
             device_id,
             observed_peer_addr,
-            CallerAuthentication::TlsVerified,
+            SessionRoute::Direct,
             FramedHalfReader::Tls(reader),
             FramedHalfWriter::Tls(writer),
         )
         .await
     }
 
-    /// Drive a peer session over an arbitrary [`Transport`].
+    /// Run a session with the peer `device_id` over `carrier`, which a relay forwards.
     ///
-    /// Used after a successful hole-punch (UDP) or relay handshake
-    /// (WebSocket). Funnels the transport's read/write halves into
-    /// the same handshake + dispatch loop as [`Self::run_framed_session`].
-    pub(crate) fn run_transport_session<T>(
+    /// The relay is not believed about who is at the far end, nor given anything it could read: the session is sealed first ([`SealedTransport`]), which fails unless the far end proves that it is `device_id`. A volunteer also names devices this node never asked for, so one that is not trusted here is refused before anything is sent to it.
+    ///
+    /// Returns a boxed `Send` future because the session loop re-enters itself here (`run_session_loop` → `handle_message` → `spawn_relay_terminal` spawns another relayed session), which would make the concrete future type recursive.
+    pub(crate) fn run_relayed_session<T>(
         &self,
         device_id: String,
-        transport: T,
+        carrier: T,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
     where
         T: Transport + 'static,
     {
-        let (reader, writer) = FramedSession::new(transport).split();
         let engine = self.clone();
-        // A post-punch UDP or relay transport carries no observed TCP
-        // source address worth echoing back — the punched/relayed path
-        // does not expose the peer's `NAT`-mapped origin in the same
-        // way the direct TCP socket does. Skip the `ObservedAddress`
-        // frame for these transports.
-        //
-        // This returns a boxed `Send` trait object rather than an opaque
-        // `async fn` future on purpose. The peer-relay path re-enters the
-        // session loop (`run_session_loop` → `handle_message` →
-        // `spawn_relay_terminal` spawns a fresh `run_transport_session`),
-        // which makes the concrete future type recursive and unprovably
-        // `Send`. Erasing it to a named boxed-`dyn` type at this single edge —
-        // the only place a session re-enters itself — cuts the cycle.
         Box::pin(async move {
+            anyhow::ensure!(
+                engine.is_trusted(&device_id).await,
+                "device {device_id} is not trusted"
+            );
+            let sealed = SealedTransport::establish(carrier, &engine.identity, &device_id).await?;
             engine
-                .run_session_loop(
-                    device_id,
-                    None,
-                    // Post-punch UDP and relay-tunnel transports run no
-                    // end-to-end peer TLS handshake: the device id is asserted
-                    // on the wire (by the relay volunteer or the punch
-                    // agreement), not proven by a certificate. The principal is
-                    // therefore unverified and must not be trusted as a
-                    // management caller — `handle_manage_request` refuses it.
-                    CallerAuthentication::Unverified,
-                    FramedHalfReader::Session(Box::new(SessionReaderBoxed::new(reader))),
-                    FramedHalfWriter::Session(Box::new(SessionWriterBoxed::new(writer))),
-                )
+                .run_transport_session(device_id, SessionRoute::Relayed, sealed)
                 .await
         })
+    }
+
+    /// Run a session with the peer `device_id` over the UDP flow to `remote` that a hole punch opened on `socket`, once both ends have proved themselves ([`PunchedTransport`]).
+    pub(crate) async fn run_punched_session(
+        &self,
+        device_id: String,
+        socket: tokio::net::UdpSocket,
+        remote: SocketAddr,
+    ) -> Result<()> {
+        let transport =
+            PunchedTransport::establish(socket, remote, &self.identity, &device_id).await?;
+        self.run_transport_session(device_id, SessionRoute::Direct, transport)
+            .await
+    }
+
+    /// Run a session over `transport`, whose far end has already proved that it is `device_id`.
+    pub(crate) async fn run_transport_session<T: Transport>(
+        &self,
+        device_id: String,
+        route: SessionRoute,
+        transport: T,
+    ) -> Result<()> {
+        let (reader, writer) = FramedSession::new(transport).split();
+        // No observed address: neither way shows the source of a TCP connection, which is what a peer can learn its own address from.
+        self.run_session_loop(
+            device_id,
+            None,
+            route,
+            FramedHalfReader::Session(Box::new(SessionReaderBoxed::new(reader))),
+            FramedHalfWriter::Session(Box::new(SessionWriterBoxed::new(writer))),
+        )
+        .await
     }
 
     /// Inner loop shared by every session entry point.
@@ -497,7 +537,7 @@ impl SyncEngine {
         &self,
         device_id: String,
         observed_peer_addr: Option<SocketAddr>,
-        caller_auth: CallerAuthentication,
+        route: SessionRoute,
         mut reader: FramedHalfReader,
         mut writer: FramedHalfWriter,
     ) -> Result<()> {
@@ -550,56 +590,42 @@ impl SyncEngine {
 
         {
             let mut peers = self.peers.lock().await;
-            // Invariant: an unverified session never replaces a live verified
-            // one. The handle in `peers` is the route every block fetch and
-            // management request to the device takes, and a node with a
-            // data-plane authority serves no data over an unverified session,
-            // so the replacement would cut that device off from data on this
-            // side only. A device id on an unverified session is also only
-            // asserted, so it must not be able to displace the session that
-            // proved it. The verified session stays; this one is closed.
-            // "Live" is bounded: a session that receives no frame within
-            // SESSION_READ_DEADLINE ends and releases its handle, so a
-            // half-open verified session stops blocking others within that
-            // time.
-            if !caller_auth.permits_data_write()
-                && peers.get(&device_id).is_some_and(|current| {
-                    current.caller_auth.permits_data_write() && !current.outbound.is_closed()
-                })
-            {
-                info!(
-                    target: "cascade::backend::p2p",
-                    peer = %device_id,
-                    "closing a relayed or hole-punched session: a verified session to the \
-                     peer is already live",
-                );
-                return Ok(());
+            // Invariant: a relayed session never replaces a live direct one. The handle in `peers` is the route every block fetch and management request to the device takes, and the direct one costs no relay its bandwidth.
+            // "Live" is bounded: a session that receives no frame within SESSION_READ_DEADLINE ends and releases its handle, so a half-open direct session stops blocking others within that time.
+            let current = peers
+                .get(&device_id)
+                .filter(|current| !current.outbound.is_closed());
+            match (route, current.map(|current| current.route)) {
+                (SessionRoute::Relayed, Some(SessionRoute::Direct)) => {
+                    info!(
+                        target: "cascade::backend::p2p",
+                        peer = %device_id,
+                        "closing a relayed session: a direct session to the peer is already live",
+                    );
+                    return Ok(());
+                }
+                (SessionRoute::Direct, Some(SessionRoute::Relayed)) => {
+                    if let Some(relayed) = current {
+                        relayed
+                            .outbound
+                            .send(BepMessage::Close {
+                                reason: "a direct session took its place".to_owned(),
+                            })
+                            .ok();
+                    }
+                }
+                _ => {}
             }
             peers.insert(
                 device_id.clone(),
                 PeerHandle {
-                    caller_auth,
+                    route,
                     peer_domains: baseline_domains,
                     outbound: tx.clone(),
                     pending: pending.clone(),
                     manage_pending: manage_pending.clone(),
                     next_request_id: next_request_id.clone(),
                 },
-            );
-        }
-
-        // With a data-plane authority installed, a session that ran no peer
-        // TLS is no-share both ways (see `data_access_for`): it carries
-        // management refusals and nothing else. Say so once per session, at a
-        // level a default log shows, rather than letting every read through
-        // it fail as an unexplained miss.
-        if !caller_auth.permits_data_write() && self.data_authority.read().await.is_some() {
-            tracing::warn!(
-                target: "cascade::backend::p2p",
-                peer = %device_id,
-                folder = %self.folder_id,
-                "session is relayed or hole-punched with no peer TLS, so no index rows or \
-                 blocks are exchanged over it; reach the peer directly over TLS to share data",
             );
         }
 
@@ -697,7 +723,6 @@ impl SyncEngine {
                 if let Err(e) = self
                     .handle_message(
                         &device_id,
-                        caller_auth,
                         other,
                         &domains,
                         &tx,
@@ -845,7 +870,6 @@ impl SyncEngine {
             if let Err(e) = self
                 .handle_message(
                     &device_id,
-                    caller_auth,
                     msg,
                     &peer_domains,
                     &tx,
@@ -958,7 +982,6 @@ impl SyncEngine {
     pub(crate) async fn handle_message(
         &self,
         peer_device_id: &str,
-        caller_auth: CallerAuthentication,
         msg: BepMessage,
         peer_domains: &[CapabilityDomain],
         outbound: &mpsc::UnboundedSender<BepMessage>,
@@ -989,7 +1012,7 @@ impl SyncEngine {
                         }
                     }
                 }
-                self.start_index_sender(peer_device_id, caller_auth, &index_states, index_session)
+                self.start_index_sender(peer_device_id, &index_states, index_session)
             }
             BepMessage::Index { folder, files } | BepMessage::IndexUpdate { folder, files } => {
                 if folder != self.folder_id {
@@ -997,20 +1020,12 @@ impl SyncEngine {
                     return Ok(());
                 }
                 // Write gate: only merge a peer's index into our authoritative
-                // index if it may write this folder. `data_access_for` already
-                // denies an unverified session (relayed / post-punch — device id
-                // asserted, not TLS-bound) both directions whenever directional
-                // enforcement is engaged, so a spoofed device id can never push
-                // content. A peer that may not write has its proposed rows
+                // index if it may write this folder. A peer that may not write has its proposed rows
                 // recorded as flagged local additions in the receive quarantine
                 // and the frame is consumed without error, so the session stays
                 // up. Default-open (port unset) keeps a trusted peer's writes
                 // flowing as before, on every transport.
-                if self
-                    .data_access_for(peer_device_id, caller_auth)
-                    .await
-                    .write
-                {
+                if self.data_access_for(peer_device_id).await.write {
                     // Rows stored here unchanged reach every other peer through
                     // its own index sender; this peer's sender passes them over.
                     self.merge_files(peer_device_id, &files, Some(index_session))?;
@@ -1057,14 +1072,13 @@ impl SyncEngine {
                 // "you may not read" from "no such block" — and we never reach
                 // the block store on its behalf. Default-open (port unset) serves
                 // the block as before.
-                if !self.data_access_for(peer_device_id, caller_auth).await.read {
+                if !self.data_access_for(peer_device_id).await.read {
                     // The peer is told nothing, but the operator here is told
                     // why, at a level a default log shows.
                     tracing::warn!(
                         target: "cascade::backend::p2p",
                         peer = %peer_device_id,
                         folder = %self.folder_id,
-                        unverified_session = !caller_auth.permits_data_write(),
                         "data:read denied, refusing block request with empty response",
                     );
                     outbound
@@ -1254,7 +1268,6 @@ impl SyncEngine {
             } => {
                 self.handle_manage_request(
                     peer_device_id,
-                    caller_auth,
                     request_id,
                     command,
                     scope,
@@ -1488,14 +1501,8 @@ impl SyncEngine {
                 // Only a node that serves a registry offers the domain, and a
                 // caller needs no offer of its own, so the gate is this node's
                 // own registry: with none, the request is dropped unanswered.
-                self.serve_capability_request(
-                    peer_device_id,
-                    caller_auth,
-                    token,
-                    payload,
-                    outbound,
-                )
-                .await;
+                self.serve_capability_request(peer_device_id, token, payload, outbound)
+                    .await;
                 Ok(())
             }
             BepMessage::CapabilityResponse { .. }
@@ -1516,7 +1523,7 @@ impl SyncEngine {
                 Ok(())
             }
             BepMessage::BudgetRequest { request_id, folder } => {
-                self.answer_budget(peer_device_id, caller_auth, request_id, &folder, outbound)
+                self.answer_budget(peer_device_id, request_id, &folder, outbound)
                     .await;
                 Ok(())
             }
@@ -1541,15 +1548,8 @@ impl SyncEngine {
                 folder,
                 paths,
             } => {
-                self.answer_holdings(
-                    peer_device_id,
-                    caller_auth,
-                    request_id,
-                    &folder,
-                    paths,
-                    outbound,
-                )
-                .await;
+                self.answer_holdings(peer_device_id, request_id, &folder, paths, outbound)
+                    .await;
                 Ok(())
             }
             BepMessage::HoldingsResponse {
@@ -1578,19 +1578,12 @@ impl SyncEngine {
                 folder,
                 marks,
             } => {
-                self.answer_fence_advance(
-                    peer_device_id,
-                    caller_auth,
-                    request_id,
-                    &folder,
-                    marks,
-                    outbound,
-                )
-                .await;
+                self.answer_fence_advance(peer_device_id, request_id, &folder, marks, outbound)
+                    .await;
                 Ok(())
             }
             BepMessage::FenceAck { request_id, marks } => {
-                self.deliver_fence_ack(peer_device_id, caller_auth, request_id, marks)
+                self.deliver_fence_ack(peer_device_id, request_id, marks)
                     .await;
                 Ok(())
             }
@@ -1600,15 +1593,9 @@ impl SyncEngine {
     /// Run an incoming [`BepMessage::ManageRequest`] and reply with a
     /// [`BepMessage::ManageResponse`].
     ///
-    /// `peer_device_id` is the caller principal, but it may only be trusted as
-    /// such when `caller_auth` is [`CallerAuthentication::TlsVerified`] — i.e.
-    /// the device id was proven by the mutual-TLS handshake on a direct dial or
-    /// accept. On relayed and post-hole-punch sessions the device id is merely
-    /// asserted on the wire, so this method refuses the request with
-    /// [`ManageErrorKind::Unauthorised`] before any grant is consulted; otherwise
-    /// a party who could open a tunnel could spoof a granted manager's device id.
+    /// `peer_device_id` is the caller principal, which the session proved before it started.
     ///
-    /// A verified request is dispatched through the injected
+    /// The request is dispatched through the injected
     /// [`ManageDispatch`](cascade_engine::manage::ManageDispatch) port, which
     /// resolves the caller's grants, authorises, audits BEFORE
     /// applying any side effect, and runs the same command handlers the local
@@ -1618,44 +1605,27 @@ impl SyncEngine {
     pub(crate) async fn handle_manage_request(
         &self,
         peer_device_id: &str,
-        caller_auth: CallerAuthentication,
         request_id: u64,
         command: ManageCommand,
         scope: ManageScope,
         token: Option<String>,
         outbound: &mpsc::UnboundedSender<BepMessage>,
     ) {
-        let result = if caller_auth.permits_management() {
-            // Clone the Arc out under the read guard, then drop the guard before
-            // the await so a long-running dispatch never holds the lock against a
-            // concurrent `set_manage_dispatch`.
-            let dispatch = self.manage_dispatch.read().await.clone();
-            match dispatch {
-                Some(dispatch) => {
-                    let caller = DeviceId::new(peer_device_id.to_owned());
-                    dispatch
-                        .dispatch(&caller, command, scope, token, chrono::Utc::now())
-                        .await
-                }
-                None => ManageResult::Err {
-                    kind: ManageErrorKind::Unauthorised,
-                    message: "node is not accepting remote management".to_owned(),
-                },
+        // Clone the Arc out under the read guard, then drop the guard before
+        // the await so a long-running dispatch never holds the lock against a
+        // concurrent `set_manage_dispatch`.
+        let dispatch = self.manage_dispatch.read().await.clone();
+        let result = match dispatch {
+            Some(dispatch) => {
+                let caller = DeviceId::new(peer_device_id.to_owned());
+                dispatch
+                    .dispatch(&caller, command, scope, token, chrono::Utc::now())
+                    .await
             }
-        } else {
-            // The session's device id was asserted on the wire, not proven by a
-            // TLS handshake. Refuse before consulting any grant so a spoofed
-            // principal can never reach the dispatcher.
-            debug!(
-                target: "cascade::backend::p2p",
-                peer = %peer_device_id,
-                request_id,
-                "refusing ManageRequest on a transport whose peer identity was not TLS-verified",
-            );
-            ManageResult::Err {
+            None => ManageResult::Err {
                 kind: ManageErrorKind::Unauthorised,
-                message: "management commands require a TLS-verified peer connection".to_owned(),
-            }
+                message: "node is not accepting remote management".to_owned(),
+            },
         };
         outbound
             .send(BepMessage::ManageResponse { request_id, result })
@@ -1792,7 +1762,7 @@ impl SyncEngine {
         let carry_device_owned = carry_device.to_owned();
         let source_for_log = source_device.clone();
         self.spawn_tracked(async move {
-            if let Err(e) = engine.run_transport_session(source_device, transport).await {
+            if let Err(e) = engine.run_relayed_session(source_device, transport).await {
                 debug!(
                     target: "cascade::backend::p2p",
                     source = %source_for_log,

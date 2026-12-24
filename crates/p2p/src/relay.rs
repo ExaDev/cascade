@@ -1,11 +1,6 @@
-//! WebSocket relay transport with end-to-end TLS and HMAC client auth.
+//! WebSocket relay client with HMAC client auth.
 //!
-//! The relay is a blind byte-pipe — it sees only opaque ciphertext. The two
-//! endpoints negotiate TLS *through* the relay tunnel, so even a malicious
-//! relay operator cannot read or tamper with BEP traffic.
-//!
-//! Wire layers (inside out):
-//!   BEP message → length-prefixed frame → TLS record → WebSocket binary message → relay
+//! The relay pairs two clients that join the same session and passes binary messages between them. What the messages hold is up to the two ends, which seal it from each other's keys so that the relay sees ciphertext (`cascade-backend-p2p`'s sealed sessions).
 //!
 //! Before the byte-pipe opens the client must authenticate against the
 //! relay server. The first binary `WebSocket` frame carries a single
@@ -19,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -252,6 +247,18 @@ impl RelayConnection {
             socket: Mutex::new(socket),
         }
     }
+}
+
+/// The relay session in which the devices `a` and `b` meet for `folder`: the same whichever of them asks, and another for each folder, since one device can sync several. It is a hash, so the relay is not told the folder.
+#[must_use]
+pub fn meeting_session_id(a: &str, b: &str, folder: &str) -> String {
+    let (low, high) = if a <= b { (a, b) } else { (b, a) };
+    let mut hasher = Sha256::new();
+    for part in ["cascade-relay-session/v1", low, high, folder] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    data_encoding::BASE32_NOPAD.encode(&hasher.finalize())
 }
 
 fn relay_join_url(relay_url: &str, session_id: &str) -> String {

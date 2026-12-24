@@ -17,7 +17,7 @@ use cascade_engine::manage::{CapabilityAnswers, CapabilityService, CapabilitySes
 use cascade_p2p::protocol::{BepMessage, CapabilityDomain};
 use tokio::sync::{Mutex, RwLock, mpsc};
 
-use super::{CallerAuthentication, SyncEngine};
+use super::SyncEngine;
 
 /// The capability exchange's state on one engine.
 #[derive(Default)]
@@ -64,10 +64,6 @@ pub enum CapabilityChannelError {
     /// or serves no registry.
     #[error("the peer does not serve capabilities")]
     Unsupported,
-    /// The session's peer identity was not proven by a mutual-TLS handshake
-    /// (a relayed or hole-punched session), which the peer refuses.
-    #[error("the session is not mutually authenticated")]
-    Unauthenticated,
     /// The session ended.
     #[error("the session closed")]
     Closed,
@@ -153,9 +149,6 @@ impl SyncEngine {
         {
             return Err(CapabilityChannelError::Unsupported);
         }
-        if !handle.caller_auth.permits_management() {
-            return Err(CapabilityChannelError::Unauthenticated);
-        }
         let (tx, inbox) = mpsc::unbounded_channel();
         self.capability
             .consumers
@@ -173,7 +166,6 @@ impl SyncEngine {
     pub(super) async fn serve_capability_request(
         &self,
         peer: &str,
-        caller_auth: CallerAuthentication,
         token: Option<String>,
         payload: Vec<u8>,
         outbound: &mpsc::UnboundedSender<BepMessage>,
@@ -191,7 +183,6 @@ impl SyncEngine {
                     }
                     let session = service.open(
                         &DeviceId::new(peer.to_owned()),
-                        caller_auth.permits_management(),
                         Arc::new(Answers(outbound.clone())),
                     );
                     sessions.insert(peer.to_owned(), (outbound.clone(), Arc::clone(&session)));

@@ -10,11 +10,7 @@
 //! authoritative; the post-handshake check guards against a future
 //! misconfiguration where the wrong verifier is wired in.
 //!
-//! Direct TCP+TLS only — relay fallback is driven by
-//! [`crate::relay::RelayClient::connect_with_secret`] from the
-//! `cascade-backend-p2p` sync engine, which knows the connectivity
-//! strategy and the shared secret. The connection manager itself does
-//! not attempt relay fallback any more.
+//! Direct TCP+TLS only. A punched UDP flow runs QUIC with the same pinned certificates ([`crate::punched`]), and a relayed session is sealed by the `cascade-backend-p2p` sync engine, which also decides which of them to use.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -184,40 +180,50 @@ impl ConnectionManager {
         Ok(TlsStream::Client(tls_stream))
     }
 
-    /// Build a TLS client connector that presents our identity certificate
-    /// and pins the expected server device ID at the verifier layer.
+    /// A TLS client that presents our identity certificate and accepts only the expected device.
     fn build_client_connector(&self, expected_device_id: &str) -> Result<TlsConnector> {
-        ensure_crypto_provider();
-        let certs = load_certs(&self.identity.cert_pem)?;
-        let key = load_key(&self.identity.key_pem)?;
-        let verifier = TrustedServerCertVerifier {
-            expected_device_id: expected_device_id.to_string(),
-        };
-        let config = ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_client_auth_cert(certs, key)
-            .map_err(|e| anyhow::anyhow!("building TLS client config: {e}"))?;
+        let config = pinned_client_config(&self.identity, expected_device_id)?;
         Ok(TlsConnector::from(Arc::new(config)))
     }
 
-    /// Build a TLS server acceptor that pins the trusted client device IDs
-    /// at the verifier layer — untrusted clients fail the handshake.
+    /// A TLS server that presents our identity certificate and accepts only trusted devices.
     fn build_server_acceptor(&self) -> Result<TlsAcceptor> {
-        ensure_crypto_provider();
-        let certs = load_certs(&self.identity.cert_pem)?;
-        let key = load_key(&self.identity.key_pem)?;
-
-        let verifier = TrustedClientCertVerifier {
-            trusted_device_ids: self.trusted_device_ids.clone(),
-        };
-        let config = ServerConfig::builder()
-            .with_client_cert_verifier(Arc::new(verifier))
-            .with_single_cert(certs, key)
-            .map_err(|e| anyhow::anyhow!("building TLS server config: {e}"))?;
-
+        let config = pinned_server_config(&self.identity, self.trusted_device_ids.clone())?;
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
+}
+
+/// The TLS client configuration that presents `identity`'s certificate and accepts only a server whose certificate is that of `expected_device_id`.
+pub(crate) fn pinned_client_config(
+    identity: &DeviceIdentity,
+    expected_device_id: &str,
+) -> Result<ClientConfig> {
+    ensure_crypto_provider();
+    let certs = load_certs(&identity.cert_pem)?;
+    let key = load_key(&identity.key_pem)?;
+    let verifier = TrustedServerCertVerifier {
+        expected_device_id: expected_device_id.to_string(),
+    };
+    ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_client_auth_cert(certs, key)
+        .map_err(|e| anyhow::anyhow!("building TLS client config: {e}"))
+}
+
+/// The TLS server configuration that presents `identity`'s certificate and accepts only clients whose certificate is that of one of `trusted_device_ids`.
+pub(crate) fn pinned_server_config(
+    identity: &DeviceIdentity,
+    trusted_device_ids: Vec<String>,
+) -> Result<ServerConfig> {
+    ensure_crypto_provider();
+    let certs = load_certs(&identity.cert_pem)?;
+    let key = load_key(&identity.key_pem)?;
+    let verifier = TrustedClientCertVerifier { trusted_device_ids };
+    ServerConfig::builder()
+        .with_client_cert_verifier(Arc::new(verifier))
+        .with_single_cert(certs, key)
+        .map_err(|e| anyhow::anyhow!("building TLS server config: {e}"))
 }
 
 /// Client cert verifier that pins a set of trusted device fingerprints.

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use cascade_backend_p2p::index::FolderIndex;
 use cascade_backend_p2p::sync::Peer;
-use cascade_backend_p2p::{P2pBackend, P2pBackendConfig, open_from_config};
+use cascade_backend_p2p::{ConfiguredPeer, P2pBackend, P2pBackendConfig, open_from_config};
 use cascade_engine::backend::Backend;
 use cascade_engine::types::FileId;
 use cascade_p2p::block::BlockHash;
@@ -78,6 +78,25 @@ impl Node {
         let dir = tempfile::tempdir().unwrap();
         self.identity().save(&dir.path().join("identity")).unwrap();
         Self::open(dir, name, folder)
+    }
+
+    /// A node that listens for nobody and is configured to look for its peers through an operated relay, as a daemon's backend behind a firewall is. It shares nothing until it is given an authority or told that it is ready.
+    pub fn through_relay(node: RelayedNode<'_>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        node.identity.save(&dir.path().join("identity")).unwrap();
+        let backend = P2pBackend::open_awaiting_authority(P2pBackendConfig {
+            peers: node.peers,
+            relay_endpoints: vec![node.relay],
+            relay_shared_secret: Some(node.secret),
+            ..config_in(&dir, node.name, node.folder)
+        })
+        .unwrap();
+        Self {
+            backend: Arc::new(backend),
+            folder: node.folder.to_owned(),
+            dir,
+            listener: None,
+        }
     }
 
     fn open(dir: TempDir, name: &str, folder: &str) -> Self {
@@ -251,8 +270,22 @@ pub fn configuration(dir: &Path, name: &str) -> toml::Value {
     toml::Value::Table(table)
 }
 
+/// What [`Node::through_relay`] opens a node from.
+pub struct RelayedNode<'a> {
+    pub name: &'a str,
+    pub folder: &'a str,
+    pub identity: &'a DeviceIdentity,
+    pub peers: Vec<ConfiguredPeer>,
+    pub relay: SocketAddr,
+    pub secret: [u8; 32],
+}
+
 fn open_in(dir: &TempDir, name: &str, folder: &str) -> P2pBackend {
-    P2pBackend::open(P2pBackendConfig {
+    P2pBackend::open(config_in(dir, name, folder)).unwrap()
+}
+
+fn config_in(dir: &TempDir, name: &str, folder: &str) -> P2pBackendConfig {
+    P2pBackendConfig {
         instance_id: format!("p2p-{name}"),
         folder_id: folder.into(),
         display_name: name.into(),
@@ -260,8 +293,7 @@ fn open_in(dir: &TempDir, name: &str, folder: &str) -> P2pBackend {
         block_store_root: dir.path().join("blocks"),
         identity_dir: dir.path().join("identity"),
         ..Default::default()
-    })
-    .unwrap()
+    }
 }
 
 /// Trust every pair among `nodes` in both directions.

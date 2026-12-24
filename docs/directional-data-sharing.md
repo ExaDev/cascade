@@ -228,7 +228,7 @@ Our own local changes are simply never advertised to that peer. The peer, seeing
 
 **Revocation is prompt.** Both on-node grants and tokens are checked on every frame evaluation. A revoked token stops working at the next BEP frame, not at next restart. An expired grant narrows the decision the instant the clock passes the expiry.
 
-**Unauthenticated sessions are denied.** When directional enforcement is active, a session whose peer identity was not established by an end-to-end TLS handshake — a relayed or post-hole-punch session where the device id is merely asserted rather than proven — is treated as no-share in both directions for any folder under directional control. The full-trust default applies only to TLS-verified peers.
+**The route changes nothing.** A session proves its peer's device id before it starts, whether it is direct, hole-punched or through a relay, and the relay is not believed about who is at the far end. So a grant, a restriction, a withdrawal and a removal from a group count on a relayed session exactly as on a direct one, and a peer that cannot prove its id gets no session at all.
 
 **No parallel ACL system.** There is no separate access-control table. The access decision is the existing grants table (introduced for the management plane in schema v2) plus the token revocation list (schema v3), filtered to the two data verbs. The `restricted_peers` table (schema v16) decides only what the absence of a grant means for a peer.
 
