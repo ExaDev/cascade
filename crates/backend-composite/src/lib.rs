@@ -68,6 +68,7 @@ use cascade_engine::commit::{Commit, CommitError, Committed, ContentVersion, Fen
 use cascade_engine::content::Content;
 use cascade_engine::digest::ContentDigest;
 use cascade_engine::holdings::{PathHoldings, ReplicationStatus};
+use cascade_engine::manage::DataAuthority;
 use cascade_engine::replication::{ReplicationError, Target, read_order};
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use tokio::sync::Mutex;
@@ -867,6 +868,15 @@ impl Backend for CompositeBackend {
     /// empty path.
     fn path_of_native_id(&self, native_id: &str) -> Option<PathBuf> {
         Some(self.path_of(native_id))
+    }
+
+    /// Hand the authority to every child, so the mesh child gates each peer's
+    /// access as it does when it is mounted on its own. Without it that child
+    /// would serve the folder to every trusted peer whatever its grants say.
+    async fn set_data_authority(&self, authority: Arc<dyn DataAuthority>) {
+        for child in &self.inner.children {
+            child.backend.set_data_authority(authority.clone()).await;
+        }
     }
 
     /// Stop the placement loop and wait for it to end, then close every

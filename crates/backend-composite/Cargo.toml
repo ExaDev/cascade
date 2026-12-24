@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-cascade-engine = { path = "../engine" }
+cascade-engine = { path = "../engine", features = ["p2p"] }
 cascade-config = { path = "../cascade-config" }
 async-trait.workspace = true
 anyhow.workspace = true
@@ -21,6 +21,7 @@ cascade-backend-p2p = { path = "../backend-p2p" }
 cascade-backend-local = { path = "../backend-local" }
 cascade-p2p = { path = "../p2p" }
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+chrono.workspace = true
 tempfile = "3"
 sha2 = "0.11"
 
