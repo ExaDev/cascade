@@ -115,6 +115,44 @@ A node has a device id for each of its peer-to-peer folders: the one you list un
 
 ---
 
+## Peers of a wire-mesh group: one removal ends everything
+
+People who share machines keep a [wire-mesh](https://github.com/ExaDev/wire-mesh) group, whose signed records say who is a member. Link a peer to that group, and what you grant it depends on its membership: once the group removes it, it reads, writes and calls nothing on your node, though its grants are still there.
+
+On the peer's node, print its certificate, which is public:
+
+```
+cascade node-identity --json | jq -r .certificate > guest.crt
+```
+
+On yours, link it and share as usual:
+
+```
+cascade membership link --certificate "$(cat guest.crt)" --group <group id>
+cascade share add GUEST-ZZZZ photos --direction read-only
+```
+
+The link derives both of the peer's names from the certificate: its Cascade device id, which every connection proves by mutual TLS, and its wire-mesh id, which is the hash of the certificate's public key. It prints the wire-mesh id, for the group's admins to admit. If the group's member is a person with several devices, pass the wire-mesh device certificate that the person's key signed for this peer with `--device-certificate`, and link again with a new one before it lapses.
+
+A linked peer is also [restricted](#restricted-peers-closed-by-default), and has access while all of these hold:
+
+1. It holds a live data grant or token for the folder and direction.
+2. It is a member by the group's records that this node holds.
+3. A statement of the group's freshness signers says that those are the last records, and has not ended.
+4. Its device certificate, if it was linked with one, has neither lapsed nor been revoked.
+
+The node takes the group's records from whatever has them, since each proves itself:
+
+```
+cascade membership import <group id> --records <base64>,... --signer-records <base64>,...
+```
+
+Cascade does not fetch them. Whatever takes part in the group on your machine hands them over: a removal as soon as it hears of it, and each new statement before the last one ends. If nothing arrives, the third condition fails when the statement ends and every member is refused, so a removal your node never heard of still takes effect within the time a statement lasts. The daemon goes by an import at the next frame, also when the command line made it.
+
+`cascade membership list` says whether each linked peer is admitted, and why not. `cascade membership unlink` stops asking the group. The peer stays restricted and can use what it is still granted, so revoke that first if it should have nothing.
+
+---
+
 ## How the decision is made (the grant lookup)
 
 The decision is made per frame, at the BEP session level, not at connection time. When Alice's node receives a frame from Bob, it asks: does Bob have a live data grant for this folder?
@@ -124,7 +162,7 @@ The decision is made per frame, at the BEP session level, not at connection time
 3. If Bob has *any* data grant at all for this folder — including only an expired one, or only the grant for the other direction — then the absent or lapsed direction is denied. Having any data grant opts the peer into explicit directional control for that folder.
 4. If Bob has no data grant of any verb covering the folder, both directions are allowed. This is the trusted-peer default.
 
-For a [restricted peer](#restricted-peers-closed-by-default) only the first two rules apply: a direction with no live grant is denied.
+A peer [linked to a group](#peers-of-a-wire-mesh-group-one-removal-ends-everything) that is not admitted is denied before any of this. For a [restricted peer](#restricted-peers-closed-by-default) only the first two rules apply: a direction with no live grant is denied.
 
 For any other peer this is a default-open decision, the opposite of the management plane (which is default-closed). The grant set and the revocation list are consulted on every evaluation, so a revoked or expired grant stops working at the next frame — not at next restart.
 
@@ -265,6 +303,19 @@ CREATE TABLE restricted_peers (
     restricted_at INTEGER NOT NULL  -- Unix seconds
 );
 ```
+
+`peer_links` (schema v17): the peers linked to a wire-mesh group.
+
+```sql
+CREATE TABLE peer_links (
+    peer_device        TEXT PRIMARY KEY,
+    group_id           TEXT NOT NULL,   -- hexadecimal
+    key_id             TEXT NOT NULL,   -- the wire-mesh id of the peer's key, hexadecimal
+    device_certificate BLOB             -- present when the member's key is not the peer's own
+);
+```
+
+The groups' records are in `membership/` beside the state database, in the layout of wire-mesh's own file storage.
 
 The `trusted` allowlist (the peer list) is unchanged. Directional sharing is a refinement within the trusted set — a peer must be trusted (TLS-authenticated) before any data grant is consulted. Directional sharing does not replace the peer list; it narrows what a listed peer may do.
 

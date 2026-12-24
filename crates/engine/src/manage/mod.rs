@@ -25,6 +25,8 @@ pub mod capability;
 #[cfg(feature = "p2p")]
 pub mod dispatch;
 #[cfg(feature = "p2p")]
+pub mod membership;
+#[cfg(feature = "p2p")]
 pub mod owner_session;
 #[cfg(feature = "p2p")]
 pub mod token;
@@ -36,6 +38,8 @@ pub use dispatch::{
     ExpiryBound, ManageCommandExecutor, ManageDispatch, ManageGrantStore, delegation_bound,
     required_capability, run_dispatch, scope_from_wire, verify_data_token,
 };
+#[cfg(feature = "p2p")]
+pub use membership::PeerMembership;
 #[cfg(feature = "p2p")]
 pub use token::{
     CapabilityToken, DelegateError, MAX_DELEGATION_DEPTH, TokenClaims, TokenVerifyError,

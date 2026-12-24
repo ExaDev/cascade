@@ -1,4 +1,6 @@
 #[cfg(feature = "native")]
+mod links;
+#[cfg(feature = "native")]
 mod restricted;
 #[cfg(feature = "native")]
 pub mod schema;
@@ -20,6 +22,9 @@ use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 #[cfg(feature = "native")]
 use std::sync::Mutex;
+
+#[cfg(feature = "native")]
+pub use links::PeerLink;
 
 // ───────────── Native-only: StateDb (rusqlite-backed) ─────────────
 

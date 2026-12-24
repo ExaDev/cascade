@@ -1395,6 +1395,14 @@ CREATE TABLE restricted_peers (
     peer_device   TEXT PRIMARY KEY,
     restricted_at INTEGER NOT NULL          -- Unix seconds
 );
+
+-- Peers linked to a wire-mesh group: one named here has what it was granted only while it is a member. Both ids are derived from the peer's certificate.
+CREATE TABLE peer_links (
+    peer_device        TEXT PRIMARY KEY,
+    group_id           TEXT NOT NULL,       -- hexadecimal
+    key_id             TEXT NOT NULL,       -- the wire-mesh id of the peer's key, hexadecimal
+    device_certificate BLOB                 -- encoded wire-mesh device certificate, if one was given
+);
 ```
 
 The two data-plane capabilities `data:read` and `data:write` are ordinary
@@ -1843,7 +1851,7 @@ The principal is the existing [device identity](#device-identity) (the TLS-certi
 | `data:read` | serve our index and blocks to a peer for a folder (directional, not dangerous) |
 | `data:write` | accept and merge a peer's index and blocks for a folder (directional, not dangerous) |
 
-The two `data:*` capabilities are the data plane's directional sharing controls, carried by the same grant rows and token machinery as the management verbs but enforced in the BEP sync serve/accept path rather than the management command surface. Unlike the management verbs, they are evaluated *default-open*: a trusted peer with no data grant keeps full bidirectional sharing, and configuring a `data:read` or `data:write` grant only ever narrows that peer to one direction. A restricted peer (`cascade share restrict`) is evaluated *default-closed* instead: it has only what a live grant or token gives. The full model — the default-open ACL decision, the sync-path enforcement points, and the receive-only / write-only conflict semantics — is documented in [`docs/directional-data-sharing.md`](directional-data-sharing.md).
+The two `data:*` capabilities are the data plane's directional sharing controls, carried by the same grant rows and token machinery as the management verbs but enforced in the BEP sync serve/accept path rather than the management command surface. Unlike the management verbs, they are evaluated *default-open*: a trusted peer with no data grant keeps full bidirectional sharing, and configuring a `data:read` or `data:write` grant only ever narrows that peer to one direction. A restricted peer (`cascade share restrict`) is evaluated *default-closed* instead: it has only what a live grant or token gives. A peer linked to a wire-mesh group (`cascade membership link`) is restricted too, and has nothing at all, on the management plane either, unless it is a member by records known to be current. The full model — the default-open ACL decision, the sync-path enforcement points, and the receive-only / write-only conflict semantics — is documented in [`docs/directional-data-sharing.md`](directional-data-sharing.md).
 
 `Scope` is either node-wide (`Scope::Node`, written `*`) or a folder subtree identified by a path prefix. Coverage matches on normalised path *components*, never raw substrings, so `/work` covers `/work/reports` but not `/workspace`, and a crafted `/work/../personal` target fails to normalise into the granted subtree rather than slipping through. A `Grant` is `{ grantee, capability, scope, granted_by, expires }`. The three dangerous capabilities (`backend:manage`, `lifecycle:control`, `grant:admin`) are never satisfied implicitly by a node-wide grant — including a folder scope that normalises to the root, which is node-wide in everything but name — so each must be granted explicitly for the exact folder it is exercised over. Grants are persisted in two `state.db` tables: `grants` (decomposed into `scope_kind` / `scope_path` columns) and an append-only `manage_audit` log of every command the node processed. The audit table has no `UPDATE` or `DELETE` path in the typed API, so a compromised manager cannot erase its tracks. Grants are optionally declared in the root device config (root-only merge, matching the existing device-config rule), so a fleet provisions declaratively rather than imperatively.
 

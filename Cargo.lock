@@ -689,6 +689,7 @@ dependencies = [
  "async-trait",
  "cascade-config",
  "cascade-engine",
+ "cascade-membership",
  "cascade-p2p",
  "chrono",
  "dirs",
@@ -705,6 +706,8 @@ dependencies = [
  "toml 1.1.2+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "wire-mesh-core",
+ "wire-mesh-group",
 ]
 
 [[package]]
@@ -738,11 +741,13 @@ dependencies = [
  "cascade-config",
  "cascade-engine",
  "cascade-exec",
+ "cascade-membership",
  "cascade-node-config",
  "cascade-p2p",
  "cascade-presenter-webdav",
  "cascade-replica",
  "chrono",
+ "data-encoding",
  "flate2",
  "futures-core",
  "getrandom 0.4.4",
@@ -879,6 +884,26 @@ dependencies = [
  "tempfile",
  "tokio",
  "wire-mesh-tokio",
+]
+
+[[package]]
+name = "cascade-membership"
+version = "0.1.192"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cascade-engine",
+ "cascade-p2p",
+ "cascade-private-fs",
+ "chrono",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "wire-mesh-core",
+ "wire-mesh-group",
+ "wire-mesh-invite",
+ "wire-mesh-wire",
 ]
 
 [[package]]
@@ -6683,9 +6708,11 @@ dependencies = [
  "libc",
  "minicbor",
  "p256",
+ "quinn",
  "rand 0.8.6",
  "rustls",
  "sha2 0.11.3",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "webpki-roots 1.0.7",
@@ -6702,6 +6729,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "wire-mesh-group"
+version = "0.1.0"
+source = "git+https://github.com/ExaDev/wire-mesh.git?rev=0fed3a62e3a60c105c5bf6788c7ace8fac193f0d#0fed3a62e3a60c105c5bf6788c7ace8fac193f0d"
+dependencies = [
+ "async-trait",
+ "sha2 0.11.3",
+ "tokio",
+ "wire-mesh-core",
+ "wire-mesh-invite",
+ "wire-mesh-wire",
+]
+
+[[package]]
+name = "wire-mesh-invite"
+version = "0.1.0"
+source = "git+https://github.com/ExaDev/wire-mesh.git?rev=0fed3a62e3a60c105c5bf6788c7ace8fac193f0d#0fed3a62e3a60c105c5bf6788c7ace8fac193f0d"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "wire-mesh-core",
+ "wire-mesh-relay",
+ "wire-mesh-wire",
+ "zeroize",
+]
+
+[[package]]
 name = "wire-mesh-kernel"
 version = "0.1.0"
 source = "git+https://github.com/ExaDev/wire-mesh.git?rev=0fed3a62e3a60c105c5bf6788c7ace8fac193f0d#0fed3a62e3a60c105c5bf6788c7ace8fac193f0d"
@@ -6711,6 +6769,23 @@ dependencies = [
  "minicbor",
  "serde",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "wire-mesh-relay"
+version = "0.1.0"
+source = "git+https://github.com/ExaDev/wire-mesh.git?rev=0fed3a62e3a60c105c5bf6788c7ace8fac193f0d#0fed3a62e3a60c105c5bf6788c7ace8fac193f0d"
+dependencies = [
+ "async-trait",
+ "clap",
+ "futures-core",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wire-mesh-core",
+ "wire-mesh-wire",
+ "zeroize",
 ]
 
 [[package]]

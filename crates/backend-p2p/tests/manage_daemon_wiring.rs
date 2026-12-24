@@ -27,6 +27,7 @@ use std::sync::Arc;
 use cascade_backend_p2p::sync::{Peer, SyncEngine};
 use cascade_backend_p2p::{ConfiguredPeer, P2pBackend, P2pBackendConfig};
 use cascade_engine::backend::MountedBackend;
+use cascade_engine::db::PeerLink;
 use cascade_engine::engine::{Engine, EngineConfig};
 use cascade_engine::manage::{Capability, DeviceId, Grant, Scope};
 use cascade_p2p::identity::DeviceIdentity;
@@ -203,4 +204,34 @@ async fn daemon_wired_node_accepts_authorised_management_over_the_wire() {
         ),
         other => panic!("expected an authorisation denial, got {other:?}"),
     }
+
+    // ── Linked to a group that does not vouch for it, the manager keeps its grant and may no longer use it ──
+    engine
+        .db()
+        .link_peer(
+            &PeerLink {
+                peer_device: manager_id.clone(),
+                group_id: "ab".repeat(32),
+                key_id: "cd".repeat(32),
+                device_certificate: None,
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let refused = manager
+        .send_manage_request(&node_id, ManageCommand::StatusRead, ManageScope::Node, None)
+        .await
+        .expect("a refused command still returns a typed reply");
+    assert!(
+        matches!(
+            &refused,
+            ManageResult::Err {
+                kind: ManageErrorKind::Unauthorised,
+                ..
+            }
+        ),
+        "got {refused:?}",
+    );
+    let last = engine.db().list_audit().unwrap().pop().unwrap();
+    assert_eq!(last.entry.outcome, "denied");
 }
