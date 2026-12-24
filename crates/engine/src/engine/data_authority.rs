@@ -12,7 +12,7 @@ use super::Engine;
 use crate::db::QuarantineRecord;
 use crate::manage::{
     DataAccess, DataAuthority, DeviceId, ExplicitControlState, data_access_with_explicit_control,
-    verify_data_token,
+    restricted_data_access, verify_data_token,
 };
 use crate::portable::{Clock, RuntimeHandle};
 
@@ -23,7 +23,9 @@ use crate::portable::{Clock, RuntimeHandle};
 ///
 /// The decision is **default-open** (see [`data_access_with_explicit_control`]):
 /// a trusted peer with no data grant configured keeps full bidirectional
-/// access, and the feature only ever narrows. Both the grant rows and the
+/// access, and the feature only ever narrows. A peer the operator restricted
+/// is the exception: it is **default-closed** (see [`restricted_data_access`]),
+/// so it has only what a live grant or token gives. Both the grant rows and the
 /// revocation list are read on every call, so revoking or expiring a grant
 /// takes effect at the next frame rather than at restart. The F2
 /// explicit-control bit is consulted on every call too, so a verified-token
@@ -72,6 +74,10 @@ impl<R: RuntimeHandle, C: Clock> DataAuthority for Engine<R, C> {
                 )
                 .await?;
             grants.push(token_grant);
+        }
+
+        if self.storage.is_peer_restricted(peer.as_str()).await? {
+            return Ok(restricted_data_access(&grants, peer, folder, now));
         }
 
         let explicit_control: Vec<ExplicitControlState> = self

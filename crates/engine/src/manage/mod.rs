@@ -515,62 +515,11 @@ pub fn data_access_with_explicit_control(
     now: DateTime<Utc>,
     explicit_control: &[ExplicitControlState],
 ) -> DataAccess {
-    let folder_scope = Scope::folder(folder);
-
-    // Collect data grants that cover this peer and folder, partitioned by
-    // whether they are currently active (unexpired) and which verb they carry.
-    let mut has_any_data_grant = false;
-    let mut read_allowed = false;
-    let mut write_allowed = false;
-
-    for grant in grants {
-        if grant.grantee != *peer {
-            continue;
-        }
-        if !grant.capability.is_data_verb() {
-            continue;
-        }
-        // The grant's scope must cover the folder.
-        if !grant.scope.covers(&folder_scope) {
-            continue;
-        }
-        // F4 (defence in depth): ignore data grants whose scope is
-        // node-wide. The runtime gate keys on the BEP folder id
-        // (`p2p-<name>`) and there is no such id at the node root, so
-        // a node-wide data grant cannot satisfy any folder check. The
-        // local CLI and the wire-side `grant_from_wire` both refuse to
-        // author such a grant; this filter catches a row that slipped
-        // through a future code path so a node-wide data grant cannot
-        // accidentally contribute to "has_any_data_grant" and narrow
-        // the access for every folder the peer might touch.
-        if grant.scope.is_node_wide() {
-            continue;
-        }
-        // At least one data grant exists for this peer+folder — this opts the
-        // peer into explicit directional control (rule 2).
-        has_any_data_grant = true;
-
-        if grant.is_expired(now) {
-            // An expired grant contributes to "has_any_data_grant" (so the
-            // other direction is narrowed if it has no active grant), but does
-            // not itself allow the verb.
-            continue;
-        }
-
-        match grant.capability {
-            Capability::DataRead => read_allowed = true,
-            Capability::DataWrite => write_allowed = true,
-            _ => {}
-        }
-    }
-
-    if has_any_data_grant {
+    let held = held_directions(grants, peer, folder, now);
+    if held.any {
         // Rule 2: at least one data grant exists; allow only what was
         // explicitly granted and unexpired.
-        DataAccess {
-            read: read_allowed,
-            write: write_allowed,
-        }
+        held.live
     } else {
         // Rule 3: no data grant of any kind — trusted-peer default (full sharing).
         // But the F2 bit may still pin the peer into explicit-control mode.
@@ -590,6 +539,57 @@ pub fn data_access_with_explicit_control(
                     write: state.data_write,
                 },
             )
+    }
+}
+
+/// Decide the data-plane access a **restricted** `peer` has for `folder`, at `now`.
+///
+/// The default-closed counterpart of [`data_access`]: a direction is allowed only while an unexpired grant of its verb covers the folder, so withdrawing or outliving the last grant leaves the peer nothing. Neither the trusted-peer default nor an explicit-control row applies, because each allows a direction that no live grant gives.
+#[must_use]
+pub fn restricted_data_access(
+    grants: &[Grant],
+    peer: &DeviceId,
+    folder: &str,
+    now: DateTime<Utc>,
+) -> DataAccess {
+    held_directions(grants, peer, folder, now).live
+}
+
+/// What the data grants say of one peer and folder.
+struct HeldDirections {
+    /// Some data grant covers the folder, expired or not.
+    any: bool,
+    /// The directions an unexpired grant gives.
+    live: DataAccess,
+}
+
+/// Read the data grants that cover `peer` and `folder`.
+///
+/// A data grant over the whole node counts for nothing. The gate keys on a folder id and there is none at the node root, so neither the command line nor `grant_from_wire` authors one, and one that got stored some other way must not decide access to every folder at once.
+fn held_directions(
+    grants: &[Grant],
+    peer: &DeviceId,
+    folder: &str,
+    now: DateTime<Utc>,
+) -> HeldDirections {
+    let folder_scope = Scope::folder(folder);
+    let covering = || {
+        grants.iter().filter(|grant| {
+            grant.grantee == *peer
+                && grant.capability.is_data_verb()
+                && grant.scope.covers(&folder_scope)
+                && !grant.scope.is_node_wide()
+        })
+    };
+    let live = |verb: Capability| {
+        covering().any(|grant| grant.capability == verb && !grant.is_expired(now))
+    };
+    HeldDirections {
+        any: covering().next().is_some(),
+        live: DataAccess {
+            read: live(Capability::DataRead),
+            write: live(Capability::DataWrite),
+        },
     }
 }
 
@@ -1307,6 +1307,57 @@ mod tests {
             granted_by: owner(),
             expires: Some(expires),
         }
+    }
+
+    const NOTHING: DataAccess = DataAccess {
+        read: false,
+        write: false,
+    };
+
+    #[test]
+    fn a_restricted_peer_with_no_grant_has_no_access() {
+        assert_eq!(
+            restricted_data_access(&[], &peer(), "/work", at(2026, 1, 1)),
+            NOTHING
+        );
+    }
+
+    #[test]
+    fn a_restricted_peer_has_the_granted_direction_of_the_granted_folder_and_nothing_else() {
+        let grants = [data_grant(Capability::DataRead, "/work")];
+        let access = |folder| restricted_data_access(&grants, &peer(), folder, at(2026, 1, 1));
+        assert_eq!(
+            access("/work"),
+            DataAccess {
+                read: true,
+                write: false
+            }
+        );
+        assert_eq!(access("/other"), NOTHING);
+    }
+
+    #[test]
+    fn a_restricted_peer_loses_access_when_its_grant_expires() {
+        let grants = [data_grant_expiring(
+            Capability::DataRead,
+            "/work",
+            at(2026, 1, 2),
+        )];
+        let access = |now| restricted_data_access(&grants, &peer(), "/work", now);
+        assert!(access(at(2026, 1, 1)).read);
+        assert_eq!(access(at(2026, 1, 3)), NOTHING);
+    }
+
+    #[test]
+    fn a_restricted_peer_gains_nothing_from_a_node_wide_or_another_peers_grant() {
+        let mut node_wide = data_grant(Capability::DataRead, "/work");
+        node_wide.scope = Scope::Node;
+        let mut anothers = data_grant(Capability::DataWrite, "/work");
+        anothers.grantee = owner();
+        assert_eq!(
+            restricted_data_access(&[node_wide, anothers], &peer(), "/work", at(2026, 1, 1)),
+            NOTHING
+        );
     }
 
     #[test]

@@ -1,4 +1,6 @@
 #[cfg(feature = "native")]
+mod restricted;
+#[cfg(feature = "native")]
 pub mod schema;
 
 #[cfg(feature = "native")]

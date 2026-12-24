@@ -20,6 +20,7 @@ use cascade_backend_p2p::{P2pBackend, P2pBackendConfig};
 use cascade_engine::backend::Backend;
 use cascade_engine::types::FileId;
 use cascade_p2p::block::BlockHash;
+use cascade_p2p::identity::DeviceIdentity;
 use cascade_p2p::store::BlockStore;
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -36,24 +37,43 @@ pub const DEADLINE: Duration = Duration::from_secs(20);
 /// Interval between polls of a waited-for condition.
 const POLL: Duration = Duration::from_millis(50);
 
-/// Folder id shared by every node, so all of them sync the same folder.
-const FOLDER: &str = "shared";
+/// Folder id of every node [`Node::new`] makes, so all of them sync the same folder.
+pub const FOLDER: &str = "shared";
 
 /// One backend instance with its own temporary directory and, once
 /// [`Node::listen`] has run, a listener other nodes can dial.
 pub struct Node {
     dir: TempDir,
+    folder: String,
     pub backend: Arc<P2pBackend>,
     listener: Option<(SocketAddr, watch::Sender<bool>)>,
 }
 
 impl Node {
     pub fn new(name: &str) -> Self {
+        Self::in_folder(name, FOLDER)
+    }
+
+    /// A node that syncs `folder` rather than the one [`Node::new`] does.
+    pub fn in_folder(name: &str, folder: &str) -> Self {
+        Self::open(tempfile::tempdir().unwrap(), name, folder)
+    }
+
+    /// The same device as this node, syncing `folder` as well: another backend with this one's identity.
+    pub fn also_in_folder(&self, name: &str, folder: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let backend = Arc::new(open_in(&dir, name));
+        DeviceIdentity::load(&self.dir.path().join("identity"))
+            .unwrap()
+            .save(&dir.path().join("identity"))
+            .unwrap();
+        Self::open(dir, name, folder)
+    }
+
+    fn open(dir: TempDir, name: &str, folder: &str) -> Self {
         Self {
+            backend: Arc::new(open_in(&dir, name, folder)),
+            folder: folder.to_owned(),
             dir,
-            backend,
             listener: None,
         }
     }
@@ -64,7 +84,7 @@ impl Node {
     pub async fn restart(&mut self, name: &str) {
         self.backend.close().await.unwrap();
         self.listener = None;
-        self.backend = Arc::new(open_in(&self.dir, name));
+        self.backend = Arc::new(open_in(&self.dir, name, &self.folder));
     }
 
     /// Close this node's backend and drop it, as a daemon does when it removes
@@ -205,10 +225,10 @@ impl Node {
     }
 }
 
-fn open_in(dir: &TempDir, name: &str) -> P2pBackend {
+fn open_in(dir: &TempDir, name: &str, folder: &str) -> P2pBackend {
     P2pBackend::open(P2pBackendConfig {
         instance_id: format!("p2p-{name}"),
-        folder_id: FOLDER.into(),
+        folder_id: folder.into(),
         display_name: name.into(),
         index_path: dir.path().join("index.db"),
         block_store_root: dir.path().join("blocks"),
