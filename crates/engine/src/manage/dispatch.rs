@@ -633,6 +633,34 @@ where
     }
 }
 
+/// Refuse `command` from a caller that is linked to a group and not admitted, whatever it was granted, and record the attempt as any other denial.
+pub(crate) fn refuse_unadmitted<S: ManageGrantStore + ?Sized>(
+    store: &S,
+    caller: &DeviceId,
+    command: &ManageCommand,
+    wire_scope: &WireScope,
+    now: DateTime<Utc>,
+) -> ManageResult {
+    let audit = AuditEntry {
+        timestamp: now,
+        actor_device: caller.clone(),
+        capability: required_capability(command),
+        scope: command_target_scope(command).unwrap_or_else(|| scope_from_wire(wire_scope)),
+        command: command_summary(command),
+        outcome: OUTCOME_DENIED.to_owned(),
+    };
+    if let Err(e) = store.manage_append_audit(&audit) {
+        return ManageResult::Err {
+            kind: ManageErrorKind::Failed,
+            message: format!("could not record audit row: {e}"),
+        };
+    }
+    ManageResult::Err {
+        kind: ManageErrorKind::Unauthorised,
+        message: format!("caller {caller} is not admitted by the group it is linked to"),
+    }
+}
+
 /// Run the authorise → audit → execute flow for one decoded command.
 ///
 /// This is the shared dispatch core, parameterised over the grant store and the

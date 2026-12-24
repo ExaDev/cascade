@@ -76,10 +76,7 @@ impl Node {
     /// The same device as this node, syncing `folder` as well: another backend with this one's identity.
     pub fn also_in_folder(&self, name: &str, folder: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        DeviceIdentity::load(&self.dir.path().join("identity"))
-            .unwrap()
-            .save(&dir.path().join("identity"))
-            .unwrap();
+        self.identity().save(&dir.path().join("identity")).unwrap();
         Self::open(dir, name, folder)
     }
 
@@ -117,6 +114,11 @@ impl Node {
 
     pub fn id(&self) -> String {
         self.backend.sync().device_id().to_string()
+    }
+
+    /// This node's identity, as its files hold it.
+    pub fn identity(&self) -> DeviceIdentity {
+        DeviceIdentity::load(&self.dir.path().join("identity")).unwrap()
     }
 
     /// Start this node's listener on first call and return its address.

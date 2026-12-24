@@ -4,9 +4,11 @@
     clippy::indexing_slicing,
     clippy::string_slice
 )]
-//! A restricted peer over real mutual TLS, with a live [`Engine`](cascade_engine::engine::Engine) as the data-plane authority: it reads the one folder it is shared and no other, and nothing once the share is withdrawn, on the session that is already open.
+//! A restricted peer, and one linked to a wire-mesh group, over real mutual TLS, with a live [`Engine`](cascade_engine::engine::Engine) as the data-plane authority: it reads the one folder it is shared and no other, and nothing once the share is withdrawn or the group removes it, on the session that is already open.
 
 mod p2p_harness;
+#[path = "../../membership/tests/pool/mod.rs"]
+mod pool;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -15,8 +17,10 @@ use cascade_backend_p2p::{P2pBackend, open_from_config};
 use cascade_engine::backend::{Backend, BackendFactory, MountedBackend, NullBackend};
 use cascade_engine::engine::{Engine, EngineConfig, NativeEngine};
 use cascade_engine::manage::{Capability, DataAccess, DeviceId, Grant, Scope};
+use cascade_membership::Membership;
 use cascade_p2p::folder_id::folder_id_for;
 use p2p_harness::{FOLDER, Node, assert_eventually, configuration, link, trust_all};
+use pool::{ManualClock, Pool};
 
 const PRIVATE: &str = "private";
 
@@ -214,4 +218,93 @@ async fn a_folder_added_later_is_closed_to_a_restricted_peer() {
         added.sync().data_access_for_tls_verified("FRIEND").await,
         FULL
     );
+}
+
+/// One admin's removal ends everything the member was granted, with the grant still there. Neither an admission without a grant nor a grant without an admission gives access.
+#[tokio::test]
+async fn a_member_reads_its_share_until_the_group_removes_it() {
+    let state = tempfile::tempdir().unwrap();
+    let engine = engine(&state);
+    let clock = ManualClock::new();
+    let group = Pool::new(clock.clone()).await;
+    let membership = Arc::new(Membership::with_clock(state.path(), clock.clone()));
+    let mut owner = Node::new("owner");
+    let member = Node::new("member");
+    let ungranted = Node::new("ungranted");
+    let unadmitted = Node::new("unadmitted");
+    owner
+        .backend
+        .sync()
+        .set_data_authority(engine.clone())
+        .await;
+    trust_all(&[&owner, &member, &ungranted, &unadmitted]).await;
+
+    let id = group.id().await;
+    let mut keys = Vec::new();
+    for peer in [&member, &ungranted, &unadmitted] {
+        let certificate = &peer.identity().cert_pem;
+        let linked = membership.link(certificate, &id, None).await.unwrap();
+        assert_eq!(linked.peer, peer.id());
+        keys.push(linked.key_id);
+    }
+    group.admit(&keys[0]).await;
+    group.admit(&keys[1]).await;
+    share(&engine, &member.id(), FOLDER);
+    let grant = share(&engine, &unadmitted.id(), FOLDER);
+    for import in [group.records().await, group.statement().await] {
+        let imported = membership.import(&id, &import).await.unwrap();
+        assert_eq!(imported.not_taken, []);
+    }
+
+    let _links = [
+        link(&member, &mut owner).await,
+        link(&ungranted, &mut owner).await,
+        link(&unadmitted, &mut owner).await,
+    ];
+    // An engine that was not given the membership yet refuses every linked peer.
+    let access = || async {
+        owner
+            .backend
+            .sync()
+            .data_access_for_tls_verified(&member.id())
+            .await
+            .read
+    };
+    assert!(!access().await);
+    engine.wire_membership(membership.clone());
+    assert!(access().await);
+
+    owner.put("read.txt", "for members").await;
+    owner.put("unread.txt", "never fetched").await;
+    assert_eventually("the member to read the shared file", || async {
+        member.read("read.txt").await.as_deref() == Some("for members")
+            && member.has("unread.txt").await
+    })
+    .await;
+    assert!(!member.holds_blocks("unread.txt"));
+    assert_eq!(ungranted.names().await, Vec::<String>::new());
+    assert_eq!(unadmitted.names().await, Vec::<String>::new());
+
+    // The command line takes the removal over: another opening of the same store.
+    let removal = group.remove(&keys[0]).await;
+    Membership::with_clock(state.path(), clock.clone())
+        .import(&id, &removal)
+        .await
+        .unwrap();
+    owner.put("later.txt", "after the removal").await;
+    assert_eq!(member.read("unread.txt").await, None);
+    assert!(!member.has("later.txt").await);
+    assert_eq!(engine.db().list_data_grants().unwrap().len(), 2);
+
+    // The other sessions were up all along: admitting the peer that only lacked that opens the folder to it.
+    let admission = group.admit(&keys[2]).await;
+    membership.import(&id, &admission).await.unwrap();
+    owner.put("nudge.txt", "again").await;
+    assert_eventually("the peer admitted last to read", || async {
+        unadmitted.read("later.txt").await.as_deref() == Some("after the removal")
+    })
+    .await;
+    assert!(!member.has("later.txt").await);
+    assert_eq!(ungranted.names().await, Vec::<String>::new());
+    assert!(engine.db().revoke_grant(grant).unwrap());
 }

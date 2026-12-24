@@ -32,9 +32,9 @@ use crate::config::ConfigResolver;
 use crate::db::PinRuleRecord;
 #[cfg(feature = "native")]
 use crate::db::StateDb;
-#[cfg(feature = "p2p")]
-use crate::manage::CapabilityService;
 use crate::manage::Grant;
+#[cfg(feature = "p2p")]
+use crate::manage::{CapabilityService, DeviceId, PeerMembership};
 #[cfg(feature = "p2p")]
 use crate::p2p_bridge::P2pBridge;
 #[cfg(feature = "native")]
@@ -155,6 +155,9 @@ pub struct Engine<R: RuntimeHandle, C: Clock> {
     /// The registry peers call, for a backend that is added later.
     #[cfg(feature = "p2p")]
     capability_service: std::sync::OnceLock<Arc<dyn CapabilityService>>,
+    /// Says whether a peer linked to a group is still a member, once the daemon has wired it.
+    #[cfg(feature = "p2p")]
+    membership: std::sync::OnceLock<Arc<dyn PeerMembership>>,
     /// Engine-side per-parent change index. Fed by the sync runner and
     /// read by presenters that serve `enumerateChanges`-style deltas.
     change_feed: Arc<ChangeFeed>,
@@ -308,6 +311,8 @@ impl Engine<TokioRuntimeHandle, NativeClock> {
             wired: std::sync::OnceLock::new(),
             #[cfg(feature = "p2p")]
             capability_service: std::sync::OnceLock::new(),
+            #[cfg(feature = "p2p")]
+            membership: std::sync::OnceLock::new(),
             change_feed: Arc::new(ChangeFeed::new()),
             backend_factory,
             cancel,
@@ -429,6 +434,8 @@ impl<R: RuntimeHandle, C: Clock> Engine<R, C> {
             wired: std::sync::OnceLock::new(),
             #[cfg(feature = "p2p")]
             capability_service: std::sync::OnceLock::new(),
+            #[cfg(feature = "p2p")]
+            membership: std::sync::OnceLock::new(),
             change_feed: Arc::new(ChangeFeed::new()),
             backend_factory,
             cancel,
@@ -573,6 +580,38 @@ impl<R: RuntimeHandle, C: Clock> Engine<R, C> {
             .iter()
             .map(|(_, backend)| backend.clone())
             .collect()
+    }
+
+    /// Give the engine what says whether a linked peer is still a member of its group. The first one wired stays.
+    ///
+    /// Until then every linked peer is refused, so a daemon that serves peers before this call leaves nothing open.
+    #[cfg(feature = "p2p")]
+    pub fn wire_membership(&self, membership: Arc<dyn PeerMembership>) {
+        // A second registry over the same node has the same membership to offer.
+        let _ = self.membership.set(membership);
+    }
+
+    /// Whether `peer` may use what it was granted on this node: it is linked to no group, or is a member of the one it is linked to. Anything that keeps this from being known is a refusal.
+    #[cfg(feature = "p2p")]
+    pub async fn peer_admitted(&self, peer: &DeviceId) -> bool {
+        let linked = match self.storage.is_peer_linked(peer.as_str()).await {
+            Ok(linked) => linked,
+            Err(error) => {
+                tracing::warn!(%peer, %error, "cannot read whether a peer is linked to a group, so it is refused");
+                return false;
+            }
+        };
+        if !linked {
+            return true;
+        }
+        let Some(membership) = self.membership.get() else {
+            tracing::warn!(%peer, "a peer is linked to a group and this node has no membership to ask, so it is refused");
+            return false;
+        };
+        membership.admits(peer).await.unwrap_or_else(|error| {
+            tracing::warn!(%peer, error = format!("{error:#}"), "cannot tell whether a linked peer is a member, so it is refused");
+            false
+        })
     }
 
     /// Hand the node's capability registry to every backend that runs its own

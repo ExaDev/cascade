@@ -1,0 +1,28 @@
+[package]
+name = "cascade-membership"
+description = "Which peers are members of a wire-mesh group by records known to be current, so that a removal from the group ends what a peer was granted here."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+cascade-engine = { path = "../engine" }
+cascade-p2p = { path = "../p2p" }
+cascade-private-fs = { path = "../private-fs" }
+chrono.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+tracing.workspace = true
+wire-mesh-core.workspace = true
+wire-mesh-group.workspace = true
+wire-mesh-invite.workspace = true
+wire-mesh-wire.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

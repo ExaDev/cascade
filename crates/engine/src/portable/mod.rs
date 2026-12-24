@@ -527,6 +527,10 @@ pub trait StateStorage: Send + Sync {
     /// default, so it has only what a live data grant or token gives.
     async fn is_peer_restricted(&self, peer_device: &str) -> Result<bool, StorageError>;
 
+    /// Whether `peer_device` is linked to a group, so that it has what it was
+    /// granted only while it is a member.
+    async fn is_peer_linked(&self, peer_device: &str) -> Result<bool, StorageError>;
+
     // ── Backend mount lookup ──
 
     /// Look up the stored mount path for a backend by id.

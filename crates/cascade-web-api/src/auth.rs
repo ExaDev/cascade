@@ -320,6 +320,13 @@ impl FromRequestParts<AppState> for Session {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        Self::from_headers(state, &parts.headers)
+        let session = Self::from_headers(state, &parts.headers)?;
+        // Herald's routes ask this in the registry's authoriser, at every decision.
+        if !session.is_owner() && !state.engine.peer_admitted(session.caller()).await {
+            return Err(ApiError::forbidden(
+                "the caller is not admitted by the group it is linked to",
+            ));
+        }
+        Ok(session)
     }
 }

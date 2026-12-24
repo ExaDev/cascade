@@ -913,6 +913,30 @@ async fn a_node_issued_peer_token_is_not_an_owner_session() {
 }
 
 #[tokio::test]
+async fn a_peer_its_group_does_not_admit_is_refused_before_its_token_is_looked_at() {
+    let h = Harness::new();
+    let (token, peer) = node_issued_peer_token(&h);
+    let link = cascade_engine::db::PeerLink {
+        peer_device: peer.as_str().to_owned(),
+        group_id: "ab".repeat(32),
+        key_id: "cd".repeat(32),
+        device_certificate: None,
+    };
+    h.state.engine.db().link_peer(&link, Utc::now()).unwrap();
+    let (code, _) = request_device_code(&h).await;
+    let (status, _, body) = h
+        .send(authed_post(
+            &format!("/v1/auth/device/{code}/authorize"),
+            &token,
+            &peer,
+            &Value::Null,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.to_string().contains("not admitted"), "{body}");
+}
+
+#[tokio::test]
 async fn a_token_the_node_issued_to_itself_is_not_an_owner_session() {
     // Owner follows from a login, not from the shape of the claims: a bounded
     // caller must not be able to obtain owner by naming the node as a bearer.

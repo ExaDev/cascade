@@ -134,6 +134,35 @@ impl DeviceIdentity {
     }
 }
 
+/// What a peer's TLS certificate says of it: the device id its connections prove, and the public key behind both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerCertificate {
+    /// The device id, derived from the certificate.
+    pub device_id: String,
+    /// The public key in the encoding its algorithm gives it: the 65-byte uncompressed point of a P-256 key, or the 32 bytes of an Ed25519 key.
+    pub public_key: Vec<u8>,
+}
+
+impl PeerCertificate {
+    /// Reads a PEM certificate, as another node's `device.crt` holds it.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceKeyError::MalformedCertificate`] when it is no certificate, or its key is in neither encoding.
+    pub fn from_pem(pem: &str) -> Result<Self, DeviceKeyError> {
+        const UNCOMPRESSED_POINT: u8 = 0x04;
+        let der = pem_certificate_to_der(pem)?;
+        let public_key = certificate_public_key_point(&der)?;
+        match (public_key.len(), public_key.first()) {
+            (65, Some(&UNCOMPRESSED_POINT)) | (32, _) => Ok(Self {
+                device_id: derive_device_id(&der),
+                public_key,
+            }),
+            _ => Err(DeviceKeyError::MalformedCertificate),
+        }
+    }
+}
+
 /// Why signing with, or verifying against, a device identity key failed.
 ///
 /// Every variant is a hard failure surfaced to the caller — never a silent
@@ -296,6 +325,21 @@ mod tests {
         );
         // SHA-256 = 32 bytes → base32 = 52 characters.
         assert_eq!(id.device_id.len(), 52);
+    }
+
+    #[test]
+    fn a_peers_certificate_gives_its_device_id_and_its_public_key() {
+        let id = DeviceIdentity::generate().unwrap();
+        let read = PeerCertificate::from_pem(&id.cert_pem).unwrap();
+        assert_eq!(read.device_id, id.device_id);
+        assert_eq!(read.public_key.len(), 65);
+        assert_eq!(read.public_key[0], 4);
+        for wrong in ["", &id.key_pem, "not a certificate"] {
+            assert_eq!(
+                PeerCertificate::from_pem(wrong),
+                Err(DeviceKeyError::MalformedCertificate)
+            );
+        }
     }
 
     #[test]

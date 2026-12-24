@@ -367,6 +367,9 @@ impl<R: RuntimeHandle, C: Clock> crate::manage::ManageDispatch for Engine<R, C> 
         token: Option<String>,
         now: DateTime<Utc>,
     ) -> ManageResult {
+        if !self.peer_admitted(caller).await {
+            return crate::manage::dispatch::refuse_unadmitted(self, caller, &command, &scope, now);
+        }
         crate::manage::run_dispatch(self, self, caller, command, scope, token, now).await
     }
 }

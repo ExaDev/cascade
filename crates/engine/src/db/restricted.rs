@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use std::sync::MutexGuard;
 
 impl StateDb {
-    fn restricted_conn(&self) -> Result<MutexGuard<'_, Connection>> {
+    pub(super) fn restricted_conn(&self) -> Result<MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))
@@ -24,11 +24,27 @@ impl StateDb {
     }
 
     /// Give `peer_device` the default for a trusted peer again. Returns `false` when it was not restricted.
+    ///
+    /// # Errors
+    ///
+    /// When the peer is linked to a group, which it has access through only while restricted, or the database fails.
     pub fn unrestrict_peer(&self, peer_device: &str) -> Result<bool> {
-        let removed = self.restricted_conn()?.execute(
+        let mut conn = self.restricted_conn()?;
+        let tx = conn.transaction()?;
+        let linked: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM peer_links WHERE peer_device = ?1)",
+            [peer_device],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            !linked,
+            "{peer_device} is linked to a group: unlink it first"
+        );
+        let removed = tx.execute(
             "DELETE FROM restricted_peers WHERE peer_device = ?1",
             [peer_device],
         )?;
+        tx.commit()?;
         Ok(removed > 0)
     }
 

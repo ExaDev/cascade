@@ -15,7 +15,7 @@ impl SchemaVersion {
     /// Current schema version.
     #[must_use]
     pub const fn current() -> Self {
-        Self(16)
+        Self(17)
     }
 }
 
@@ -23,7 +23,7 @@ impl SchemaVersion {
 type Step = (i32, fn(&Connection) -> Result<()>);
 
 /// Every migration step, in order.
-const STEPS: [Step; 16] = [
+const STEPS: [Step; 17] = [
     (1, v1_init),
     (2, v2_manage_plane),
     (3, v3_capability_tokens),
@@ -40,6 +40,7 @@ const STEPS: [Step; 16] = [
     (14, v14_path_query_indexes),
     (15, v15_forget_misfiled),
     (16, v16_restricted_peers),
+    (17, v17_peer_links),
 ];
 
 /// Run the migration steps after `from` up to and including `to`, on `conn`, which the caller runs inside one transaction that also records `to` as the version.
@@ -636,6 +637,23 @@ fn v16_restricted_peers(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS restricted_peers (
             peer_device   TEXT PRIMARY KEY,
             restricted_at INTEGER NOT NULL
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+/// Schema v17: the peers linked to a wire-mesh group.
+///
+/// `peer_device` is the peer's device id and `key_id` the wire-mesh id of the same certificate's key, both derived from the certificate. `device_certificate` is the wire-mesh device certificate that names whose device it is, absent when the peer's own key is the member's. A linked peer has a row in `restricted_peers` too, which stays when the link ends.
+fn v17_peer_links(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS peer_links (
+            peer_device        TEXT PRIMARY KEY,
+            group_id           TEXT NOT NULL,
+            key_id             TEXT NOT NULL,
+            device_certificate BLOB
         );
         ",
     )?;

@@ -39,6 +39,14 @@ impl<R: RuntimeHandle, C: Clock> DataAuthority for Engine<R, C> {
         presented_token: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<DataAccess> {
+        // Before anything the peer was granted or presents: someone removed from the group the peer is linked to keeps none of it.
+        if !self.peer_admitted(peer).await {
+            return Ok(DataAccess {
+                read: false,
+                write: false,
+            });
+        }
+
         // On-node data grants. Read every call so a freshly added or revoked
         // grant is honoured promptly. A grant row carries no token, so the
         // revocation list does not touch these — only a presented token below.

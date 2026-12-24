@@ -1212,6 +1212,11 @@ impl StateStorage for WasmStateStorage {
         Ok(false)
     }
 
+    /// Always `false`, as for a restriction.
+    async fn is_peer_linked(&self, _peer_device: &str) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
     // ── Backend mount lookup ──
 
     async fn get_backend_mount(&self, id: &str) -> Result<Option<Option<String>>, StorageError> {
