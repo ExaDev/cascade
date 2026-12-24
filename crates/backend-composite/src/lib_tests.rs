@@ -8,6 +8,7 @@ use cascade_engine::commit::CommitOutcome;
 use cascade_engine::commit::policy::{ScopePolicy, commit_with_policy};
 use cascade_engine::commit::{Commit, CommitError, Fence, FencingToken, Precondition};
 use cascade_engine::content::Content;
+use cascade_engine::manage::{DataAccess, DeviceId};
 use cascade_engine::replication::Target;
 use cascade_engine::types::{Change, FileId};
 use tempfile::TempDir;
@@ -15,18 +16,20 @@ use tempfile::TempDir;
 use super::*;
 
 fn p2p(dir: &TempDir) -> Arc<dyn Backend> {
-    Arc::new(
-        P2pBackend::open(P2pBackendConfig {
-            instance_id: "mesh".into(),
-            folder_id: "shared".into(),
-            display_name: "mesh".into(),
-            index_path: dir.path().join("index.db"),
-            block_store_root: dir.path().join("blocks"),
-            identity_dir: dir.path().join("identity"),
-            ..Default::default()
-        })
-        .unwrap(),
-    )
+    Arc::new(p2p_backend(dir))
+}
+
+fn p2p_backend(dir: &TempDir) -> P2pBackend {
+    P2pBackend::open(P2pBackendConfig {
+        instance_id: "mesh".into(),
+        folder_id: "shared".into(),
+        display_name: "mesh".into(),
+        index_path: dir.path().join("index.db"),
+        block_store_root: dir.path().join("blocks"),
+        identity_dir: dir.path().join("identity"),
+        ..Default::default()
+    })
+    .unwrap()
 }
 
 fn local(dir: &TempDir, id: &str) -> Arc<dyn Backend> {
@@ -781,4 +784,54 @@ async fn a_placement_pass_resolves_policy_once_per_directory() {
 
     assert_eq!(report.replication.files, 5);
     assert_eq!(policy.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+/// Refuses every peer everything.
+#[derive(Debug)]
+struct Refuse;
+
+#[async_trait]
+impl DataAuthority for Refuse {
+    async fn data_access(
+        &self,
+        _peer: &DeviceId,
+        _folder: &str,
+        _presented_token: Option<&str>,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<DataAccess> {
+        Ok(DataAccess {
+            read: false,
+            write: false,
+        })
+    }
+
+    async fn quarantine_received(
+        &self,
+        _peer: &DeviceId,
+        _folder: &str,
+        _path: &str,
+        _file_json: &str,
+        _observed_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_mesh_child_goes_by_the_authority_the_composite_was_given() {
+    let dir = TempDir::new().unwrap();
+    let mesh = Arc::new(p2p_backend(&dir));
+    let child: Arc<dyn Backend> = mesh.clone();
+    let composite = composite(vec![("mesh".into(), child)], &[]);
+    let access = || mesh.sync().data_access_for_tls_verified("PEER");
+    assert!(access().await.read, "no authority: the default is open");
+
+    composite.set_data_authority(Arc::new(Refuse)).await;
+    assert_eq!(
+        access().await,
+        DataAccess {
+            read: false,
+            write: false
+        }
+    );
 }
