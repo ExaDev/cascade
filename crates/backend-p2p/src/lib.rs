@@ -423,16 +423,7 @@ impl P2pBackend {
         Ok((moved, tombstone))
     }
 
-    /// F3 opt-in / opt-out. A deployment that wires the data authority
-    /// post-construction calls `set_data_plane_ready(false)` immediately
-    /// after `P2pBackend::open` to mark the BEP listener as not yet
-    /// ready to serve peers; `set_data_authority` later flips the bit
-    /// back to `true`. Bare engines and pre-feature tests leave the bit
-    /// at its default (`true`) and the listener serves as before.
-    ///
-    /// The `data_plane_ready` accessor on the underlying [`crate::sync::SyncEngine`]
-    /// is the public read side. Exposed here for symmetry with
-    /// `set_manage_dispatch` and `set_data_authority`.
+    /// Set whether folder data and inbound connections are served, which `set_data_authority` also does.
     pub fn set_data_plane_ready(&self, ready: bool) {
         self.sync.set_data_plane_ready_flag(ready);
     }
@@ -451,7 +442,26 @@ impl P2pBackend {
     /// discovery loops would leak past the backend's lifetime,
     /// keeping `Arc<FolderIndex>` and `Arc<BlockStore>` alive
     /// indefinitely.
+    ///
+    /// Until `set_data_authority` is called it shares the folder with every
+    /// trusted peer. A node opens its backends with
+    /// [`Self::open_awaiting_authority`] instead.
     pub fn open(cfg: P2pBackendConfig) -> Result<Self> {
+        Self::open_serving(cfg, true)
+    }
+
+    /// [`Self::open`], sharing nothing and refusing inbound connections until `set_data_authority` is called.
+    ///
+    /// The listener and the diallers start here, before the caller can hand over the engine that knows which peers are restricted. A backend that served at once would show such a peer the whole folder in between. It fetches blocks and carries management requests all the while.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_awaiting_authority(cfg: P2pBackendConfig) -> Result<Self> {
+        Self::open_serving(cfg, false)
+    }
+
+    fn open_serving(cfg: P2pBackendConfig, serving: bool) -> Result<Self> {
         let index = Arc::new(FolderIndex::open(&cfg.index_path)?);
         let blocks = Arc::new(BlockStore::new(&cfg.block_store_root).context("open block store")?);
         let identity = DeviceIdentity::load_or_generate(&cfg.identity_dir)
@@ -482,6 +492,8 @@ impl P2pBackend {
             RelayVolunteer::Off
         })
         .with_relay_session_caps(cfg.max_relay_sessions, cfg.max_relay_bandwidth);
+        // Before anything is spawned that could reach a peer.
+        sync.set_data_plane_ready_flag(serving);
 
         // Cancellation channel for all background tasks. `false` =
         // run, `true` = stop. The `Sender` lives on `P2pBackend`; its
@@ -1514,9 +1526,7 @@ impl Backend for P2pBackend {
         // Hand the engine's data-plane authority to the sync engine. As with the
         // management dispatcher, the session loops share the authority slot behind
         // an `Arc<RwLock>`, so a sync frame arriving after this point is gated on
-        // the engine's directional data-access decision. Until this is wired the
-        // sync path is default-open — every trusted peer keeps full bidirectional
-        // access — matching the pre-feature behaviour.
+        // the engine's directional data-access decision.
         self.sync.set_data_authority(authority).await;
     }
 }
@@ -2011,6 +2021,9 @@ pub fn create_backend(config: &toml::Value) -> Result<Box<dyn Backend>> {
 /// manager-side CLI driving [`P2pBackend::manage_remote`] over the connectivity
 /// ladder — open the backend through here so the management entry points are in
 /// reach. The accepted keys are documented on [`create_backend`].
+///
+/// The backend shares nothing until it is given a data authority: see
+/// [`P2pBackend::open_awaiting_authority`].
 pub fn open_from_config(config: &toml::Value) -> Result<P2pBackend> {
     let name = config
         .get("name")
@@ -2121,7 +2134,7 @@ pub fn open_from_config(config: &toml::Value) -> Result<P2pBackend> {
         max_relay_bandwidth,
     };
 
-    P2pBackend::open(cfg)
+    P2pBackend::open_awaiting_authority(cfg)
 }
 
 /// Read (or generate) the local device identity for a P2P backend config,

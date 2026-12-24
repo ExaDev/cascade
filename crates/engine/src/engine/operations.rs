@@ -108,6 +108,8 @@ pub(super) async fn backend_add<R: RuntimeHandle, C: Clock>(
             Some(config_toml),
         )
         .await?;
+    #[cfg(feature = "p2p")]
+    engine.wire_backend(&backend).await;
     let prefix = crate::backend::mount_prefix_from_str(mount_path);
     engine.mount_backend(prefix, backend);
     Ok(format!(

@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use cascade_backend_p2p::index::FolderIndex;
 use cascade_backend_p2p::sync::Peer;
-use cascade_backend_p2p::{P2pBackend, P2pBackendConfig};
+use cascade_backend_p2p::{P2pBackend, P2pBackendConfig, open_from_config};
 use cascade_engine::backend::Backend;
 use cascade_engine::types::FileId;
 use cascade_p2p::block::BlockHash;
+use cascade_p2p::folder_id::folder_id_for;
 use cascade_p2p::identity::DeviceIdentity;
 use cascade_p2p::store::BlockStore;
 use tempfile::TempDir;
@@ -57,6 +58,19 @@ impl Node {
     /// A node that syncs `folder` rather than the one [`Node::new`] does.
     pub fn in_folder(name: &str, folder: &str) -> Self {
         Self::open(tempfile::tempdir().unwrap(), name, folder)
+    }
+
+    /// A node whose backend is opened from its configuration, as the daemon opens it. It syncs the folder that the name `folder` stands for between peers, [`folder_id_for`].
+    pub fn configured(name: &str, folder: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open_from_config(&configuration(dir.path(), folder)).unwrap();
+        assert_eq!(backend.id(), folder_id_for(folder), "{name}");
+        Self {
+            backend: Arc::new(backend),
+            folder: folder_id_for(folder),
+            dir,
+            listener: None,
+        }
     }
 
     /// The same device as this node, syncing `folder` as well: another backend with this one's identity.
@@ -223,6 +237,16 @@ impl Node {
             .unwrap()
             .block_size
     }
+}
+
+/// The configuration of a P2P backend named `name` that keeps its files in `dir` and looks for nobody by itself.
+pub fn configuration(dir: &Path, name: &str) -> toml::Value {
+    let mut table = toml::Table::new();
+    table.insert("name".into(), name.into());
+    table.insert("data_dir".into(), dir.to_str().unwrap().into());
+    table.insert("exposure".into(), "lan-only".into());
+    table.insert("stun_servers".into(), toml::Value::Array(Vec::new()));
+    toml::Value::Table(table)
 }
 
 fn open_in(dir: &TempDir, name: &str, folder: &str) -> P2pBackend {

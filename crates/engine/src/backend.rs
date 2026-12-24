@@ -491,9 +491,8 @@ pub trait Backend: Send + Sync {
     /// The default is a no-op: backends with no transport of their own never
     /// serve sync frames, so they have nothing to gate. The P2P backend
     /// overrides this and stores the port behind interior mutability so the
-    /// already-running session loops observe it. When the port is never wired,
-    /// the BEP path is default-open — every trusted peer keeps full
-    /// bidirectional access — preserving the pre-feature behaviour.
+    /// already-running session loops observe it. A P2P backend that a node
+    /// opens shares nothing until this is called.
     #[cfg(feature = "p2p")]
     async fn set_data_authority(&self, authority: Arc<dyn DataAuthority>) {
         let _ = authority;

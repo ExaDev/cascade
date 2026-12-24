@@ -32,9 +32,9 @@ use crate::config::ConfigResolver;
 use crate::db::PinRuleRecord;
 #[cfg(feature = "native")]
 use crate::db::StateDb;
-use crate::manage::Grant;
 #[cfg(feature = "p2p")]
-use crate::manage::{CapabilityService, DataAuthority, ManageDispatch};
+use crate::manage::CapabilityService;
+use crate::manage::Grant;
 #[cfg(feature = "p2p")]
 use crate::p2p_bridge::P2pBridge;
 #[cfg(feature = "native")]
@@ -149,6 +149,12 @@ pub struct Engine<R: RuntimeHandle, C: Clock> {
     config: Arc<ConfigResolver>,
     #[cfg(feature = "p2p")]
     p2p: Option<P2pBridge>,
+    /// This engine, once [`Self::wire_manage_dispatch`] has run, for wiring a backend that is added later.
+    #[cfg(feature = "p2p")]
+    wired: std::sync::OnceLock<std::sync::Weak<Self>>,
+    /// The registry peers call, for a backend that is added later.
+    #[cfg(feature = "p2p")]
+    capability_service: std::sync::OnceLock<Arc<dyn CapabilityService>>,
     /// Engine-side per-parent change index. Fed by the sync runner and
     /// read by presenters that serve `enumerateChanges`-style deltas.
     change_feed: Arc<ChangeFeed>,
@@ -298,6 +304,10 @@ impl Engine<TokioRuntimeHandle, NativeClock> {
             config: config_resolver,
             #[cfg(feature = "p2p")]
             p2p,
+            #[cfg(feature = "p2p")]
+            wired: std::sync::OnceLock::new(),
+            #[cfg(feature = "p2p")]
+            capability_service: std::sync::OnceLock::new(),
             change_feed: Arc::new(ChangeFeed::new()),
             backend_factory,
             cancel,
@@ -415,6 +425,10 @@ impl<R: RuntimeHandle, C: Clock> Engine<R, C> {
             config: config_resolver,
             #[cfg(feature = "p2p")]
             p2p: None,
+            #[cfg(feature = "p2p")]
+            wired: std::sync::OnceLock::new(),
+            #[cfg(feature = "p2p")]
+            capability_service: std::sync::OnceLock::new(),
             change_feed: Arc::new(ChangeFeed::new()),
             backend_factory,
             cancel,
@@ -510,14 +524,16 @@ impl<R: RuntimeHandle, C: Clock> Engine<R, C> {
     /// Wire the management-plane dispatch port and the data-plane authority port
     /// into every backend that serves a peer transport.
     ///
-    /// The engine is the production [`ManageDispatch`] and [`DataAuthority`]
+    /// The engine is the production [`ManageDispatch`](crate::manage::ManageDispatch) and [`DataAuthority`](crate::manage::DataAuthority)
     /// implementation — it owns the grant store, the audit log, the command
     /// executor, and the data-grant ACL. A backend that runs its own peer
     /// transport (the P2P backend) receives inbound `ManageRequest` frames
-    /// (authorised, audited, and executed through [`ManageDispatch`]) and gates
-    /// serving/accepting index and blocks on the [`DataAuthority`] decision.
+    /// (authorised, audited, and executed through `ManageDispatch`) and gates
+    /// serving/accepting index and blocks on the `DataAuthority` decision.
     /// Backends with no transport ignore both calls (the trait defaults are
     /// no-ops).
+    ///
+    /// A backend added later ([`Self::backend_add`]) is wired as it is added.
     ///
     /// Called once at daemon startup, after the engine is constructed and before
     /// its presenter begins accepting connections. Takes `self: &Arc<Self>` so
@@ -525,24 +541,38 @@ impl<R: RuntimeHandle, C: Clock> Engine<R, C> {
     /// an `Arc<dyn DataAuthority>`, to each backend.
     #[cfg(feature = "p2p")]
     pub async fn wire_manage_dispatch(self: &Arc<Self>) {
-        let dispatch: Arc<dyn ManageDispatch> = self.clone();
-        let authority: Arc<dyn DataAuthority> = self.clone();
-        // The neutral root is synthetic and serves no transport, so only the
-        // mounted child backends are wired.
-        let backends: Vec<Arc<dyn Backend>> = {
-            let tree = self
-                .vfs
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tree.children()
-                .iter()
-                .map(|(_, backend)| backend.clone())
-                .collect()
-        };
-        for backend in backends {
-            backend.set_manage_dispatch(dispatch.clone()).await;
-            backend.set_data_authority(authority.clone()).await;
+        // Wiring again hands out the same engine.
+        let _ = self.wired.set(Arc::downgrade(self));
+        for backend in self.mounted_backends() {
+            self.wire_backend(&backend).await;
         }
+    }
+
+    /// Hand `backend` what the engine's backends are wired with. Does nothing on an engine that is not wired, whose P2P backends share nothing.
+    #[cfg(feature = "p2p")]
+    pub(super) async fn wire_backend(&self, backend: &Arc<dyn Backend>) {
+        let Some(engine) = self.wired.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        if let Some(service) = self.capability_service.get() {
+            backend.set_capability_service(service.clone()).await;
+        }
+        backend.set_manage_dispatch(engine.clone()).await;
+        // Last, because the backend serves peers from here on.
+        backend.set_data_authority(engine).await;
+    }
+
+    /// The mounted child backends. The neutral root is synthetic and serves no transport.
+    #[cfg(feature = "p2p")]
+    fn mounted_backends(&self) -> Vec<Arc<dyn Backend>> {
+        let tree = self
+            .vfs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tree.children()
+            .iter()
+            .map(|(_, backend)| backend.clone())
+            .collect()
     }
 
     /// Hand the node's capability registry to every backend that runs its own
@@ -554,19 +584,11 @@ impl<R: RuntimeHandle, C: Clock> Engine<R, C> {
     /// the domain, because a session advertises its domains when it opens.
     #[cfg(feature = "p2p")]
     pub async fn wire_capability_service(self: &Arc<Self>, service: Arc<dyn CapabilityService>) {
-        let backends: Vec<Arc<dyn Backend>> = {
-            let tree = self
-                .vfs
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tree.children()
-                .iter()
-                .map(|(_, backend)| backend.clone())
-                .collect()
-        };
-        for backend in backends {
+        for backend in self.mounted_backends() {
             backend.set_capability_service(service.clone()).await;
         }
+        // For the backends added later.
+        let _ = self.capability_service.set(service);
     }
 
     /// Create a sync runner for polling all registered backends.
