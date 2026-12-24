@@ -31,7 +31,7 @@ cascade-announce-wire = { version = "0.1.56", path = "../cascade-announce-wire" 
 cascade-private-fs = { path = "../private-fs" }
 ring = "0.17"
 x509-parser = "0.18"
-cascade-exec = { version = "0.1.192", path = "../exec", optional = true }
+cascade-exec = { version = "0.1.193", path = "../exec", optional = true }
 
 [features]
 ## Enable the announce-server discovery client ([`discovery::announce::AnnounceDiscovery`]).

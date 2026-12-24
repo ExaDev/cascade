@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.193](https://github.com/ExaDev/cascade/compare/cascade-v0.1.192...cascade-v0.1.193) - 2026-12-24
+
+### Added
+
+- *(capabilities)* link peers to a group and import its records
+- *(capabilities)* add share.restrict and share.unrestrict
+- *(engine)* close a restricted peer's data access by default
+
 ## [0.1.192](https://github.com/ExaDev/cascade/compare/cascade-v0.1.191...cascade-v0.1.192) - 2026-12-24
 
 ### Other
