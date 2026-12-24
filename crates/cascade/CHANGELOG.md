@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.191](https://github.com/ExaDev/cascade/compare/cascade-v0.1.190...cascade-v0.1.191) - 2026-12-24
+
+### Other
+
+- make the quick-start commands run as written
+
 ## [0.1.190](https://github.com/ExaDev/cascade/compare/cascade-v0.1.189...cascade-v0.1.190) - 2026-12-24
 
 ### Other
