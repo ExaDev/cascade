@@ -2,7 +2,7 @@
 
 Opaque byte-pipe relay server for Cascade peers behind NATs.
 
-Peers connect over WebSocket, authenticate with a shared HMAC-SHA256 secret, and are paired by session ID. The relay shuttles already-encrypted bytes between them without inspecting the payload. End-to-end TLS is the peers' responsibility; the relay sees only ciphertext after the initial handshake.
+Peers connect over WebSocket, authenticate with a shared HMAC-SHA256 secret, and are paired by session ID. The relay shuttles already-encrypted bytes between them without inspecting the payload. The peers seal their sessions from each other's keys; after the initial handshake the relay sees their certificates and then only ciphertext.
 
 Full deployment instructions are in [`docs/deployment.md`](../../docs/deployment.md) at the repository root.
 

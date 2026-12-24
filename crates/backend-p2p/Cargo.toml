@@ -22,13 +22,15 @@ dirs.workspace = true
 futures-util = { version = "0.3.32", default-features = false, features = ["alloc"] }
 tokio-tungstenite = { version = "0.29.0", default-features = false }
 tokio-util = { version = "0.7", features = ["rt"] }
+wire-mesh-core.workspace = true
+wire-mesh-wire.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tempfile = "3"
 cascade-config = { path = "../cascade-config" }
 cascade-membership = { path = "../membership" }
-wire-mesh-core.workspace = true
+cascade-relay-server = { path = "../relay-server", default-features = false }
 wire-mesh-group.workspace = true
 tracing-subscriber.workspace = true
 

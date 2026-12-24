@@ -11,7 +11,7 @@
 //! The target's registry is a double that echoes each frame with the token it
 //! arrived with and records how its session was opened and closed, so the test
 //! proves the transport's part: the domain is advertised only by a node that
-//! serves a registry, the peer identity reaches the session as verified, a
+//! serves a registry, the peer identity reaches the session, a
 //! frame's token travels with it, and a session ends with its peer.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,7 +28,7 @@ use tempfile::TempDir;
 /// Echoes `<token>:<frame>` and records the sessions it was asked to open.
 #[derive(Default)]
 struct Echo {
-    opened: Mutex<Vec<(String, bool)>>,
+    opened: Mutex<Vec<String>>,
     closed: Arc<AtomicUsize>,
 }
 
@@ -41,13 +41,9 @@ impl CapabilityService for Echo {
     fn open(
         &self,
         peer: &DeviceId,
-        verified: bool,
         answers: Arc<dyn CapabilityAnswers>,
     ) -> Arc<dyn CapabilitySession> {
-        self.opened
-            .lock()
-            .unwrap()
-            .push((peer.as_str().to_owned(), verified));
+        self.opened.lock().unwrap().push(peer.as_str().to_owned());
         Arc::new(EchoSession {
             answers,
             closed: Arc::clone(&self.closed),
@@ -134,7 +130,7 @@ async fn a_peer_calls_the_registry_and_its_session_ends_with_it() {
     // One session served both frames, and the transport vouched for the peer.
     assert_eq!(
         *echo.opened.lock().unwrap(),
-        vec![(manager.device_id().to_owned(), true)],
+        vec![manager.device_id().to_owned()],
     );
 
     // The peer's session ending closes the registry's session for it.

@@ -32,8 +32,8 @@
 //! - **Relay** (`relay`): WebSocket transport for peers behind restrictive NAT.
 //! - **Pipe** (`pipe`): blind bidirectional byte-pipe shared by the operated
 //!   relay server and the in-process peer relay.
-//! - **Connection management** (`connection`): Direct TCP connection attempts
-//!   with relay fallback.
+//! - **Connection management** (`connection`): direct TCP connections with mutual TLS.
+//! - **Punched flows** (`punched`): QUIC with the same mutual TLS over the UDP socket a hole punch opened.
 //! - **Identity** (`identity`): Self-signed TLS certificate generation with
 //!   base32-encoded device ID.
 
@@ -49,6 +49,7 @@ pub mod identity;
 pub mod nat;
 pub mod pipe;
 pub mod protocol;
+pub mod punched;
 pub mod relay;
 pub mod rendezvous;
 pub mod store;

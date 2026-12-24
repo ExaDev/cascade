@@ -32,7 +32,7 @@ use futures_util::future::join_all;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{debug, warn};
 
-use super::{BLOCK_REQUEST_TIMEOUT, CallerAuthentication, PeerHandle, SyncEngine};
+use super::{BLOCK_REQUEST_TIMEOUT, PeerHandle, SyncEngine};
 
 /// The fence exchange's state on one engine: advances awaiting an answer,
 /// keyed by peer and request id.
@@ -225,14 +225,12 @@ impl SyncEngine {
     pub(super) async fn answer_fence_advance(
         &self,
         peer: &str,
-        caller_auth: CallerAuthentication,
         request_id: u64,
         folder: &str,
         marks: Vec<FenceMark>,
         outbound: &mpsc::UnboundedSender<BepMessage>,
     ) {
-        let writable =
-            folder == self.folder_id && self.data_access_for(peer, caller_auth).await.write;
+        let writable = folder == self.folder_id && self.data_access_for(peer).await.write;
         let answer = if writable {
             match self.raise_marks(marks) {
                 Ok(answer) => answer,
@@ -270,11 +268,10 @@ impl SyncEngine {
     pub(super) async fn deliver_fence_ack(
         &self,
         peer: &str,
-        caller_auth: CallerAuthentication,
         request_id: u64,
         marks: Vec<FenceMark>,
     ) {
-        if self.data_access_for(peer, caller_auth).await.write {
+        if self.data_access_for(peer).await.write {
             let learned: Vec<FenceMark> = marks
                 .iter()
                 .filter(|mark| mark.token.is_some())

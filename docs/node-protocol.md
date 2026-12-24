@@ -48,7 +48,7 @@ verifiable.
 
 ## Transport and handshake
 
-Peer connections are mutually-authenticated TLS. Reachability is governed by a
+Peer connections are mutually authenticated before the first frame: TLS on a direct connection, QUIC with the same certificates on a hole-punched one, and a wire-mesh secure channel through a relay, bound to the same certificates. Reachability is governed by a
 single `DiscoveryReach` posture (`lan-only` / `private` / `public`); WAN peers
 traverse NAT via the opaque byte-pipe relay (HMAC-gated, payload-blind) and the
 rendezvous-by-presence path under the `public` posture. On connect, immediately
@@ -242,9 +242,9 @@ mapping; the exec domain governs only the `ExecStream`/`ExecStreamAck`/
 
 ### Capability frames (types 30 and 31)
 
-The `capabilities` domain runs any capability the node registers, over the connection the TLS handshake already authenticated. A `CapabilityRequest` body is an optional string (the signed capability token the caller presents for this request, as the JSON the management plane takes) and an opaque payload; a `CapabilityResponse` body is an opaque payload. Each payload is the JSON of one Herald frame (`docs/capability-reference.md` lists the capabilities): the client sends a list, call, start, subscribe, unsubscribe, operation, events or cancel frame, each carrying a request id the client chooses, and the node answers with frames that carry the same id. Any number of requests can be in flight on one connection, and a subscription answers with one frame per event and then an end frame.
+The `capabilities` domain runs any capability the node registers, over a connection that already proved its peer. A `CapabilityRequest` body is an optional string (the signed capability token the caller presents for this request, as the JSON the management plane takes) and an opaque payload; a `CapabilityResponse` body is an opaque payload. Each payload is the JSON of one Herald frame (`docs/capability-reference.md` lists the capabilities): the client sends a list, call, start, subscribe, unsubscribe, operation, events or cancel frame, each carrying a request id the client chooses, and the node answers with frames that carry the same id. Any number of requests can be in flight on one connection, and a subscription answers with one frame per event and then an end frame.
 
-The caller is the peer the mutual-TLS handshake named, fixed for the connection and never taken from a frame. On a relayed or hole-punched session the device id is asserted rather than proven, so a node refuses every capability frame there, as it refuses a management frame. A token is verified for the peer that presents it (issuer, expiry, revocation, bearer) and confers authority beside the peer's on-node grants, exactly as it does for a management request. A node that does not serve a registry does not advertise the domain, so a peer never sends it a frame; a node that only calls a peer's capabilities advertises nothing for it.
+The caller is the peer that the session's handshake proved, fixed for the connection and never taken from a frame. A token is verified for the peer that presents it (issuer, expiry, revocation, bearer) and confers authority beside the peer's on-node grants, exactly as it does for a management request. A node that does not serve a registry does not advertise the domain, so a peer never sends it a frame; a node that only calls a peer's capabilities advertises nothing for it.
 
 ### ClusterConfig (type 0) and the delta index exchange
 

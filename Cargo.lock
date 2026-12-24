@@ -691,6 +691,7 @@ dependencies = [
  "cascade-engine",
  "cascade-membership",
  "cascade-p2p",
+ "cascade-relay-server",
  "chrono",
  "dirs",
  "futures-util",
@@ -708,6 +709,7 @@ dependencies = [
  "tracing-subscriber",
  "wire-mesh-core",
  "wire-mesh-group",
+ "wire-mesh-wire",
 ]
 
 [[package]]
@@ -936,6 +938,7 @@ dependencies = [
  "hmac",
  "if-addrs",
  "mainline",
+ "quinn",
  "rcgen",
  "reqwest",
  "ring",

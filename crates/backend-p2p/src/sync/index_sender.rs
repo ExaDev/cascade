@@ -20,8 +20,8 @@ use cascade_p2p::protocol::{encode_message, encoded_file_info_len};
 use tokio::sync::Notify;
 
 use super::{
-    Arc, BepMessage, CallerAuthentication, Context, FileInfo, IndexEntry, IndexState, Result,
-    SyncEngine, debug, entry_to_file_info, mpsc, warn,
+    Arc, BepMessage, Context, FileInfo, IndexEntry, IndexState, Result, SyncEngine, debug,
+    entry_to_file_info, mpsc, warn,
 };
 
 /// Rows read from the index at a time while sending.
@@ -170,7 +170,6 @@ impl SyncEngine {
     pub(crate) fn start_index_sender(
         &self,
         peer_device_id: &str,
-        caller_auth: CallerAuthentication,
         index_states: &[IndexState],
         session: &Arc<IndexSession>,
     ) -> Result<()> {
@@ -183,10 +182,7 @@ impl SyncEngine {
         let peer = peer_device_id.to_string();
         let session = session.clone();
         self.spawn_tracked(async move {
-            if let Err(e) = engine
-                .run_index_sender(&peer, caller_auth, since, &session)
-                .await
-            {
+            if let Err(e) = engine.run_index_sender(&peer, since, &session).await {
                 warn!(
                     target: "cascade::backend::p2p",
                     peer = %peer,
@@ -257,7 +253,6 @@ impl SyncEngine {
     async fn run_index_sender(
         &self,
         peer_device_id: &str,
-        caller_auth: CallerAuthentication,
         since: u64,
         session: &IndexSession,
     ) -> Result<()> {
@@ -269,13 +264,7 @@ impl SyncEngine {
             // lands during the read wakes the next pass.
             written.borrow_and_update();
             let pass = self
-                .send_rows_after(
-                    peer_device_id,
-                    caller_auth,
-                    &mut cursor,
-                    &mut opened,
-                    session,
-                )
+                .send_rows_after(peer_device_id, &mut cursor, &mut opened, session)
                 .await?;
             let readable = match pass {
                 Pass::Closed => return Ok(()),
@@ -322,7 +311,6 @@ impl SyncEngine {
     async fn send_rows_after(
         &self,
         peer_device_id: &str,
-        caller_auth: CallerAuthentication,
         cursor: &mut u64,
         opened: &mut bool,
         session: &IndexSession,
@@ -356,7 +344,7 @@ impl SyncEngine {
                     && (!batch.is_empty() || !*opened)
                 {
                     let pass = self
-                        .flush_rows(peer_device_id, caller_auth, &mut batch, opened, session)
+                        .flush_rows(peer_device_id, &mut batch, opened, session)
                         .await;
                     if pass != Pass::Sent {
                         return Ok(pass);
@@ -378,7 +366,7 @@ impl SyncEngine {
         }
         if !batch.is_empty() || !*opened {
             let pass = self
-                .flush_rows(peer_device_id, caller_auth, &mut batch, opened, session)
+                .flush_rows(peer_device_id, &mut batch, opened, session)
                 .await;
             if pass != Pass::Sent {
                 return Ok(pass);
@@ -393,12 +381,11 @@ impl SyncEngine {
     async fn flush_rows(
         &self,
         peer_device_id: &str,
-        caller_auth: CallerAuthentication,
         batch: &mut Vec<FileInfo>,
         opened: &mut bool,
         session: &IndexSession,
     ) -> Pass {
-        if !self.data_access_for(peer_device_id, caller_auth).await.read {
+        if !self.data_access_for(peer_device_id).await.read {
             return Pass::Denied;
         }
         if self

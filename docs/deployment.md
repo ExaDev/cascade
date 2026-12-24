@@ -14,12 +14,12 @@ Neither component stores file content or metadata. They are coordination infrast
 The two components are independent. You can run either or both:
 
 - **Announce only** — peers can find each other's current addresses without the relay, then connect directly or via NAT hole-punching.
-- **Relay only** — peers can connect through the relay without the announce directory, as long as they already know each other's relay session IDs through some other means (manual config, gossip).
+- **Relay only** — peers can connect through the relay without the announce directory, as long as each is configured with the other's device ID and both with the same relay. They derive the relay session from the two device IDs and the folder.
 - **Both** — the typical setup for a WAN mesh. Peers announce their candidates to the Worker; when they want to reach an unknown peer they look up its candidates, try direct connection and hole-punching, and fall back to the relay if both fail.
 
 ## Security posture
 
-**The relay is a blind byte-pipe.** After the HMAC handshake it forwards already-encrypted bytes between peers and never inspects the payload. End-to-end TLS is established by the peers; the relay operator sees only ciphertext.
+**The relay is a blind byte-pipe.** After the HMAC handshake it forwards already-encrypted bytes between peers and never inspects the payload. The peers seal the session between themselves and prove their device IDs to each other, so the relay operator sees their certificates, how much they send and when, and otherwise only ciphertext.
 
 **The announce directory is a blind carrier of self-certifying blobs.** The Worker stores and serves signed candidate sets verbatim. It never validates the signature — the *looking-up peer* does that on read. The Worker gates *writers* with an HMAC write-auth tag so only peers with the shared secret may register candidates. The stored blob being self-certifying means a compromised Worker cannot forge reachability — it can only serve stale blobs, which the verifying peer's signature check will reject.
 
@@ -110,7 +110,7 @@ curl http://relay.example.com:9998/health
 
 ## Pointing cascade at the infrastructure
 
-Set the exposure posture to `public` and configure the announce server and relay endpoints in each device's P2P backend config. The posture must be `public` for announce-server discovery and relay to activate; the default is `private` (LAN only).
+Configure the announce server and relay endpoints in each device's P2P backend config. The relay works at the default posture, `private`. Announce-server discovery needs `public`. A peer that cannot be dialled directly is met at the first relay in `relay_endpoints` that answers, so list the same relays in the same order on every device.
 
 ```toml
 # ~/.config/cascade/backends/my-p2p-folder.toml

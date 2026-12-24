@@ -150,12 +150,20 @@ impl PeerCertificate {
     ///
     /// [`DeviceKeyError::MalformedCertificate`] when it is no certificate, or its key is in neither encoding.
     pub fn from_pem(pem: &str) -> Result<Self, DeviceKeyError> {
+        Self::from_der(&pem_certificate_to_der(pem)?)
+    }
+
+    /// Reads a DER certificate, as [`DeviceIdentity::cert_der`] gives it. It proves nothing about who sent it: whoever did must still show they hold its key.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_pem`].
+    pub fn from_der(der: &[u8]) -> Result<Self, DeviceKeyError> {
         const UNCOMPRESSED_POINT: u8 = 0x04;
-        let der = pem_certificate_to_der(pem)?;
-        let public_key = certificate_public_key_point(&der)?;
+        let public_key = certificate_public_key_point(der)?;
         match (public_key.len(), public_key.first()) {
             (65, Some(&UNCOMPRESSED_POINT)) | (32, _) => Ok(Self {
-                device_id: derive_device_id(&der),
+                device_id: derive_device_id(der),
                 public_key,
             }),
             _ => Err(DeviceKeyError::MalformedCertificate),

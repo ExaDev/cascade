@@ -23,13 +23,13 @@ does not expose a hook to influence connection behaviour from this signal."
 
 A relay transport exists too —
 [`crates/p2p/src/relay.rs`](../crates/p2p/src/relay.rs) is a WebSocket
-byte-pipe that tunnels TLS-wrapped BEP frames between two endpoints, and
+byte-pipe between two endpoints, and
 `crates/relay-server/` carries the matching server. The `SyncEngine`
-drives `RelayClient::connect_with_secret` once `decide_connectivity`
-picks the `Relay` strategy, authenticating against the server with the
-configured shared HMAC secret; the post-relay BEP transport upgrade
-(running a real BEP session over the tunnel) lives with the post-punch
-upgrade in a future round.
+authenticates against the server with the configured shared HMAC secret and
+runs a sealed session through it
+([`sealed.rs`](../crates/backend-p2p/src/sealed.rs)). A session over a punched
+socket runs on QUIC ([`punched.rs`](../crates/p2p/src/punched.rs)). Both prove
+the peer's device id before the session starts.
 
 ## NAT taxonomy
 
@@ -189,9 +189,9 @@ relay extends no trust. A volunteer pool changes the funding model, raises a
 governance question, and should wait until users ask for it. For users with
 no public-IP device, the recommended path is a $5 VPS.
 
-Security is straightforward because the relay never holds plaintext: TLS
-terminates between the two endpoints, and the relay framing
-([`relay.rs:82-114`](../crates/p2p/src/relay.rs)) carries opaque bytes.
+Security is straightforward because the relay never holds plaintext: the two
+endpoints seal the session between themselves, and the relay
+([`relay.rs`](../crates/p2p/src/relay.rs)) carries opaque bytes.
 Operators see traffic shape but not content. Rate-limiting and per-target
 quotas live on the relay server.
 

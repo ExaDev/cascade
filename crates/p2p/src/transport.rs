@@ -1,52 +1,21 @@
 //! Unified frame-level transport for BEP message exchange.
 //!
-//! BEP messages are produced by [`crate::protocol::encode_message`] as
-//! complete length-prefixed byte frames: the first four bytes carry the
-//! body length and the remainder is the encoded message body. Three
-//! lower-level wire technologies need to carry those frames in this
-//! workspace:
+//! BEP messages are produced by [`crate::protocol::encode_message`] as complete length-prefixed byte frames: the first four bytes carry the body length and the remainder is the encoded message body. The [`Transport`] trait carries them over whatever connects two peers, so the BEP session loop does not need to know which it is:
 //!
-//! - direct TLS over TCP (via [`tokio_rustls::TlsStream`]),
-//! - WebSocket-via-relay (via [`crate::relay::RelayConnection`]),
-//! - UDP after a successful hole punch (via the socket owned by
-//!   [`crate::traversal::UdpPunchTransport`]).
+//! - direct TLS over TCP ([`TlsTransport`]),
+//! - QUIC over a UDP socket that a hole punch opened ([`crate::punched::PunchedTransport`]),
+//! - a WebSocket through a relay ([`RelayTransport`]), whose frames the relay can read. A session is therefore sealed before it is run over one.
 //!
-//! The [`Transport`] trait unifies the three so the BEP session loop
-//! does not need to know which underlying technology is in play. Each
-//! adapter splits into a [`TransportReader`] / [`TransportWriter`] pair
-//! so the session can drive a concurrent reader task and a writer task
-//! independently — the existing direct-TLS path already follows that
-//! pattern and the new relay/UDP paths match it.
+//! Each adapter splits into a [`TransportReader`] / [`TransportWriter`] pair so the session can drive a concurrent reader task and a writer task independently.
 //!
-//! `Transport` operates at the frame level, not the byte level. Each
-//! [`TransportWriter::send_frame`] call sends one complete BEP frame
-//! and each [`TransportReader::recv_frame`] call returns one complete
-//! BEP frame. Datagram-oriented adapters (relay, UDP) map one frame
-//! to one underlying message; the stream-oriented TLS adapter reads
-//! the length prefix and assembles the body into a single buffer
-//! before returning. Either way the [`crate::framed::FramedSession`]
-//! wrapper above this trait can drive a session over any of them.
-//!
-//! ## Why frame-level, not byte-level
-//!
-//! `AsyncRead + AsyncWrite` would be the obvious unification, but it
-//! does not fit relay or UDP. Both are datagram-oriented and have
-//! their own message boundaries: a relay binary frame is one BEP
-//! message, and a UDP datagram is one BEP message. Forcing
-//! byte-stream semantics on top would mean re-splitting a stream the
-//! lower layer already split — wasted work and a fertile source of
-//! framing bugs (split BEP frames across datagram boundaries, etc).
-//! Working at the frame level keeps the abstraction honest.
-
-use std::net::SocketAddr;
-use std::sync::Arc;
+//! `Transport` operates at the frame level, not the byte level, because a relay message already has boundaries of its own: re-splitting a stream the lower layer already split would be wasted work and a source of framing bugs. An adapter over a byte stream ([`StreamFrameReader`], [`StreamFrameWriter`]) reads the length prefix and assembles the body before it returns the frame.
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::net::TcpStream;
 use tokio_rustls::TlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -83,8 +52,6 @@ pub trait TransportWriter: Send {
     /// Shut down the write side of the underlying transport.
     ///
     /// Best-effort: callers treat shutdown errors as informational.
-    /// Datagram-oriented transports (UDP, relay-via-drop) are
-    /// expected to no-op here.
     async fn shutdown(&mut self) -> Result<()>;
 }
 
@@ -93,8 +60,7 @@ pub trait TransportWriter: Send {
 ///
 /// Implementations carry one [`crate::protocol::encode_message`]-shaped
 /// frame per call. The pair of halves can be driven concurrently from
-/// separate tasks — the direct-TLS session loop already does this,
-/// and the new relay/UDP paths follow the same shape.
+/// separate tasks, which the session loop relies on.
 pub trait Transport: Send {
     /// Reader half type.
     type Reader: TransportReader + Send + 'static;
@@ -129,32 +95,39 @@ impl TlsTransport {
 }
 
 impl Transport for TlsTransport {
-    type Reader = TlsTransportReader;
-    type Writer = TlsTransportWriter;
+    type Reader = StreamFrameReader<ReadHalf<TlsStream<TcpStream>>>;
+    type Writer = StreamFrameWriter<WriteHalf<TlsStream<TcpStream>>>;
 
     fn split(self) -> (Self::Reader, Self::Writer) {
         let (reader, writer) = tokio::io::split(self.stream);
         (
-            TlsTransportReader { inner: reader },
-            TlsTransportWriter { inner: writer },
+            StreamFrameReader::new(reader),
+            StreamFrameWriter::new(writer),
         )
     }
 }
 
-/// Read half of [`TlsTransport`].
+/// Reads BEP frames off a byte stream, such as the read half of a TLS or QUIC stream.
 #[derive(Debug)]
-pub struct TlsTransportReader {
-    inner: ReadHalf<TlsStream<TcpStream>>,
+pub struct StreamFrameReader<R> {
+    inner: R,
+}
+
+impl<R> StreamFrameReader<R> {
+    /// Read frames from `inner`, which must be at the start of one.
+    pub const fn new(inner: R) -> Self {
+        Self { inner }
+    }
 }
 
 #[async_trait]
-impl TransportReader for TlsTransportReader {
+impl<R: AsyncRead + Unpin + Send> TransportReader for StreamFrameReader<R> {
     async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>> {
         let mut len_buf = [0u8; 4];
         match self.inner.read_exact(&mut len_buf).await {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e).context("reading TLS BEP frame length"),
+            Err(e) => return Err(e).context("reading BEP frame length"),
         }
         let body_len = u32::from_be_bytes(len_buf) as usize;
         if body_len > MAX_FRAME_BODY {
@@ -166,25 +139,37 @@ impl TransportReader for TlsTransportReader {
         self.inner
             .read_exact(body)
             .await
-            .context("reading TLS BEP frame body")?;
+            .context("reading BEP frame body")?;
         Ok(Some(frame))
     }
 }
 
-/// Write half of [`TlsTransport`].
+/// Writes BEP frames to a byte stream, such as the write half of a TLS or QUIC stream.
 #[derive(Debug)]
-pub struct TlsTransportWriter {
-    inner: WriteHalf<TlsStream<TcpStream>>,
+pub struct StreamFrameWriter<W> {
+    inner: W,
+}
+
+impl<W> StreamFrameWriter<W> {
+    /// Write frames to `inner`.
+    pub const fn new(inner: W) -> Self {
+        Self { inner }
+    }
+
+    /// The stream the frames go to.
+    pub const fn get_ref(&self) -> &W {
+        &self.inner
+    }
 }
 
 #[async_trait]
-impl TransportWriter for TlsTransportWriter {
+impl<W: AsyncWrite + Unpin + Send> TransportWriter for StreamFrameWriter<W> {
     async fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
         self.inner
             .write_all(frame)
             .await
-            .context("writing TLS BEP frame")?;
-        self.inner.flush().await.context("flushing TLS BEP frame")?;
+            .context("writing BEP frame")?;
+        self.inner.flush().await.context("flushing BEP frame")?;
         Ok(())
     }
 
@@ -192,7 +177,7 @@ impl TransportWriter for TlsTransportWriter {
         self.inner
             .shutdown()
             .await
-            .context("shutting down TLS transport")
+            .context("shutting down the stream")
     }
 }
 
@@ -297,163 +282,6 @@ impl TransportWriter for RelayTransportWriter {
     }
 }
 
-// ── UDP adapter (post-punch) ──
-
-/// Adapter wrapping a punched UDP flow as a [`Transport`].
-///
-/// After a successful hole punch the caller holds the bound
-/// [`UdpSocket`] (via [`crate::traversal::UdpPunchTransport`]) and the
-/// peer's confirmed [`SocketAddr`]. The adapter sends each BEP frame
-/// as one UDP datagram and matches each inbound datagram from the
-/// remote address back to one BEP frame.
-///
-/// Datagrams from any other source are silently discarded — a real
-/// post-punch flow may pick up stray traffic from other peers or
-/// stale probes on the same bound port, and aborting the session on
-/// the first stray packet would be brittle. Datagrams from the
-/// matching source whose declared length does not match their actual
-/// size are also discarded — a malformed frame from the right peer
-/// is still better treated as "ignore and continue" than "tear down
-/// the session". A `body_len` over [`MAX_FRAME_BODY`] is rejected
-/// as a defence against allocation amplification.
-///
-/// Note: BEP frames exceeding the UDP MTU (~1472 bytes on a typical
-/// Ethernet link, ~9000 bytes on jumbo frames) will be fragmented at
-/// the IP layer, and any fragment loss drops the whole datagram. This
-/// adapter is suitable for control traffic and small block transfers;
-/// production deployments that need large block transfer over a
-/// punched flow are expected to layer a reliable stream on top in a
-/// later round (QUIC or DTLS+SCTP). The trait surface does not
-/// change.
-#[derive(Debug)]
-pub struct UdpFlowTransport {
-    socket: Arc<UdpSocket>,
-    remote: SocketAddr,
-}
-
-impl UdpFlowTransport {
-    /// Wrap the punched flow's socket and confirmed remote endpoint.
-    ///
-    /// Both arguments come from the [`crate::traversal::EstablishedFlow`]
-    /// the hole-punch state machine returns plus the
-    /// [`crate::traversal::UdpPunchTransport`] the caller drove the
-    /// state machine over.
-    #[must_use]
-    pub const fn new(socket: Arc<UdpSocket>, remote: SocketAddr) -> Self {
-        Self { socket, remote }
-    }
-}
-
-impl Transport for UdpFlowTransport {
-    type Reader = UdpFlowTransportReader;
-    type Writer = UdpFlowTransportWriter;
-
-    fn split(self) -> (Self::Reader, Self::Writer) {
-        (
-            UdpFlowTransportReader {
-                socket: Arc::clone(&self.socket),
-                remote: self.remote,
-            },
-            UdpFlowTransportWriter {
-                socket: self.socket,
-                remote: self.remote,
-            },
-        )
-    }
-}
-
-/// Read half of [`UdpFlowTransport`].
-#[derive(Debug)]
-pub struct UdpFlowTransportReader {
-    socket: Arc<UdpSocket>,
-    remote: SocketAddr,
-}
-
-#[async_trait]
-impl TransportReader for UdpFlowTransportReader {
-    async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>> {
-        let mut buf = vec![0u8; 4 + MAX_FRAME_BODY];
-        loop {
-            let (read, from) = self
-                .socket
-                .recv_from(&mut buf)
-                .await
-                .context("receiving UDP BEP frame")?;
-            if from != self.remote {
-                tracing::trace!(
-                    %from,
-                    expected = %self.remote,
-                    "discarding UDP datagram from unexpected source",
-                );
-                continue;
-            }
-            if read < 4 {
-                tracing::trace!(
-                    bytes = read,
-                    "discarding short UDP datagram (no frame length prefix)",
-                );
-                continue;
-            }
-            // The buffer is sized to `4 + MAX_FRAME_BODY`, so the
-            // `..4` and `..read` slices are trivially in bounds — but
-            // express the extraction via `split_at` so the
-            // workspace's `indexing_slicing` lint accepts the code
-            // without an allow escape.
-            let (header_slice, _rest) = buf.split_at(4);
-            let mut len_buf = [0u8; 4];
-            len_buf.copy_from_slice(header_slice);
-            let body_len = u32::from_be_bytes(len_buf) as usize;
-            if body_len > MAX_FRAME_BODY {
-                anyhow::bail!(
-                    "UDP BEP frame body length {body_len} exceeds limit {MAX_FRAME_BODY}",
-                );
-            }
-            let expected = 4 + body_len;
-            if read != expected {
-                tracing::trace!(
-                    actual = read,
-                    expected,
-                    "discarding UDP datagram whose length header does not match its size",
-                );
-                continue;
-            }
-            let (frame_slice, _tail) = buf.split_at(read);
-            return Ok(Some(frame_slice.to_vec()));
-        }
-    }
-}
-
-/// Write half of [`UdpFlowTransport`].
-#[derive(Debug)]
-pub struct UdpFlowTransportWriter {
-    socket: Arc<UdpSocket>,
-    remote: SocketAddr,
-}
-
-#[async_trait]
-impl TransportWriter for UdpFlowTransportWriter {
-    async fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
-        let sent = self
-            .socket
-            .send_to(frame, self.remote)
-            .await
-            .with_context(|| format!("sending UDP BEP frame to {}", self.remote))?;
-        if sent != frame.len() {
-            anyhow::bail!(
-                "short UDP BEP frame write: sent {sent} of {} bytes",
-                frame.len()
-            );
-        }
-        Ok(())
-    }
-
-    async fn shutdown(&mut self) -> Result<()> {
-        // UDP has no graceful shutdown — drop the socket reference and
-        // let the OS reclaim the binding when the last clone is gone.
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
@@ -550,65 +378,6 @@ mod tests {
         drop(a_w);
         let got = b_r.recv_frame().await.unwrap();
         assert!(got.is_none(), "expected None on clean EOF");
-    }
-
-    /// `UdpFlowTransport` round-trips a frame on loopback. The remote
-    /// address filter must accept the matching peer and discard any
-    /// datagram from a third party. We do not synthesise a third-
-    /// party packet here — the dedicated test below covers that —
-    /// but this exercises the happy path end-to-end with a real UDP
-    /// stack.
-    #[tokio::test]
-    async fn udp_flow_round_trips_one_frame() {
-        let a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let a_addr = a.local_addr().unwrap();
-        let b_addr = b.local_addr().unwrap();
-        let a_t = UdpFlowTransport::new(a, b_addr);
-        let b_t = UdpFlowTransport::new(b, a_addr);
-        let (_a_r, mut a_w) = a_t.split();
-        let (mut b_r, _b_w) = b_t.split();
-
-        let frame = build_synthetic_frame(b"ping payload");
-        a_w.send_frame(&frame).await.unwrap();
-        let got = b_r.recv_frame().await.unwrap().unwrap();
-        assert_eq!(got, frame);
-    }
-
-    /// A datagram from an unexpected source must be silently discarded;
-    /// the next datagram from the correct source must still arrive.
-    /// Without the filter, the session would receive frames from any
-    /// peer that happens to send to the same bound port.
-    #[tokio::test]
-    async fn udp_flow_filters_stray_source() {
-        let a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let stray = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let a_addr = a.local_addr().unwrap();
-        let b_addr = b.local_addr().unwrap();
-
-        let b_t = UdpFlowTransport::new(b, a_addr);
-        let (mut b_r, _b_w) = b_t.split();
-        let stray_frame = build_synthetic_frame(b"stray");
-        let real_frame = build_synthetic_frame(b"real");
-        // Send the stray first so it is on the queue before the real
-        // frame arrives.
-        stray.send_to(&stray_frame, b_addr).await.unwrap();
-        a.send_to(&real_frame, b_addr).await.unwrap();
-
-        let got = b_r.recv_frame().await.unwrap().unwrap();
-        assert_eq!(got, real_frame, "the stray frame must be discarded");
-    }
-
-    /// Build a length-prefixed payload that resembles the on-wire
-    /// shape `encode_message` produces — the prefix is the body
-    /// length, the body is arbitrary bytes for this test.
-    fn build_synthetic_frame(body: &[u8]) -> Vec<u8> {
-        let mut frame = Vec::with_capacity(4 + body.len());
-        let len = u32::try_from(body.len()).unwrap();
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(body);
-        frame
     }
 
     /// `RelayTransport` wraps a real WebSocket pair and round-trips a

@@ -89,7 +89,7 @@ impl BlockFetchCounters {
 
     fn note_failure(&self, failure: PeerFetchFailure) {
         let counter = match failure {
-            PeerFetchFailure::Empty { .. } => &self.empty_answers,
+            PeerFetchFailure::Empty => &self.empty_answers,
             PeerFetchFailure::TimedOut => &self.timed_out,
             _ => return,
         };

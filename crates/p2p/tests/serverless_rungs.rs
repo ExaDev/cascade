@@ -57,7 +57,7 @@ use cascade_p2p::framed::{FramedPeer, FramedSession};
 use cascade_p2p::identity::DeviceIdentity;
 use cascade_p2p::nat::server_reflexive_candidate_from_addr;
 use cascade_p2p::protocol::{BepMessage, decode_message, encode_message};
-use cascade_p2p::transport::UdpFlowTransport;
+use cascade_p2p::punched::PunchedTransport;
 use cascade_p2p::traversal::{
     CandidatePair, ConnectivityStrategy, NatType, PeerRelay, PunchConfig, RelayRoute,
     SyncPunchAgreement, SystemClock, UdpPunchTransport, decide_connectivity, run_hole_punch,
@@ -284,11 +284,9 @@ async fn run_punch_peer(role: &str) -> bool {
             return false;
         }
     };
-    let socket = punch.socket();
-
     // peer-as-STUN: send a Ping to the hub and read back its observation of
     // our NAT-mapped source. Zero STUN servers — the hub is a peer.
-    let Some(observed) = observe_reflexive(&socket, hub_udp).await else {
+    let Some(observed) = observe_reflexive(punch.socket(), hub_udp).await else {
         eprintln!("{role}: reflexive observation failed");
         return false;
     };
@@ -350,7 +348,7 @@ async fn run_punch_peer(role: &str) -> bool {
     };
 
     let pair = CandidatePair {
-        local: socket.local_addr().expect("local addr"),
+        local: punch.local_addr().expect("local addr"),
         remote,
     };
     let config = PunchConfig::new(
@@ -371,8 +369,34 @@ async fn run_punch_peer(role: &str) -> bool {
 
     // Transfer a block over the punched UDP flow. peer-a requests; peer-b
     // serves. The flow's confirmed remote is what we send to.
-    let transport = UdpFlowTransport::new(socket, flow.remote);
+    let partner_role = if role == "punch-a" {
+        "punch-b"
+    } else {
+        "punch-a"
+    };
+    let own = punch_identity(role);
+    let expected = punch_identity(partner_role).device_id;
+    let transport = match PunchedTransport::establish(
+        punch.into_socket(),
+        flow.remote,
+        &own,
+        &expected,
+    )
+    .await
+    {
+        Ok(transport) => transport,
+        Err(err) => {
+            eprintln!("{role}: securing the punched flow failed: {err:#}");
+            return false;
+        }
+    };
     block_exchange_over_session(role == "punch-a", FramedSession::new(transport)).await
+}
+
+/// The identity `role` proves to its partner over the punched flow, which the orchestrator saved beside the shared one.
+fn punch_identity(role: &str) -> DeviceIdentity {
+    let dir = std::env::var(IDENTITY_DIR_ENV).expect("identity dir in environment");
+    DeviceIdentity::load(&std::path::Path::new(&dir).join(role)).expect("loading punch identity")
 }
 
 /// What the partner advertised during the hub rendezvous.
@@ -1109,6 +1133,12 @@ fn peer_as_stun_then_hole_punch() {
     let identity = DeviceIdentity::generate().expect("generate identity");
     let id_dir = tempfile::tempdir().expect("identity tempdir");
     identity.save(id_dir.path()).expect("save shared identity");
+    for role in ["punch-a", "punch-b"] {
+        DeviceIdentity::generate()
+            .expect("generate punch identity")
+            .save(&id_dir.path().join(role))
+            .expect("save punch identity");
+    }
     let id_dir_str = id_dir.path().to_string_lossy().into_owned();
 
     let (mut hub, ports) = spawn_hub(TEST_PEER_AS_STUN, "stun-hub", &id_dir_str);

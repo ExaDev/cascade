@@ -45,6 +45,7 @@ mod holdings;
 pub mod index;
 mod lan_listen;
 pub mod peer_relay;
+mod sealed;
 pub mod sync;
 
 use std::path::{Path, PathBuf};
@@ -808,11 +809,7 @@ impl P2pBackend {
     /// DHT). The transport is the same TLS-direct dial the data plane uses; this
     /// method never opens a parallel transport.
     ///
-    /// The connection must reach the management plane over a TLS-verified
-    /// session — the managed node refuses a `ManageRequest` on a relayed or
-    /// post-hole-punch session whose peer identity is merely asserted on the
-    /// wire — so this method connects directly via the dial ladder rather than
-    /// the strategy chooser that may select a relay.
+    /// A session the data plane already has to the device is used, whichever way it goes: every session has proved its peer's device id. Without one the device is dialled directly.
     ///
     /// An authorisation denial on the managed node surfaces inside the returned
     /// `Ok(ManageResult::Err { kind: Unauthorised, .. })`; a transport failure
@@ -825,7 +822,7 @@ impl P2pBackend {
         scope: ManageScope,
         token: Option<String>,
     ) -> Result<ManageResult> {
-        self.ensure_verified_session(device_id).await?;
+        self.ensure_session(device_id).await?;
         self.sync
             .send_manage_request(device_id, command, scope, token)
             .await
@@ -842,33 +839,20 @@ impl P2pBackend {
         &self,
         device_id: &str,
     ) -> Result<crate::sync::CapabilityChannel> {
-        self.ensure_verified_session(device_id).await?;
+        self.ensure_session(device_id).await?;
         self.sync
             .open_capability_channel(device_id)
             .await
             .with_context(|| format!("opening a capability channel to {device_id}"))
     }
 
-    /// Make sure a session to `device_id` exists whose peer identity the mutual
-    /// TLS handshake proved, dialling a fresh direct one when it does not.
-    async fn ensure_verified_session(&self, device_id: &str) -> Result<()> {
-        // Reuse an existing session only when it is TLS-verified — the data
-        // plane may already hold a connection to this device, but a relayed or
-        // post-hole-punch session asserts the peer's device id on the wire
-        // without an end-to-end TLS handshake, so the managed node refuses a
-        // ManageRequest on it (see `handle_manage_request`). Reusing such a
-        // session would earn a spurious unauthorised denial — the exact NAT
-        // case this feature is most needed in — so when no *verified* session
-        // exists we dial a fresh direct one over the TLS ladder.
-        if !self.sync.has_verified_peer(device_id).await {
+    /// Make sure a session to `device_id` exists, dialling a direct one when it does not.
+    async fn ensure_session(&self, device_id: &str) -> Result<()> {
+        if !self.sync.has_peer(device_id).await {
             let address = self
                 .resolve_remote_address(device_id)
                 .await
                 .with_context(|| format!("resolving management target {device_id}"))?;
-            // The managed node only honours management commands from a
-            // TLS-verified peer, so trust the device and dial it directly over
-            // the TCP+TLS ladder rather than the strategy chooser that might
-            // route through a relay (which the managed node refuses).
             self.sync.trust(device_id.to_owned()).await;
             self.sync
                 .connect_to(crate::sync::Peer {
@@ -1025,20 +1009,12 @@ impl P2pBackend {
         discovery
     }
 
-    /// Wait for a *TLS-verified* session to `device_id` to register in the peer
-    /// map.
+    /// Wait for a session to `device_id` to register in the peer map.
     ///
     /// [`SyncEngine::connect_to`] completes the TLS handshake then spawns the
     /// session loop, which registers the peer handle asynchronously. Poll until
-    /// the *verified* handle appears (so a following management request finds a
-    /// session the managed node will honour) or the bounded wait elapses,
-    /// failing loudly rather than racing the send against session setup.
-    ///
-    /// Waiting on the verified flavour rather than any session is deliberate: a
-    /// stale relay or post-hole-punch session for the same device id could
-    /// already be registered, and a management request on that would be refused.
-    /// The direct dial just started replaces it with a verified session, so this
-    /// waits for that replacement specifically.
+    /// the handle appears or the bounded wait elapses, failing loudly rather
+    /// than racing the send against session setup.
     async fn await_session(&self, device_id: &str) -> Result<()> {
         // The handshake plus first registration is sub-second on a direct dial;
         // poll a short interval up to a bounded total so a wedged setup fails
@@ -1046,7 +1022,7 @@ impl P2pBackend {
         let poll_interval = std::time::Duration::from_millis(50);
         let max_waits = SESSION_REGISTER_TIMEOUT.as_millis() / poll_interval.as_millis();
         for _ in 0..max_waits {
-            if self.sync.has_verified_peer(device_id).await {
+            if self.sync.has_peer(device_id).await {
                 return Ok(());
             }
             tokio::time::sleep(poll_interval).await;
@@ -1531,11 +1507,11 @@ impl Backend for P2pBackend {
     }
 }
 
-/// Retry loop: try to keep an outbound BEP connection to `peer` up.
+/// Retry loop: keep a session to `peer` up, directly if possible and through a relay if not.
 ///
-/// `connect_to` returns immediately after spawning the session; if the
-/// session ends (e.g. the peer crashed or the network blipped), our
-/// peer table loses the entry and we should try again. The 5s back-off
+/// The direct dial comes first. A peer that cannot be dialled is met at an operated relay instead ([`SyncEngine::connect_through_relay`]), for as long as the direct dial keeps failing: it is tried again on every tick, and a direct session takes a relayed one's place.
+///
+/// Dialling returns once the session is spawned, and a session that ends leaves the peer table, so the next tick dials again. The 5s back-off
 /// is enough to avoid busy-looping on a sustained outage and short
 /// enough to recover quickly from a transient one.
 ///
@@ -1550,33 +1526,26 @@ async fn keep_peer_connected(
     mut cancel: tokio::sync::watch::Receiver<bool>,
 ) {
     let peer_id = peer.device_id.clone();
-    let peer_addr_raw = peer.address.clone();
     loop {
         if *cancel.borrow() {
             return;
         }
-        let already = sync.has_peer(&peer_id).await;
-        if !already {
-            match resolve_first(&peer_addr_raw).await {
-                Ok(addr) => {
-                    if let Err(e) = sync
-                        .connect_to(crate::sync::Peer {
-                            device_id: peer.device_id.clone(),
-                            address: addr,
-                        })
-                        .await
-                    {
-                        tracing::debug!(
-                            target: "cascade::backend::p2p",
-                            "peer {peer_id} not reachable at {addr}: {e:#}; retrying",
-                        );
-                    }
-                }
+        if !sync.has_direct_peer(&peer_id).await {
+            match tokio::time::timeout(DIRECT_DIAL_TIMEOUT, dial(&sync, &peer))
+                .await
+                .context("the direct dial timed out")
+                .flatten()
+            {
+                Ok(()) => {}
                 Err(e) => {
                     tracing::debug!(
                         target: "cascade::backend::p2p",
-                        "peer {peer_id} address `{peer_addr_raw}` did not resolve: {e:#}; retrying",
+                        "peer {peer_id} not reachable at `{}`: {e:#}",
+                        peer.address,
                     );
+                    if !sync.has_peer(&peer_id).await {
+                        sync.connect_through_relay(&peer_id).await;
+                    }
                 }
             }
         }
@@ -1589,6 +1558,19 @@ async fn keep_peer_connected(
             }
         }
     }
+}
+
+/// How long one direct dial may take. A firewall that drops the packets gives no answer, and the operating system would wait minutes for one before the relay got its turn.
+const DIRECT_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Resolve `peer`'s address and dial it directly.
+async fn dial(sync: &SyncEngine, peer: &ConfiguredPeer) -> Result<()> {
+    let address = resolve_first(&peer.address).await?;
+    sync.connect_to(crate::sync::Peer {
+        device_id: peer.device_id.clone(),
+        address,
+    })
+    .await
 }
 
 /// Detect the local `NAT` type via STUN and persist it on `sync`.
@@ -1941,7 +1923,7 @@ async fn discovery_listen_loop(
     .await;
 }
 
-/// Connect to every peer in `peers` that is trusted, is not this device (multicast loopback delivers our own announcement back) and has no session yet.
+/// Connect to every peer in `peers` that is trusted, is not this device (multicast loopback delivers our own announcement back) and has no direct session yet. One met through a relay moves to the LAN.
 async fn connect_to_lan_peers(
     sync: &SyncEngine,
     peers: Vec<cascade_p2p::discovery::DiscoveredPeer>,
@@ -1953,7 +1935,7 @@ async fn connect_to_lan_peers(
         if !sync.is_trusted(&peer.device_id).await {
             continue;
         }
-        if sync.has_peer(&peer.device_id).await {
+        if sync.has_direct_peer(&peer.device_id).await {
             continue;
         }
         if let Err(e) = sync

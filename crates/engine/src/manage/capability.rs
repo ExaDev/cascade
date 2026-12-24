@@ -42,13 +42,10 @@ pub trait CapabilitySession: Send + Sync {
 pub trait CapabilityService: Send + Sync {
     /// Open a session for `peer`.
     ///
-    /// `verified` says whether the transport proved the peer's device id with
-    /// the mutual-TLS handshake. An unverified id is only a claim made on the
-    /// wire, so the session must refuse every frame instead of acting on it.
+    /// `peer` is the device id the transport proved: a session never starts on a claim.
     fn open(
         &self,
         peer: &DeviceId,
-        verified: bool,
         answers: Arc<dyn CapabilityAnswers>,
     ) -> Arc<dyn CapabilitySession>;
 }

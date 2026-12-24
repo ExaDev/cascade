@@ -166,13 +166,13 @@ async fn daemon_wired_node_accepts_authorised_management_over_the_wire() {
         .unwrap();
 
     for _ in 0..200 {
-        if manager.has_verified_peer(&node_id).await {
+        if manager.has_peer(&node_id).await {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(
-        manager.has_verified_peer(&node_id).await,
+        manager.has_peer(&node_id).await,
         "manager never established a TLS-verified session with the node",
     );
 

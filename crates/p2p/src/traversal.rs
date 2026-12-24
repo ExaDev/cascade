@@ -32,7 +32,6 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -599,6 +598,9 @@ fn relay_or_punch(
 /// trip the state machine.
 const PROBE_PAYLOAD_LEN: usize = 8;
 
+/// Room for any datagram an Ethernet path carries in one piece.
+const MAX_DATAGRAM_LEN: usize = 1500;
+
 /// Production [`PunchTransport`] backed by a `tokio` `UdpSocket`.
 ///
 /// Each instance owns one bound socket. Probes carry an `8`-byte
@@ -607,13 +609,10 @@ const PROBE_PAYLOAD_LEN: usize = 8;
 /// [`io::ErrorKind::TimedOut`] so the state machine treats it the same
 /// as a missed burst.
 ///
-/// The socket is wrapped in [`Arc`] so the same transport can be cloned
-/// across tasks if the caller needs concurrent receive loops. Tokio's
-/// `UdpSocket` permits concurrent `send_to` and `recv_from` against the
-/// same handle.
-#[derive(Debug, Clone)]
+/// The socket is the one the punched flow then runs on: see [`Self::into_socket`].
+#[derive(Debug)]
 pub struct UdpPunchTransport {
-    socket: Arc<UdpSocket>,
+    socket: UdpSocket,
 }
 
 impl UdpPunchTransport {
@@ -627,9 +626,7 @@ impl UdpPunchTransport {
     /// Propagates the underlying [`io::Error`] from `UdpSocket::bind`.
     pub async fn bind(local: SocketAddr) -> io::Result<Self> {
         let socket = UdpSocket::bind(local).await?;
-        Ok(Self {
-            socket: Arc::new(socket),
-        })
+        Ok(Self { socket })
     }
 
     /// Local address the operating system assigned.
@@ -645,17 +642,16 @@ impl UdpPunchTransport {
         self.socket.local_addr()
     }
 
-    /// Shared handle to the underlying [`UdpSocket`].
-    ///
-    /// Exposed so a successful hole-punch attempt can hand the bound
-    /// socket to a higher-layer transport (see
-    /// [`crate::transport::UdpFlowTransport`]) without reopening it.
-    /// Tokio's `UdpSocket` supports concurrent `send_to` and
-    /// `recv_from` on the same handle, so passing the `Arc` is
-    /// preferable to draining the punch transport.
+    /// The underlying [`UdpSocket`], for traffic that has to come from the same NAT mapping as the probes.
     #[must_use]
-    pub fn socket(&self) -> Arc<UdpSocket> {
-        Arc::clone(&self.socket)
+    pub const fn socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+
+    /// Give up punching and hand over the bound socket, so that [`crate::punched::PunchedTransport`] can use the mapping the punch opened.
+    #[must_use]
+    pub fn into_socket(self) -> UdpSocket {
+        self.socket
     }
 }
 
@@ -695,7 +691,8 @@ impl PunchTransport for UdpPunchTransport {
                 ));
             }
 
-            let mut buf = [0u8; PROBE_PAYLOAD_LEN];
+            // Larger than a probe, so that a longer datagram shows its length: the peer may finish the punch first and send its first QUIC packet while this side still waits for a probe.
+            let mut buf = [0u8; MAX_DATAGRAM_LEN];
             let recv = timeout(remaining, self.socket.recv_from(&mut buf)).await;
             let (read, from) = match recv {
                 Ok(result) => result?,
@@ -704,7 +701,10 @@ impl PunchTransport for UdpPunchTransport {
                 }
             };
 
-            if read != PROBE_PAYLOAD_LEN {
+            let probe = buf
+                .get(..read)
+                .and_then(|datagram| <[u8; PROBE_PAYLOAD_LEN]>::try_from(datagram).ok());
+            let Some(probe) = probe else {
                 // Non-probe traffic on the same port — discard and
                 // keep waiting against the same deadline. Logged at
                 // `trace` so a debugger can see how much stray traffic
@@ -716,9 +716,9 @@ impl PunchTransport for UdpPunchTransport {
                     "discarding non-probe packet"
                 );
                 continue;
-            }
+            };
 
-            let nonce = u64::from_be_bytes(buf);
+            let nonce = u64::from_be_bytes(probe);
             return Ok(ReceivedProbe { from, nonce });
         }
     }

@@ -70,10 +70,9 @@ use cascade_p2p::protocol::{
     MAX_RELAY_OFFER_ADDRESSES, ManageCommand, ManageErrorKind, ManageResult, ManageScope,
     PROTOCOL_VERSION, Version,
 };
+use cascade_p2p::punched::PunchedTransport;
 use cascade_p2p::store::BlockStore;
-use cascade_p2p::transport::{
-    RelayTransport, Transport, TransportReader, TransportWriter, UdpFlowTransport,
-};
+use cascade_p2p::transport::{RelayTransport, Transport, TransportReader, TransportWriter};
 use cascade_p2p::traversal::{
     CandidatePair, ConnectivityStrategy, NatType, PeerRelay, PunchConfig, RelayRoute,
     SyncPunchAgreement, SystemClock, UdpPunchTransport, decide_connectivity, run_hole_punch,
@@ -136,53 +135,13 @@ impl FramedHalfWriter {
     }
 }
 
-/// How the peer principal a session attributes its frames to was established.
-///
-/// The management plane treats a session's `device_id` as the caller principal
-/// when authorising [`BepMessage::ManageRequest`] frames. That is only sound when
-/// the device id is cryptographically bound to the connection — proven by the
-/// mutual-TLS handshake the [`ConnectionManager`] runs on the direct dial and
-/// accept paths, where the device id is derived from the peer's certificate.
-///
-/// On the relayed and post-hole-punch paths the device id is merely a string
-/// asserted on the wire (the relay volunteer names the `source_device`, the punch
-/// agreement names the peer) and the inner transport carries plaintext BEP frames
-/// with no inner handshake. A frame on such a session must NOT be allowed to act
-/// as a management caller, or any party who can open a tunnel could spoof a
-/// granted manager's device id.
-///
-/// The session loop carries this tag from each entry point down to the
-/// management dispatch so the unverified paths are refused before a command runs.
+/// How a session reaches its peer. Whichever way it goes, the session has proved the peer's device id before it starts: by mutual TLS on a direct connection or a punched flow, and by the secure channel of [`crate::sealed`] through a relay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CallerAuthentication {
-    /// The peer device id was proven by a mutual-TLS handshake — it is the
-    /// SHA-256 of the peer's certificate, so the management plane may trust it
-    /// as the caller principal.
-    TlsVerified,
-    /// The peer device id was asserted on the wire over a transport that ran no
-    /// end-to-end peer TLS handshake (relay tunnel or post-hole-punch UDP). The
-    /// management plane must not treat it as an authenticated caller.
-    Unverified,
-}
-
-impl CallerAuthentication {
-    /// Whether a session with this authentication may issue management
-    /// commands. Only a TLS-verified principal qualifies.
-    const fn permits_management(self) -> bool {
-        matches!(self, Self::TlsVerified)
-    }
-
-    /// Whether a session with this authentication may write its index/blocks
-    /// into this node (the data-plane accept direction). Only a TLS-verified
-    /// principal qualifies: on a relayed or post-hole-punch session the device
-    /// id is asserted on the wire, not certificate-bound, so a data grant keyed
-    /// to that id must not be honoured — any party who can open a tunnel could
-    /// otherwise spoof a write-granted peer's device id and push content. An
-    /// unverified session is no-share for writes regardless of grants; its
-    /// proposed rows are routed to the receive quarantine instead.
-    const fn permits_data_write(self) -> bool {
-        matches!(self, Self::TlsVerified)
-    }
+pub(crate) enum SessionRoute {
+    /// Straight to the peer.
+    Direct,
+    /// Through an operated relay or a volunteering peer.
+    Relayed,
 }
 
 /// Object-safe trait the boxed reader half implements.
@@ -425,15 +384,8 @@ pub struct Peer {
 /// Handle to a live peer session — used to send messages and fetch blocks.
 #[derive(Debug, Clone)]
 struct PeerHandle {
-    /// How the peer's device id was established for this session. Only a
-    /// [`CallerAuthentication::TlsVerified`] session may be reused for the
-    /// management plane: a relayed or post-hole-punch session asserts the
-    /// device id on the wire without an end-to-end TLS handshake, so the
-    /// managed node would refuse a `ManageRequest` arriving on it. The
-    /// manager-side reuse check ([`SyncEngine::has_verified_peer`]) consults
-    /// this so it never sends a management request down a session the node
-    /// will reject, dialling a fresh direct session instead.
-    caller_auth: CallerAuthentication,
+    /// How the session reaches the peer. A relayed session gives way to a direct one, and never takes one's place.
+    route: SessionRoute,
     /// The capability domains the peer advertised in its opening
     /// [`BepMessage::Handshake`] frame. A peer that sent no Handshake (a
     /// pre-version peer) is treated as advertising only
@@ -477,24 +429,9 @@ pub(crate) const SESSION_READ_DEADLINE: Duration = Duration::from_secs(90);
 /// Why one peer did not supply a requested block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PeerFetchFailure {
-    /// The peer answered with no data: it does not hold the block, or it
-    /// refused to serve it. A peer reached over an unverified session
-    /// (relayed or hole-punched) refuses every block once its daemon has a
-    /// data-plane authority installed, because the device id on such a
-    /// session is asserted, not proven by peer TLS.
-    #[error(
-        "peer returned no data{}",
-        if *unverified_session {
-            " over an unverified (relayed or hole-punched) session, on which peers \
-             with a data-plane authority refuse to serve blocks"
-        } else {
-            " (it does not hold the block or may not share it)"
-        }
-    )]
-    Empty {
-        /// Whether the session to the peer ran no end-to-end peer TLS.
-        unverified_session: bool,
-    },
+    /// The peer answered with no data. It does not say which of the two reasons applies.
+    #[error("peer returned no data (it does not hold the block or may not share it)")]
+    Empty,
     /// The peer returned data whose hash is not the one requested.
     #[error("peer returned data that does not match the block hash")]
     HashMismatch,
@@ -557,9 +494,7 @@ impl PeerHandle {
             .map_err(|_| PeerFetchFailure::SessionClosed)?;
 
         match tokio::time::timeout(BLOCK_REQUEST_TIMEOUT, rx).await {
-            Ok(Ok(data)) if data.is_empty() => Err(PeerFetchFailure::Empty {
-                unverified_session: !self.caller_auth.permits_data_write(),
-            }),
+            Ok(Ok(data)) if data.is_empty() => Err(PeerFetchFailure::Empty),
             Ok(Ok(data)) if BlockHash::from_data(&data).0 != hash => {
                 Err(PeerFetchFailure::HashMismatch)
             }
@@ -707,6 +642,8 @@ pub struct SyncEngine {
     /// (`decide_connectivity` may still pick `Relay` but
     /// `attempt_relay` skips the dial when no secret is set).
     relay_shared_secret: Option<[u8; 32]>,
+    /// The peers this node is waiting for at an operated relay, or has a session with through one. Another attempt for the same peer would join the same meeting, and the relay would pair the two with each other.
+    relay_meetings: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Hole-punching opt-out. When `false`, a `ConnectivityStrategy::HolePunch`
     /// is downgraded to direct-or-relay before any UDP burst is emitted.
     enable_hole_punch: bool,
@@ -885,6 +822,7 @@ impl SyncEngine {
             observed_external_candidates: Arc::new(RwLock::new(Vec::new())),
             relay_endpoints: Arc::new(Vec::new()),
             relay_shared_secret: None,
+            relay_meetings: Arc::default(),
             enable_hole_punch: true,
             local_listen_addr: Arc::new(RwLock::new(None)),
             relay_volunteer: RelayVolunteer::default(),
@@ -998,49 +936,33 @@ impl SyncEngine {
     }
 
     /// Resolve the directional data-plane access a `peer` has for this engine's
-    /// folder, as of now, for a session authenticated as `caller_auth`.
+    /// folder, as of now. `peer` is a device id its session proved, whichever way
+    /// the session goes.
     ///
     /// When the [`DataAuthority`] port is **unset**, the access is *default-open*
     /// — `read = true, write = true` — for a bare engine, which keeps full
-    /// bidirectional sharing with trusted peers, on every
-    /// transport including relayed and post-hole-punch sessions. An engine that
+    /// bidirectional sharing with trusted peers. An engine that
     /// awaits the port ([`Self::data_plane_ready`] is `false`) gives nobody
     /// access until it is set.
     ///
-    /// When the port is **set**, directional enforcement is active and the
-    /// peer's device id is the principal the grants key on. An
-    /// [`Unverified`](CallerAuthentication::Unverified) session (relayed or
-    /// post-hole-punch) asserts that device id on the wire rather than proving it
-    /// by mutual TLS, so a data grant keyed to it must not be honoured — the
-    /// session is **no-share in both directions**. Any party who can open a
-    /// tunnel could otherwise spoof a granted peer's device id. A
-    /// [`TlsVerified`](CallerAuthentication::TlsVerified) session folds the
+    /// When the port is **set**, it folds the
     /// on-node data grants, the revocation list, and any data-verb token the peer
-    /// presented on its `ClusterConfig` into the decision via the port.
+    /// presented on its `ClusterConfig` into the decision.
     ///
     /// A port error is **not** silently treated as full access: it fails closed
     /// to no-share in both directions so a faulty store cannot leak data to a
     /// peer that should be restricted, and the error is logged.
-    async fn data_access_for(&self, peer: &str, caller_auth: CallerAuthentication) -> DataAccess {
+    async fn data_access_for(&self, peer: &str) -> DataAccess {
         // Read before the authority, which is installed first: read after it, this could find no authority and then a data plane that has just become ready.
         let open = self.data_plane_ready();
         let authority = { self.data_authority.read().await.clone() };
         let Some(authority) = authority else {
-            // A bare engine is default-open on every transport. One that awaits its authority cannot tell yet who is restricted, so it shares with nobody.
+            // A bare engine is default-open. One that awaits its authority cannot tell yet who is restricted, so it shares with nobody.
             return DataAccess {
                 read: open,
                 write: open,
             };
         };
-        // Directional enforcement is engaged. An unverified session has no
-        // trustworthy principal to authorise a directional grant against, so it
-        // is no-share both ways — never consult the grants for a spoofable id.
-        if !caller_auth.permits_data_write() {
-            return DataAccess {
-                read: false,
-                write: false,
-            };
-        }
         let token = {
             let tokens = self.presented_data_tokens.lock().await;
             tokens.get(peer).cloned()
@@ -1079,8 +1001,7 @@ impl SyncEngine {
     /// `DataAuthority` through `data_access` without taking a dependency
     /// on the private caller-authentication enum.
     pub async fn data_access_for_tls_verified(&self, peer: &str) -> DataAccess {
-        self.data_access_for(peer, CallerAuthentication::TlsVerified)
-            .await
+        self.data_access_for(peer).await
     }
 
     /// Public test helper: drive the data-plane gate with a presented
@@ -1106,8 +1027,7 @@ impl SyncEngine {
                 }
             }
         }
-        self.data_access_for(peer, CallerAuthentication::TlsVerified)
-            .await
+        self.data_access_for(peer).await
     }
 
     /// Builder-style setter for the known relay endpoint pool. Threaded
@@ -1447,21 +1367,12 @@ impl SyncEngine {
         peers.contains_key(device_id)
     }
 
-    /// `true` if a session to `device_id` is active *and* its peer identity was
-    /// proven by a mutual-TLS handshake (so the managed node will honour a
-    /// management request on it).
-    ///
-    /// A relayed or post-hole-punch session is unverified — the device id is
-    /// asserted on the wire, not certificate-bound — and the managed node
-    /// refuses a `ManageRequest` arriving on it. The manager-side path uses this
-    /// rather than [`Self::has_peer`] when deciding whether an existing session
-    /// can carry a management command, so it never reuses a session the node
-    /// would reject and instead dials a fresh direct session.
-    pub async fn has_verified_peer(&self, device_id: &str) -> bool {
+    /// `true` if a session to `device_id` is active that goes through no relay.
+    pub async fn has_direct_peer(&self, device_id: &str) -> bool {
         let peers = self.peers.lock().await;
         peers
             .get(device_id)
-            .is_some_and(|handle| handle.caller_auth.permits_management())
+            .is_some_and(|handle| handle.route == SessionRoute::Direct)
     }
 
     /// `true` if `device_id` is in the trusted set.
@@ -1627,10 +1538,7 @@ impl SyncEngine {
     /// agreement from the peer (or builds a fresh one if our own peer
     /// book already carries one), then drives [`run_hole_punch`] over a
     /// freshly bound UDP socket. `Relay` opens a relay connection via
-    /// [`cascade_p2p::relay::RelayClient`]. For v1 the post-punch and
-    /// post-relay BEP transport upgrade is a stub log message — the
-    /// goal here is to prove the wiring, not to drive a full session
-    /// over the new transport.
+    /// [`cascade_p2p::relay::RelayClient`]. Either way the session proves its peer before it starts.
     ///
     /// The engine's hole-punch flag (fed from the
     /// [`crate::DiscoveryReach`] exposure posture — off at `LanOnly`)
@@ -1743,7 +1651,10 @@ impl SyncEngine {
                 remote_candidates: chosen_remote,
             } => self.attempt_hole_punch(&peer, &chosen_remote).await,
             ConnectivityStrategy::Relay { route } => match route {
-                RelayRoute::Operated { endpoint } => self.attempt_relay(&peer, endpoint).await,
+                RelayRoute::Operated { endpoint } => {
+                    self.attempt_relay(&peer.device_id, endpoint).await;
+                    Ok(())
+                }
                 RelayRoute::Peer {
                     device_id: relay_device,
                     address,
@@ -1755,9 +1666,7 @@ impl SyncEngine {
     /// Negotiate a `SyncPunch` agreement with `peer` and drive
     /// [`run_hole_punch`] over a freshly bound UDP socket.
     ///
-    /// On success the punched UDP socket is upgraded to a full BEP
-    /// session via [`UdpFlowTransport`] → [`FramedSession`] →
-    /// [`Self::run_transport_session`]. A failed punch logs the
+    /// On success a session runs over the punched socket ([`Self::run_punched_session`]). A failed punch logs the
     /// underlying `PunchError` and returns `Ok(())` so the caller can
     /// move on to the next peer rather than tearing down its loop.
     async fn attempt_hole_punch(&self, peer: &Peer, remote_candidates: &[Candidate]) -> Result<()> {
@@ -1829,23 +1738,22 @@ impl SyncEngine {
                     established_at_unix_ms = flow.established_at_unix_ms,
                     "hole-punch succeeded — upgrading to BEP transport"
                 );
-                // Capture the bound socket from the punch transport
-                // so the BEP-over-UDP adapter can reuse it without
-                // reopening the binding. The peer is the confirmed
-                // remote endpoint reported by the state machine.
-                let udp_transport = UdpFlowTransport::new(transport.socket(), flow.remote);
                 self.record_peer(&peer.device_id, flow.remote).await;
                 let engine = self.clone();
                 let device_id = peer.device_id.clone();
                 self.spawn_tracked(async move {
                     if let Err(e) = engine
-                        .run_transport_session(device_id.clone(), udp_transport)
+                        .run_punched_session(
+                            device_id.clone(),
+                            transport.into_socket(),
+                            flow.remote,
+                        )
                         .await
                     {
                         debug!(
                             target: "cascade::backend::p2p",
                             peer = %device_id,
-                            error = %e,
+                            error = %format!("{e:#}"),
                             "post-punch BEP session ended",
                         );
                     }

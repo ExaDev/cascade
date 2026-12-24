@@ -1626,9 +1626,7 @@ fn start_sender(
     budget: usize,
 ) -> (Arc<IndexSession>, mpsc::Receiver<BepMessage>) {
     let (session, rx) = IndexSession::with_frame_budget(budget);
-    engine
-        .start_index_sender(peer, CallerAuthentication::TlsVerified, states, &session)
-        .unwrap();
+    engine.start_index_sender(peer, states, &session).unwrap();
     (session, rx)
 }
 
@@ -1887,9 +1885,7 @@ async fn access_returning_without_a_write_sends_rows_on_the_next_cluster_config(
     seed_rows(&engine, 1);
     assert!(no_frame(&mut rx).await);
     authority.read.store(true, Ordering::SeqCst);
-    engine
-        .start_index_sender("peer-x", CallerAuthentication::TlsVerified, &[], &session)
-        .unwrap();
+    engine.start_index_sender("peer-x", &[], &session).unwrap();
     assert_eq!(frame_sequences(&next_frame(&mut rx).await), vec![1]);
 }
 
@@ -1936,9 +1932,7 @@ async fn repeated_cluster_config_sends_the_index_once() {
     seed_rows(&engine, 2);
     let (session, mut rx) = start_sender(&engine, "peer-x", &[], MAX_FRAME_BODY);
     for _ in 0..4 {
-        engine
-            .start_index_sender("peer-x", CallerAuthentication::TlsVerified, &[], &session)
-            .unwrap();
+        engine.start_index_sender("peer-x", &[], &session).unwrap();
     }
     assert_eq!(frame_sequences(&next_frame(&mut rx).await), vec![1, 2]);
     assert!(no_frame(&mut rx).await, "only one Index is sent");
@@ -2174,7 +2168,6 @@ async fn deliver(engine: &SyncEngine, peer: &str, msg: BepMessage, session: &Arc
     engine
         .handle_message(
             peer,
-            CallerAuthentication::TlsVerified,
             msg,
             &[CapabilityDomain::Content, CapabilityDomain::Management],
             &tx,
@@ -2253,7 +2246,7 @@ async fn rows_from_a_write_denied_peer_are_not_forwarded() {
 async fn an_ended_session_leaves_a_newer_session_handle_in_place() {
     let (_dir, engine) = make_engine("f");
     let handle = |tx: &mpsc::UnboundedSender<BepMessage>| PeerHandle {
-        caller_auth: CallerAuthentication::TlsVerified,
+        route: SessionRoute::Direct,
         peer_domains: vec![CapabilityDomain::Content],
         outbound: tx.clone(),
         pending: Arc::new(Mutex::new(HashMap::new())),
@@ -2666,6 +2659,13 @@ async fn two_hop_relay_carries_bep_session_both_ways() {
     engine_a.trust(engine_b.device_id().to_string()).await;
     engine_b.trust(volunteer.device_id().to_string()).await;
     engine_b.trust(engine_a.device_id().to_string()).await;
+    // As in a daemon, which shares by grants and so only with a peer whose
+    // identity is proven.
+    for engine in [&engine_a, &engine_b] {
+        engine
+            .set_data_authority(FixedDataAuthority::new(true, true))
+            .await;
+    }
 
     // A block only B holds, so the return direction (B → A) is exercised
     // by a real Request/Response.
@@ -2833,7 +2833,6 @@ async fn candidates_frame_updates_peer_book() {
     engine
         .handle_message(
             "PEER-A",
-            CallerAuthentication::TlsVerified,
             BepMessage::Candidates {
                 candidates: candidates.clone(),
             },
@@ -2868,7 +2867,6 @@ async fn sync_punch_frame_records_agreement_on_peer_book() {
     engine
         .handle_message(
             "PEER-A",
-            CallerAuthentication::TlsVerified,
             BepMessage::SyncPunch {
                 nonce: 0xCAFE_BABE,
                 deadline_unix_ms: 1_700_000_000_000,
@@ -3024,7 +3022,6 @@ async fn manage_request_uses_authenticated_peer_as_caller_and_replies() {
     engine
         .handle_manage_request(
             "PEER-DEVICE-ID",
-            CallerAuthentication::TlsVerified,
             7,
             ManageCommand::StatusRead,
             ManageScope::Node,
@@ -3060,7 +3057,6 @@ async fn manage_request_without_dispatch_is_refused_unauthorised() {
     engine
         .handle_manage_request(
             "PEER-DEVICE-ID",
-            CallerAuthentication::TlsVerified,
             3,
             ManageCommand::CacheEvict,
             ManageScope::Node,
@@ -3078,60 +3074,6 @@ async fn manage_request_without_dispatch_is_refused_unauthorised() {
                     ..
                 }
             ));
-        }
-        other => panic!("expected an unauthorised ManageResponse, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn manage_request_on_unverified_transport_is_refused_before_dispatch() {
-    // Caller-spoofing regression: a relayed or post-hole-punch session
-    // carries a wire-asserted device id with no end-to-end TLS handshake. A
-    // ManageRequest arriving on such a session must be refused with
-    // Unauthorised BEFORE the dispatch port is consulted, so a party that
-    // can open a tunnel cannot assert a granted manager's device id and have
-    // commands authorised under that spoofed principal. The dispatch double
-    // is configured to return Ok, so the only way the reply is unauthorised
-    // is if the gate refused the request without ever calling dispatch.
-    let dispatch = Arc::new(RecordingDispatch::new(ManageResult::Ok {
-        summary: "should never run".to_owned(),
-    }));
-    let (_dir, engine) = make_engine("f");
-    let engine = engine.with_manage_dispatch(dispatch.clone());
-
-    let (tx, mut rx) = mpsc::unbounded_channel::<BepMessage>();
-    engine
-        .handle_manage_request(
-            // The attacker asserts a powerful manager's device id on the wire.
-            "SPOOFED-MANAGER-DEVICE-ID",
-            CallerAuthentication::Unverified,
-            11,
-            ManageCommand::CacheEvict,
-            ManageScope::Node,
-            None,
-            &tx,
-        )
-        .await;
-
-    // The dispatch port was never reached — no caller principal recorded.
-    assert_eq!(
-        dispatch.caller(),
-        None,
-        "an unverified session must not reach the dispatch port",
-    );
-    match rx.try_recv() {
-        Ok(BepMessage::ManageResponse { request_id, result }) => {
-            assert_eq!(request_id, 11);
-            assert!(
-                matches!(
-                    result,
-                    ManageResult::Err {
-                        kind: ManageErrorKind::Unauthorised,
-                        ..
-                    }
-                ),
-                "a ManageRequest on an unverified transport must be refused, got {result:?}",
-            );
         }
         other => panic!("expected an unauthorised ManageResponse, got {other:?}"),
     }
@@ -3245,51 +3187,9 @@ async fn default_open_when_authority_unset_allows_both_directions() {
     // The non-breaking default: with no DataAuthority wired, a trusted peer
     // keeps full read-write access exactly as before the feature.
     let (_dir, engine) = make_engine("f");
-    let access = engine
-        .data_access_for("PEER-A", CallerAuthentication::TlsVerified)
-        .await;
+    let access = engine.data_access_for("PEER-A").await;
     assert!(access.read, "unset authority must default-open read");
     assert!(access.write, "unset authority must default-open write");
-}
-
-#[tokio::test]
-async fn default_open_holds_for_unverified_session_when_port_unset() {
-    // The non-breaking default applies on every transport: an unverified
-    // (relayed / post-punch) session keeps full access while the port is
-    // unset, so the pre-feature relay sync behaviour is unchanged.
-    let (_dir, engine) = make_engine("f");
-    let access = engine
-        .data_access_for("PEER-A", CallerAuthentication::Unverified)
-        .await;
-    assert!(
-        access.read,
-        "unset authority + unverified must default-open read"
-    );
-    assert!(
-        access.write,
-        "unset authority + unverified must default-open write"
-    );
-}
-
-#[tokio::test]
-async fn unverified_session_is_no_share_once_port_is_set() {
-    // Once directional enforcement engages, an unverified session has no
-    // trustworthy principal — it is no-share both ways regardless of grants.
-    let (_dir, engine) = make_engine("f");
-    engine
-        .set_data_authority(FixedDataAuthority::new(true, true))
-        .await;
-    let access = engine
-        .data_access_for("PEER-A", CallerAuthentication::Unverified)
-        .await;
-    assert!(
-        !access.read,
-        "unverified session must not read once port is set"
-    );
-    assert!(
-        !access.write,
-        "unverified session must not write once port is set"
-    );
 }
 
 #[tokio::test]
@@ -3300,9 +3200,7 @@ async fn authority_failure_fails_closed_to_no_share() {
     engine
         .set_data_authority(Arc::new(FailingDataAuthority))
         .await;
-    let access = engine
-        .data_access_for("PEER-A", CallerAuthentication::TlsVerified)
-        .await;
+    let access = engine.data_access_for("PEER-A").await;
     assert!(!access.read, "authority error must deny read");
     assert!(!access.write, "authority error must deny write");
 }
@@ -3325,7 +3223,6 @@ async fn write_denied_peer_is_quarantined_not_merged() {
     engine
         .handle_message(
             "PEER-A",
-            CallerAuthentication::TlsVerified,
             BepMessage::Index {
                 folder: "f".to_owned(),
                 files: vec![sample_file("drop.txt")],
@@ -3372,7 +3269,6 @@ async fn write_allowed_peer_is_merged() {
     engine
         .handle_message(
             "PEER-A",
-            CallerAuthentication::TlsVerified,
             BepMessage::Index {
                 folder: "f".to_owned(),
                 files: vec![sample_file("keep.txt")],
@@ -3393,49 +3289,6 @@ async fn write_allowed_peer_is_merged() {
     assert!(
         authority.quarantined().is_empty(),
         "nothing is quarantined when the peer may write",
-    );
-}
-
-#[tokio::test]
-async fn unverified_session_cannot_write_even_with_write_grant() {
-    // A relayed / post-punch session asserts its device id on the wire; a
-    // data:write grant keyed to it must NOT be honoured, or a spoofed id
-    // could push content. The rows are quarantined, never merged.
-    let (_dir, engine) = make_engine("f");
-    let authority = FixedDataAuthority::new(true, true);
-    engine.set_data_authority(authority.clone()).await;
-
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let manage_pending: Arc<Mutex<HashMap<u64, oneshot::Sender<ManageResult>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-
-    engine
-        .handle_message(
-            "PEER-A",
-            CallerAuthentication::Unverified,
-            BepMessage::Index {
-                folder: "f".to_owned(),
-                files: vec![sample_file("spoof.txt")],
-            },
-            &[CapabilityDomain::Content, CapabilityDomain::Management],
-            &tx,
-            &pending,
-            &manage_pending,
-            &IndexSession::new().0,
-        )
-        .await
-        .unwrap();
-
-    assert!(
-        engine.index.get("spoof.txt").unwrap().is_none(),
-        "an unverified session must not write even with a write grant",
-    );
-    assert_eq!(
-        authority.quarantined().len(),
-        1,
-        "the unverified write is quarantined, not merged",
     );
 }
 
@@ -3461,7 +3314,6 @@ async fn read_denied_peer_gets_empty_block_response() {
     engine
         .handle_message(
             "PEER-A",
-            CallerAuthentication::TlsVerified,
             BepMessage::Request {
                 request_id: 3,
                 folder: "f".to_owned(),
@@ -3511,7 +3363,6 @@ async fn read_allowed_peer_gets_block() {
     engine
         .handle_message(
             "PEER-A",
-            CallerAuthentication::TlsVerified,
             BepMessage::Request {
                 request_id: 4,
                 folder: "f".to_owned(),
@@ -3555,7 +3406,6 @@ async fn cluster_config_captures_and_clears_presented_token() {
     engine
         .handle_message(
             "PEER-A",
-            CallerAuthentication::TlsVerified,
             BepMessage::ClusterConfig {
                 folders: vec![Folder {
                     id: "f".to_owned(),
@@ -3585,7 +3435,6 @@ async fn cluster_config_captures_and_clears_presented_token() {
     engine
         .handle_message(
             "PEER-A",
-            CallerAuthentication::TlsVerified,
             BepMessage::ClusterConfig {
                 folders: vec![],
                 data_token: None,
@@ -3860,7 +3709,6 @@ async fn handle_message_routes_exec_exit_to_consumer() {
     engine
         .handle_message(
             "PEER",
-            CallerAuthentication::TlsVerified,
             BepMessage::ExecExit {
                 session: 42,
                 code: Some(7),
@@ -3908,7 +3756,6 @@ async fn handle_message_drops_exec_exit_without_exec_domain() {
     engine
         .handle_message(
             "PEER",
-            CallerAuthentication::TlsVerified,
             BepMessage::ExecExit {
                 session: 1,
                 code: Some(0),
@@ -3931,60 +3778,11 @@ async fn handle_message_drops_exec_exit_without_exec_domain() {
     );
 }
 
-/// A block request over an unverified (relayed or hole-punched) session, with
-/// the data-plane authority installed as the daemon installs it, comes back
-/// empty because the serving side refuses data on such sessions. The failure
-/// must name that cause, not report a generic miss.
-#[tokio::test]
-async fn block_fetch_over_an_unverified_session_names_the_cause() {
-    let (_dir, engine) = make_engine("f");
-    engine
-        .set_data_authority(FixedDataAuthority::new(true, true))
-        .await;
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    engine.peers.lock().await.insert(
-        "relayed-peer".into(),
-        PeerHandle {
-            caller_auth: CallerAuthentication::Unverified,
-            peer_domains: vec![CapabilityDomain::Content],
-            outbound: tx,
-            pending: pending.clone(),
-            manage_pending: Arc::new(Mutex::new(HashMap::new())),
-            next_request_id: Arc::new(AtomicU64::new(0)),
-        },
-    );
-    // The serving side's answer to a refused request: an empty response.
-    tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if let BepMessage::Request { request_id, .. } = msg
-                && let Some(waiter) = pending.lock().await.remove(&request_id)
-            {
-                let _ = waiter.send(Vec::new());
-            }
-        }
-    });
-
-    let outcome = engine.fetch_block("x.bin", 0, 4, [7u8; 32]).await;
-    assert!(
-        matches!(
-            outcome,
-            Err(BlockFetchError::NotSupplied(ref failures)) if !failures.is_empty()
-                && failures.iter().all(|(_, failure)| *failure == PeerFetchFailure::Empty {
-                    unverified_session: true,
-                })
-        ),
-        "the failure must name the unverified session, got {outcome:?}",
-    );
-}
-
-/// An inbound peer-relay terminal for a device that already holds a live
-/// TLS-verified session must not replace that session's handle with an
-/// unverified one: block fetches to the device keep going over the verified
+/// A relayed session with a device that already holds a live direct one must
+/// not take its place: block fetches to the device keep going over the direct
 /// session and keep working.
 #[tokio::test]
-async fn inbound_relay_terminal_leaves_a_live_verified_session_in_place() {
+async fn a_relayed_session_leaves_a_live_direct_one_in_place() {
     let (_dir, engine) = make_engine("f");
     engine
         .set_data_authority(FixedDataAuthority::new(true, true))
@@ -3992,35 +3790,28 @@ async fn inbound_relay_terminal_leaves_a_live_verified_session_in_place() {
     let handle =
         |tx: &mpsc::UnboundedSender<BepMessage>,
          pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>>| PeerHandle {
-            caller_auth: CallerAuthentication::TlsVerified,
+            route: SessionRoute::Direct,
             peer_domains: vec![CapabilityDomain::Content],
             outbound: tx.clone(),
             pending: pending.clone(),
             manage_pending: Arc::new(Mutex::new(HashMap::new())),
             next_request_id: Arc::new(AtomicU64::new(0)),
         };
-    let (carry_tx, _carry_rx) = mpsc::unbounded_channel();
-    let carry_pending = Arc::new(Mutex::new(HashMap::new()));
-    engine
-        .peers
-        .lock()
-        .await
-        .insert("carry".into(), handle(&carry_tx, &carry_pending));
-    let (verified_tx, mut verified_rx) = mpsc::unbounded_channel();
-    let verified_pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
+    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel();
+    let direct_pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     engine
         .peers
         .lock()
         .await
-        .insert("source".into(), handle(&verified_tx, &verified_pending));
-    // The verified peer serves the block.
-    let block = b"held by the verified peer".to_vec();
+        .insert("source".into(), handle(&direct_tx, &direct_pending));
+    // The peer serves the block.
+    let block = b"held by the peer".to_vec();
     let hash = BlockHash::from_data(&block);
     let serving = block.clone();
-    let answers = verified_pending.clone();
+    let answers = direct_pending.clone();
     tokio::spawn(async move {
-        while let Some(msg) = verified_rx.recv().await {
+        while let Some(msg) = direct_rx.recv().await {
             if let BepMessage::Request { request_id, .. } = msg
                 && let Some(waiter) = answers.lock().await.remove(&request_id)
             {
@@ -4029,33 +3820,22 @@ async fn inbound_relay_terminal_leaves_a_live_verified_session_in_place() {
         }
     });
 
-    engine.spawn_relay_terminal("carry", "source".into()).await;
-
-    // Wait until the inner session has either been turned away (its terminal
-    // is removed) or has registered itself in place of the verified handle.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let terminal_gone = !engine.relay_terminals.lock().await.contains_key("carry");
-        let replaced = engine
-            .peers
-            .lock()
-            .await
-            .get("source")
-            .is_none_or(|h| !h.outbound.same_channel(&verified_tx));
-        if terminal_gone || replaced {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the inner session neither ended nor registered",
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let (carry_tx, _carry_rx) = mpsc::unbounded_channel();
+    let (_inner_tx, inner_rx) = mpsc::unbounded_channel();
+    let transport = crate::peer_relay::PeerRelayTransport::new(carry_tx, inner_rx);
+    // Turned away at once, while the relay still carries.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.run_transport_session("source".into(), SessionRoute::Relayed, transport),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 
     let peers = engine.peers.lock().await;
     let current = peers.get("source").unwrap();
-    assert_eq!(current.caller_auth, CallerAuthentication::TlsVerified);
-    assert!(current.outbound.same_channel(&verified_tx));
+    assert_eq!(current.route, SessionRoute::Direct);
+    assert!(current.outbound.same_channel(&direct_tx));
     drop(peers);
     let fetched = engine
         .fetch_block("x.bin", 0, u32::try_from(block.len()).unwrap(), hash.0)
@@ -4085,7 +3865,12 @@ async fn a_silent_peer_session_ends_within_the_read_deadline() {
         )
         .unwrap();
     let started = tokio::time::Instant::now();
-    let session = tokio::spawn(engine.run_transport_session("silent".into(), transport));
+    let running = engine.clone();
+    let session = tokio::spawn(async move {
+        running
+            .run_transport_session("silent".into(), SessionRoute::Relayed, transport)
+            .await
+    });
     // Count what this side sends while the peer stays silent.
     let sent = Arc::new(AtomicU64::new(0));
     let counter = sent.clone();
@@ -4137,7 +3922,6 @@ async fn a_fence_advance_raises_marks_and_answers_with_the_highest() {
     engine
         .answer_fence_advance(
             "peer-x",
-            CallerAuthentication::TlsVerified,
             9,
             "f",
             vec![mark("new", Some(2)), mark("held", Some(3))],
@@ -4162,27 +3946,13 @@ async fn a_fence_advance_from_a_write_denied_peer_or_another_folder_raises_nothi
     let (_dir, engine) = make_engine("f");
     let (tx, mut rx) = mpsc::unbounded_channel();
     engine
-        .answer_fence_advance(
-            "peer-x",
-            CallerAuthentication::TlsVerified,
-            1,
-            "other",
-            vec![mark("a", Some(2))],
-            &tx,
-        )
+        .answer_fence_advance("peer-x", 1, "other", vec![mark("a", Some(2))], &tx)
         .await;
     engine
         .set_data_authority(FixedDataAuthority::new(true, false))
         .await;
     engine
-        .answer_fence_advance(
-            "peer-x",
-            CallerAuthentication::TlsVerified,
-            2,
-            "f",
-            vec![mark("a", Some(2))],
-            &tx,
-        )
+        .answer_fence_advance("peer-x", 2, "f", vec![mark("a", Some(2))], &tx)
         .await;
     assert_eq!(engine.index.fence("a").unwrap(), None);
     for request_id in [1, 2] {
@@ -4205,7 +3975,6 @@ async fn a_fence_ack_with_a_higher_mark_raises_this_nodes_mark() {
     engine
         .deliver_fence_ack(
             "peer-x",
-            CallerAuthentication::TlsVerified,
             4,
             vec![mark("db", Some(7)), mark("unknown", None)],
         )
@@ -4217,52 +3986,100 @@ async fn a_fence_ack_with_a_higher_mark_raises_this_nodes_mark() {
         .set_data_authority(FixedDataAuthority::new(true, false))
         .await;
     engine
-        .deliver_fence_ack(
-            "peer-x",
-            CallerAuthentication::TlsVerified,
-            5,
-            vec![mark("db", Some(9))],
-        )
+        .deliver_fence_ack("peer-x", 5, vec![mark("db", Some(9))])
         .await;
     assert_eq!(engine.index.fence("db").unwrap(), Some(7));
 }
 
 /// Whether a `BudgetRequest` for `folder` from `peer-x` got a `BudgetResponse`.
-async fn budget_answered(engine: &SyncEngine, auth: CallerAuthentication, folder: &str) -> bool {
+async fn budget_answered(engine: &SyncEngine, folder: &str) -> bool {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    engine.answer_budget("peer-x", auth, 7, folder, &tx).await;
+    engine.answer_budget("peer-x", 7, folder, &tx).await;
     matches!(
         rx.try_recv(),
         Ok(BepMessage::BudgetResponse { request_id: 7, .. })
     )
 }
 
-/// The figures describe this node's disk, so only a verified peer that may
+/// The figures describe this node's disk, so only a peer that may
 /// read the folder, asking about that folder, is told them.
 #[tokio::test]
 async fn a_budget_request_is_answered_only_for_a_peer_that_may_read_the_folder() {
     let (_dir, engine) = make_engine("f");
     assert!(
-        budget_answered(&engine, CallerAuthentication::TlsVerified, "f").await,
+        budget_answered(&engine, "f").await,
         "with no data authority the folder is open"
     );
     engine
         .set_data_authority(FixedDataAuthority::new(true, false))
         .await;
-    assert!(budget_answered(&engine, CallerAuthentication::TlsVerified, "f").await);
+    assert!(budget_answered(&engine, "f").await);
     assert!(
-        !budget_answered(&engine, CallerAuthentication::TlsVerified, "other").await,
+        !budget_answered(&engine, "other").await,
         "another folder's figures are not this folder's to give"
-    );
-    assert!(
-        !budget_answered(&engine, CallerAuthentication::Unverified, "f").await,
-        "an unverified session has no principal to grant read to"
     );
     engine
         .set_data_authority(FixedDataAuthority::new(false, false))
         .await;
     assert!(
-        !budget_answered(&engine, CallerAuthentication::TlsVerified, "f").await,
+        !budget_answered(&engine, "f").await,
         "a peer that may not read the folder gets no answer"
     );
+}
+
+// ── Sessions that are not direct ──
+
+/// The two ends of a punched flow share data as over a direct connection.
+#[tokio::test]
+async fn a_punched_session_carries_blocks_between_proven_peers() {
+    let (_dir_a, engine_a) = make_engine("shared");
+    let (_dir_b, engine_b) = make_engine("shared");
+    for engine in [&engine_a, &engine_b] {
+        engine
+            .set_data_authority(FixedDataAuthority::new(true, true))
+            .await;
+    }
+    // Larger than any datagram.
+    let block = vec![7_u8; 1024 * 1024];
+    let hash = BlockHash::from_data(&block);
+    engine_b.blocks.store_block(&hash, &block).await.unwrap();
+
+    let socket_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (to_a, to_b) = (
+        socket_a.local_addr().unwrap(),
+        socket_b.local_addr().unwrap(),
+    );
+    for (engine, peer, socket, remote) in [
+        (&engine_a, &engine_b, socket_a, to_b),
+        (&engine_b, &engine_a, socket_b, to_a),
+    ] {
+        let (engine, peer) = (engine.clone(), peer.device_id().to_string());
+        tokio::spawn(async move { engine.run_punched_session(peer, socket, remote).await });
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !engine_a.has_direct_peer(engine_b.device_id()).await {
+        assert!(tokio::time::Instant::now() < deadline, "no session");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let fetched = engine_a
+        .fetch_block("x.bin", 0, u32::try_from(block.len()).unwrap(), hash.0)
+        .await
+        .unwrap();
+    assert_eq!(fetched, block);
+}
+
+/// A volunteer names the device it says it carries for. One that is not trusted here is sent nothing, not even this device's certificate.
+#[tokio::test]
+async fn a_relayed_session_with_an_untrusted_device_is_refused_unanswered() {
+    let (_dir, engine) = make_engine("f");
+    let (_dir_stranger, stranger) = make_engine("f");
+    let (carry_tx, mut carry_rx) = mpsc::unbounded_channel();
+    let (_inner_tx, inner_rx) = mpsc::unbounded_channel();
+    let transport = crate::peer_relay::PeerRelayTransport::new(carry_tx, inner_rx);
+    let refused = engine
+        .run_relayed_session(stranger.device_id().to_string(), transport)
+        .await;
+    assert!(refused.unwrap_err().to_string().contains("not trusted"));
+    assert!(carry_rx.recv().await.is_none(), "it was sent something");
 }
