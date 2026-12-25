@@ -17,6 +17,8 @@ fn make_backend() -> (tempfile::TempDir, P2pBackend) {
         index_path: dir.path().join("index.db"),
         block_store_root: dir.path().join("blocks"),
         identity_dir: dir.path().join("identity"),
+        // Nothing here looks for a direct path, which would bind every interface.
+        exposure: DiscoveryReach::LanOnly,
         ..Default::default()
     };
     let backend = P2pBackend::open(cfg).unwrap();
