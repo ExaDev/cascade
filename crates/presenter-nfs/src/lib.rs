@@ -14,6 +14,8 @@
 //! to the OS NFS client.
 
 pub mod host_adoption;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod host_mount;
 pub mod nfs;
 
 use std::path::{Path, PathBuf};
