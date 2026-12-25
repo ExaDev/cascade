@@ -11,13 +11,21 @@
 //! split `virtio-pmem`/`virtio-fs` DAX planning, and recall quiesce wiring).
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use crate::inode::ROOT_INODE;
 use crate::io_uring_recall::{
     FdPinRoute, FuseIoUringConfig, IoUringRecallController, IoUringRecallError, OpenFdDescriptor,
     ProcessDescriptor, QueuedFuseOp, RecallQuiesceReport, TaskFreezeState,
 };
+use crate::node_fs::{
+    FsError, FsResult, NodeAttr, NodeEntry, NodeFs, S_IFDIR, S_IFREG, SetAttr, Timestamp, Usage,
+    opens_for_writing,
+};
+use crate::ops::{current_gid, current_uid};
 use crate::split_dax::{DaxBacking, SplitDaxError, SplitDaxManager};
 
 /// Detected Linux kernel and `/dev/fuse` host dataplane capabilities.
@@ -138,9 +146,12 @@ pub const fn build_split_dax_mount_plan(
 pub struct LiveCasFuseConfig {
     pub mount_point: PathBuf,
     pub fs_name: String,
+    /// Refuse every change. Only then may the kernel read content without this process, since a recall must see each write.
     pub read_only: bool,
+    /// Let the kernel read content by itself. See [`Self::read_only`]: a writable mount never does.
     pub enable_passthrough: bool,
-    pub enable_io_uring_recall: bool,
+    /// Serve requests from an `io_uring` ring when the kernel offers it.
+    pub enable_io_uring: bool,
     pub dax_window_max: u64,
 }
 
@@ -152,7 +163,7 @@ impl LiveCasFuseConfig {
             fs_name: "fabric-cas".to_string(),
             read_only: false,
             enable_passthrough: true,
-            enable_io_uring_recall: true,
+            enable_io_uring: true,
             dax_window_max: 64 * 1024 * 1024,
         }
     }
@@ -176,7 +187,6 @@ struct CasFuseInner {
     name_to_ino: BTreeMap<String, u64>,
     recall: IoUringRecallController,
     dax: SplitDaxManager,
-    negotiated_passthrough: bool,
     next_fh: u64,
     /// The inode of each open handle that can write, by handle number.
     writable_handles: BTreeMap<u64, u64>,
@@ -202,19 +212,19 @@ impl CasFuseState {
                 name_to_ino: BTreeMap::new(),
                 recall,
                 dax: SplitDaxManager::new(),
-                negotiated_passthrough: false,
                 next_fh: 1,
                 writable_handles: BTreeMap::new(),
             }),
         })
     }
 
+    fn lock(&self) -> MutexGuard<'_, CasFuseInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Record a handle that `OPEN` or `CREATE` gave on `ino` and return its number, which no other handle has had. `writable` is whether it can change the content or the size of the file.
     pub fn open_handle(&self, ino: u64, writable: bool) -> u64 {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.lock();
         let fh = guard.next_fh;
         guard.next_fh = guard.next_fh.saturating_add(1);
         if writable {
@@ -226,10 +236,7 @@ impl CasFuseState {
 
     /// End the handle `fh` on its `RELEASE`, which the kernel sends once the last descriptor and the last mapping of it have gone.
     pub fn release_handle(&self, fh: u64) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.lock();
         if let Some(ino) = guard.writable_handles.remove(&fh) {
             guard.recall.writers_mut(ino).open_wr_handles -= 1;
         }
@@ -239,10 +246,7 @@ impl CasFuseState {
     pub fn put_file(&self, name: impl Into<String>, data: Vec<u8>) -> (u64, [u8; 32]) {
         let name = name.into();
         let digest = *blake3::hash(&data).as_bytes();
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.lock();
         if let Some(&ino) = guard.name_to_ino.get(&name) {
             if let Some(entry) = guard.files.get_mut(&ino) {
                 entry.data = data;
@@ -270,10 +274,7 @@ impl CasFuseState {
     /// Read a stored CAS file payload by filename.
     #[must_use]
     pub fn get_file(&self, name: &str) -> Option<Vec<u8>> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.lock();
         let ino = guard.name_to_ino.get(name)?;
         guard.files.get(ino).map(|entry| entry.data.clone())
     }
@@ -281,20 +282,14 @@ impl CasFuseState {
     /// Return the live BLAKE3 digest for a filename in [`CasFuseState`].
     #[must_use]
     pub fn digest_of(&self, name: &str) -> Option<[u8; 32]> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.lock();
         let ino = guard.name_to_ino.get(name)?;
         guard.files.get(ino).map(|entry| entry.blake3_digest)
     }
 
     /// Enqueue a background or foreground operation onto the `io_uring` recall controller.
     pub fn enqueue_recall_op(&self, op: QueuedFuseOp) -> Result<(), IoUringRecallError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.lock();
         guard.recall.enqueue(op)
     }
 
@@ -307,10 +302,7 @@ impl CasFuseState {
         dax_available: bool,
         dax_window_max: u64,
     ) -> DaxBacking {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.lock();
         guard
             .dax
             .register_and_mmap(
@@ -325,10 +317,7 @@ impl CasFuseState {
 
     /// Unlink a DAX extent; returns `false` if pinned by `active_map_count > 0`.
     pub fn unlink_dax_mapping(&self, digest: &[u8; 32]) -> Result<bool, SplitDaxError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.lock();
         guard.dax.unlink(digest)
     }
 
@@ -341,31 +330,15 @@ impl CasFuseState {
         tasks: &[ProcessDescriptor],
         open_fds: &[OpenFdDescriptor],
     ) -> Result<RecallQuiesceReport, IoUringRecallError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.lock();
         guard.recall.quiesce_and_recall(tasks, open_fds)
     }
 
     /// Current monotonic recall / `INC_EPOCH` counter.
     #[must_use]
     pub fn recall_epoch(&self) -> u64 {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.lock();
         guard.recall.recall_epoch()
-    }
-
-    /// Whether the Linux kernel offered `FUSE_PASSTHROUGH` during `FUSE_INIT`.
-    #[must_use]
-    pub fn negotiated_passthrough(&self) -> bool {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.negotiated_passthrough
     }
 
     /// Return a deterministic default freeze classification helper for a single writer PID.
@@ -391,12 +364,234 @@ impl CasFuseState {
     }
 }
 
-/// Active Linux `/dev/fuse` mount handle that unmounts cleanly on drop or [`Self::unmount`].
+impl CasFuseInner {
+    fn attr(&self, ino: u64) -> FsResult<NodeAttr> {
+        self.files
+            .get(&ino)
+            .map(file_attr)
+            .ok_or(FsError(libc::ENOENT))
+    }
+
+    fn file_mut(&mut self, ino: u64) -> FsResult<&mut CasFileEntry> {
+        self.files.get_mut(&ino).ok_or(FsError(libc::ENOENT))
+    }
+}
+
+fn node_attr(ino: u64, mode: u32, nlink: u32, size: u64) -> NodeAttr {
+    NodeAttr {
+        ino,
+        size,
+        blocks: size.div_ceil(512),
+        accessed: Timestamp::default(),
+        modified: Timestamp::default(),
+        changed: Timestamp::default(),
+        mode,
+        nlink,
+        uid: current_uid(),
+        gid: current_gid(),
+        rdev: 0,
+    }
+}
+
+fn file_attr(entry: &CasFileEntry) -> NodeAttr {
+    let size = u64::try_from(entry.data.len()).unwrap_or(u64::MAX);
+    node_attr(
+        entry.ino,
+        S_IFREG | u32::from(entry.mode),
+        entry.nlink,
+        size,
+    )
+}
+
+/// The permission bits that a file keeps.
+fn permissions(mode: u32) -> FsResult<u16> {
+    u16::try_from(mode & 0o777).map_err(|_| FsError(libc::EINVAL))
+}
+
+fn root_name(parent: u64, name: &OsStr) -> FsResult<&str> {
+    if parent != ROOT_INODE {
+        return Err(FsError(libc::ENOTDIR));
+    }
+    // Names are kept as UTF-8, so no other name exists.
+    name.to_str().ok_or(FsError(libc::ENOENT))
+}
+
+impl NodeFs for CasFuseState {
+    /// The content of a mount can be recalled at any time, so the kernel keeps nothing.
+    fn time_to_live(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn lookup(&self, parent: u64, name: &OsStr) -> FsResult<NodeAttr> {
+        let name = root_name(parent, name)?;
+        let inner = self.lock();
+        let ino = inner.name_to_ino.get(name).ok_or(FsError(libc::ENOENT))?;
+        inner.attr(*ino)
+    }
+
+    fn getattr(&self, ino: u64) -> FsResult<NodeAttr> {
+        if ino == ROOT_INODE {
+            return Ok(node_attr(ROOT_INODE, S_IFDIR | 0o755, 2, 0));
+        }
+        self.lock().attr(ino)
+    }
+
+    fn read_dir(&self, ino: u64) -> FsResult<Vec<NodeEntry>> {
+        if ino != ROOT_INODE {
+            return Err(FsError(libc::ENOTDIR));
+        }
+        let inner = self.lock();
+        let children = inner.files.values().map(|entry| NodeEntry {
+            ino: entry.ino,
+            mode: S_IFREG,
+            name: entry.name.clone().into(),
+        });
+        Ok(children.collect())
+    }
+
+    fn open(&self, ino: u64, flags: i32) -> FsResult<u64> {
+        self.lock().attr(ino)?;
+        Ok(self.open_handle(ino, opens_for_writing(flags)))
+    }
+
+    /// A sealed memory file that holds the content.
+    #[cfg(target_os = "linux")]
+    fn backing(&self, ino: u64, _handle: u64) -> Option<Arc<std::fs::File>> {
+        let data = self.lock().files.get(&ino)?.data.clone();
+        sealed_file(&data)
+            .inspect_err(|error| tracing::warn!(%error, ino, "cannot back a file with memory"))
+            .ok()
+            .map(Arc::new)
+    }
+
+    fn release(&self, _ino: u64, handle: u64) {
+        self.release_handle(handle);
+    }
+
+    fn read(&self, ino: u64, _handle: u64, offset: u64, size: u32) -> FsResult<Vec<u8>> {
+        let inner = self.lock();
+        let entry = inner.files.get(&ino).ok_or(FsError(libc::ENOENT))?;
+        let clamp =
+            |at: u64| usize::try_from(at).map_or(entry.data.len(), |at| at.min(entry.data.len()));
+        let range = clamp(offset)..clamp(offset.saturating_add(u64::from(size)));
+        entry
+            .data
+            .get(range)
+            .map(<[u8]>::to_vec)
+            .ok_or(FsError(libc::EIO))
+    }
+
+    fn write(&self, ino: u64, _handle: u64, offset: u64, data: &[u8]) -> FsResult<u32> {
+        let written = u32::try_from(data.len()).map_err(|_| FsError(libc::EINVAL))?;
+        let start = usize::try_from(offset).map_err(|_| FsError(libc::EFBIG))?;
+        let end = start.checked_add(data.len()).ok_or(FsError(libc::EFBIG))?;
+        let mut inner = self.lock();
+        let entry = inner.file_mut(ino)?;
+        if end > entry.data.len() {
+            entry.data.resize(end, 0);
+        }
+        entry
+            .data
+            .get_mut(start..end)
+            .ok_or(FsError(libc::EIO))?
+            .copy_from_slice(data);
+        entry.blake3_digest = *blake3::hash(&entry.data).as_bytes();
+        Ok(written)
+    }
+
+    fn create(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        flags: i32,
+    ) -> FsResult<(NodeAttr, u64)> {
+        let name = root_name(parent, name).map_err(|_| FsError(libc::EINVAL))?;
+        let mode = permissions(mode)?;
+        let attr = {
+            let mut inner = self.lock();
+            let ino = if let Some(&existing) = inner.name_to_ino.get(name) {
+                existing
+            } else {
+                let ino = inner.next_ino;
+                inner.next_ino = inner.next_ino.saturating_add(1);
+                inner.name_to_ino.insert(name.to_owned(), ino);
+                inner.files.insert(
+                    ino,
+                    CasFileEntry {
+                        ino,
+                        name: name.to_owned(),
+                        data: Vec::new(),
+                        blake3_digest: *blake3::hash(&[]).as_bytes(),
+                        nlink: 1,
+                        mode,
+                    },
+                );
+                ino
+            };
+            inner.attr(ino)?
+        };
+        Ok((attr, self.open_handle(attr.ino, opens_for_writing(flags))))
+    }
+
+    fn setattr(&self, ino: u64, change: &SetAttr) -> FsResult<NodeAttr> {
+        if ino == ROOT_INODE {
+            return self.getattr(ino);
+        }
+        let mut inner = self.lock();
+        let entry = inner.file_mut(ino)?;
+        if let Some(size) = change.size {
+            let size = usize::try_from(size).map_err(|_| FsError(libc::EFBIG))?;
+            entry.data.resize(size, 0);
+            entry.blake3_digest = *blake3::hash(&entry.data).as_bytes();
+        }
+        if let Some(mode) = change.mode {
+            entry.mode = permissions(mode)?;
+        }
+        inner.attr(ino)
+    }
+
+    fn size_change_started(&self, ino: u64) {
+        self.lock().recall.writers_mut(ino).setattr_size_in_flight += 1;
+    }
+
+    fn size_change_finished(&self, ino: u64) {
+        self.lock().recall.writers_mut(ino).setattr_size_in_flight -= 1;
+    }
+
+    fn usage(&self) -> FsResult<Usage> {
+        Ok(Usage {
+            blocks: 1024,
+            blocks_free: 1024,
+            blocks_available: 1024,
+            files: 1024,
+            files_free: 1024,
+            block_size: 4096,
+            name_max: 255,
+        })
+    }
+}
+
+/// A file in memory that holds `data` and that nobody can change any more.
+#[cfg(target_os = "linux")]
+fn sealed_file(data: &[u8]) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+    use std::io::Write;
+
+    let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+    let mut file = std::fs::File::from(memfd_create(c"cascade-content", flags)?);
+    file.write_all(data)?;
+    let seals = SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL;
+    fcntl_add_seals(&file, seals)?;
+    Ok(file)
+}
+
+/// Active Linux FUSE mount that unmounts cleanly on drop or [`Self::unmount`].
 #[derive(Debug)]
 pub struct LiveCasFuseMount {
     mount_point: PathBuf,
     #[cfg(target_os = "linux")]
-    session: Option<fuser::BackgroundSession>,
+    mount: crate::mount::FuseMount,
 }
 
 impl LiveCasFuseMount {
@@ -406,12 +601,17 @@ impl LiveCasFuseMount {
         &self.mount_point
     }
 
-    /// Unmount the live FUSE session and join its background thread cleanly.
+    /// The mount itself, with what the kernel agreed to and the requests it served.
     #[cfg(target_os = "linux")]
-    pub fn unmount(mut self) -> anyhow::Result<()> {
-        if let Some(bg) = self.session.take() {
-            bg.umount_and_join()?;
-        }
+    #[must_use]
+    pub const fn dataplane(&self) -> &crate::mount::FuseMount {
+        &self.mount
+    }
+
+    /// Unmount, and wait for the threads that served the mount.
+    #[cfg(target_os = "linux")]
+    pub fn unmount(self) -> anyhow::Result<()> {
+        self.mount.unmount()?;
         Ok(())
     }
 
@@ -422,40 +622,23 @@ impl LiveCasFuseMount {
     }
 }
 
-#[cfg(target_os = "linux")]
-impl Drop for LiveCasFuseMount {
-    fn drop(&mut self) {
-        if let Some(bg) = self.session.take() {
-            let _ = bg.umount_and_join();
-        }
-    }
-}
-
-/// Mount a live Linux `/dev/fuse` CAS filesystem backed by [`CasFuseState`].
+/// Mount a live Linux FUSE CAS filesystem backed by [`CasFuseState`].
 #[cfg(target_os = "linux")]
 pub fn mount_live_cas_fuse(
     config: &LiveCasFuseConfig,
     state: Arc<CasFuseState>,
 ) -> anyhow::Result<LiveCasFuseMount> {
     std::fs::create_dir_all(&config.mount_point)?;
-    let fs = linux::LiveCasFuseFs {
-        state,
+    let plan = crate::mount::MountPlan {
+        mount_point: config.mount_point.clone(),
+        name: config.fs_name.clone(),
         read_only: config.read_only,
-        enable_passthrough: config.enable_passthrough,
+        io_uring: config.enable_io_uring,
+        passthrough: config.enable_passthrough,
     };
-    let mut fuser_cfg = fuser::Config::default();
-    let mut options = vec![
-        fuser::MountOption::FSName(config.fs_name.clone()),
-        fuser::MountOption::DefaultPermissions,
-    ];
-    if config.read_only {
-        options.push(fuser::MountOption::RO);
-    }
-    fuser_cfg.mount_options = options;
-    let session = fuser::spawn_mount2(fs, &config.mount_point, &fuser_cfg)?;
     Ok(LiveCasFuseMount {
         mount_point: config.mount_point.clone(),
-        session: Some(session),
+        mount: crate::mount::FuseMount::new(&plan, state)?,
     })
 }
 
@@ -466,449 +649,6 @@ pub fn mount_live_cas_fuse(
     _state: Arc<CasFuseState>,
 ) -> anyhow::Result<LiveCasFuseMount> {
     anyhow::bail!("live /dev/fuse mount requires Linux")
-}
-
-#[cfg(target_os = "linux")]
-mod linux {
-    use std::ffi::OsStr;
-    use std::os::unix::fs::MetadataExt;
-    use std::sync::Arc;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    use fuser::{
-        Errno, FileAttr as FuseFileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
-        INodeNo, InitFlags, KernelConfig, LockOwner, OpenFlags, ReplyAttr, ReplyCreate, ReplyData,
-        ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
-        TimeOrNow, WriteFlags,
-    };
-
-    use super::{CasFileEntry, CasFuseState};
-    use crate::inode::ROOT_INODE;
-
-    const NO_CACHE_TTL: Duration = Duration::from_secs(0);
-
-    pub(super) struct LiveCasFuseFs {
-        pub(super) state: Arc<CasFuseState>,
-        pub(super) read_only: bool,
-        pub(super) enable_passthrough: bool,
-    }
-
-    /// Whether `open(2)` flags let the handle change the content or the size of the file.
-    const fn opens_for_writing(flags: i32) -> bool {
-        flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0
-    }
-
-    fn current_uid_gid() -> (u32, u32) {
-        std::fs::metadata("/proc/self").map_or((0, 0), |meta| (meta.uid(), meta.gid()))
-    }
-
-    fn root_attr() -> FuseFileAttr {
-        let (uid, gid) = current_uid_gid();
-        FuseFileAttr {
-            ino: INodeNo(ROOT_INODE),
-            size: 0,
-            blocks: 0,
-            atime: UNIX_EPOCH,
-            mtime: UNIX_EPOCH,
-            ctime: UNIX_EPOCH,
-            crtime: UNIX_EPOCH,
-            kind: FileType::Directory,
-            perm: 0o755,
-            nlink: 2,
-            uid,
-            gid,
-            rdev: 0,
-            blksize: 4096,
-            flags: 0,
-        }
-    }
-
-    fn file_attr(entry: &CasFileEntry) -> FuseFileAttr {
-        let (uid, gid) = current_uid_gid();
-        let size = u64::try_from(entry.data.len()).unwrap_or(u64::MAX);
-        FuseFileAttr {
-            ino: INodeNo(entry.ino),
-            size,
-            blocks: size.div_ceil(512),
-            atime: UNIX_EPOCH,
-            mtime: UNIX_EPOCH,
-            ctime: UNIX_EPOCH,
-            crtime: UNIX_EPOCH,
-            kind: FileType::RegularFile,
-            perm: entry.mode,
-            nlink: entry.nlink,
-            uid,
-            gid,
-            rdev: 0,
-            blksize: 4096,
-            flags: 0,
-        }
-    }
-
-    impl Filesystem for LiveCasFuseFs {
-        fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
-            let offered = config.capabilities().contains(InitFlags::FUSE_PASSTHROUGH);
-            if self.enable_passthrough && offered {
-                let _ = config.add_capabilities(InitFlags::FUSE_PASSTHROUGH);
-                let _ = config.set_max_stack_depth(1);
-            }
-            let mut guard = self
-                .state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.negotiated_passthrough = offered;
-            Ok(())
-        }
-
-        fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-            if u64::from(parent) != ROOT_INODE {
-                reply.error(Errno::ENOENT);
-                return;
-            }
-            let name_str = name.to_string_lossy();
-            let guard = self
-                .state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(&ino) = guard.name_to_ino.get(name_str.as_ref()) else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-            let Some(entry) = guard.files.get(&ino) else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-            let attr = file_attr(entry);
-            reply.entry(&NO_CACHE_TTL, &attr, Generation(0));
-        }
-
-        fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-            let ino_u64 = u64::from(ino);
-            if ino_u64 == ROOT_INODE {
-                reply.attr(&NO_CACHE_TTL, &root_attr());
-                return;
-            }
-            let guard = self
-                .state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(entry) = guard.files.get(&ino_u64) else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-            let attr = file_attr(entry);
-            reply.attr(&NO_CACHE_TTL, &attr);
-        }
-
-        fn readdir(
-            &self,
-            _req: &Request,
-            ino: INodeNo,
-            _fh: FileHandle,
-            offset: u64,
-            mut reply: ReplyDirectory,
-        ) {
-            if u64::from(ino) != ROOT_INODE {
-                reply.error(Errno::ENOTDIR);
-                return;
-            }
-            let guard = self
-                .state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if offset == 0 {
-                let _ = reply.add(INodeNo(ROOT_INODE), 1, FileType::Directory, ".");
-            }
-            if offset <= 1 {
-                let _ = reply.add(INodeNo(ROOT_INODE), 2, FileType::Directory, "..");
-            }
-            let mut next_off = 2u64;
-            for entry in guard.files.values() {
-                next_off = next_off.saturating_add(1);
-                if next_off <= offset {
-                    continue;
-                }
-                if reply.add(
-                    INodeNo(entry.ino),
-                    next_off,
-                    FileType::RegularFile,
-                    &entry.name,
-                ) {
-                    reply.ok();
-                    return;
-                }
-            }
-            reply.ok();
-        }
-
-        fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-            let ino_u64 = u64::from(ino);
-            let known = self
-                .state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .files
-                .contains_key(&ino_u64);
-            if known {
-                let fh = self.state.open_handle(ino_u64, opens_for_writing(flags.0));
-                reply.opened(FileHandle(fh), FopenFlags::empty());
-            } else {
-                reply.error(Errno::ENOENT);
-            }
-        }
-
-        fn create(
-            &self,
-            _req: &Request,
-            parent: INodeNo,
-            name: &OsStr,
-            mode: u32,
-            _umask: u32,
-            flags: i32,
-            reply: ReplyCreate,
-        ) {
-            if self.read_only {
-                reply.error(Errno::EROFS);
-                return;
-            }
-            if u64::from(parent) != ROOT_INODE {
-                reply.error(Errno::ENOENT);
-                return;
-            }
-            let name_str = name.to_string_lossy().to_string();
-            let mut guard = self
-                .state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let ino = if let Some(&existing) = guard.name_to_ino.get(&name_str) {
-                existing
-            } else {
-                let ino = guard.next_ino;
-                guard.next_ino = guard.next_ino.saturating_add(1);
-                let digest = *blake3::hash(&[]).as_bytes();
-                let perm = u16::try_from(mode & 0o777).unwrap_or(0o644);
-                guard.name_to_ino.insert(name_str.clone(), ino);
-                guard.files.insert(
-                    ino,
-                    CasFileEntry {
-                        ino,
-                        name: name_str,
-                        data: Vec::new(),
-                        blake3_digest: digest,
-                        nlink: 1,
-                        mode: if perm == 0 { 0o644 } else { perm },
-                    },
-                );
-                ino
-            };
-            let Some(entry) = guard.files.get(&ino) else {
-                reply.error(Errno::EIO);
-                return;
-            };
-            let attr = file_attr(entry);
-            drop(guard);
-            let fh = self.state.open_handle(ino, opens_for_writing(flags));
-            reply.created(
-                &NO_CACHE_TTL,
-                &attr,
-                Generation(0),
-                FileHandle(fh),
-                FopenFlags::empty(),
-            );
-        }
-
-        fn read(
-            &self,
-            _req: &Request,
-            ino: INodeNo,
-            _fh: FileHandle,
-            offset: u64,
-            size: u32,
-            _flags: OpenFlags,
-            _lock_owner: Option<LockOwner>,
-            reply: ReplyData,
-        ) {
-            let ino_u64 = u64::from(ino);
-            let guard = self
-                .state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(entry) = guard.files.get(&ino_u64) else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-            let start = usize::try_from(offset).unwrap_or(usize::MAX);
-            if start >= entry.data.len() {
-                reply.data(&[]);
-                return;
-            }
-            let max_len = usize::try_from(size).unwrap_or(usize::MAX);
-            let end = start.saturating_add(max_len).min(entry.data.len());
-            let slice = entry.data.get(start..end).unwrap_or(&[]);
-            reply.data(slice);
-        }
-
-        fn write(
-            &self,
-            _req: &Request,
-            ino: INodeNo,
-            _fh: FileHandle,
-            offset: u64,
-            data: &[u8],
-            _write_flags: WriteFlags,
-            _flags: OpenFlags,
-            _lock_owner: Option<LockOwner>,
-            reply: ReplyWrite,
-        ) {
-            if self.read_only {
-                reply.error(Errno::EROFS);
-                return;
-            }
-            let ino_u64 = u64::from(ino);
-            let Ok(start) = usize::try_from(offset) else {
-                reply.error(Errno::EFBIG);
-                return;
-            };
-            let Some(end) = start.checked_add(data.len()) else {
-                reply.error(Errno::EFBIG);
-                return;
-            };
-            let mut guard = self
-                .state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(entry) = guard.files.get_mut(&ino_u64) else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-            if end > entry.data.len() {
-                entry.data.resize(end, 0);
-            }
-            let Some(target) = entry.data.get_mut(start..end) else {
-                reply.error(Errno::EIO);
-                return;
-            };
-            target.copy_from_slice(data);
-            entry.blake3_digest = *blake3::hash(&entry.data).as_bytes();
-            let written = u32::try_from(data.len()).unwrap_or(u32::MAX);
-            reply.written(written);
-        }
-
-        fn setattr(
-            &self,
-            _req: &Request,
-            ino: INodeNo,
-            mode: Option<u32>,
-            _uid: Option<u32>,
-            _gid: Option<u32>,
-            size: Option<u64>,
-            _atime: Option<TimeOrNow>,
-            _mtime: Option<TimeOrNow>,
-            _ctime: Option<SystemTime>,
-            _fh: Option<FileHandle>,
-            _crtime: Option<SystemTime>,
-            _chgtime: Option<SystemTime>,
-            _bkuptime: Option<SystemTime>,
-            _flags: Option<fuser::BsdFileFlags>,
-            reply: ReplyAttr,
-        ) {
-            let ino_u64 = u64::from(ino);
-            if ino_u64 == ROOT_INODE {
-                reply.attr(&NO_CACHE_TTL, &root_attr());
-                return;
-            }
-            if self.read_only && (size.is_some() || mode.is_some()) {
-                reply.error(Errno::EROFS);
-                return;
-            }
-            let mut guard = self
-                .state
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(entry) = guard.files.get_mut(&ino_u64) else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-            if let Some(m) = mode {
-                let perm = u16::try_from(m & 0o777).unwrap_or(entry.mode);
-                if perm != 0 {
-                    entry.mode = perm;
-                }
-            }
-            if let Some(new_size) = size {
-                let Ok(len) = usize::try_from(new_size) else {
-                    reply.error(Errno::EFBIG);
-                    return;
-                };
-                entry.data.resize(len, 0);
-                entry.blake3_digest = *blake3::hash(&entry.data).as_bytes();
-            }
-            let attr = file_attr(entry);
-            reply.attr(&NO_CACHE_TTL, &attr);
-        }
-
-        fn flush(
-            &self,
-            _req: &Request,
-            _ino: INodeNo,
-            _fh: FileHandle,
-            _lock_owner: LockOwner,
-            reply: ReplyEmpty,
-        ) {
-            reply.ok();
-        }
-
-        fn release(
-            &self,
-            _req: &Request,
-            _ino: INodeNo,
-            fh: FileHandle,
-            _flags: OpenFlags,
-            _lock_owner: Option<LockOwner>,
-            _flush: bool,
-            reply: ReplyEmpty,
-        ) {
-            self.state.release_handle(u64::from(fh));
-            reply.ok();
-        }
-
-        fn fsync(
-            &self,
-            _req: &Request,
-            _ino: INodeNo,
-            _fh: FileHandle,
-            _datasync: bool,
-            reply: ReplyEmpty,
-        ) {
-            reply.ok();
-        }
-
-        fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-            reply.statfs(1024, 1024, 1024, 1024, 1024, 4096, 255, 4096);
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::opens_for_writing;
-
-        #[test]
-        fn write_access_and_truncation_open_for_writing() {
-            assert!(!opens_for_writing(libc::O_RDONLY | libc::O_CREAT));
-            assert!(opens_for_writing(libc::O_WRONLY));
-            assert!(opens_for_writing(libc::O_RDWR));
-            assert!(opens_for_writing(libc::O_RDONLY | libc::O_TRUNC));
-        }
-    }
 }
 
 #[cfg(test)]
@@ -952,6 +692,43 @@ mod tests {
         assert_eq!(
             route_of_running_reader(&state, ino),
             FdPinRoute::UnfrozenPinProxy
+        );
+    }
+
+    #[test]
+    fn a_change_of_size_counts_until_the_kernel_holds_the_answer() {
+        let state = CasFuseState::new(true).unwrap();
+        let (ino, _) = state.put_file("shared.bin", vec![1; 16]);
+        state.size_change_started(ino);
+        assert_eq!(route_of_running_reader(&state, ino), FdPinRoute::PerOpPin);
+        state.size_change_finished(ino);
+        assert_eq!(
+            route_of_running_reader(&state, ino),
+            FdPinRoute::UnfrozenPinProxy
+        );
+    }
+
+    #[test]
+    fn files_are_read_and_written_by_range() {
+        let state = CasFuseState::new(true).unwrap();
+        let (made, handle) = state
+            .create(ROOT_INODE, OsStr::new("a"), 0o640, libc::O_RDWR)
+            .unwrap();
+        assert_eq!(made.mode, S_IFREG | 0o640);
+        assert_eq!(state.write(made.ino, handle, 2, b"xyz"), Ok(3));
+        assert_eq!(state.read(made.ino, handle, 0, 4), Ok(b"\0\0xy".to_vec()));
+        assert_eq!(state.read(made.ino, handle, 4, 100), Ok(b"z".to_vec()));
+        assert_eq!(state.read(made.ino, handle, 5, 100), Ok(Vec::new()));
+        assert_eq!(state.read(made.ino, handle, u64::MAX, 100), Ok(Vec::new()));
+        let cut = SetAttr {
+            size: Some(3),
+            ..SetAttr::default()
+        };
+        assert_eq!(state.setattr(made.ino, &cut).unwrap().size, 3);
+        assert_eq!(state.get_file("a").unwrap(), b"\0\0x");
+        assert_eq!(
+            state.digest_of("a").unwrap(),
+            *blake3::hash(b"\0\0x").as_bytes()
         );
     }
 }

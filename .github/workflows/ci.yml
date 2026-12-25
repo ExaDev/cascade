@@ -882,6 +882,34 @@ jobs:
       - name: Mount volumes as the daemon does
         run: cargo test -p cascade-presenter-nfs --test host_mount --config "target.'cfg(unix)'.runner='sudo'" -- --ignored --test-threads=1 --nocapture
 
+  # Mounts FUSE filesystems that a real kernel serves over io_uring and from backing files. The module of the kernel starts with its ring switched off.
+  fuse-dataplane:
+    name: FUSE dataplane (io_uring and passthrough)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: "1.96.0"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: fuse-dataplane
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Let the kernel offer FUSE over io_uring
+        run: |
+          sudo modprobe fuse
+          echo Y | sudo tee /sys/module/fuse/parameters/enable_uring
+      - name: Build the tests
+        run: |
+          cargo test -p cascade-presenter-fuse --test linux_dataplane --no-run --message-format=json \
+            | jq -r 'select(.executable != null) | .executable' > "$RUNNER_TEMP/test-binary"
+          test -x "$(cat "$RUNNER_TEMP/test-binary")"
+      - name: Test as an ordinary user
+        run: '"$(cat "$RUNNER_TEMP/test-binary")" --ignored --skip privileged_'
+      - name: Test with the privilege that backing files need
+        run: 'sudo "$(cat "$RUNNER_TEMP/test-binary")" --ignored privileged_'
+
   composite-scale:
     # The scaled form of the three-host composite scenario (100 files of
     # 16 MiB through three stores, every file hashed on every node) moves

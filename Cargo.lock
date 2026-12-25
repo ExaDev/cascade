@@ -1020,8 +1020,10 @@ dependencies = [
  "cascade-engine",
  "dirs",
  "fuser",
+ "io-uring",
  "libc",
  "proptest",
+ "rustix",
  "tempfile",
  "tokio",
  "tracing",
@@ -2906,6 +2908,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "io-uring"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
+dependencies = [
+ "bitflags 2.13.0",
+ "cfg-if",
+ "libc",
 ]
 
 [[package]]
