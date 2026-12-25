@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cascade_backend_p2p::index::FolderIndex;
+use cascade_backend_p2p::protocol::CapabilityDomain;
 use cascade_backend_p2p::sync::{CapabilityChannelError, Peer, SyncEngine};
 use cascade_engine::manage::{CapabilityAnswers, CapabilityService, CapabilitySession, DeviceId};
 use cascade_engine::p2p::identity::DeviceIdentity;
@@ -95,7 +96,9 @@ async fn connect(manager: &SyncEngine, target: &SyncEngine) -> String {
         .await
         .unwrap();
     for _ in 0..200 {
-        if manager.peer_domains(&target_id).await.is_some() {
+        // Every node offers fences. Until its handshake is read, a session shows the domains every peer has.
+        let domains = manager.peer_domains(&target_id).await;
+        if domains.is_some_and(|domains| domains.contains(&CapabilityDomain::Fences)) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
