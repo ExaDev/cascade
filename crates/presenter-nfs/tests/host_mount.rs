@@ -201,7 +201,32 @@ fn a_server_without_version_4_is_not_mounted() {
     });
 }
 
-/// On APFS the daemon answers `fsync(2)` only after `F_FULLFSYNC`, which reaches the medium.
+/// The `open` calls of the files and directories that got `F_FULLFSYNC` before `fsync(2)` returned to the client, in an `fs_usage` trace of both.
+///
+/// A request names a descriptor, and the `open` that returned it last names the file.
+#[cfg(target_os = "macos")]
+fn flushed_before_the_client_went_on(trace: &str) -> Vec<&str> {
+    let mut open = std::collections::BTreeMap::new();
+    let mut flushed = Vec::new();
+    for line in trace.lines() {
+        let mut fields = line.split_whitespace().skip(1);
+        let call = fields.next();
+        let descriptor = fields.find(|field| field.starts_with("F="));
+        match (call, descriptor) {
+            (Some("fsync"), _) => return flushed,
+            (Some(call), Some(descriptor)) if call.starts_with("open") => {
+                open.insert(descriptor, line);
+            }
+            (Some("fcntl"), Some(descriptor)) if line.contains("<FULLFSYNC>") => {
+                flushed.extend(open.get(descriptor));
+            }
+            _ => {}
+        }
+    }
+    panic!("the trace has no fsync(2) of the client:\n{trace}");
+}
+
+/// On APFS the daemon answers `fsync(2)` only after `F_FULLFSYNC`, which reaches the medium, of everything that the commit wrote: the data, the root of the volume, the state of the store, and the head that names the root.
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "mounts a file system"]
@@ -224,16 +249,16 @@ fn fsync_becomes_a_full_fsync_of_the_daemon() {
         file.write_all(b"content").unwrap();
         fsync(&file).unwrap();
         let trace = trace.join().unwrap();
-        let calls = String::from_utf8_lossy(&trace.stdout);
         // The calls of the server and those of the client are in one trace, in the order in which they returned.
-        let calls: Vec<&str> = calls
-            .lines()
-            .filter(|call| call.contains("SYNC") || call.contains("  fsync "))
-            .collect();
-        println!("{}", calls.join("\n"));
-        let full = calls.iter().position(|call| call.contains("<FULLFSYNC>"));
-        let client = calls.iter().position(|call| call.contains("  fsync "));
-        assert!(full.is_some() && client.is_some() && full < client);
+        let trace = String::from_utf8_lossy(&trace.stdout);
+        let flushed = flushed_before_the_client_went_on(&trace);
+        for written in ["/chunks/", "/manifests/", "/wal/fence.cbor.", "/head.next"] {
+            assert!(
+                flushed.iter().any(|open| open.contains(written)),
+                "no full flush of {written}:\n{}\nin\n{trace}",
+                flushed.join("\n")
+            );
+        }
         drop(file);
         assert_eq!(mounted.end(), b"content");
     });
