@@ -25,16 +25,16 @@ use async_trait::async_trait;
 use cascade_backend_p2p::index::FolderIndex;
 use cascade_backend_p2p::sync::{Peer, SyncEngine};
 use cascade_engine::db::AuditEntry;
+use cascade_engine::manage::command::{
+    ManageCommand, ManageConfigFormat, ManageErrorKind, ManageResult, ManageScope,
+};
 use cascade_engine::manage::token::CapabilityToken;
 use cascade_engine::manage::{
     Capability, DeviceId, Grant, ManageCommandExecutor, ManageDispatch, ManageGrantStore, Scope,
     run_dispatch,
 };
-use cascade_p2p::identity::DeviceIdentity;
-use cascade_p2p::protocol::{
-    ManageCommand, ManageConfigFormat, ManageErrorKind, ManageResult, ManageScope,
-};
-use cascade_p2p::store::BlockStore;
+use cascade_engine::p2p::identity::DeviceIdentity;
+use cascade_engine::p2p::store::BlockStore;
 use chrono::{DateTime, Utc};
 use tempfile::TempDir;
 

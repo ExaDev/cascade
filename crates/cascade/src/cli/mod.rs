@@ -929,7 +929,7 @@ impl Cli {
             } => {
                 let identity_dir = data_dir.join("identity");
                 let identity =
-                    cascade_p2p::identity::DeviceIdentity::load_or_generate(&identity_dir)
+                    cascade_engine::p2p::identity::DeviceIdentity::load_or_generate(&identity_dir)
                         .context("loading P2P identity")?;
                 if certificate {
                     println!("{}", identity.cert_pem.trim_end());
@@ -998,7 +998,9 @@ impl Cli {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
-    use cascade_p2p::protocol::{ManageCommand, ManageConfigFormat, ManageGrant, ManageScope};
+    use cascade_engine::manage::command::{
+        ManageCommand, ManageConfigFormat, ManageGrant, ManageScope,
+    };
 
     use super::*;
 
@@ -1555,15 +1557,15 @@ mod tests {
         use cascade_backend_p2p::index::FolderIndex;
         use cascade_backend_p2p::sync::{Peer, SyncEngine};
         use cascade_engine::db::AuditEntry;
+        use cascade_engine::manage::command::{
+            ManageCommand, ManageConfigFormat, ManageErrorKind, ManageResult, ManageScope,
+        };
         use cascade_engine::manage::{
             Capability, DeviceId, Grant, ManageCommandExecutor, ManageDispatch, ManageGrantStore,
             Scope, run_dispatch,
         };
-        use cascade_p2p::identity::DeviceIdentity;
-        use cascade_p2p::protocol::{
-            ManageCommand, ManageConfigFormat, ManageErrorKind, ManageResult, ManageScope,
-        };
-        use cascade_p2p::store::BlockStore;
+        use cascade_engine::p2p::identity::DeviceIdentity;
+        use cascade_engine::p2p::store::BlockStore;
         use chrono::{DateTime, Utc};
         use clap::Parser as _;
         use tempfile::TempDir;

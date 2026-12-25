@@ -8,11 +8,11 @@
 
 use std::sync::Arc;
 
+use crate::p2p::DiscoveryReach;
+use crate::p2p::P2pEngine;
+use crate::p2p::block::{BlockHash, FileBlocks};
+use crate::p2p::store::BlockStore;
 use anyhow::Result;
-use cascade_p2p::DiscoveryReach;
-use cascade_p2p::P2pEngine;
-use cascade_p2p::block::{BlockHash, FileBlocks};
-use cascade_p2p::store::BlockStore;
 use tracing::{debug, warn};
 
 use crate::db::StateDb;
@@ -52,7 +52,7 @@ pub struct P2pBridge {
     /// Configuration governing the optimisation-layer reach and relay.
     ///
     /// Stored for use when the bridge spawns its peer-session loop. Held
-    /// here rather than in `P2pEngine` because the `cascade_p2p::P2pEngine`
+    /// here rather than in `P2pEngine` because the `crate::p2p::P2pEngine`
     /// type predates posture/relay configuration and is used by the
     /// per-backend path too; keeping the configuration on the bridge keeps
     /// the two paths independent.
@@ -114,7 +114,7 @@ impl P2pBridge {
 
         let blocks = FileBlocks {
             size: file.size.unwrap_or(0),
-            block_size: cascade_p2p::block::block_size_for_file(file.size.unwrap_or(0)),
+            block_size: crate::p2p::block::block_size_for_file(file.size.unwrap_or(0)),
             blocks: block_hashes.into_iter().map(BlockHash).collect(),
         };
 

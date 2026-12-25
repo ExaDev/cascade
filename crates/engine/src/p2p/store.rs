@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use tokio::io::AsyncWriteExt;
 
-use crate::block::{BlockHash, FileBlocks, split_data};
+use crate::p2p::block::{BlockHash, FileBlocks, split_data};
 
 /// Default root directory for block storage.
 const BLOCKS_DIR_NAME: &str = "blocks";

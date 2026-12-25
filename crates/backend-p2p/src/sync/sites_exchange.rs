@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use crate::protocol::{BepMessage, CapabilityDomain};
 use cascade_engine::holdings::PeerQueryError;
-use cascade_p2p::protocol::{BepMessage, CapabilityDomain};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::{BLOCK_REQUEST_TIMEOUT, SyncEngine};

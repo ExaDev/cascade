@@ -324,7 +324,7 @@ mod tests {
         .unwrap_err();
         assert!(second.to_string().contains("already"), "{second}");
 
-        let identity = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
+        let identity = cascade_engine::p2p::identity::DeviceIdentity::generate().unwrap();
         let token =
             owner_session::poll_device_code(&db, &identity, &request.poll_secret, Utc::now())
                 .unwrap();
@@ -358,7 +358,7 @@ mod tests {
         })
         .unwrap();
         assert!(String::from_utf8(shown).unwrap().contains("Not approved."));
-        let identity = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
+        let identity = cascade_engine::p2p::identity::DeviceIdentity::generate().unwrap();
         assert!(matches!(
             owner_session::poll_device_code(&db, &identity, &request.poll_secret, Utc::now()),
             Err(AuthCodeError::Pending)

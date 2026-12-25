@@ -168,7 +168,7 @@ async fn peers_are_listed_with_what_each_may_do_in_each_folder() {
 async fn a_device_its_group_does_not_admit_calls_nothing_whatever_it_was_granted() {
     let dir = TempDir::new().unwrap();
     let node = node_with_folders(dir.path(), &["vault"], &[("vault", "a.txt", "mine")]);
-    let guest = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
+    let guest = cascade_engine::p2p::identity::DeviceIdentity::generate().unwrap();
     let id = guest.device_id.as_str();
     let db = cascade_engine::db::StateDb::open(&dir.path().join("state.db")).unwrap();
     for grant in [

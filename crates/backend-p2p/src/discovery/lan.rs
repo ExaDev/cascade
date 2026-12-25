@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use super::Discovery;
-use crate::candidate::{Candidate, CandidateKind};
+use cascade_announce_wire::candidate::{Candidate, CandidateKind};
 
 /// Default multicast port (same as Syncthing's local discovery).
 pub const DISCOVERY_PORT: u16 = 21027;
@@ -296,7 +296,10 @@ mod tests {
         assert_eq!(candidate.address, peer.address);
         assert_eq!(
             candidate.priority,
-            crate::candidate::compute_priority(CandidateKind::Host, LAN_HOST_LOCAL_PREFERENCE),
+            cascade_announce_wire::candidate::compute_priority(
+                CandidateKind::Host,
+                LAN_HOST_LOCAL_PREFERENCE
+            ),
         );
     }
 }

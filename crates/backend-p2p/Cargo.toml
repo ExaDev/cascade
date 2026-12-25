@@ -6,7 +6,8 @@ license.workspace = true
 
 [dependencies]
 cascade-engine = { path = "../engine" }
-cascade-p2p = { path = "../p2p", features = ["announce", "dht"] }
+cascade-announce-wire = { version = "0.1.56", path = "../cascade-announce-wire" }
+cascade-exec = { version = "0.1.198", path = "../exec" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -19,11 +20,24 @@ toml.workspace = true
 rusqlite.workspace = true
 sha2 = "0.11"
 dirs.workspace = true
-futures-util = { version = "0.3.32", default-features = false, features = ["alloc"] }
-tokio-tungstenite = { version = "0.29.0", default-features = false }
+data-encoding.workspace = true
+futures-util = "0.3.32"
+hmac.workspace = true
+if-addrs.workspace = true
+mainline = { version = "7.0.0", default-features = false, features = ["async", "node"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+reqwest.workspace = true
+rustls-pemfile = "2"
+socket2 = { version = "0.6", features = ["all"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 wire-mesh-kernel.workspace = true
 wire-mesh-tokio.workspace = true
+
+[features]
+## Enable the tests that cross NATs built from Linux network namespaces. They need root, `ip` and `iptables`, so an ordinary `cargo test` leaves them out.
+nat-integration = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

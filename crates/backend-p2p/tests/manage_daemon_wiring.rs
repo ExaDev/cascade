@@ -29,9 +29,9 @@ use cascade_backend_p2p::{ConfiguredPeer, P2pBackend, P2pBackendConfig};
 use cascade_engine::backend::MountedBackend;
 use cascade_engine::db::PeerLink;
 use cascade_engine::engine::{Engine, EngineConfig};
+use cascade_engine::manage::command::{ManageCommand, ManageErrorKind, ManageResult, ManageScope};
 use cascade_engine::manage::{Capability, DeviceId, Grant, Scope};
-use cascade_p2p::identity::DeviceIdentity;
-use cascade_p2p::protocol::{ManageCommand, ManageErrorKind, ManageResult, ManageScope};
+use cascade_engine::p2p::identity::DeviceIdentity;
 use tempfile::TempDir;
 
 /// Build a bare manager-side [`SyncEngine`] — it only needs to dial the node and
@@ -41,7 +41,8 @@ fn make_manager(folder_id: &str) -> (TempDir, SyncEngine) {
     let index = Arc::new(
         cascade_backend_p2p::index::FolderIndex::open(&dir.path().join("index.db")).unwrap(),
     );
-    let blocks = Arc::new(cascade_p2p::store::BlockStore::new(&dir.path().join("blocks")).unwrap());
+    let blocks =
+        Arc::new(cascade_engine::p2p::store::BlockStore::new(&dir.path().join("blocks")).unwrap());
     let identity = DeviceIdentity::load_or_generate(&dir.path().join("identity")).unwrap();
     let engine = SyncEngine::new(folder_id.to_owned(), index, blocks, identity);
     (dir, engine)

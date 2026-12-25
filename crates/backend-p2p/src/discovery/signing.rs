@@ -1,13 +1,12 @@
-//! Self-certifying candidate sets — `cascade-p2p` glue over the shared core.
+//! Self-certifying candidate sets — this crate's glue over the shared core.
 //!
 //! The envelope type, its signature construction, the threat model, and the
 //! verify path all live in the wasm-safe [`cascade_announce_wire`] crate so the
 //! announce server, the DHT, *and* the Cloudflare Worker that hosts the same
 //! contract share one signing home and one verify path. This module is the thin
-//! `cascade-p2p`-side glue: it re-exports the shared types and adds the two
-//! conveniences that depend on `cascade-p2p`'s own [`Clock`] and [`Candidate`]
-//! and so cannot live in the connectivity-free shared crate — the clock-stamped
-//! expiry helpers and the verify-then-project step.
+//! glue: it re-exports the shared types and adds the two
+//! conveniences that depend on this crate's own [`Clock`]: the clock-stamped expiry helpers and the
+//! verify-then-project step.
 
 use std::time::Duration;
 
@@ -15,8 +14,8 @@ pub use cascade_announce_wire::seed::{keypair_for_device, signing_key_for_seed};
 pub use cascade_announce_wire::signing::{SignedCandidates, VerifyError};
 pub use cascade_announce_wire::verifying_key_for_device;
 
-use crate::candidate::Candidate;
 use crate::traversal::Clock;
+use cascade_announce_wire::candidate::Candidate;
 
 /// Read the current wall clock as signed Unix milliseconds.
 ///
@@ -48,8 +47,7 @@ pub fn expiry_from_now(clock: &dyn Clock, ttl: Duration) -> i64 {
 /// id, the signature, and the expiry), then map the surviving
 /// [`cascade_announce_wire::WireCandidate`]s to [`Candidate`]s, dropping any
 /// whose kind tag is unknown. Returns the rejection reason on failure so the
-/// caller can log loudly. This lives here rather than in the shared crate because
-/// [`Candidate`] is a `cascade-p2p` connectivity type.
+/// caller can log loudly.
 pub fn verify_to_candidates(
     signed: &SignedCandidates,
     expected_device_id: &str,
@@ -69,8 +67,8 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Instant;
 
-    use crate::candidate::{Candidate, CandidateKind};
     use cascade_announce_wire::WireCandidate;
+    use cascade_announce_wire::candidate::{Candidate, CandidateKind};
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))

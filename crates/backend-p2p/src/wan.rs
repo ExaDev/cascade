@@ -14,8 +14,8 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::candidate::Candidate;
 use crate::traversal::{NatType, SyncPunchAgreement};
+use cascade_announce_wire::candidate::Candidate;
 
 /// A known peer, potentially learned via introducer gossip.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn set_remote_candidates_replaces_in_full() {
-        use crate::candidate::{Candidate, CandidateKind};
+        use cascade_announce_wire::candidate::{Candidate, CandidateKind};
         let mut book = PeerBook::new();
         let first = Candidate::new(addr(22000), CandidateKind::Host, 0);
         let second = Candidate::new(addr(22001), CandidateKind::ServerReflexive, 0);
@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn remove_peer_drops_punch_state_too() {
-        use crate::candidate::{Candidate, CandidateKind};
+        use cascade_announce_wire::candidate::{Candidate, CandidateKind};
         let mut book = PeerBook::new();
         book.add_peer("DEVICE-A".to_string(), vec![addr(22000)]);
         book.set_remote_candidates(

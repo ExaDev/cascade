@@ -16,7 +16,7 @@
 //!
 //! A token is signed by the **issuing node's real device-identity private key** —
 //! the secret behind its TLS certificate (see
-//! [`cascade_p2p::identity::DeviceIdentity::sign_capability`]). The token carries
+//! [`crate::p2p::identity::DeviceIdentity::sign_capability`]). The token carries
 //! the issuer's certificate; a verifier re-derives the issuer device id from that
 //! certificate (the id *is* the hash of the certificate), demands it equal the
 //! issuer the token names, and only then checks the signature against the public
@@ -63,7 +63,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use cascade_p2p::identity::{
+use crate::p2p::identity::{
     DEVICE_SIGNATURE_LENGTH, DeviceIdentity, DeviceKeyError, verify_capability_signature,
 };
 
@@ -612,7 +612,7 @@ fn push_field(bytes: &mut Vec<u8>, field: &[u8]) {
 /// compact, stable string field. The decode rejects a wrong-length blob loudly,
 /// which the signature check then catches.
 mod base64_signature {
-    use cascade_p2p::identity::DEVICE_SIGNATURE_LENGTH;
+    use crate::p2p::identity::DEVICE_SIGNATURE_LENGTH;
     use data_encoding::BASE64;
     use serde::{Deserialize, Deserializer, Serializer};
 

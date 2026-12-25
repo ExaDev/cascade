@@ -18,8 +18,8 @@ use cascade_backend_p2p::{P2pBackend, open_from_config};
 use cascade_engine::backend::{Backend, BackendFactory, MountedBackend, NullBackend};
 use cascade_engine::engine::{Engine, EngineConfig, NativeEngine};
 use cascade_engine::manage::{Capability, DataAccess, DeviceId, Grant, Scope};
+use cascade_engine::p2p::folder_id::folder_id_for;
 use cascade_membership::Membership;
-use cascade_p2p::folder_id::folder_id_for;
 use p2p_harness::{FOLDER, Node, assert_eventually, configuration, link, trust_all};
 use pool::{ManualClock, Pool};
 

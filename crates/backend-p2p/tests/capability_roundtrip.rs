@@ -21,8 +21,8 @@ use std::time::Duration;
 use cascade_backend_p2p::index::FolderIndex;
 use cascade_backend_p2p::sync::{CapabilityChannelError, Peer, SyncEngine};
 use cascade_engine::manage::{CapabilityAnswers, CapabilityService, CapabilitySession, DeviceId};
-use cascade_p2p::identity::DeviceIdentity;
-use cascade_p2p::store::BlockStore;
+use cascade_engine::p2p::identity::DeviceIdentity;
+use cascade_engine::p2p::store::BlockStore;
 use tempfile::TempDir;
 
 /// Echoes `<token>:<frame>` and records the sessions it was asked to open.

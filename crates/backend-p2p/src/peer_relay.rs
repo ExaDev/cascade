@@ -3,7 +3,7 @@
 //! A node whose detected `NAT` type is `Open` or `FullCone` can volunteer
 //! to bridge two other peers that cannot reach each other directly,
 //! playing the role the operated `cascade-relay-server` plays. The
-//! volunteer forwards [`cascade_p2p::protocol::BepMessage::RelayData`]
+//! volunteer forwards [`crate::protocol::BepMessage::RelayData`]
 //! frames between the two bridged BEP sessions without inspecting their
 //! payloads, accounting every forwarded byte against the [`RelayCapacity`]
 //! bandwidth meter.
@@ -12,24 +12,23 @@
 //!
 //! - [`RelayCapacity`] bounds the cost a volunteer takes on: a hard cap on
 //!   concurrent bridged sessions and an aggregate bandwidth budget. New
-//!   sessions past the cap are rejected, never silently dropped. It also
-//!   implements [`cascade_p2p::pipe::ByteMeter`] so the live forwarding
-//!   path meters relayed bytes against the configured ceiling.
+//!   sessions past the cap are rejected, never silently dropped. The
+//!   forwarding path reports every relayed byte through
+//!   [`RelayCapacity::record`].
 //! - [`PeerRelayTransport`] is the requester- and target-side tunnel: a
-//!   [`cascade_p2p::transport::Transport`] that wraps each outbound inner
+//!   [`crate::transport::Transport`] that wraps each outbound inner
 //!   BEP frame into a `RelayData` envelope on the carrying session and
 //!   unwraps inbound `RelayData` payloads back into inner frames. The inner
 //!   BEP session runs over it exactly as the operated-relay path runs a
-//!   session over [`cascade_p2p::transport::RelayTransport`].
+//!   session over [`crate::transport::RelayTransport`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::protocol::BepMessage;
+use crate::transport::{Transport, TransportReader, TransportWriter};
 use anyhow::Result;
 use async_trait::async_trait;
-use cascade_p2p::pipe::ByteMeter;
-use cascade_p2p::protocol::BepMessage;
-use cascade_p2p::transport::{Transport, TransportReader, TransportWriter};
 use tokio::sync::mpsc;
 
 /// Why a relay session could not be admitted.
@@ -108,6 +107,11 @@ impl RelayCapacity {
         self.active_sessions.load(Ordering::Acquire)
     }
 
+    /// Add `count` relayed payload bytes to the total.
+    pub fn record(&self, count: u64) {
+        self.bytes_relayed.fetch_add(count, Ordering::Relaxed);
+    }
+
     /// Cumulative bytes relayed across every session since construction.
     #[must_use]
     pub fn bytes_relayed(&self) -> u64 {
@@ -128,12 +132,6 @@ impl RelayCapacity {
         if prev > 0 {
             self.active_sessions.fetch_sub(1, Ordering::AcqRel);
         }
-    }
-}
-
-impl ByteMeter for RelayCapacity {
-    fn record(&self, count: u64) {
-        self.bytes_relayed.fetch_add(count, Ordering::Relaxed);
     }
 }
 
@@ -164,8 +162,8 @@ impl Drop for RelaySessionGuard {
 ///   read loop strips out of inbound `RelayData` frames and hands over via
 ///   an `mpsc` channel.
 ///
-/// This mirrors [`cascade_p2p::transport::RelayTransport`] — the operated
-/// relay's tunnel — so the same [`cascade_p2p::framed::FramedSession`] and
+/// This mirrors [`crate::transport::RelayTransport`] — the operated
+/// relay's tunnel — so the same [`crate::framed::FramedSession`] and
 /// session loop drive a session over either. The volunteer in the middle
 /// only ever sees opaque `RelayData` payloads.
 pub struct PeerRelayTransport {

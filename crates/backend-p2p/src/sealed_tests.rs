@@ -1,7 +1,7 @@
 //! Two ends of a sealed session with a relay between them that the test plays itself.
 
-use cascade_p2p::identity::DeviceIdentity;
-use cascade_p2p::protocol::BepMessage;
+use crate::protocol::BepMessage;
+use cascade_engine::p2p::identity::DeviceIdentity;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use super::*;
@@ -126,11 +126,11 @@ async fn an_unsealed_session_is_refused() {
     let (this, expected) = (identity(), identity());
     let (carrier, leg) = leg();
     let opening = BepMessage::Handshake {
-        protocol_version: cascade_p2p::protocol::PROTOCOL_VERSION,
+        protocol_version: crate::protocol::PROTOCOL_VERSION,
         domains: Vec::new(),
     };
     leg.to_end
-        .send(cascade_p2p::protocol::encode_message(&opening).unwrap())
+        .send(crate::protocol::encode_message(&opening).unwrap())
         .unwrap();
     let refused = SealedTransport::establish(carrier, &this, &expected.device_id).await;
     assert!(refused.is_err());

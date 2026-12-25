@@ -374,7 +374,7 @@ fn render_p2p_config(
 /// The id the state database registers the backend `name` of `backend_type` under: a P2P backend's folder id (the id the engine registers it by, and the one share and grant resolution reads), otherwise `name`.
 pub(super) fn registered_backend_id(name: &str, backend_type: &str) -> String {
     if backend_type == "p2p" {
-        cascade_p2p::folder_id::folder_id_for(name)
+        cascade_engine::p2p::folder_id::folder_id_for(name)
     } else {
         name.to_owned()
     }

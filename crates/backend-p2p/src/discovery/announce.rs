@@ -64,17 +64,14 @@
 //! the wasm-safe [`cascade_announce_wire`] crate so the announce client, the
 //! relay-server's directory endpoint, the DHT, and the Cloudflare Worker all
 //! share one definition and cannot drift. This module re-exports them and adds
-//! the `cascade-p2p`-side HTTP client (behind the `announce` cargo feature, which
-//! pulls in `reqwest`).
+//! the HTTP client.
 
 pub use cascade_announce_wire::WireCandidate;
 pub use cascade_announce_wire::auth::{SHARED_SECRET_LEN, parse_shared_secret_hex};
 pub use cascade_announce_wire::wire::{AnnounceRequest, LookupResponse, MAX_ANNOUNCE_CANDIDATES};
 
-#[cfg(feature = "announce")]
 pub use client::AnnounceDiscovery;
 
-#[cfg(feature = "announce")]
 mod client {
     use std::sync::Arc;
     use std::time::Duration;
@@ -86,10 +83,10 @@ mod client {
     use super::{
         AnnounceRequest, LookupResponse, MAX_ANNOUNCE_CANDIDATES, SHARED_SECRET_LEN, WireCandidate,
     };
-    use crate::candidate::Candidate;
     use crate::discovery::Discovery;
     use crate::discovery::signing::{self, SignedCandidates};
     use crate::traversal::{Clock, SystemClock};
+    use cascade_announce_wire::candidate::Candidate;
 
     /// Wall-clock ceiling on a single announce or lookup round-trip.
     ///
@@ -341,10 +338,10 @@ mod client {
 
         use super::super::{AnnounceRequest, LookupResponse, WireCandidate};
         use super::AnnounceDiscovery;
-        use crate::candidate::{Candidate, CandidateKind};
         use crate::discovery::Discovery;
         use crate::discovery::signing::SignedCandidates;
         use crate::traversal::Clock;
+        use cascade_announce_wire::candidate::{Candidate, CandidateKind};
 
         fn addr(port: u16) -> SocketAddr {
             SocketAddr::from(([127, 0, 0, 1], port))
@@ -666,7 +663,7 @@ mod client {
 }
 
 // The `WireCandidate` ⇄ `Candidate` conversions are tested in
-// [`crate::candidate`], where they live; the `AnnounceRequest` /
+// [`cascade_announce_wire::candidate`], where they live; the `AnnounceRequest` /
 // `LookupResponse` JSON round-trips are tested in the `cascade-announce-wire`
 // crate that owns those types. This module re-exports them and is exercised by
 // the `announce`-feature client tests below.

@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use tokio::sync::RwLock;
 
 use super::Discovery;
-use crate::candidate::{Candidate, CandidateKind};
 use crate::wan::PeerBook;
+use cascade_announce_wire::candidate::{Candidate, CandidateKind};
 
 /// `local_preference` assigned to a host candidate synthesised from a
 /// peer's known address when no candidate exchange has occurred. Set to

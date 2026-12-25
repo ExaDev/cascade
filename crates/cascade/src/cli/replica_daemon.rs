@@ -141,8 +141,10 @@ fn start(
 
 /// The first characters of this device's P2P device ID, which conflict copies are named for.
 fn device_short_id(config_dir: &Path) -> Result<String> {
-    let identity = cascade_p2p::identity::DeviceIdentity::load_or_generate(
-        &config_dir.join(cascade_p2p::P2P_DIR).join("identity"),
+    let identity = cascade_engine::p2p::identity::DeviceIdentity::load_or_generate(
+        &config_dir
+            .join(cascade_engine::p2p::P2P_DIR)
+            .join("identity"),
     )
     .context("loading the device identity conflict copies are named for")?;
     Ok(identity.device_id.chars().take(DEVICE_SHORT_ID).collect())

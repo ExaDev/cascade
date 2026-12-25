@@ -1,13 +1,10 @@
 //! Management-plane command dispatch — the authenticated front-end onto the
 //! same command handlers the local CLI drives.
 //!
-//! A [`ManageRequest`](cascade_p2p::protocol::BepMessage::ManageRequest)
-//! arrives over a peer connection. The dispatcher trusts the [`DeviceId`] it is
-//! handed as the caller principal; establishing that principal cryptographically
-//! is the transport's responsibility, and the backend only routes a
-//! `ManageRequest` here when the session's peer identity was proven by an
-//! end-to-end TLS handshake (relayed and post-hole-punch sessions, whose device
-//! id is merely asserted on the wire, are refused before reaching this port).
+//! A `ManageRequest` arrives over a peer connection. The dispatcher trusts the
+//! [`DeviceId`] it is handed as the caller principal; proving that principal is
+//! the transport's responsibility, and no session of the P2P backend starts,
+//! by whichever route, before its peer has proved its device id.
 //! The managed node resolves the caller's grants,
 //! [authorises] the command's required
 //! [`Capability`] over its target [`Scope`], **writes an audit row before
@@ -23,11 +20,11 @@
 //! by delegating to its existing `pin` / `unpin` / `status` / cache-evict
 //! methods, the very ones the CLI calls.
 
-use async_trait::async_trait;
-use cascade_p2p::protocol::{
+use crate::manage::command::{
     ManageCommand, ManageConfigFormat, ManageErrorKind, ManageGrant, ManageResult,
     ManageScope as WireScope,
 };
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::db::AuditEntry;
@@ -236,7 +233,7 @@ pub trait ManageGrantStore: Send + Sync {
 }
 
 /// The injected port the BEP message handler calls when a
-/// [`ManageRequest`](cascade_p2p::protocol::BepMessage::ManageRequest) arrives.
+/// `ManageRequest` arrives.
 ///
 /// The backend-p2p sync engine holds an `Arc<dyn ManageDispatch>` and invokes it
 /// with the connection's authenticated peer device id and the decoded command.
@@ -247,7 +244,7 @@ pub trait ManageGrantStore: Send + Sync {
 pub trait ManageDispatch: Send + Sync {
     /// Run a decoded management command on behalf of `caller`, returning the
     /// outcome to report back in a
-    /// [`ManageResponse`](cascade_p2p::protocol::BepMessage::ManageResponse).
+    /// `ManageResponse`.
     ///
     /// `caller` is the authenticated peer device id from the TLS connection.
     /// `token` is an optional signed capability token (in its JSON form)

@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use cascade_p2p::relay::RelayClient;
+use cascade_backend_p2p::relay::RelayClient;
 use cascade_relay_server::auth::encode_handshake;
 use cascade_relay_server::config::{RelayConfig, SHARED_SECRET_LEN};
 use cascade_relay_server::server::{RelayHandle, spawn};
@@ -400,7 +400,7 @@ async fn relay_pairs_under_concurrent_sessions() {
 ///
 /// The earlier tests scaffold the handshake by hand to keep the relay
 /// server's wire format honest. This test exercises the production
-/// client (`cascade_p2p::relay::RelayClient::connect_with_secret`)
+/// client (`cascade_backend_p2p::relay::RelayClient::connect_with_secret`)
 /// instead, proving the HMAC authentication wired into the p2p crate
 /// actually meets the relay server on the wire — without this case a
 /// future tweak to either side's encoding could pass each crate's

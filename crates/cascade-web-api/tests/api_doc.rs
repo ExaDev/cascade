@@ -83,7 +83,7 @@ fn mounted() -> BTreeSet<String> {
 
 fn router() -> axum::Router {
     let dir = tempfile::tempdir().unwrap();
-    let identity = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
+    let identity = cascade_engine::p2p::identity::DeviceIdentity::generate().unwrap();
     let engine = Engine::new(EngineConfig {
         db_path: dir.path().join("state.db"),
         mount_point: dir.path().join("mount"),

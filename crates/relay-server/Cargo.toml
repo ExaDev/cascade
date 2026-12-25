@@ -22,7 +22,6 @@ sha2.workspace = true
 hex.workspace = true
 http = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"], optional = true }
-cascade-p2p = { path = "../p2p" }
 cascade-announce-wire = { version = "0.1.56", path = "../cascade-announce-wire" }
 serde_json = { workspace = true, optional = true }
 
@@ -35,8 +34,7 @@ default = ["metrics"]
 metrics = ["dep:axum"]
 ## Enable the announce/lookup rendezvous directory endpoint
 ## ([`announce`]). Pulls in axum for the HTTP surface, serde_json for parsing
-## the authenticated register body, and reuses the announce wire types from
-## cascade-p2p. The relay can be built without it when only the byte-pipe is
+## the authenticated register body. The relay can be built without it when only the byte-pipe is
 ## wanted.
 announce = ["dep:axum", "dep:serde_json"]
 
@@ -45,9 +43,8 @@ tokio = { workspace = true, features = ["test-util", "macros"] }
 tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "handshake"] }
 futures-util = "0.3"
 rand = "0.10"
-## The announce end-to-end test drives the real AnnounceDiscovery client
-## against the server endpoint, so the client feature is needed in tests.
-cascade-p2p = { path = "../p2p", features = ["announce"] }
+## The end-to-end tests drive the real relay and announce clients.
+cascade-backend-p2p = { path = "../backend-p2p" }
 serde_json.workspace = true
 
 [lints]

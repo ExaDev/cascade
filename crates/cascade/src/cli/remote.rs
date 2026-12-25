@@ -4,8 +4,8 @@
 //! `cascade remote <device-id> <subcommand>` resolves the target through the
 //! configured P2P backend's discovery sources, opens an authenticated session
 //! over the connectivity ladder, sends a
-//! [`ManageRequest`](cascade_p2p::protocol::BepMessage::ManageRequest), and
-//! renders the [`ManageResponse`](cascade_p2p::protocol::BepMessage::ManageResponse).
+//! [`ManageRequest`](cascade_backend_p2p::protocol::BepMessage::ManageRequest), and
+//! renders the [`ManageResponse`](cascade_backend_p2p::protocol::BepMessage::ManageResponse).
 //!
 //! The transport is the P2P backend's own discovery + connection plumbing —
 //! [`cascade_backend_p2p::P2pBackend::manage_remote`] — so a manager never opens
@@ -16,7 +16,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use cascade_backend_p2p::P2pBackend;
-use cascade_p2p::protocol::{
+use cascade_engine::manage::command::{
     ManageCommand, ManageConfigFormat, ManageErrorKind, ManageGrant, ManageResult, ManageScope,
 };
 
@@ -707,7 +707,7 @@ async fn run_exec(
 
 /// Pump the exec session: forward output to the terminal and (for shell mode)
 /// forward local stdin to the remote PTY. Returns when the session's
-/// [`cascade_p2p::exec_stream::ExecStreamEvent::Exited`] arrives (the process
+/// [`cascade_backend_p2p::exec_stream::ExecStreamEvent::Exited`] arrives (the process
 /// exited) or, for a shell, when stdin reaches EOF.
 ///
 /// Returns `Ok(Some(code))` when a one-shot `exec` received the remote
@@ -723,7 +723,9 @@ async fn pump_exec_session(
     backend: &std::sync::Arc<cascade_backend_p2p::P2pBackend>,
     device_id: &str,
     session_id: u64,
-    stream: &mut tokio::sync::mpsc::UnboundedReceiver<cascade_p2p::exec_stream::ExecStreamEvent>,
+    stream: &mut tokio::sync::mpsc::UnboundedReceiver<
+        cascade_backend_p2p::exec_stream::ExecStreamEvent,
+    >,
     is_shell: bool,
     token: Option<String>,
 ) -> Result<Option<i32>> {
@@ -738,12 +740,12 @@ async fn pump_exec_session(
         let stdout = std::io::stdout();
         while let Some(event) = stream.recv().await {
             match event {
-                cascade_p2p::exec_stream::ExecStreamEvent::Output(frame) => {
+                cascade_backend_p2p::exec_stream::ExecStreamEvent::Output(frame) => {
                     let mut handle = stdout.lock();
                     handle.write_all(&frame.bytes)?;
                     handle.flush()?;
                 }
-                cascade_p2p::exec_stream::ExecStreamEvent::Exited { .. } => {
+                cascade_backend_p2p::exec_stream::ExecStreamEvent::Exited { .. } => {
                     return Ok(event.to_exit_code());
                 }
             }
@@ -786,7 +788,7 @@ async fn pump_exec_session(
         tokio::select! {
             // Output from the remote session.
             event = stream.recv() => match event {
-                Some(cascade_p2p::exec_stream::ExecStreamEvent::Output(frame)) => {
+                Some(cascade_backend_p2p::exec_stream::ExecStreamEvent::Output(frame)) => {
                     let mut handle = stdout.lock();
                     handle.write_all(&frame.bytes)?;
                     handle.flush()?;
@@ -794,7 +796,7 @@ async fn pump_exec_session(
                 // The remote process exited: end the shell session. The exit
                 // code is ignored for the interactive shell — its own exit
                 // status is not the remote process's.
-                Some(cascade_p2p::exec_stream::ExecStreamEvent::Exited { .. }) | None => break,
+                Some(cascade_backend_p2p::exec_stream::ExecStreamEvent::Exited { .. }) | None => break,
             },
             // Local stdin bytes -> remote PtyWrite. In raw mode each keystroke
             // arrives immediately; ^C arrives as 0x03 and the remote PTY raises

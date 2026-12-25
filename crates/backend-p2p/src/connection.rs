@@ -22,7 +22,7 @@ use tokio_rustls::rustls::{ClientConfig, ServerConfig};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
 use crate::discovery::DiscoveredPeer;
-use crate::identity::DeviceIdentity;
+use cascade_engine::p2p::identity::DeviceIdentity;
 
 /// Ensure a process-level `CryptoProvider` is installed.
 ///
@@ -119,7 +119,7 @@ impl ConnectionManager {
             .first()
             .context("peer certificate chain is empty")?;
 
-        let peer_device_id = crate::identity::derive_device_id(cert.as_ref());
+        let peer_device_id = cascade_engine::p2p::identity::derive_device_id(cert.as_ref());
 
         // Belt-and-braces: the cert that survived the TLS handshake should
         // match a trusted device, but verify once more in case a verifier
@@ -167,7 +167,7 @@ impl ConnectionManager {
         let cert = peer_cert
             .first()
             .context("peer certificate chain is empty")?;
-        let peer_device_id = crate::identity::derive_device_id(cert.as_ref());
+        let peer_device_id = cascade_engine::p2p::identity::derive_device_id(cert.as_ref());
 
         if peer_device_id != expected_device_id {
             anyhow::bail!(
@@ -249,7 +249,7 @@ impl tokio_rustls::rustls::server::danger::ClientCertVerifier for TrustedClientC
         tokio_rustls::rustls::server::danger::ClientCertVerified,
         tokio_rustls::rustls::Error,
     > {
-        let observed = crate::identity::derive_device_id(end_entity.as_ref());
+        let observed = cascade_engine::p2p::identity::derive_device_id(end_entity.as_ref());
         if self.trusted_device_ids.iter().any(|id| id == &observed) {
             Ok(tokio_rustls::rustls::server::danger::ClientCertVerified::assertion())
         } else {
@@ -336,7 +336,7 @@ impl tokio_rustls::rustls::client::danger::ServerCertVerifier for TrustedServerC
         tokio_rustls::rustls::client::danger::ServerCertVerified,
         tokio_rustls::rustls::Error,
     > {
-        let observed = crate::identity::derive_device_id(end_entity.as_ref());
+        let observed = cascade_engine::p2p::identity::derive_device_id(end_entity.as_ref());
         if observed == self.expected_device_id {
             Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
         } else {
@@ -466,7 +466,7 @@ fn load_key(pem: &str) -> Result<PrivateKeyDer<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::DeviceIdentity;
+    use cascade_engine::p2p::identity::DeviceIdentity;
 
     #[allow(dead_code)]
     fn addr(port: u16) -> SocketAddr {

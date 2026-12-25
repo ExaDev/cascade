@@ -13,8 +13,8 @@ use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, Transp
 use tokio::net::UdpSocket;
 
 use crate::connection::{pinned_client_config, pinned_server_config};
-use crate::identity::DeviceIdentity;
 use crate::transport::{StreamFrameReader, StreamFrameWriter, Transport, TransportWriter};
+use cascade_engine::p2p::identity::DeviceIdentity;
 
 /// How long the two ends may take to prove themselves to each other once the punch succeeded.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -168,9 +168,9 @@ impl TransportWriter for PunchedWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::BlockHash;
     use crate::framed::FramedSession;
     use crate::protocol::BepMessage;
+    use cascade_engine::p2p::block::BlockHash;
 
     async fn sockets() -> ((UdpSocket, SocketAddr), (UdpSocket, SocketAddr)) {
         let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();

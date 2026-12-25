@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
+use crate::protocol::{BepMessage, CapabilityDomain};
 use cascade_engine::holdings::{PeerQueryError, StorageBudget};
-use cascade_p2p::protocol::{BepMessage, CapabilityDomain};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::{BLOCK_REQUEST_TIMEOUT, SyncEngine};

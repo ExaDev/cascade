@@ -90,6 +90,11 @@ cascade/
 │   │       │   ├── macos.rs      # IOKit, SystemConfiguration
 │   │       │   ├── linux.rs      # /sys/class, NetworkManager DBus
 │   │       │   └── windows.rs    # WinRT APIs
+│   │       ├── p2p/              # What the engine and the P2P backend share
+│   │       │   ├── block.rs      # Splits and hashes blocks
+│   │       │   ├── store.rs      # BlockStore: reads and writes blocks by hash
+│   │       │   ├── identity.rs   # Device ID (TLS certificate fingerprint)
+│   │       │   └── folder_id.rs  # Folder id of a P2P backend's name
 │   │       ├── db.rs             # SQLite state database
 │   │       └── protocol.rs       # Engine ↔ presenter wire protocol
 │   ├── cascade/                  # .cascade parsing (4 formats), merge, directory walk
@@ -110,33 +115,6 @@ cascade/
 │   │       ├── ast.rs            # Expression AST types
 │   │       ├── eval.rs           # Expression evaluator against EvalContext
 │   │       └── context.rs        # EvalContext, FileContext, DiskContext, etc.
-│   ├── p2p/                      # BEP protocol, peer discovery, block store
-│   │   └── src/
-│   │       ├── lib.rs
-│   │       ├── protocol/
-│   │       │   ├── mod.rs
-│   │       │   ├── bep.rs        # Block Exchange Protocol messages
-│   │       │   ├── xdr.rs        # XDR encode/decode (BEP uses XDR)
-│   │       │   └── hello.rs      # ClusterConfig exchange
-│   │       ├── discovery/
-│   │       │   ├── mod.rs        # Discovery trait + DiscoveryService (concurrent fan-out, dedupe, priority order)
-│   │       │   ├── lan.rs        # UDP multicast (LAN, zero config)
-│   │       │   ├── gossip.rs     # Introducer-gossip source (reads the PeerBook)
-│   │       │   ├── signing.rs    # SignedCandidates envelope — single sign/verify home, shared by announce + DHT
-│   │       │   ├── announce.rs   # Announce-server source (behind the `announce` feature)
-│   │       │   └── dht.rs        # Mainline DHT BEP44 source (behind the `dht` feature)
-│   │       ├── relay.rs          # WebSocket relay client (blind byte-pipe, sealed sessions through it)
-│   │       ├── punched.rs        # QUIC with mutual TLS over a punched UDP flow
-│   │       ├── traversal.rs      # Connectivity strategy + hole-punch state machine
-│   │       ├── nat.rs            # STUN binding requests, NAT-type detection, candidate gathering
-│   │       ├── candidate.rs      # ICE-style candidates and RFC 8445 priority arithmetic
-│   │       ├── block/
-│   │       │   ├── mod.rs
-│   │       │   ├── store.rs      # BlockStore — split, hash, reassemble
-│   │       │   └── index.rs      # Block index (file → block hashes)
-│   │       ├── peer.rs           # Peer connection management
-│   │       ├── device.rs         # Device ID (TLS cert fingerprint)
-│   │       └── nat.rs            # STUN hole punching
 │   ├── backend-gdrive/           # Google Drive (Drive API v3)
 │   │   └── src/
 │   │       ├── lib.rs
@@ -149,6 +127,25 @@ cascade/
 │   ├── backend-dropbox/          # Dropbox Files API
 │   ├── backend-onedrive/         # OneDrive Graph API
 │   ├── backend-local/            # Local filesystem (adopt-and-sync)
+│   ├── backend-p2p/              # Peer-to-peer folders: block exchange, discovery, connectivity
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── protocol.rs       # Block exchange messages and their XDR codec
+│   │       ├── framed.rs         # Length-prefixed framing over any transport
+│   │       ├── connection.rs     # Direct peer connections
+│   │       ├── discovery/
+│   │       │   ├── mod.rs        # Discovery trait + DiscoveryService (concurrent fan-out, dedupe, priority order)
+│   │       │   ├── lan.rs        # UDP multicast (LAN, zero config)
+│   │       │   ├── gossip.rs     # Introducer-gossip source (reads the PeerBook)
+│   │       │   ├── signing.rs    # Signs and verifies candidate sets for announce + DHT
+│   │       │   ├── announce.rs   # Announce-server source
+│   │       │   └── dht.rs        # Mainline DHT BEP44 source
+│   │       ├── relay.rs          # WebSocket relay client (blind byte-pipe, sealed sessions through it)
+│   │       ├── punched.rs        # QUIC with mutual TLS over a punched UDP flow
+│   │       ├── traversal.rs      # Connectivity strategy + hole-punch state machine
+│   │       ├── nat.rs            # STUN binding requests, NAT-type detection, candidate gathering
+│   │       └── sync.rs           # Runs a session with each peer
+│   ├── cascade-announce-wire/    # Candidate, announce and DHT wire types shared with the relay server and the announce Worker
 │   ├── presenter-nfs/            # NFS server + FUSE presenter
 │   │   └── src/
 │   │       ├── lib.rs
@@ -1190,18 +1187,18 @@ Cloud remains the authority for cloud-backed folders. P2P is an optimisation for
 
 ### Peer discovery
 
-Discovery turns a peer's device ID into a set of reachable [candidates](#nat-traversal). Each mechanism implements the `Discovery` trait and is composed behind `DiscoveryService`, which fans every source out concurrently, deduplicates the union by `(address, kind)`, and orders the survivors by descending RFC 8445 priority. The engine depends only on the trait, never on a concrete source. The sources live under `crates/p2p/src/discovery/`:
+Discovery turns a peer's device ID into a set of reachable [candidates](#nat-traversal). Each mechanism implements the `Discovery` trait and is composed behind `DiscoveryService`, which fans every source out concurrently, deduplicates the union by `(address, kind)`, and orders the survivors by descending RFC 8445 priority. The engine depends only on the trait, never on a concrete source. The sources live under `crates/backend-p2p/src/discovery/`:
 
 | Source | Module | How | Needs an operated server? |
 |--------|--------|-----|---------------------------|
 | LAN multicast | `lan.rs` | UDP multicast group on port 21027 | No — serverless, zero config |
 | Introducer gossip | `gossip.rs` | Reads the `PeerBook` that introducer gossip fills, so peers learned transitively through trusted devices surface without any directory | No — serverless |
-| Announce server | `announce.rs` | A rendezvous directory: a device registers its signed candidate set keyed by device ID (`POST <base>/announce/<id>`), any other device looks it up (`GET <base>/announce/<id>`) | Yes — an operated announce endpoint (behind the `announce` cargo feature) |
+| Announce server | `announce.rs` | A rendezvous directory: a device registers its signed candidate set keyed by device ID (`POST <base>/announce/<id>`), any other device looks it up (`GET <base>/announce/<id>`) | Yes — an operated announce endpoint |
 | DHT | `dht.rs` | Stores the same signed candidate set in the BitTorrent Mainline DHT as a BEP44 mutable item, keyed by an ed25519 keypair derived deterministically from the device ID | No — serverless, but uses the public DHT |
 
 LAN multicast and gossip cover peers that share a network segment or a trust path; neither reaches two devices that have never met and sit on different networks. The announce server closes that gap. It stores and serves only candidate sets — it never carries payload traffic — so a looker-up connects directly (or via a relay) using the connectivity stack once it holds the candidates.
 
-The DHT fills the same "find an unknown peer" role serverlessly, after Syncthing's global-discovery model. Rather than holding the candidate set on an operated directory, a device publishes it into the BitTorrent Mainline DHT as a BEP44 mutable item. BEP44 addresses a mutable item by `SHA-1(public_key || salt)`, so the rendezvous only works if both ends derive the same writer keypair: `DhtKey::from_device_id` seeds an ed25519 keypair from a domain-separated hash of the device ID, so the announcer and the looker-up independently compute the identical BEP44 target with no shared secret and no per-node persisted key. `DhtDiscovery` is generic over a `DhtNode` put/get contract — exercised against an in-memory node in tests — with the live `mainline`-backed node (`MainlineDht`) behind the `dht` cargo feature. The `mainline` crate pulls in the ed25519 BEP44 signing stack.
+The DHT fills the same "find an unknown peer" role serverlessly, after Syncthing's global-discovery model. Rather than holding the candidate set on an operated directory, a device publishes it into the BitTorrent Mainline DHT as a BEP44 mutable item. BEP44 addresses a mutable item by `SHA-1(public_key || salt)`, so the rendezvous only works if both ends derive the same writer keypair: `DhtKey::from_device_id` seeds an ed25519 keypair from a domain-separated hash of the device ID, so the announcer and the looker-up independently compute the identical BEP44 target with no shared secret and no per-node persisted key. `DhtDiscovery` is generic over a `DhtNode` put/get contract — exercised against an in-memory node in tests — and `MainlineDht` is the live node, over the `mainline` crate, which pulls in the ed25519 BEP44 signing stack.
 
 The live node is productionised. Out of the box it bootstraps against `DEFAULT_DHT_BOOTSTRAP_NODES` — the public Mainline-DHT routers the wider BitTorrent ecosystem joins against (the `mainline` crate's own default set) — so the DHT is usable without configuring anything. An operator who wants to pin their own swarm sets `dht_bootstrap_nodes` in the backend config; an explicit empty list falls back to the public default rather than starting isolated, and any other value is handed verbatim to the node's bootstrap as already-resolved addresses. `MainlineDht::open` is a blocking constructor — it resolves the bootstrap host:port set with synchronous `getaddrinfo` and binds the DHT UDP socket on the calling thread — so the backend opens it off the tokio runtime via `spawn_blocking`, keeping a slow or unreachable resolver from stalling a worker. Published candidate sets are soft state — a BEP44 mutable item is dropped if a storing node has not seen it refreshed within roughly the BEP44 expiry window (the de-facto two-hour figure BEP5 also uses) — so a device republishes on a cadence derived from that estimate rather than a hand-picked number: `DHT_REPUBLISH_INTERVAL` is half the expiry window, refreshing twice per window so one missed tick still leaves the previous value live. A lookup that overruns `DHT_RESOLVE_TIMEOUT` is reported as a clean absence (a typed `DhtGetOutcome::TimedOut` distinct from `NotFound`) — the same not-found every discovery source can return — so a slow DHT never wedges the management-plane dial waiting on it, and the timeout is logged distinctly from a real not-found. CI exercises the live path against an ephemeral in-process `mainline::Testnet` — a small swarm of DHT nodes on local UDP sockets — covering put/get round-trips and republish supersession without touching the public network; the same job re-lints the feature-gated live test code so a regression there fails before any swarm is bootstrapped.
 

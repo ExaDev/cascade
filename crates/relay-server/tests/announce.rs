@@ -1,6 +1,6 @@
 //! End-to-end announce directory test.
 //!
-//! Drives the real [`cascade_p2p::discovery::announce::AnnounceDiscovery`]
+//! Drives the real [`cascade_backend_p2p::discovery::announce::AnnounceDiscovery`]
 //! client against the relay-server's announce endpoint over actual HTTP: the
 //! client registers a candidate set with its write-auth header, the endpoint
 //! verifies the `HMAC` over the wire, then the client looks the set up by
@@ -15,9 +15,9 @@
 
 use std::net::SocketAddr;
 
-use cascade_p2p::candidate::{Candidate, CandidateKind};
-use cascade_p2p::discovery::Discovery;
-use cascade_p2p::discovery::announce::{AnnounceDiscovery, SHARED_SECRET_LEN};
+use cascade_announce_wire::candidate::{Candidate, CandidateKind};
+use cascade_backend_p2p::discovery::Discovery;
+use cascade_backend_p2p::discovery::announce::{AnnounceDiscovery, SHARED_SECRET_LEN};
 use cascade_relay_server::announce::{AnnounceDirectory, serve_announce};
 
 fn addr(port: u16) -> SocketAddr {

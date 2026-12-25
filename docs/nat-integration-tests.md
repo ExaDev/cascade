@@ -1,6 +1,6 @@
 # NAT integration tests — developer guide
 
-The `nat-integration` feature in `crates/p2p` contains end-to-end tests that
+The `nat-integration` feature in `crates/backend-p2p` contains end-to-end tests that
 exercise the connectivity ladder (`docs/design.md` §"NAT traversal") across
 two peers behind separate NAT gateways, with a third node in a shared
 "internet" namespace. The tests use Linux network namespaces and veth pairs,
@@ -44,14 +44,14 @@ sudo apt-get install iproute2 iptables
 ```bash
 # Operated-relay rung. cargo must be able to write to the target directory.
 sudo -E env "PATH=$PATH" "HOME=$HOME" \
-  cargo test -p cascade-p2p \
+  cargo test -p cascade-backend-p2p \
     --features nat-integration \
     --test nat_integration \
     -- --test-threads=1 --nocapture
 
 # Serverless rungs (peer-as-STUN + hole punch, and peer relay).
 sudo -E env "PATH=$PATH" "HOME=$HOME" \
-  cargo test -p cascade-p2p \
+  cargo test -p cascade-backend-p2p \
     --features nat-integration \
     --test serverless_rungs \
     -- --test-threads=1 --nocapture
@@ -161,7 +161,7 @@ No STUN, announce, or relay server runs in either serverless scenario.
 2. Implement the corresponding role function.
 3. Add a new `#[test]` that calls `maybe_run_as_subprocess()` at the top,
    sets up the harness, spawns subprocesses, and asserts the outcome.
-4. Run `cargo test -p cascade-p2p --features nat-integration --test nat_integration -- --test-threads=1`
+4. Run `cargo test -p cascade-backend-p2p --features nat-integration --test nat_integration -- --test-threads=1`
    to verify.
 
 ## CI

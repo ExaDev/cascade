@@ -19,6 +19,7 @@
 //! [`crate::protocol::decode_message`].
 
 use anyhow::{Context, Result};
+use cascade_engine::p2p::block::MAX_BLOCK_SIZE;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsStream;
@@ -34,6 +35,8 @@ use crate::transport::{Transport, TransportReader, TransportWriter};
 /// for future protocol additions without permitting unbounded allocation
 /// from a malicious peer.
 pub const MAX_FRAME_BODY: usize = 16 * 1024 * 1024;
+// The other half is room for the header of the response that carries a block.
+const _: () = assert!(MAX_BLOCK_SIZE as usize * 2 <= MAX_FRAME_BODY);
 
 /// Framed peer wrapping a direct TLS connection.
 #[derive(Debug)]
@@ -223,8 +226,8 @@ mod tests {
     use super::*;
     use crate::connection::ConnectionManager;
     use crate::discovery::DiscoveredPeer;
-    use crate::identity::DeviceIdentity;
     use crate::protocol::Folder;
+    use cascade_engine::p2p::identity::DeviceIdentity;
 
     /// Spin up an authenticated TLS pair on loopback and return the
     /// framed wrappers on both ends.

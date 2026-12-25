@@ -16,7 +16,10 @@ tracing.workspace = true
 chrono.workspace = true
 rusqlite = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
-cascade-p2p = { path = "../p2p", optional = true }
+fs2 = { version = "0.4", optional = true }
+rcgen = { version = "0.14", optional = true }
+rustls-pemfile = { version = "2", optional = true }
+x509-parser = { version = "0.18", optional = true }
 cascade-private-fs = { path = "../private-fs", optional = true }
 ring = { version = "0.17", optional = true }
 data-encoding.workspace = true
@@ -33,8 +36,8 @@ schemars = { version = "1", optional = true }
 # own adapters behind the same contracts.
 default = ["native", "p2p", "exec"]
 native = ["dep:tokio", "dep:rusqlite", "dep:reqwest", "dep:cascade-private-fs"]
-# `p2p` pulls in the P2P block-sharing engine (cascade-p2p), the management-plane dispatch, signed capability tokens and owner sessions (whose secrets come from ring's system random source), and the p2p_bridge module. The ring C crate does not compile to wasm32, so a WASM build drops this feature and loses remote management, token signing, owner logins, and peer sync.
-p2p = ["dep:cascade-p2p", "dep:ring", "native"]
+# `p2p` compiles in the device identity and block store of the P2P mesh (`p2p`), the management-plane dispatch, signed capability tokens and owner sessions (whose secrets come from ring's system random source), and the p2p_bridge module. The ring C crate does not compile to wasm32, so a WASM build drops this feature and loses remote management, token signing, owner logins, and peer sync.
+p2p = ["dep:fs2", "dep:rcgen", "dep:ring", "dep:rustls-pemfile", "dep:x509-parser", "native"]
 # `portable` compiles the runtime/storage/HTTP/filesystem trait contracts in
 # `portable`, which the core logic depends on instead of tokio/rusqlite/reqwest
 # /std::fs directly. The traits carry no host-only types, so the module builds
@@ -44,8 +47,8 @@ portable = []
 # headless processes via tokio::process) and wires the exec management verbs into
 # the dispatch path. A wasm / no-exec build drops it so portable-pty (which does
 # not compile to wasm32) is not pulled in. Requires the p2p feature: the exec
-# verbs travel as management frames defined in cascade-p2p.
-exec = ["dep:cascade-exec", "p2p", "cascade-p2p/exec"]
+# verbs are management commands.
+exec = ["dep:cascade-exec", "p2p"]
 schemars = ["dep:schemars"]
 
 # WASM-only deps — used by the portable::wasm (spawn_local, setTimeout) and
