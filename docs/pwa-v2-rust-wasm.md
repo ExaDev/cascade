@@ -115,9 +115,8 @@ deterministic function of its inputs and the embedded keys.
 
 | Crate | Why |
 |-------|-----|
-| `cascade-p2p` | tokio + rustls + ring + rcgen + tokio-tungstenite + mainline DHT + reqwest. The connectivity stack is fundamentally a native-runtime concern. |
-| `cascade-engine` | rusqlite + cascade-p2p + cascade-config. The state database, the VFS tree, the cache manager, and the manage dispatcher all run on the daemon. |
-| `backend-gdrive`, `backend-s3`, `backend-local`, `backend-p2p` | All require a native HTTP client and (for `backend-p2p`) a block store on disk. The PWA does not run backends. |
+| `cascade-engine` | rusqlite + rcgen + ring + cascade-config. The state database, the VFS tree, the cache manager, and the manage dispatcher all run on the daemon. |
+| `backend-gdrive`, `backend-s3`, `backend-local`, `backend-p2p` | All require a native HTTP client. `backend-p2p` also holds the connectivity stack (tokio, rustls, tokio-tungstenite and the mainline DHT) and a block store on disk. The PWA does not run backends. |
 | `presenter-nfs`, `presenter-fuse`, `presenter-fileprovider`, `presenter-fskit`, `presenter-projfs`, `presenter-webdav` | All are OS filesystem surfaces. The PWA is one such surface — the WebDAV presenter could in principle serve the PWA's content over WebDAV, but that is a deployment concern, not a WASM concern. |
 | `relay-server` | Binary Cloudflare-style relay for NAT traversal. |
 
@@ -453,7 +452,7 @@ rework the sequence above is designed to avoid.
 
 - **Device identity key type.** v1's device identity is ECDSA
   P-256 (the TLS-cert key, signed by `rcgen` and stored in
-  `cascade-p2p/src/identity.rs`). v2's WASM module wants
+  `crates/engine/src/p2p/identity.rs`). v2's WASM module wants
   Ed25519 for the same reasons the announce wire already uses
   it (pure-Rust, wasm-clean, faster on small inputs). The
   cleanest path is to keep the TLS cert key as ECDSA P-256 (the
@@ -462,7 +461,7 @@ rework the sequence above is designed to avoid.
   the device cert's private key bytes) is what the announce
   wire already does for its ed25519 seed. The `cascade-pwa-core`
   crate carries the Ed25519 path; the TLS cert path stays
-  in `cascade-p2p`. v1's `CapabilityToken` is signed by the
+  in `cascade-engine`. v1's `CapabilityToken` is signed by the
   ECDSA key today; v2's is signed by the Ed25519 key. The
   transition is a token-version bump (`TOKEN_SIGNING_DOMAIN`
   already includes `v1`; v2 introduces `v2`) and a

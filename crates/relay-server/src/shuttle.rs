@@ -1,4 +1,4 @@
-//! Blind bidirectional `WebSocket` byte-pipe — the shared relay session core.
+//! Blind bidirectional `WebSocket` byte-pipe, the core of a relay session.
 //!
 //! Once two peers have authenticated under the same session identifier they
 //! enter this module. The pipe forwards binary frames from A to B and from B
@@ -6,16 +6,7 @@
 //! payload — `Message::Binary` and `Message::Close` are the only data-bearing
 //! variants handled, and the close on either side propagates to the other.
 //!
-//! The same core drives two callers:
-//!
-//! - the standalone `cascade-relay-server`, which pairs two raw TCP
-//!   `WebSocket` clients and shuttles between them, and
-//! - the in-process peer relay (see [`crate::relay`]), where a volunteering
-//!   node bridges two already-established relayed `WebSocket` sessions exactly
-//!   as the operated relay does.
-//!
-//! Keeping one implementation means both paths share identical frame-handling
-//! semantics and there is a single place where the wire behaviour is defined.
+//! It is generic over the streams and the meter, so that it runs without a socket; [`crate::pipe`] joins it to the server's own.
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio_tungstenite::tungstenite::Message;

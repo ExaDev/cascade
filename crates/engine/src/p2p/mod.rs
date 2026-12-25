@@ -1,73 +1,16 @@
-#![forbid(unsafe_code)]
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::indexing_slicing,
-        clippy::string_slice
-    )
-)]
-//! Cascade P2P engine — block-level file sharing between devices on a LAN.
+//! What a device is and holds in the P2P mesh: its identity, its block store and how far it reaches out.
 //!
-//! Based on Syncthing's Block Exchange Protocol (BEP) v1. The P2P engine sits
-//! between the VFS and the cache layer as an optimisation: when a file is not
-//! in the local cache, the engine first checks P2P peers on the LAN before
-//! falling back to the cloud backend.
+//! `cascade-backend-p2p` runs the sessions with other devices on top of this. It depends on the engine, so what both need lives here.
 //!
-//! # Architecture
-//!
-//! - **Block store** (`store`): Content-addressed storage for file blocks,
-//!   sharded by hash prefix.
-//! - **Block splitting** (`block`): Adaptive-size file splitting and SHA-256
-//!   hashing.
-//! - **BEP protocol** (`protocol`): Length-prefixed XDR message framing for
-//!   peer communication.
-//! - **Discovery** (`discovery`): UDP multicast LAN peer discovery on port
-//!   21027.
-//! - **WAN discovery** (`wan`): Fully P2P peer gossip with introducer referrals.
-//!   No central discovery server — devices learn about each other through
-//!   trusted peers.
-//! - **NAT traversal** (`nat`): STUN Binding Requests for external address
-//!   discovery and relay fallback decisions.
-//! - **Relay** (`relay`): WebSocket transport for peers behind restrictive NAT.
-//! - **Pipe** (`pipe`): blind bidirectional byte-pipe shared by the operated
-//!   relay server and the in-process peer relay.
-//! - **Connection management** (`connection`): direct TCP connections with mutual TLS.
-//! - **Punched flows** (`punched`): QUIC with the same mutual TLS over the UDP socket a hole punch opened.
-//! - **Identity** (`identity`): Self-signed TLS certificate generation with
-//!   base32-encoded device ID.
+//! - [`identity`]: the device's certificate and key, and the device id derived from the certificate.
+//! - [`block`]: how a file is split into blocks.
+//! - [`store`]: the blocks held, by the hash of their content.
+//! - [`folder_id`]: the folder id of a P2P backend's name.
 
 pub mod block;
-pub mod candidate;
-pub mod connection;
-pub mod discovery;
-#[cfg(feature = "exec")]
-pub mod exec_stream;
 pub mod folder_id;
-pub mod framed;
 pub mod identity;
-pub mod nat;
-pub mod pipe;
-pub mod protocol;
-pub mod punched;
-pub mod relay;
-pub mod rendezvous;
 pub mod store;
-pub mod transport;
-pub mod traversal;
-pub mod wan;
-
-pub use rendezvous::{
-    DEFAULT_MAX_PRESENCES, DEFAULT_PRESENCE_TTL, PairedPeer, PresenceHandle, RegisterOutcome,
-    RendezvousBroker, RendezvousError, RendezvousOffer,
-};
-
-pub use traversal::{
-    CandidatePair, Clock, ConnectivityStrategy, EstablishedFlow, NatType, PeerRelay, PunchConfig,
-    PunchError, PunchTransport, ReceivedProbe, RelayRoute, SyncPunchAgreement, SystemClock,
-    decide_connectivity, run_hole_punch,
-};
 
 use std::path::Path;
 
@@ -84,10 +27,6 @@ use std::path::Path;
 /// The levels are ordered by how far traffic about this device travels:
 /// `LanOnly` ⊂ `Private` ⊂ `Public`. Each level permits everything the level
 /// below it does, plus its own additions.
-///
-/// Defined here in `cascade-p2p` so that both the engine (which carries no
-/// cloud-backend dependency) and `cascade-backend-p2p` can share the same
-/// type without creating a circular dependency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiscoveryReach {
@@ -158,9 +97,6 @@ impl DiscoveryReach {
 /// type is `Open` or `FullCone` — a node behind a restrictive NAT cannot
 /// usefully relay. This policy gates that advertisement on the operator's
 /// intent.
-///
-/// Defined here in `cascade-p2p` alongside `DiscoveryReach` so the engine
-/// can reference both without a circular dependency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RelayVolunteer {
@@ -189,13 +125,7 @@ pub const P2P_DIR: &str = "p2p";
 /// Default BEP listen port.
 const DEFAULT_LISTEN_PORT: u16 = 22000;
 
-/// Top-level P2P engine composing all subsystems.
-///
-/// Relay fallback is driven by the backend's sync engine via
-/// [`relay::RelayClient::connect_with_secret`], which has access to the
-/// pre-shared HMAC secret needed to authenticate against the relay
-/// server. The engine here covers identity, discovery, and the block
-/// store.
+/// This device's identity and block store.
 #[derive(Debug)]
 pub struct P2pEngine {
     /// This device's identity.
@@ -204,8 +134,6 @@ pub struct P2pEngine {
     block_store: BlockStore,
     /// TCP port for incoming BEP connections.
     listen_port: u16,
-    /// Peer book for gossip-based P2P discovery.
-    peer_book: wan::PeerBook,
 }
 
 impl P2pEngine {
@@ -222,18 +150,16 @@ impl P2pEngine {
             identity,
             block_store,
             listen_port: DEFAULT_LISTEN_PORT,
-            peer_book: wan::PeerBook::new(),
         })
     }
 
     /// Create with explicit identity and block store root (for testing).
     #[must_use]
-    pub fn with_identity(identity: DeviceIdentity, block_store: BlockStore) -> Self {
+    pub const fn with_identity(identity: DeviceIdentity, block_store: BlockStore) -> Self {
         Self {
             identity,
             block_store,
             listen_port: DEFAULT_LISTEN_PORT,
-            peer_book: wan::PeerBook::new(),
         }
     }
 
@@ -282,65 +208,12 @@ impl P2pEngine {
             .await
             .context("reassembling file from blocks")
     }
-
-    /// Broadcast a discovery announcement on the LAN.
-    pub fn announce(&self) -> Result<()> {
-        discovery::announce(self.device_id(), self.listen_port)
-            .context("broadcasting discovery announcement")
-    }
-
-    /// Listen for peer discovery announcements.
-    ///
-    /// Blocks for the given duration, returning all discovered peers.
-    pub fn discover_peers(timeout: std::time::Duration) -> Result<Vec<discovery::DiscoveredPeer>> {
-        discovery::listen(timeout).context("listening for peer discovery")
-    }
-
-    /// Access the peer book for P2P gossip-based discovery.
-    #[must_use]
-    pub const fn peer_book(&self) -> &wan::PeerBook {
-        &self.peer_book
-    }
-
-    /// Mutable access to the peer book.
-    pub const fn peer_book_mut(&mut self) -> &mut wan::PeerBook {
-        &mut self.peer_book
-    }
-
-    /// Establish a TLS-authenticated direct peer connection.
-    ///
-    /// Returns only the connection (see
-    /// [`connection::ConnectionManager::connect`]). An outbound dial
-    /// observes no reflexive source address worth surfacing — the
-    /// socket's `peer_addr()` is just the address we dialled.
-    ///
-    /// Relay fallback is driven one layer up by the backend's sync
-    /// engine, which holds the shared HMAC secret needed by the relay
-    /// client. This method is a thin wrapper around the connection
-    /// manager and never attempts relay.
-    pub async fn connect_peer(
-        &self,
-        peer: &discovery::DiscoveredPeer,
-    ) -> Result<connection::PeerConnection> {
-        let trusted_ids: Vec<String> = self.peer_book.peers().keys().cloned().collect();
-        connection::ConnectionManager::new(self.identity.clone(), trusted_ids)
-            .connect(peer)
-            .await
-            .context("connecting to P2P peer")
-    }
-
-    /// Detect the local NAT type using a STUN server.
-    pub async fn detect_nat_type(&self, stun_server: &str) -> Result<traversal::NatType> {
-        nat::NatTraversal::detect_nat_type(stun_server)
-            .await
-            .context("detecting NAT type")
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::BLOCK_128KB;
+    use crate::p2p::block::BLOCK_128KB;
 
     #[tokio::test]
     async fn engine_creation() {

@@ -20,14 +20,14 @@
 use std::num::NonZeroU32;
 use std::path::Path;
 
+use crate::protocol::Version;
 use anyhow::Result;
 use cascade_engine::commit::{
     Commit, CommitError, Committed, ContentVersion, Fence, FencingToken, Precondition,
 };
 use cascade_engine::content::Content;
 use cascade_engine::digest::ContentDigest;
-use cascade_p2p::block::{BlockHash, MAX_BLOCK_SIZE, block_size_for_file};
-use cascade_p2p::protocol::Version;
+use cascade_engine::p2p::block::{BlockHash, MAX_BLOCK_SIZE, block_size_for_file};
 
 use crate::P2pBackend;
 use crate::index::{AtomicWrite, IndexEntry};

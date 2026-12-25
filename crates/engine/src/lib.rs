@@ -41,6 +41,8 @@ pub mod holdings;
 pub mod manage;
 pub mod observers;
 #[cfg(feature = "p2p")]
+pub mod p2p;
+#[cfg(feature = "p2p")]
 pub mod p2p_bridge;
 #[cfg(any(feature = "native", feature = "portable"))]
 pub mod portable;

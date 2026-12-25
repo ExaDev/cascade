@@ -6,11 +6,11 @@
 )]
 //! Property-based tests for P2P block operations, protocol messages, and gossip.
 
-use cascade_p2p::block::{BlockHash, reassemble_blocks, split_data};
-use cascade_p2p::protocol::{
+use cascade_backend_p2p::protocol::{
     BepMessage, FileInfo, Folder, IndexState, Version, decode_message, encode_message,
 };
-use cascade_p2p::wan::{GossipMessage, GossipPeer, PeerBook};
+use cascade_backend_p2p::wan::{GossipMessage, GossipPeer, PeerBook};
+use cascade_engine::p2p::block::{BlockHash, reassemble_blocks, split_data};
 use proptest::prelude::*;
 use std::net::SocketAddr;
 
@@ -18,7 +18,7 @@ use std::net::SocketAddr;
 // `wan::GossipPeer` (the storage shape, imported above without a
 // prefix). The proptest strategy generates wire-shape values to feed
 // the BEP encode/decode round-trip.
-use cascade_p2p::protocol::GossipPeer as WireGossipPeer;
+use cascade_backend_p2p::protocol::GossipPeer as WireGossipPeer;
 
 /// Block splitting is deterministic: same data always produces same blocks.
 #[test]

@@ -13,7 +13,7 @@
 //! documentation alone would not guarantee that. The same JSON is consumed by an
 //! external peer implementation, so a drift in either codec is caught here.
 
-use cascade_p2p::protocol::{decode_message, encode_message};
+use cascade_backend_p2p::protocol::{decode_message, encode_message};
 
 /// Decode a lowercase hex string into bytes.
 fn from_hex(s: &str) -> Vec<u8> {

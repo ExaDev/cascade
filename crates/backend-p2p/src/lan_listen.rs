@@ -4,16 +4,16 @@
 use std::future::Future;
 use std::time::Duration;
 
-use cascade_p2p::discovery::{DISCOVERY_PORT, DiscoveredPeer};
+use crate::discovery::{DISCOVERY_PORT, DiscoveredPeer};
 
-/// Window each [`cascade_p2p::discovery::LanDiscovery::listen_all`] call listens for before returning the peers seen.
+/// Window each [`crate::discovery::LanDiscovery::listen_all`] call listens for before returning the peers seen.
 pub const LAN_LISTEN_WINDOW: Duration = Duration::from_secs(15);
 
 /// Pause after the first failed listen. A failed bind returns at once rather than after the window, so the loop waits the window a working listen would have taken: a failing listen never retries faster than a working one.
 const LAN_LISTEN_RETRY_FIRST_PAUSE: Duration = LAN_LISTEN_WINDOW;
 
 /// Longest pause between failed listens: the DHT republish interval, the slowest cadence at which the node refreshes its discovery state, so a listener that can bind again is back within the horizon of the node's other discovery.
-const LAN_LISTEN_RETRY_MAX_PAUSE: Duration = cascade_p2p::discovery::DHT_REPUBLISH_INTERVAL;
+const LAN_LISTEN_RETRY_MAX_PAUSE: Duration = crate::discovery::DHT_REPUBLISH_INTERVAL;
 
 /// The pause after the `consecutive_failures`-th failed listen in a row (counting from 1): [`LAN_LISTEN_RETRY_FIRST_PAUSE`] doubled per earlier failure, at most [`LAN_LISTEN_RETRY_MAX_PAUSE`].
 fn retry_pause(consecutive_failures: u32) -> Duration {

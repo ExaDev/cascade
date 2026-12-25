@@ -21,7 +21,6 @@ members = [
     "crates/leasefs",
     "crates/membership",
     "crates/cascade",
-    "crates/p2p",
     "crates/private-fs",
     "crates/presenter-webdav",
     "crates/presenter-projfs",
@@ -126,7 +125,7 @@ url = "2"
 hmac = "0.13"
 sha2 = "0.11"
 hex = "0.4"
-# ed25519 signing for self-certifying announce/DHT candidate sets (cascade-p2p);
+# ed25519 signing for self-certifying announce/DHT candidate sets;
 # pinned to the build mainline depends on so the device-derived keypair is
 # byte-compatible across both transports.
 ed25519-dalek = "3.0.0-rc.0"
@@ -146,7 +145,7 @@ nix = { version = "0.31", features = ["signal", "process"] }
 # Platform config / cache paths
 dirs = "6"
 
-# Network interface enumeration (used by cascade-p2p host candidate gathering)
+# Network interface enumeration (host candidate gathering)
 if-addrs = "0.15"
 
 # Dev and test builds keep file and line tables, so backtraces and panics still name the source

@@ -32,8 +32,8 @@ use cascade_backend_p2p::sync::SyncEngine;
 use cascade_engine::backend::{MountedBackend, NullBackend};
 use cascade_engine::engine::{Engine, EngineConfig, NativeEngine};
 use cascade_engine::manage::{Capability, DataAccess, DataAuthority, DeviceId, Grant, Scope};
-use cascade_p2p::identity::DeviceIdentity;
-use cascade_p2p::store::BlockStore;
+use cascade_engine::p2p::identity::DeviceIdentity;
+use cascade_engine::p2p::store::BlockStore;
 
 /// A [`Backend`] that does nothing — its only job is to satisfy the
 /// `Engine::new` contract that requires at least one backend. The

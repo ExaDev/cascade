@@ -7,11 +7,9 @@
 //! gossip surfaces peers learned transitively through trusted devices
 //! ([`gossip::GossipDiscovery`]); an optional announce server is a
 //! rendezvous directory for devices that have never met and sit on
-//! different networks ([`announce::AnnounceDiscovery`], behind the
-//! `announce` cargo feature); and a Kademlia/Mainline DHT is the
+//! different networks ([`announce::AnnounceDiscovery`]); and a Kademlia/Mainline DHT is the
 //! serverless equivalent of that rendezvous role
-//! ([`dht::DhtDiscovery`], with the live `mainline`-backed node behind
-//! the `dht` cargo feature). All implement the [`Discovery`] trait so the
+//! ([`dht::DhtDiscovery`], over a live `mainline`-backed node). All implement the [`Discovery`] trait so the
 //! rest of the engine depends only on the contract, never on a concrete
 //! mechanism.
 //!
@@ -19,7 +17,7 @@
 //! resolves them concurrently, deduplicates the union of their
 //! candidates by `(address, kind)`, and orders the result by descending
 //! RFC 8445 priority — the same priority arithmetic
-//! ([`compute_priority`](crate::candidate::compute_priority)) the rest of
+//! ([`compute_priority`](cascade_announce_wire::candidate::compute_priority)) the rest of
 //! the connectivity stack uses, so the highest-ranked candidate a peer
 //! offers sits first regardless of which source produced it.
 
@@ -34,9 +32,9 @@ use std::net::SocketAddr;
 
 use async_trait::async_trait;
 
-use crate::candidate::{Candidate, CandidateKind};
+use cascade_announce_wire::candidate::{Candidate, CandidateKind};
 
-// Preserve the established `cascade_p2p::discovery::*` surface: the LAN
+// Preserve the established `crate::discovery::*` surface: the LAN
 // multicast free functions and types were previously defined directly in
 // this module, and callers (the backend discovery loops, the engine, the
 // connection manager) import them from here.
@@ -46,7 +44,6 @@ pub use gossip::GossipDiscovery;
 
 pub use announce::{AnnounceRequest, LookupResponse, MAX_ANNOUNCE_CANDIDATES, WireCandidate};
 
-#[cfg(feature = "announce")]
 pub use announce::AnnounceDiscovery;
 
 pub use dht::{
@@ -59,7 +56,6 @@ pub use signing::{
     verifying_key_for_device,
 };
 
-#[cfg(feature = "dht")]
 pub use dht::{DEFAULT_DHT_BOOTSTRAP_NODES, MainlineDht};
 
 /// A source that turns a peer's device ID into reachable candidates.

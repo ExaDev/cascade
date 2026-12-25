@@ -20,7 +20,7 @@
 //! - [`symmetric_pair_via_peer_relay`] — rung 5. A symmetric-NAT pair cannot
 //!   punch, so they bridge through a third, open peer acting as a *peer*
 //!   relay ([`BepMessage::RelayConnect`] / [`RelayRoute::Peer`]). The relay is
-//!   just another participating device running [`cascade_p2p::pipe::shuttle`];
+//!   just another participating device;
 //!   no operated relay server (`crates/relay-server/`) is involved. A block
 //!   transfers end-to-end through the bridged sessions.
 //!
@@ -49,19 +49,19 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cascade_p2p::Clock;
-use cascade_p2p::candidate::Candidate;
-use cascade_p2p::connection::ConnectionManager;
-use cascade_p2p::discovery::DiscoveredPeer;
-use cascade_p2p::framed::{FramedPeer, FramedSession};
-use cascade_p2p::identity::DeviceIdentity;
-use cascade_p2p::nat::server_reflexive_candidate_from_addr;
-use cascade_p2p::protocol::{BepMessage, decode_message, encode_message};
-use cascade_p2p::punched::PunchedTransport;
-use cascade_p2p::traversal::{
+use cascade_announce_wire::candidate::Candidate;
+use cascade_backend_p2p::connection::ConnectionManager;
+use cascade_backend_p2p::discovery::DiscoveredPeer;
+use cascade_backend_p2p::framed::{FramedPeer, FramedSession};
+use cascade_backend_p2p::nat::server_reflexive_candidate_from_addr;
+use cascade_backend_p2p::protocol::{BepMessage, decode_message, encode_message};
+use cascade_backend_p2p::punched::PunchedTransport;
+use cascade_backend_p2p::traversal::Clock;
+use cascade_backend_p2p::traversal::{
     CandidatePair, ConnectivityStrategy, NatType, PeerRelay, PunchConfig, RelayRoute,
     SyncPunchAgreement, SystemClock, UdpPunchTransport, decide_connectivity, run_hole_punch,
 };
+use cascade_engine::p2p::identity::DeviceIdentity;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 // ── Shared test constants ───────────────────────────────────────────────────
@@ -91,7 +91,7 @@ const ROLE_TIMEOUT: Duration = Duration::from_secs(45);
 /// payload so the responder can validate it matches rather than carrying
 /// a magic constant.
 fn block_hash() -> [u8; 32] {
-    cascade_p2p::block::BlockHash::from_data(BLOCK_BODY).0
+    cascade_engine::p2p::block::BlockHash::from_data(BLOCK_BODY).0
 }
 
 // ── Subprocess role dispatch ─────────────────────────────────────────────────
@@ -478,8 +478,7 @@ async fn observe_reflexive(socket: &UdpSocket, hub_udp: SocketAddr) -> Option<So
 
 /// Run as the open peer relay in scenario (b). Accepts two BEP sessions (one
 /// per NAT'd peer), reads each peer's `RelayConnect` naming its target, and
-/// once both have arrived, bridges the two sessions byte-for-byte with
-/// [`cascade_p2p::pipe::shuttle`] semantics until both close. This is the serverless
+/// once both have arrived, bridges the two sessions frame by frame until both close. This is the serverless
 /// peer-relay rung: the relay is a participating cascade peer, not an
 /// operated relay server.
 async fn run_relay_hub() -> bool {
@@ -557,8 +556,8 @@ async fn bridge_two_peers(tcp: &TcpListener, manager: &ConnectionManager) -> boo
 /// closes. Returns `true` on a clean close (the partner finished the
 /// transfer), `false` on a transport error or an unexpected frame.
 async fn forward_relay_data(
-    reader: &mut cascade_p2p::framed::FramedReader,
-    writer: &mut cascade_p2p::framed::FramedWriter,
+    reader: &mut cascade_backend_p2p::framed::FramedReader,
+    writer: &mut cascade_backend_p2p::framed::FramedWriter,
 ) -> bool {
     loop {
         match reader.recv().await {
@@ -657,16 +656,16 @@ async fn run_relay_peer(role: &str) -> bool {
     block_exchange_over_session(role == "relay-a", FramedSession::new(transport)).await
 }
 
-/// A [`cascade_p2p::transport::Transport`] that tunnels inner BEP frames as
+/// A [`cascade_backend_p2p::transport::Transport`] that tunnels inner BEP frames as
 /// [`BepMessage::RelayData`] payloads over a [`FramedPeer`] session to the
 /// peer relay. The relay forwards each `RelayData` verbatim, so the two ends
 /// run an ordinary `FramedSession` on top of this transport.
 struct RelayTunnel {
-    reader: cascade_p2p::framed::FramedReader,
-    writer: cascade_p2p::framed::FramedWriter,
+    reader: cascade_backend_p2p::framed::FramedReader,
+    writer: cascade_backend_p2p::framed::FramedWriter,
 }
 
-impl cascade_p2p::transport::Transport for RelayTunnel {
+impl cascade_backend_p2p::transport::Transport for RelayTunnel {
     type Reader = RelayTunnelReader;
     type Writer = RelayTunnelWriter;
 
@@ -683,11 +682,11 @@ impl cascade_p2p::transport::Transport for RelayTunnel {
 }
 
 struct RelayTunnelReader {
-    reader: cascade_p2p::framed::FramedReader,
+    reader: cascade_backend_p2p::framed::FramedReader,
 }
 
 #[async_trait::async_trait]
-impl cascade_p2p::transport::TransportReader for RelayTunnelReader {
+impl cascade_backend_p2p::transport::TransportReader for RelayTunnelReader {
     async fn recv_frame(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
         match self.reader.recv().await? {
             Some(BepMessage::RelayData { payload }) => Ok(Some(payload)),
@@ -700,11 +699,11 @@ impl cascade_p2p::transport::TransportReader for RelayTunnelReader {
 }
 
 struct RelayTunnelWriter {
-    writer: cascade_p2p::framed::FramedWriter,
+    writer: cascade_backend_p2p::framed::FramedWriter,
 }
 
 #[async_trait::async_trait]
-impl cascade_p2p::transport::TransportWriter for RelayTunnelWriter {
+impl cascade_backend_p2p::transport::TransportWriter for RelayTunnelWriter {
     async fn send_frame(&mut self, frame: &[u8]) -> anyhow::Result<()> {
         self.writer
             .send(&BepMessage::RelayData {
@@ -729,7 +728,7 @@ impl cascade_p2p::transport::TransportWriter for RelayTunnelWriter {
 /// sends a BEP `Request`, the responder replies with a `Response` carrying
 /// the block, and the requester asserts the payload + correlation id match.
 /// Returns `true` on success.
-async fn block_exchange_over_session<T: cascade_p2p::transport::Transport>(
+async fn block_exchange_over_session<T: cascade_backend_p2p::transport::Transport>(
     is_requester: bool,
     session: FramedSession<T>,
 ) -> bool {

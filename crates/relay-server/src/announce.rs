@@ -14,20 +14,20 @@
 //! ## Routes
 //!
 //! - `POST /announce/<device_id>` with a
-//!   [`cascade_p2p::discovery::announce::AnnounceRequest`] body — replaces the
+//!   [`cascade_announce_wire::AnnounceRequest`] body — replaces the
 //!   stored signed candidate set for `device_id`.
 //! - `GET  /announce/<device_id>` — returns a
-//!   [`cascade_p2p::discovery::announce::LookupResponse`]. An unknown id
+//!   [`cascade_announce_wire::LookupResponse`]. An unknown id
 //!   yields `signed: None` rather than a `404`, so the client models absence
 //!   as "no candidates".
 //!
 //! The candidate set is a self-signed
-//! [`cascade_p2p::discovery::signing::SignedCandidates`] envelope. The server
+//! [`cascade_announce_wire::signing::SignedCandidates`] envelope. The server
 //! is a *blind, untrusted carrier* for the *contents* of that envelope: it
 //! stores and serves the signed blob verbatim and never inspects, validates, or
 //! vouches for the candidates, the key, or the signature — the looking-up client
 //! is the only party that verifies the signature. The wire types are owned by
-//! `cascade-p2p` so the client and server cannot drift. This module supplies
+//! [`cascade_announce_wire`] so the client and server cannot drift. This module supplies
 //! only the storage and the HTTP surface.
 //!
 //! ## Write authentication
@@ -50,7 +50,7 @@
 //! Blind on *contents* does not mean unbounded on *size*. Because the carrier
 //! does not trust whoever posts to it, it cannot assume the candidate count was
 //! capped client-side — a hostile client skips the honest client's
-//! [`cascade_p2p::discovery::MAX_ANNOUNCE_CANDIDATES`] cap entirely. The server
+//! [`cascade_announce_wire::MAX_ANNOUNCE_CANDIDATES`] cap entirely. The server
 //! therefore enforces the cap itself, two ways: a [`DefaultBodyLimit`] rejects an
 //! oversized body before it is even read, and the register handler rejects a
 //! registration whose candidate count exceeds the cap before storing it. Neither
@@ -70,10 +70,10 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use cascade_announce_wire::MAX_ANNOUNCE_CANDIDATES;
 use cascade_announce_wire::auth::{self, ANNOUNCE_AUTH_HEADER, SHARED_SECRET_LEN};
-use cascade_p2p::discovery::MAX_ANNOUNCE_CANDIDATES;
-use cascade_p2p::discovery::announce::{AnnounceRequest, LookupResponse};
-use cascade_p2p::discovery::signing::SignedCandidates;
+use cascade_announce_wire::signing::SignedCandidates;
+use cascade_announce_wire::{AnnounceRequest, LookupResponse};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tracing::warn;
@@ -89,7 +89,7 @@ use tracing::warn;
 /// times a generous per-candidate JSON budget, plus a fixed envelope budget for
 /// the device id, the base64 signature, the expiry, and JSON punctuation.
 ///
-/// Per-candidate budget: a [`cascade_p2p::discovery::announce::WireCandidate`]
+/// Per-candidate budget: a [`cascade_announce_wire::WireCandidate`]
 /// serialises as `{"address":"[<ipv6>]:<port>","kind":<u8>,"priority":<u32>}`.
 /// The widest IPv6 socket-address string, the three-digit `kind`, the ten-digit
 /// `priority`, the field names, and the punctuation all fit inside this budget
@@ -284,8 +284,8 @@ async fn lookup_handler(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use cascade_p2p::candidate::{Candidate, CandidateKind};
-    use cascade_p2p::discovery::announce::WireCandidate;
+    use cascade_announce_wire::WireCandidate;
+    use cascade_announce_wire::candidate::{Candidate, CandidateKind};
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))

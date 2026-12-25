@@ -8,7 +8,7 @@ the protocol changes required to negotiate it.
 
 ## Status quo
 
-The STUN client in [`crates/p2p/src/nat.rs`](../crates/p2p/src/nat.rs) (lines
+The STUN client in [`crates/backend-p2p/src/nat.rs`](../crates/backend-p2p/src/nat.rs) (lines
 53–62) issues an RFC 5389 Binding Request and compares the mapped address to
 the local socket. With a single server it distinguishes only two outcomes:
 `NatType::Open` when the addresses match and `NatType::Symmetric` otherwise.
@@ -22,13 +22,13 @@ line. The comment at `lib.rs:243-248` is explicit: "the current `SyncEngine`
 does not expose a hook to influence connection behaviour from this signal."
 
 A relay transport exists too —
-[`crates/p2p/src/relay.rs`](../crates/p2p/src/relay.rs) is a WebSocket
+[`crates/backend-p2p/src/relay.rs`](../crates/backend-p2p/src/relay.rs) is a WebSocket
 byte-pipe between two endpoints, and
 `crates/relay-server/` carries the matching server. The `SyncEngine`
 authenticates against the server with the configured shared HMAC secret and
 runs a sealed session through it
 ([`sealed.rs`](../crates/backend-p2p/src/sealed.rs)). A session over a punched
-socket runs on QUIC ([`punched.rs`](../crates/p2p/src/punched.rs)). Both prove
+socket runs on QUIC ([`punched.rs`](../crates/backend-p2p/src/punched.rs)). Both prove
 the peer's device id before the session starts.
 
 ## NAT taxonomy
@@ -108,13 +108,13 @@ before they start sending UDP probes. Three options:
 
 **(a) Piggy-back on the existing gossip channel.** Add
 `BepMessage::Candidates` to
-[`crates/p2p/src/protocol.rs`](../crates/p2p/src/protocol.rs), exchanged once
+[`crates/backend-p2p/src/protocol.rs`](../crates/backend-p2p/src/protocol.rs), exchanged once
 the TLS handshake completes — over the existing relay or LAN connection if one
 exists, or via an introducer peer otherwise.
 
 **(b) Separate rendezvous server.** A central TCP service brokering candidate
 exchange. Reintroduces the central server the gossip design explicitly avoids
-([`wan.rs:1-10`](../crates/p2p/src/wan.rs)).
+([`wan.rs:1-10`](../crates/backend-p2p/src/wan.rs)).
 
 **(c) DHT-based discovery.** Syncthing's Global Discovery model. Heavyweight
 to operate for a feature most users only need at bootstrap.
@@ -174,7 +174,7 @@ models:
 
 **(a) Self-hosted relays on user devices.** Any device detected as
 `NatType::Open` can opt in to relay for its peers. The
-[`relay.rs`](../crates/p2p/src/relay.rs) byte-pipe model means the relay sees
+[`relay.rs`](../crates/backend-p2p/src/relay.rs) byte-pipe model means the relay sees
 only ciphertext; cost is bandwidth on the operator's own hardware. Discovery
 follows the gossip channel: a relay-capable device advertises a
 `relay_endpoint` alongside its peer book entry.
@@ -191,7 +191,7 @@ no public-IP device, the recommended path is a $5 VPS.
 
 Security is straightforward because the relay never holds plaintext: the two
 endpoints seal the session between themselves, and the relay
-([`relay.rs`](../crates/p2p/src/relay.rs)) carries opaque bytes.
+([`relay.rs`](../crates/backend-p2p/src/relay.rs)) carries opaque bytes.
 Operators see traffic shape but not content. Rate-limiting and per-target
 quotas live on the relay server.
 
@@ -199,17 +199,17 @@ quotas live on the relay server.
 
 | Item | Path | Complexity |
 |---|---|---|
-| New: traversal coordinator (`decide_connectivity`, candidate gathering, probe loop) | `crates/p2p/src/traversal.rs` | M |
+| New: traversal coordinator (`decide_connectivity`, candidate gathering, probe loop) | `crates/backend-p2p/src/traversal.rs` | M |
 | New: relay server binary (Axum + tokio-tungstenite, pairs with existing `RelayClient`) | `crates/relay-server/` | M |
-| New: candidate-pair scorer (ICE-style priority, RFC 8445 §5.1.2) | `crates/p2p/src/candidate.rs` | S |
-| Modify: add `Candidates` and `SyncPunch` BEP variants | `crates/p2p/src/protocol.rs` | S |
-| Modify: full RFC 5780 detection (two-server) with single-server fallback | `crates/p2p/src/nat.rs` | M |
+| New: candidate-pair scorer (ICE-style priority, RFC 8445 §5.1.2) | `crates/cascade-announce-wire/src/candidate.rs` | S |
+| Modify: add `Candidates` and `SyncPunch` BEP variants | `crates/backend-p2p/src/protocol.rs` | S |
+| Modify: full RFC 5780 detection (two-server) with single-server fallback | `crates/backend-p2p/src/nat.rs` | M |
 | Modify: hook `decide_connectivity` between peer-lookup and dial | `crates/backend-p2p/src/sync.rs` | L |
 | Modify: reconnect loop requests strategy from coordinator on failure | `crates/backend-p2p/src/lib.rs` | S |
 | Modify: add `relay_endpoints` to config; gate hole punch on the `exposure` posture (`DiscoveryReach`) | `crates/backend-p2p/src/lib.rs` | S |
-| Modify: `PeerBook` carries `last_known_nat_type` and `relay_endpoint` | `crates/p2p/src/wan.rs` | S |
+| Modify: `PeerBook` carries `last_known_nat_type` and `relay_endpoint` | `crates/backend-p2p/src/wan.rs` | S |
 | Modify: cross-link P2P traversal section | `docs/design.md` | S |
-| Test: mock NAT topology harness | `crates/p2p/tests/nat_traversal.rs` | M |
+| Test: mock NAT topology harness | `crates/backend-p2p/tests/nat_integration.rs` | M |
 | Test: NAT'd containers behind iptables MASQUERADE | `test/e2e/p2p/compose.yml` | M |
 
 ## Testing strategy

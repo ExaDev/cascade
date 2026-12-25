@@ -15,8 +15,8 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use cascade_p2p::framed::MAX_FRAME_BODY;
-use cascade_p2p::protocol::{encode_message, encoded_file_info_len};
+use crate::framed::MAX_FRAME_BODY;
+use crate::protocol::{encode_message, encoded_file_info_len};
 use tokio::sync::Notify;
 
 use super::{

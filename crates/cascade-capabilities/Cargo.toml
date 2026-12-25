@@ -14,7 +14,6 @@ cascade-engine = { path = "../engine", features = ["schemars"] }
 cascade-exec = { version = "0.1.197", path = "../exec" }
 cascade-membership = { path = "../membership" }
 cascade-node-config = { path = "../node-config" }
-cascade-p2p = { path = "../p2p" }
 cascade-replica = { path = "../replica" }
 chrono = { workspace = true, features = ["serde"] }
 data-encoding.workspace = true

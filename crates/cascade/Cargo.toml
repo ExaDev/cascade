@@ -24,7 +24,6 @@ cascade-backend-s3 = { path = "../backend-s3" }
 cascade-backend-local = { path = "../backend-local" }
 cascade-backend-composite = { path = "../backend-composite" }
 cascade-backend-p2p = { path = "../backend-p2p" }
-cascade-p2p = { path = "../p2p" }
 cascade-replica = { path = "../replica" }
 cascade-presenter-nfs = { path = "../presenter-nfs" }
 cascade-presenter-webdav = { path = "../presenter-webdav" }

@@ -28,7 +28,7 @@ use cascade_engine::backend::{MountedBackend, NullBackend};
 use cascade_engine::engine::{Engine, EngineConfig, NativeEngine};
 use cascade_engine::manage::token::CapabilityToken;
 use cascade_engine::manage::{Capability, DataAccess, DataAuthority, DeviceId, Grant, Scope};
-use cascade_p2p::identity::DeviceIdentity;
+use cascade_engine::p2p::identity::DeviceIdentity;
 use chrono::{DateTime, TimeZone, Utc};
 
 /// The BEP folder id the data-plane gate keys on throughout these tests. A

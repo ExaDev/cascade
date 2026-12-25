@@ -37,8 +37,8 @@ use thiserror::Error;
 use tokio::net::UdpSocket;
 use tokio::time::{Duration, timeout};
 
-use crate::candidate::{Candidate, CandidateKind};
 use crate::traversal::NatType;
+use cascade_announce_wire::candidate::{Candidate, CandidateKind};
 
 const BINDING_REQUEST: u16 = 0x0001;
 const BINDING_SUCCESS_RESPONSE: u16 = 0x0101;

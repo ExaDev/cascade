@@ -10,7 +10,7 @@ use cascade_backend_p2p::{
 };
 use cascade_capabilities::{Ports, Reach, exposure, id, peer::PeerService, registry};
 use cascade_engine::manage::{Capability, Scope};
-use cascade_p2p::{identity::DeviceIdentity, store::BlockStore};
+use cascade_engine::p2p::{identity::DeviceIdentity, store::BlockStore};
 use common::{held, node};
 use herald::{
     frames::{ClientFrame, ServerFrame},

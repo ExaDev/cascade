@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use cascade_capabilities::served::ServedByCaller;
 use cascade_engine::engine::NativeEngine;
 use cascade_engine::manage::DeviceId;
-use cascade_p2p::identity::DeviceIdentity;
+use cascade_engine::p2p::identity::DeviceIdentity;
 use chrono::{DateTime, Utc};
 
 use crate::throttle::LoginThrottle;

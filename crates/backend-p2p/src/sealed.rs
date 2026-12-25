@@ -9,11 +9,11 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::framed::MAX_FRAME_BODY;
+use crate::transport::{Transport, TransportReader, TransportWriter};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use cascade_p2p::framed::MAX_FRAME_BODY;
-use cascade_p2p::identity::{DeviceIdentity, PeerCertificate};
-use cascade_p2p::transport::{Transport, TransportReader, TransportWriter};
+use cascade_engine::p2p::identity::{DeviceIdentity, PeerCertificate};
 use futures_util::{Stream, stream};
 use tokio::sync::oneshot;
 use tokio_util::sync::{CancellationToken, DropGuard};

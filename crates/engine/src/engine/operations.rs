@@ -329,10 +329,10 @@ pub fn parse_size_bytes(raw: &str) -> Result<i64> {
 /// loudly rather than yielding an empty config.
 #[cfg(feature = "p2p")]
 pub fn parse_config_fragment(
-    format: cascade_p2p::protocol::ManageConfigFormat,
+    format: crate::manage::command::ManageConfigFormat,
     body: &str,
 ) -> Result<cascade_config::CascadeConfig> {
-    use cascade_p2p::protocol::ManageConfigFormat;
+    use crate::manage::command::ManageConfigFormat;
     match format {
         ManageConfigFormat::Gitignore => cascade_config::parse::gitignore::parse(body),
         ManageConfigFormat::Toml => cascade_config::parse::toml::parse(body),

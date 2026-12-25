@@ -29,8 +29,8 @@ fn local_backend(dir: &std::path::Path, id: &str) -> Arc<dyn Backend> {
 fn p2p_backend(dir: &std::path::Path, name: &str) -> Arc<dyn Backend> {
     Arc::new(
         cascade_backend_p2p::P2pBackend::open(cascade_backend_p2p::P2pBackendConfig {
-            instance_id: cascade_p2p::folder_id::folder_id_for(name),
-            folder_id: cascade_p2p::folder_id::folder_id_for(name),
+            instance_id: cascade_engine::p2p::folder_id::folder_id_for(name),
+            folder_id: cascade_engine::p2p::folder_id::folder_id_for(name),
             display_name: name.into(),
             index_path: dir.join("index.db"),
             block_store_root: dir.join("blocks"),

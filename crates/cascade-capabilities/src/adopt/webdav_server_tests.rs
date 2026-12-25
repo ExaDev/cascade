@@ -50,7 +50,7 @@ async fn server(store: &tempfile::TempDir, cache: &tempfile::TempDir) -> (WebDav
 
 /// The size-adaptive block size of a small file, 128 KiB.
 fn block_size() -> u32 {
-    cascade_p2p::block::block_size_for_file(0)
+    cascade_engine::p2p::block::block_size_for_file(0)
 }
 
 /// A file of several blocks with a partial last one, an empty file, and two small files, one nested.

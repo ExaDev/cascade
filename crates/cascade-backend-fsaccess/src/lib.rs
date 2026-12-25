@@ -44,7 +44,7 @@
 //! ## Why not `cascade_engine::backend::Backend`
 //!
 //! The engine's `Backend` trait lives in `cascade-engine`, which depends on
-//! `cascade-p2p` (→ `ring`), `tokio`, and `rusqlite` — none of which build for
+//! `ring`, `tokio`, and `rusqlite` — none of which build for
 //! `wasm32-unknown-unknown`. The project's v2 design
 //! (`docs/pwa-v2-rust-wasm.md`) keeps `cascade-engine` and the backend crates
 //! native-only and runs the browser's storage surface as a separate concern.

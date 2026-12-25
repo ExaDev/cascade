@@ -91,10 +91,8 @@ pub fn split_data(data: &[u8]) -> FileBlocks {
     split_data_into(data, block_size_for_file(data.len() as u64))
 }
 
-/// The largest block size a scope may choose: half the frame body limit, so a
-/// block and the header of the response carrying it always fit one frame.
+/// The largest block size a scope may choose. A block and the header of the response carrying it have to fit one frame of the peer protocol, which `cascade-backend-p2p` checks against its frame limit.
 pub const MAX_BLOCK_SIZE: u32 = 8 * 1024 * 1024;
-const _: () = assert!(MAX_BLOCK_SIZE as usize * 2 <= crate::framed::MAX_FRAME_BODY);
 
 /// Split file data into blocks of `block_size` bytes (the final block may be
 /// shorter) and hash each one.

@@ -521,7 +521,7 @@ fn version_bump_keeps_counters_sorted() {
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::candidate::{Candidate, CandidateKind, compute_priority};
+use cascade_announce_wire::candidate::{Candidate, CandidateKind, compute_priority};
 
 fn v4(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), port)

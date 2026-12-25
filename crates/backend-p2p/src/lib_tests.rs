@@ -524,7 +524,7 @@ fn parse_string_list_rejects_non_array() {
 
 /// 64-char hex string for a secret whose bytes are all `0xAB`.
 fn hex_secret() -> String {
-    "ab".repeat(cascade_p2p::discovery::announce::SHARED_SECRET_LEN)
+    "ab".repeat(crate::discovery::announce::SHARED_SECRET_LEN)
 }
 
 #[test]
@@ -546,7 +546,7 @@ fn parse_announce_servers_reads_url_and_secret() {
     assert_eq!(parsed[0].base_url, "https://a.example");
     assert_eq!(
         parsed[0].secret,
-        [0xAB; cascade_p2p::discovery::announce::SHARED_SECRET_LEN]
+        [0xAB; crate::discovery::announce::SHARED_SECRET_LEN]
     );
 }
 
@@ -886,7 +886,7 @@ async fn announce_server_configured_backend_opens_and_shuts_down() {
         // immaterial here since no carrier ever receives the request.
         announce_servers: vec![AnnounceServer {
             base_url: "http://127.0.0.1:1".to_string(),
-            secret: [0u8; cascade_p2p::discovery::announce::SHARED_SECRET_LEN],
+            secret: [0u8; crate::discovery::announce::SHARED_SECRET_LEN],
         }],
         ..Default::default()
     };
@@ -943,7 +943,7 @@ async fn dht_enabled_backend_opens_and_shuts_down() {
 /// refused; one at the limit is not.
 #[test]
 fn a_write_whose_vector_would_be_too_long_is_refused() {
-    let limit = u64::from(cascade_p2p::protocol::MAX_VERSION_COUNTERS);
+    let limit = u64::from(crate::protocol::MAX_VERSION_COUNTERS);
     let at_limit = Version {
         counters: (0..limit).map(|id| (id, 1)).collect(),
     };
@@ -1136,7 +1136,7 @@ async fn a_files_content_digest_is_the_one_a_client_computes_from_its_bytes() {
     let (_dir, backend) = make_backend();
     let root = FileId("p2p-test:root".to_string());
     // The size-adaptive block size of a file this small: 128 KiB.
-    let block = cascade_p2p::block::block_size_for_file(0);
+    let block = cascade_engine::p2p::block::block_size_for_file(0);
     for (name, data) in [
         ("big.bin", multi_block_payload(3 * block as usize + 17)),
         ("empty.bin", Vec::new()),
@@ -1241,7 +1241,7 @@ async fn the_change_feed_holds_every_row_across_its_pages() {
 #[tokio::test]
 async fn a_lan_announcement_moves_a_relayed_pair_to_a_direct_session() {
     use crate::peer_relay::PeerRelayTransport;
-    use cascade_p2p::protocol::BepMessage;
+    use crate::protocol::BepMessage;
 
     async fn until_direct(a: &SyncEngine, b: &SyncEngine, wanted: bool) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -1293,7 +1293,7 @@ async fn a_lan_announcement_moves_a_relayed_pair_to_a_direct_session() {
         .start_listener("127.0.0.1:0".parse().unwrap(), cancelled)
         .await
         .unwrap();
-    let announced = cascade_p2p::discovery::DiscoveredPeer {
+    let announced = crate::discovery::DiscoveredPeer {
         device_id: device_b,
         address,
     };
@@ -1301,7 +1301,7 @@ async fn a_lan_announcement_moves_a_relayed_pair_to_a_direct_session() {
     until_direct(sync_a, sync_b, true).await;
 
     let block = b"held by b".to_vec();
-    let hash = cascade_p2p::block::BlockHash::from_data(&block);
+    let hash = cascade_engine::p2p::block::BlockHash::from_data(&block);
     b.blocks.store_block(&hash, &block).await.unwrap();
     let fetched = sync_a
         .fetch_block("x.bin", 0, u32::try_from(block.len()).unwrap(), hash.0)

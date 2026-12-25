@@ -19,7 +19,7 @@
 //! For now (Phase 2) the backend is functional as a local-only,
 //! deduplicating content-addressed store. The same file uploaded twice
 //! costs blocks once. Peer sync is a follow-up that wires the existing
-//! `cascade_p2p::BepMessage` machinery onto this index.
+//! [`protocol::BepMessage`] machinery onto this index.
 //!
 //! ## Exposure posture
 //!
@@ -42,31 +42,43 @@
 //! *whether* the source runs.
 
 mod commit;
+pub mod connection;
+pub mod discovery;
+pub mod exec_stream;
+pub mod framed;
 mod holdings;
 pub mod index;
 mod lan_listen;
+pub mod nat;
 pub mod peer_relay;
+pub mod protocol;
+pub mod punched;
+pub mod relay;
 mod sealed;
 pub mod sync;
+pub mod transport;
+pub mod traversal;
+pub mod wan;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::discovery::{Discovery, DiscoveryService, GossipDiscovery, LanDiscovery};
 use crate::index::{AtomicWrite, FolderIndex, IndexEntry};
+use crate::protocol::Version;
 use crate::sync::SyncEngine;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use cascade_announce_wire::candidate::{Candidate, CandidateKind};
 use cascade_engine::backend::{Backend, BackendError, entry_path_of_native_id, native_id_of_path};
 use cascade_engine::commit::{Commit, Committed, ContentVersion, Fence};
 use cascade_engine::content::Content;
 use cascade_engine::digest::ContentDigest;
+use cascade_engine::manage::command::{ManageCommand, ManageResult, ManageScope};
+use cascade_engine::p2p::block::BlockHash;
+use cascade_engine::p2p::identity::DeviceIdentity;
+use cascade_engine::p2p::store::BlockStore;
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
-use cascade_p2p::block::BlockHash;
-use cascade_p2p::candidate::{Candidate, CandidateKind};
-use cascade_p2p::discovery::{Discovery, DiscoveryService, GossipDiscovery, LanDiscovery};
-use cascade_p2p::identity::DeviceIdentity;
-use cascade_p2p::protocol::{ManageCommand, ManageResult, ManageScope, Version};
-use cascade_p2p::store::BlockStore;
 use futures_util::StreamExt;
 
 /// How many rows [`P2pBackend`]'s change feed reads each time it takes the index lock.
@@ -154,11 +166,7 @@ pub fn resolve_stun_servers(configured: Option<Vec<String>>) -> Vec<String> {
     })
 }
 
-// `DiscoveryReach` and `RelayVolunteer` are defined in `cascade-p2p` so the
-// engine can reference them without a circular dependency. Re-export them here
-// so existing callers of `cascade_backend_p2p::DiscoveryReach` and
-// `cascade_backend_p2p::RelayVolunteer` continue to compile unchanged.
-pub use cascade_p2p::{DiscoveryReach, RelayVolunteer};
+pub use cascade_engine::p2p::{DiscoveryReach, RelayVolunteer};
 
 /// Statically-configured peer entry.
 ///
@@ -191,7 +199,7 @@ pub struct ConfiguredPeer {
 pub struct DhtConfig {
     /// Bootstrap nodes used to join the Mainline DHT, as resolved socket
     /// addresses. Empty falls back to the named public default
-    /// ([`cascade_p2p::discovery::DEFAULT_DHT_BOOTSTRAP_NODES`]) — which the
+    /// ([`crate::discovery::DEFAULT_DHT_BOOTSTRAP_NODES`]) — which the
     /// crate resolves on the DHT actor thread — so the DHT works at `Public`
     /// posture without an operator supplying their own bootstrap nodes; a
     /// non-empty list pins exactly those nodes and the public default is not
@@ -218,7 +226,7 @@ pub struct AnnounceServer {
     /// appended per request.
     pub base_url: String,
     /// 32-byte shared secret keying the `HMAC` write tag on every register.
-    pub secret: [u8; cascade_p2p::discovery::announce::SHARED_SECRET_LEN],
+    pub secret: [u8; crate::discovery::announce::SHARED_SECRET_LEN],
 }
 
 /// Configuration for a P2P backend instance.
@@ -254,7 +262,7 @@ pub struct P2pBackendConfig {
     pub stun_servers: Vec<String>,
     /// Announce servers — each a base URL paired with the shared secret this
     /// device authenticates its writes with. When non-empty, an
-    /// [`cascade_p2p::discovery::announce::AnnounceDiscovery`] source is
+    /// [`crate::discovery::announce::AnnounceDiscovery`] source is
     /// registered for each, so the device publishes its candidates to (using
     /// the secret as the `HMAC` write key) and resolves peers against those
     /// servers. Empty disables announce-server discovery — the device relies on
@@ -264,7 +272,7 @@ pub struct P2pBackendConfig {
     /// publication.
     pub announce_servers: Vec<AnnounceServer>,
     /// Kademlia/Mainline-DHT discovery configuration — *where to point* the
-    /// DHT source. A [`cascade_p2p::discovery::DhtDiscovery`] backed by the
+    /// DHT source. A [`crate::discovery::DhtDiscovery`] backed by the
     /// `BitTorrent` Mainline DHT publishes this device's candidate set into
     /// and resolves peers out of the DHT keyed by device id — the serverless
     /// equivalent of the announce server. Whether it runs is governed by the
@@ -273,7 +281,7 @@ pub struct P2pBackendConfig {
     /// presence of this config.
     pub dht: DhtConfig,
     /// Known relay endpoints, in preference order. Fed into
-    /// [`cascade_p2p::decide_connectivity`] as the relay pool when the
+    /// [`crate::traversal::decide_connectivity`] as the relay pool when the
     /// strategy table calls for relayed transport. Empty disables the
     /// relay strategy — pairs that would otherwise relay fall through
     /// to a best-effort hole punch.
@@ -288,7 +296,7 @@ pub struct P2pBackendConfig {
     /// [`RelayVolunteer::Off`] and the detected `NAT` type is `Open` or
     /// `FullCone`, the node advertises itself as a relay candidate to
     /// trusted peers it shares a folder with via a
-    /// [`cascade_p2p::protocol::BepMessage::RelayOffer`]. Defaults to
+    /// [`crate::protocol::BepMessage::RelayOffer`]. Defaults to
     /// [`RelayVolunteer::Auto`]. Peer relaying is additionally gated by the
     /// [`exposure`](Self::exposure) posture — it runs only from
     /// [`DiscoveryReach::Private`] upward, regardless of this setting.
@@ -672,7 +680,7 @@ impl P2pBackend {
             // still function.
             if publish_globally {
                 for server in &cfg_announce_servers {
-                    match cascade_p2p::discovery::announce::AnnounceDiscovery::new(
+                    match crate::discovery::announce::AnnounceDiscovery::new(
                         server.base_url.clone(),
                         server.secret,
                     ) {
@@ -707,7 +715,7 @@ impl P2pBackend {
                 let bootstrap = cfg_dht.bootstrap_nodes.clone();
                 match open_dht_off_thread(bootstrap).await {
                     Ok(node) => {
-                        let source = cascade_p2p::discovery::DhtDiscovery::new(node);
+                        let source = crate::discovery::DhtDiscovery::new(node);
                         discovery.register(Box::new(source.clone()));
                         Some(source)
                     }
@@ -880,7 +888,7 @@ impl P2pBackend {
         &self,
         device_id: &str,
         session_id: u64,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<cascade_p2p::exec_stream::ExecStreamEvent> {
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::exec_stream::ExecStreamEvent> {
         self.sync.subscribe_exec_stream(device_id, session_id).await
     }
 
@@ -977,7 +985,7 @@ impl P2pBackend {
         discovery.register(Box::new(LanDiscovery::new()));
         if self.cfg.exposure.permits_global_directory() {
             for server in &self.cfg.announce_servers {
-                match cascade_p2p::discovery::announce::AnnounceDiscovery::new(
+                match crate::discovery::announce::AnnounceDiscovery::new(
                     server.base_url.clone(),
                     server.secret,
                 ) {
@@ -998,7 +1006,7 @@ impl P2pBackend {
             let bootstrap = self.cfg.dht.bootstrap_nodes.clone();
             match open_dht_off_thread(bootstrap).await {
                 Ok(node) => {
-                    discovery.register(Box::new(cascade_p2p::discovery::DhtDiscovery::new(node)));
+                    discovery.register(Box::new(crate::discovery::DhtDiscovery::new(node)));
                 }
                 Err(e) => tracing::warn!(
                     target: "cascade::backend::p2p",
@@ -1646,13 +1654,13 @@ async fn detect_nat_and_publish(
             );
             return;
         };
-        let cfg = cascade_p2p::nat::NatDetectionConfig {
+        let cfg = crate::nat::NatDetectionConfig {
             primary,
             secondary,
             per_request_timeout: std::time::Duration::from_secs(3),
             retries: 2,
         };
-        match cascade_p2p::nat::detect_nat_type_rfc5780(&socket, &cfg).await {
+        match crate::nat::detect_nat_type_rfc5780(&socket, &cfg).await {
             Ok(outcome) => {
                 tracing::info!(
                     target: "cascade::backend::p2p",
@@ -1683,7 +1691,7 @@ async fn detect_nat_and_publish(
 
     // Single-server path — only distinguishes Open from Symmetric.
     for stun in stun_servers {
-        match cascade_p2p::nat::NatTraversal::detect_nat_type(stun).await {
+        match crate::nat::NatTraversal::detect_nat_type(stun).await {
             Ok(nat_type) => {
                 tracing::info!(
                     target: "cascade::backend::p2p",
@@ -1734,8 +1742,8 @@ async fn resolve_first(raw: &str) -> Result<std::net::SocketAddr> {
 /// [`resolve_first`]'s DNS does.
 async fn open_dht_off_thread(
     bootstrap_nodes: Vec<std::net::SocketAddr>,
-) -> Result<cascade_p2p::discovery::MainlineDht> {
-    tokio::task::spawn_blocking(move || cascade_p2p::discovery::MainlineDht::open(&bootstrap_nodes))
+) -> Result<crate::discovery::MainlineDht> {
+    tokio::task::spawn_blocking(move || crate::discovery::MainlineDht::open(&bootstrap_nodes))
         .await
         .context("DHT open task panicked")?
 }
@@ -1804,7 +1812,7 @@ const ANNOUNCE_PUBLISH_INTERVAL: std::time::Duration = std::time::Duration::from
 /// Each tick gathers the current local candidates from the sync engine and
 /// registers them with every announce server. A server that constructs but
 /// then fails on the wire is handled inside
-/// [`cascade_p2p::discovery::announce::AnnounceDiscovery::announce`], which
+/// [`crate::discovery::announce::AnnounceDiscovery::announce`], which
 /// logs and moves on — publication is best-effort, exactly like LAN
 /// announce. A server whose client cannot even be constructed is skipped for
 /// the lifetime of the loop.
@@ -1819,10 +1827,10 @@ async fn announce_server_publish_loop(
     // Build the clients once, each holding its server's shared secret so its
     // registrations carry a verifying write tag. A client whose construction
     // fails is logged and omitted — the others still publish.
-    let clients: Vec<cascade_p2p::discovery::announce::AnnounceDiscovery> = announce_servers
+    let clients: Vec<crate::discovery::announce::AnnounceDiscovery> = announce_servers
         .iter()
         .filter_map(|server| {
-            match cascade_p2p::discovery::announce::AnnounceDiscovery::new(
+            match crate::discovery::announce::AnnounceDiscovery::new(
                 server.base_url.clone(),
                 server.secret,
             ) {
@@ -1871,12 +1879,12 @@ async fn announce_server_publish_loop(
 ///
 /// Each tick gathers the current local candidates from the sync engine and
 /// stores them under our device-id key via the [`Discovery::announce`] impl on
-/// [`cascade_p2p::discovery::DhtDiscovery`]. A store that does not reach enough
+/// [`crate::discovery::DhtDiscovery`]. A store that does not reach enough
 /// DHT nodes is handled best-effort inside the node — publication is
 /// best-effort, exactly like LAN and announce-server publish.
 ///
 /// Unlike the announce-server loop, the cadence here is
-/// [`cascade_p2p::discovery::DHT_REPUBLISH_INTERVAL`], derived from the BEP44
+/// [`crate::discovery::DHT_REPUBLISH_INTERVAL`], derived from the BEP44
 /// mutable-item expiry rather than the announce-server soft-state rhythm: a DHT
 /// value is dropped by its storing nodes if not refreshed within the expiry
 /// window, so the republish interval is set to refresh well inside that window
@@ -1884,7 +1892,7 @@ async fn announce_server_publish_loop(
 ///
 /// Exits as soon as `cancel` flips to `true`.
 async fn dht_publish_loop(
-    dht: cascade_p2p::discovery::DhtDiscovery<cascade_p2p::discovery::MainlineDht>,
+    dht: crate::discovery::DhtDiscovery<crate::discovery::MainlineDht>,
     sync: SyncEngine,
     mut cancel: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -1898,7 +1906,7 @@ async fn dht_publish_loop(
             dht.announce(&device_id, &candidates).await;
         }
         tokio::select! {
-            () = tokio::time::sleep(cascade_p2p::discovery::DHT_REPUBLISH_INTERVAL) => {}
+            () = tokio::time::sleep(crate::discovery::DHT_REPUBLISH_INTERVAL) => {}
             res = cancel.changed() => {
                 if res.is_err() || *cancel.borrow() {
                     return;
@@ -1925,10 +1933,7 @@ async fn discovery_listen_loop(
 }
 
 /// Connect to every peer in `peers` that is trusted, is not this device (multicast loopback delivers our own announcement back) and has no direct session yet. One met through a relay moves to the LAN.
-async fn connect_to_lan_peers(
-    sync: &SyncEngine,
-    peers: Vec<cascade_p2p::discovery::DiscoveredPeer>,
-) {
+async fn connect_to_lan_peers(sync: &SyncEngine, peers: Vec<crate::discovery::DiscoveredPeer>) {
     sync.listened_on_lan(std::time::Instant::now()).await;
     for peer in peers {
         if peer.device_id == sync.device_id() {
@@ -1991,7 +1996,7 @@ async fn connect_to_lan_peers(
 /// - `dht_bootstrap_nodes` (optional) — array of `host:port` Mainline-DHT
 ///   bootstrap nodes used to join the DHT. Omitted or explicitly empty falls
 ///   back to the named public default
-///   ([`cascade_p2p::discovery::DEFAULT_DHT_BOOTSTRAP_NODES`]) so the DHT works
+///   ([`crate::discovery::DEFAULT_DHT_BOOTSTRAP_NODES`]) so the DHT works
 ///   out of the box; supplying a non-empty list pins exactly those nodes (the
 ///   public default is then not used). These say *where to point* the DHT
 ///   source — the source itself self-activates only at `public` exposure with
@@ -2100,7 +2105,7 @@ pub fn open_from_config(config: &toml::Value) -> Result<P2pBackend> {
         .transpose()?
         .unwrap_or(DEFAULT_MAX_RELAY_BANDWIDTH_BYTES_PER_SEC);
 
-    let instance_id = cascade_p2p::folder_id::folder_id_for(&name);
+    let instance_id = cascade_engine::p2p::folder_id::folder_id_for(&name);
     let cfg = P2pBackendConfig {
         folder_id: instance_id.clone(),
         instance_id,
@@ -2325,7 +2330,7 @@ fn parse_announce_servers(value: Option<&toml::Value>) -> Result<Vec<AnnounceSer
             .get("shared_secret")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("announce_servers[{idx}].shared_secret required"))?;
-        let secret = cascade_p2p::discovery::announce::parse_shared_secret_hex(hex_secret)
+        let secret = crate::discovery::announce::parse_shared_secret_hex(hex_secret)
             .map_err(|e| anyhow::anyhow!("announce_servers[{idx}].shared_secret invalid: {e}"))?;
         out.push(AnnounceServer { base_url, secret });
     }
@@ -2361,14 +2366,14 @@ fn default_data_dir(name: &str) -> PathBuf {
 mod tests;
 
 /// Refuse a local write that would give `path`'s row a version vector over
-/// [`cascade_p2p::protocol::MAX_VERSION_COUNTERS`]: no peer could be sent it.
+/// [`crate::protocol::MAX_VERSION_COUNTERS`]: no peer could be sent it.
 fn ensure_version_fits(version: &Version, path: &str) -> Result<()> {
     if version.exceeds_limit() {
         anyhow::bail!(
             "{path} has been edited on more devices than its version can record ({} counters, \
              at most {}); copy it to a new path to keep editing it",
             version.counters.len(),
-            cascade_p2p::protocol::MAX_VERSION_COUNTERS,
+            crate::protocol::MAX_VERSION_COUNTERS,
         );
     }
     Ok(())

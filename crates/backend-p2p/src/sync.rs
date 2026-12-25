@@ -1,6 +1,6 @@
 //! Peer sync orchestration for the P2P backend.
 //!
-//! Wires the existing `cascade-p2p` transport (TLS-authenticated peer
+//! Wires the peer transport (TLS-authenticated peer
 //! connections, BEP message framing) to the local [`FolderIndex`] and
 //! [`BlockStore`]. The model is Syncthing-style:
 //!
@@ -52,32 +52,31 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
-use cascade_engine::manage::{DataAccess, DataAuthority, DeviceId, ManageDispatch};
-use cascade_p2p::block::BlockHash;
-use cascade_p2p::candidate::{Candidate, CandidateKind};
-use cascade_p2p::connection::ConnectionManager;
-use cascade_p2p::discovery::DiscoveredPeer;
-use cascade_p2p::exec_stream::ExecStreamEvent;
-use cascade_p2p::framed::{FramedPeer, FramedSession, SessionReader, SessionWriter};
-use cascade_p2p::identity::DeviceIdentity;
-use cascade_p2p::nat::{
+use crate::connection::ConnectionManager;
+use crate::discovery::DiscoveredPeer;
+use crate::exec_stream::ExecStreamEvent;
+use crate::framed::{FramedPeer, FramedSession, SessionReader, SessionWriter};
+use crate::nat::{
     enumerate_host_candidates, is_globally_routable_ip, server_reflexive_candidate_from_addr,
 };
-use cascade_p2p::pipe::ByteMeter;
-use cascade_p2p::protocol::{
+use crate::protocol::{
     BepMessage, CapabilityDomain, FileInfo, Folder, GossipPeer, IndexState,
-    MAX_RELAY_OFFER_ADDRESSES, ManageCommand, ManageErrorKind, ManageResult, ManageScope,
-    PROTOCOL_VERSION, Version,
+    MAX_RELAY_OFFER_ADDRESSES, PROTOCOL_VERSION, Version,
 };
-use cascade_p2p::punched::PunchedTransport;
-use cascade_p2p::store::BlockStore;
-use cascade_p2p::transport::{RelayTransport, Transport, TransportReader, TransportWriter};
-use cascade_p2p::traversal::{
+use crate::punched::PunchedTransport;
+use crate::transport::{RelayTransport, Transport, TransportReader, TransportWriter};
+use crate::traversal::{
     CandidatePair, ConnectivityStrategy, NatType, PeerRelay, PunchConfig, RelayRoute,
     SyncPunchAgreement, SystemClock, UdpPunchTransport, decide_connectivity, run_hole_punch,
 };
-use cascade_p2p::wan::PeerBook;
+use crate::wan::PeerBook;
+use anyhow::{Context, Result};
+use cascade_announce_wire::candidate::{Candidate, CandidateKind};
+use cascade_engine::manage::command::{ManageCommand, ManageErrorKind, ManageResult, ManageScope};
+use cascade_engine::manage::{DataAccess, DataAuthority, DeviceId, ManageDispatch};
+use cascade_engine::p2p::block::BlockHash;
+use cascade_engine::p2p::identity::DeviceIdentity;
+use cascade_engine::p2p::store::BlockStore;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -96,7 +95,7 @@ use crate::{RelayVolunteer, peer_relay};
 /// no `dyn Trait` for the TLS hot path either.
 pub(crate) enum FramedHalfReader {
     /// Direct TLS reader produced by [`FramedPeer::split`].
-    Tls(cascade_p2p::framed::FramedReader),
+    Tls(crate::framed::FramedReader),
     /// Generic transport reader produced by [`FramedSession::split`].
     Session(Box<dyn AsyncBepReader>),
 }
@@ -114,7 +113,7 @@ impl FramedHalfReader {
 /// [`FramedHalfReader`] for the design rationale.
 pub(crate) enum FramedHalfWriter {
     /// Direct TLS writer produced by [`FramedPeer::split`].
-    Tls(cascade_p2p::framed::FramedWriter),
+    Tls(crate::framed::FramedWriter),
     /// Generic transport writer produced by [`FramedSession::split`].
     Session(Box<dyn AsyncBepWriter>),
 }
@@ -305,7 +304,7 @@ const SERVER_REFLEXIVE_LOCAL_PREFERENCE: u16 = 0;
 ///
 /// Inputs are the per-interface host candidates (typically from
 /// [`enumerate_host_candidates`]), the STUN-derived external
-/// `SocketAddr` (when [`cascade_p2p::nat::detect_nat_type_rfc5780`] has
+/// `SocketAddr` (when [`crate::nat::detect_nat_type_rfc5780`] has
 /// produced one), and any extra candidates the caller has on hand —
 /// `PeerReflexive` discovered during an earlier punch, or `Relayed`
 /// allocated against a TURN-style relay. Today the engine has no source
@@ -1132,7 +1131,7 @@ impl SyncEngine {
     /// peer-as-`STUN` reflexive addresses, filtered to globally-routable IPs
     /// (private, loopback and link-local addresses are never reachable from
     /// off-LAN and would only mislead the receiver). Deduplicated, capped at
-    /// [`cascade_p2p::protocol::MAX_RELAY_OFFER_ADDRESSES`] to match the
+    /// [`crate::protocol::MAX_RELAY_OFFER_ADDRESSES`] to match the
     /// encoder's ceiling. Empty when the listener is unbound or no routable
     /// address is known, in which case the caller suppresses the offer.
     async fn relay_offer_addresses(&self) -> Vec<SocketAddr> {
@@ -1189,7 +1188,7 @@ impl SyncEngine {
     /// `ServerReflexive` candidate emitted by the local candidate
     /// gathering path.
     ///
-    /// [`detect_nat_type_rfc5780`]: cascade_p2p::nat::detect_nat_type_rfc5780
+    /// [`detect_nat_type_rfc5780`]: crate::nat::detect_nat_type_rfc5780
     pub async fn set_local_external_addr(&self, external: Option<SocketAddr>) {
         *self.local_external_addr.write().await = external;
     }
@@ -1541,7 +1540,7 @@ impl SyncEngine {
     /// agreement from the peer (or builds a fresh one if our own peer
     /// book already carries one), then drives [`run_hole_punch`] over a
     /// freshly bound UDP socket. `Relay` opens a relay connection via
-    /// [`cascade_p2p::relay::RelayClient`]. Either way the session proves its peer before it starts.
+    /// [`crate::relay::RelayClient`]. Either way the session proves its peer before it starts.
     ///
     /// The engine's hole-punch flag (fed from the
     /// [`crate::DiscoveryReach`] exposure posture — off at `LanOnly`)
@@ -1570,7 +1569,7 @@ impl SyncEngine {
 
         // Feed the full relay pool to `decide_connectivity`. The
         // relay client now performs the HMAC handshake against the
-        // server (see `cascade_p2p::relay::RelayClient::connect_with_secret`
+        // server (see `crate::relay::RelayClient::connect_with_secret`
         // and `crates/relay-server/src/auth.rs`) so the Relay arm is
         // viable for any peer whose direct + hole-punch paths fail.
         // `attempt_relay` still no-ops when no shared secret is
@@ -1848,7 +1847,7 @@ impl SyncEngine {
         // mean the peer is unreachable via the addresses they
         // advertised — skip them rather than recording an empty entry.
         let self_id = self.identity.device_id.clone();
-        let wire_peers: Vec<cascade_p2p::wan::GossipPeer> = peers
+        let wire_peers: Vec<crate::wan::GossipPeer> = peers
             .into_iter()
             .filter_map(|peer| {
                 let parsed: Vec<SocketAddr> = peer
@@ -1859,7 +1858,7 @@ impl SyncEngine {
                 if parsed.is_empty() {
                     None
                 } else {
-                    Some(cascade_p2p::wan::GossipPeer {
+                    Some(crate::wan::GossipPeer {
                         device_id: peer.device_id,
                         addresses: parsed,
                     })
@@ -1869,7 +1868,7 @@ impl SyncEngine {
         if wire_peers.is_empty() {
             return;
         }
-        let message = cascade_p2p::wan::GossipMessage { peers: wire_peers };
+        let message = crate::wan::GossipMessage { peers: wire_peers };
         let mut book = self.peer_book.write().await;
         book.merge_gossip(introducer_id, &self_id, &message);
     }
@@ -2121,7 +2120,7 @@ impl SyncEngine {
         &self,
         device_id: &str,
         session_id: u64,
-    ) -> mpsc::UnboundedReceiver<cascade_p2p::exec_stream::ExecStreamEvent> {
+    ) -> mpsc::UnboundedReceiver<crate::exec_stream::ExecStreamEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut consumers = self.exec_stream_consumers.lock().await;
         consumers.insert((device_id.to_owned(), session_id), tx);

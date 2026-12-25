@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
-use cascade_p2p::identity::DeviceIdentity;
+use crate::p2p::identity::DeviceIdentity;
 use chrono::{Duration, Utc};
 use rusqlite::Connection;
 

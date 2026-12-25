@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn register_p2p_folder(dir: &TempDir, name: &str) -> String {
-    let id = cascade_p2p::folder_id::folder_id_for(name);
+    let id = cascade_engine::p2p::folder_id::folder_id_for(name);
     StateDb::open(&dir.path().join("state.db"))
         .unwrap()
         .register_backend(&id, "p2p", name, None, None)

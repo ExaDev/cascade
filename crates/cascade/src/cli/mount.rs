@@ -260,7 +260,7 @@ fn daemon_engine(config: EngineConfig) -> Result<Arc<NativeEngine>> {
 #[derive(Debug, Clone)]
 struct ResolvedP2pConfig {
     enable_p2p: bool,
-    posture: Option<cascade_p2p::DiscoveryReach>,
+    posture: Option<cascade_engine::p2p::DiscoveryReach>,
     relay_endpoints: Vec<std::net::SocketAddr>,
     relay_shared_secret: Option<[u8; 32]>,
 }
@@ -313,11 +313,11 @@ fn resolve_p2p_bridge_config(cfg: &P2pConfig) -> Result<ResolvedP2pConfig> {
 /// Fails loudly rather than silently defaulting: an operator who typed `publik`
 /// deserves a clear error rather than discovering the node quietly confined to
 /// the LAN when they meant WAN, or the reverse.
-fn parse_posture_str(s: &str) -> Result<cascade_p2p::DiscoveryReach> {
+fn parse_posture_str(s: &str) -> Result<cascade_engine::p2p::DiscoveryReach> {
     match s {
-        "lan-only" => Ok(cascade_p2p::DiscoveryReach::LanOnly),
-        "private" => Ok(cascade_p2p::DiscoveryReach::Private),
-        "public" => Ok(cascade_p2p::DiscoveryReach::Public),
+        "lan-only" => Ok(cascade_engine::p2p::DiscoveryReach::LanOnly),
+        "private" => Ok(cascade_engine::p2p::DiscoveryReach::Private),
+        "public" => Ok(cascade_engine::p2p::DiscoveryReach::Public),
         other => anyhow::bail!(
             "[p2p] posture `{other}` is not valid; expected one of: lan-only, private, public"
         ),

@@ -19,7 +19,6 @@ tracing.workspace = true
 [dev-dependencies]
 cascade-backend-p2p = { path = "../backend-p2p" }
 cascade-backend-local = { path = "../backend-local" }
-cascade-p2p = { path = "../p2p" }
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 chrono.workspace = true
 tempfile = "3"

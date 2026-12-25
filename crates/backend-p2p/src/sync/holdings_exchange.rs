@@ -9,11 +9,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::protocol::{BepMessage, CapabilityDomain, HoldingReport, MAX_HOLDINGS_PATHS, Version};
 use cascade_engine::holdings::PeerQueryError;
-use cascade_p2p::block::BlockHash;
-use cascade_p2p::protocol::{
-    BepMessage, CapabilityDomain, HoldingReport, MAX_HOLDINGS_PATHS, Version,
-};
+use cascade_engine::p2p::block::BlockHash;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::{BLOCK_REQUEST_TIMEOUT, SyncEngine};
