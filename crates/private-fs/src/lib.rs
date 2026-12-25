@@ -4,6 +4,7 @@
 //!
 //! On Windows the functions create the same files and directories but set no access control list: the node's files live under the user's profile (`%APPDATA%`), whose inherited ACL already restricts them to that user and the administrators, and a file placed elsewhere keeps the ACL it inherits there.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(
     test,
     allow(

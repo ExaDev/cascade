@@ -2,6 +2,8 @@
 //!
 //! The registry in `cascade-capabilities` is the one place a capability is declared. Building it here, on the host, and embedding its contracts means the browser and the worker validate against exactly what the daemon registers, with no second declaration to keep in step.
 
+#![forbid(unsafe_code)]
+
 use cascade_capabilities::{Node, Ports, Reach, exposure, registry};
 use herald::exposure::Surface;
 use serde::Serialize;

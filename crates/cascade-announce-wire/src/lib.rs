@@ -23,6 +23,8 @@
 //!   contract, so the announce Worker's logic is unit-tested on the native target
 //!   and only the KV/Worker glue is wasm-only.
 
+#![forbid(unsafe_code)]
+
 pub mod auth;
 pub mod candidate;
 pub mod handler;
