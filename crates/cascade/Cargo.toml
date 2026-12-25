@@ -54,7 +54,7 @@ herald-mcp = { workspace = true, optional = true }
 herald = { workspace = true, features = ["runtime"] }
 herald-cli = { workspace = true }
 herald-sqlite = { workspace = true }
-cascade-exec = { version = "0.1.195", path = "../exec" }
+cascade-exec = { version = "0.1.196", path = "../exec" }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["user", "signal"] }

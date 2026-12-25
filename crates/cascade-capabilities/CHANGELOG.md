@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.196](https://github.com/ExaDev/cascade/compare/cascade-capabilities-v0.1.195...cascade-capabilities-v0.1.196) - 2026-12-25
+
+### Added
+
+- *(backend-p2p)* share over relayed and hole-punched sessions
+- *(capabilities)* link peers to a group and import its records
+- *(capabilities)* add share.restrict and share.unrestrict
+- *(capabilities)* answer node.identity and call the registry from the TUI and the browser node
+- *(contracts)* emit the PWA's capability types from the registry
+- *(wasm)* the worker answers capabilities from the registry's contracts
+- *(cascade)* run adoptions as the adopt.run capability
+- *(cascade)* the daemon offers one capability registry to its HTTP API and its peers
+- *(capabilities)* serve the registry to peers as the device the handshake named
+- *(capabilities)* folder.replication.watch, folder.changes and sync.progress subscriptions
+- *(capabilities)* session.describe, peer.list and config.push
+- *(capabilities)* terminal and process sessions as stream capabilities
+- *(capabilities)* file.read, file.write and file.archive as content capabilities
+- *(capabilities)* daemon.stop, daemon.restart, backend.add and backend.remove
+- *(capabilities)* file.mkdir, file.move and file.remove
+- *(capabilities)* folder reads as capabilities
+- *(capabilities)* config.show and config.validate as capabilities
+- *(capabilities)* replicas as capabilities
+- *(capabilities)* share and token management as capabilities
+- *(capabilities)* confer and withdraw grants as capabilities
+- *(web-api)* serve the capability registry beside the hand-written routes
+- *(capabilities)* a verified owner has the authority of the node
+- *(capabilities)* lifecycle policies as capabilities
+- *(capabilities)* list grants, tokens and the audit log as capabilities
+- *(capabilities)* pin and cache as capabilities, and derive their commands
+- *(capabilities)* authorise by the node's grants and audit before the effect
+- *(capabilities)* declare the first reads once and derive their commands
+
+### Fixed
+
+- allow large uploads time to finish, and fail a file alone
+- *(composite)* bound the list of under-replicated files
+- *(capabilities)* name the file when its local source cannot be opened
+- *(capabilities)* fail only the file whose upload body ends early
+- *(capabilities)* wait for an unreachable server during adoption
+- *(cascade)* count a PID file only while its daemon holds the lock
+- *(cascade)* answer uploads in flight before closing the backends on stop
+- *(presenter-webdav)* store a PUT body without holding it in memory
+- *(capabilities)* compare the capability reference without its line endings
+- *(exec)* a pseudo-terminal session's exit no longer waits for end of file
+- *(capabilities)* pin.list needs status:read, and check every name
+- *(capabilities)* declare no content on the reads
+
+### Other
+
+- release v0.1.195 [skip ci]
+- release v0.1.194 [skip ci]
+- release v0.1.193 [skip ci]
+- release v0.1.192 [skip ci]
+- *(capabilities)* apply rustfmt to the upload body
+- release v0.1.191 [skip ci]
+- release v0.1.190 [skip ci]
+- release v0.1.189 [skip ci]
+- *(capabilities)* give every test runtime a retention that outlasts it
+- *(capabilities)* keep operation records for the whole conformance run
+- release v0.1.188 [skip ci]
+- release v0.1.187 [skip ci]
+- release v0.1.186 [skip ci]
+- keep a request's cost from growing with the size of the store
+- release v0.1.185 [skip ci]
+- *(capabilities)* hold changes to the same answers on every surface
+- *(web-api)* open terminals through the terminal.open stream
+- *(web-api)* serve file content through the content capabilities only
+- release v0.1.184 [skip ci]
+- release v0.1.183 [skip ci]
+- release v0.1.182 [skip ci]
+- *(cascade)* keep the source files under the length cap and link the docs
+- release v0.1.181 [skip ci]
+- *(cascade)* follow the exec crate's released version
+- generate the capability reference and check the contract against the router
+- move the node's config.toml into its own crate
+- release v0.1.180 [skip ci]
+- depend on Herald's release tag through one workspace entry
+
 ## [0.1.195](https://github.com/ExaDev/cascade/compare/cascade-capabilities-v0.1.194...cascade-capabilities-v0.1.195) - 2026-12-25
 
 ### Added
