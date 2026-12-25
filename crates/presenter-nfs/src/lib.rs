@@ -8,11 +8,12 @@
         clippy::string_slice
     )
 )]
-//! NFS presenter — `NFSv3` server on loopback.
+//! Shows files to the NFS client of the operating system.
 //!
-//! Implements the engine's `VfsPresenter` trait, serving files via `NFSv3`
-//! to the OS NFS client.
+//! [`NfsPresenter`] serves the engine's tree, as the engine's `VfsPresenter`. `cas::presenter::NfsStatePresenter` serves snapshots of a fabric store, as a fabric `StatePresenter`.
 
+#[cfg(unix)]
+pub mod cas;
 pub mod host_adoption;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod host_mount;
