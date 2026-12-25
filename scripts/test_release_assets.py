@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Tests of release-assets.py, check-release-workflows.py and .github/scripts/retry-unacquired.sh. The tests of the check break one rule in a copy of this repository's workflows and expect the violation by name.
+
+Run from anywhere: `python3 scripts/test_release_assets.py`
+"""
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import ModuleType
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parent.parent
+RETRY = ROOT / ".github" / "scripts" / "retry-unacquired.sh"
+
+
+def load(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), ROOT / "scripts" / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+assets = load("release-assets")
+check = load("check-release-workflows")
+
+
+def release(tag: str, *names: str, draft: bool = False, state: str = "uploaded") -> dict[str, object]:
+    return {"id": 1, "tag_name": tag, "draft": draft, "assets": [{"name": name, "state": state} for name in names]}
+
+
+# Stands in for `gh`: serves the releases in $RELEASES and records every request.
+GH_RELEASES = """#!/bin/sh
+echo "$*" >> "$CALLS"
+case "$*" in *PATCH*) ;; *) cat "$RELEASES" ;; esac
+"""
+
+
+class Release(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        (self.directory / "gh").write_text(GH_RELEASES)
+        (self.directory / "gh").chmod(0o755)
+
+    def run_script(self, command: str, tag: str, releases: list[dict[str, object]], signed: str = "false") -> tuple[int, str, str]:
+        """The exit code, what the script wrote to GITHUB_OUTPUT, and the requests that changed something."""
+        for name in ("calls", "output"):
+            (self.directory / name).write_text("")
+        (self.directory / "releases").write_text(json.dumps([releases[:1], releases[1:]]))
+        environment = {
+            **os.environ,
+            "PATH": f"{self.directory}:{os.environ['PATH']}",
+            "CALLS": str(self.directory / "calls"),
+            "RELEASES": str(self.directory / "releases"),
+            "GITHUB_OUTPUT": str(self.directory / "output"),
+            "GITHUB_REPOSITORY": "example/cascade",
+            "SIGNED_IOS": signed,
+        }
+        done = subprocess.run([sys.executable, str(ROOT / "scripts" / "release-assets.py"), command, tag], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        changes = [line for line in (self.directory / "calls").read_text().splitlines() if "PATCH" in line]
+        return done.returncode, (self.directory / "output").read_text().strip(), "\n".join(changes)
+
+    @staticmethod
+    def complete(tag: str, draft: bool = False) -> dict[str, object]:
+        return release(tag, *(f"{name}{suffix}" for name in assets.ASSETS for suffix in ("", ".sha256")), draft=draft)
+
+    def test_an_asset_without_its_checksum_is_missing(self) -> None:
+        self.assertEqual(assets.missing(release("t", "a", "a.sha256", "b", "c.sha256"), ["a", "b", "c", "d"]), ["b", "c", "d"])
+
+    def test_an_upload_that_broke_off_is_missing(self) -> None:
+        self.assertEqual(assets.missing(release("t", "a", "a.sha256", state="starter"), ["a"]), ["a"])
+
+    def test_plan_lists_what_is_missing(self) -> None:
+        self.assertEqual(self.run_script("plan", "cascade-v1.0.0", [self.complete("cascade-v1.0.0", draft=True)]), (0, "missing=[]", ""))
+        code, output, _ = self.run_script("plan", "cascade-v1.0.0", [release("cascade-v1.0.0")])
+        self.assertEqual((code, output), (0, f"missing={json.dumps(list(assets.ASSETS))}"))
+
+    def test_plan_builds_the_signed_app_only_with_its_secrets(self) -> None:
+        _, output, _ = self.run_script("plan", "cascade-v1.0.0", [self.complete("cascade-v1.0.0")], signed="true")
+        self.assertEqual(output, 'missing=["cascade-ios.ipa"]')
+
+    def test_publish_refuses_an_incomplete_release(self) -> None:
+        self.assertEqual(self.run_script("publish", "cascade-v1.0.0", [release("cascade-v1.0.0", draft=True)]), (1, "", ""))
+
+    def test_publish_makes_the_newest_release_the_latest(self) -> None:
+        releases = [self.complete("cascade-v1.10.0", draft=True), self.complete("cascade-v1.9.0"), self.complete("cascade-v2.0.0", draft=True), release("cascade-ffi-v3.0.0")]
+        code, output, changes = self.run_script("publish", "cascade-v1.10.0", releases)
+        self.assertEqual((code, output), (0, "latest=true"))
+        self.assertIn("draft=false -f make_latest=true", changes)
+
+    def test_publish_leaves_a_newer_release_the_latest(self) -> None:
+        code, output, changes = self.run_script("publish", "cascade-v1.9.0", [self.complete("cascade-v1.10.0"), self.complete("cascade-v1.9.0", draft=True)])
+        self.assertEqual((code, output), (0, "latest=false"))
+        self.assertIn("draft=false -f make_latest=false", changes)
+
+    def test_publish_changes_nothing_in_a_public_release(self) -> None:
+        self.assertEqual(self.run_script("publish", "cascade-v1.0.0", [self.complete("cascade-v1.0.0")]), (0, "latest=true", ""))
+
+    def test_an_unknown_tag_or_another_format_fails(self) -> None:
+        self.assertEqual(self.run_script("plan", "cascade-v1.0.1", [self.complete("cascade-v1.0.0")])[0], 1)
+        self.assertEqual(self.run_script("plan", "v1.0.0; id", [self.complete("cascade-v1.0.0")])[0], 1)
+
+
+class Workflows(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        shutil.copytree(ROOT / ".github", self.root / ".github")
+        (self.root / "scripts").mkdir()
+        for file in ("release-plz.toml", "scripts/release-assets.py"):
+            shutil.copy(ROOT / file, self.root / file)
+
+    def broken(self, file: str, old: str, new: str) -> list[str]:
+        path = self.root / file
+        text = path.read_text()
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new, 1))
+        return check.violations(self.root)
+
+    def test_this_repository_is_clean(self) -> None:
+        self.assertEqual(check.violations(self.root), [])
+
+    def test_a_release_file_uploaded_by_a_push(self) -> None:
+        found = self.broken(".github/workflows/ci.yml", "\njobs:\n", '\njobs:\n  late:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gh release upload "$TAG" dist/late.zip\n')
+        self.assertIn("ci.yml: uploads release files, but starts on more than a dispatch", found)
+        self.assertIn("ci.yml: uploads release files, but its concurrency group does not name the tag", found)
+        self.assertIn("ci.yml: uploads release files, but can cancel a run", found)
+
+    def test_a_release_file_uploaded_by_an_action(self) -> None:
+        found = self.broken(".github/workflows/ci.yml", "\njobs:\n", "\njobs:\n  late:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: softprops/action-gh-release@v3\n")
+        self.assertIn("ci.yml: uploads release files, but starts on more than a dispatch", found)
+
+    def test_a_group_shared_between_tags(self) -> None:
+        self.assertEqual(
+            self.broken(".github/workflows/release-assets.yml", "release-assets-${{ inputs.tag }}", "release-assets"),
+            ["release-assets.yml: uploads release files, but its concurrency group does not name the tag"],
+        )
+
+    def test_a_run_that_a_newer_one_cancels(self) -> None:
+        self.assertEqual(
+            self.broken(".github/workflows/release-assets.yml", "cancel-in-progress: false", "cancel-in-progress: true"),
+            ["release-assets.yml: uploads release files, but can cancel a run"],
+        )
+
+    def test_a_release_that_starts_no_build(self) -> None:
+        self.assertEqual(
+            self.broken(".github/workflows/ci.yml", "gh workflow run release-assets.yml", "echo"), ["ci.yml: creates releases, but does not start release-assets.yml"]
+        )
+
+    def test_a_release_that_is_public_at_once(self) -> None:
+        self.assertEqual(
+            self.broken("release-plz.toml", "git_release_draft = true", ""), ["release-plz.toml: publishes a release of cascade before its files are attached"]
+        )
+
+    def test_asset_builds_that_nothing_retries(self) -> None:
+        self.assertEqual(
+            self.broken(".github/workflows/release-assets.yml", "- run: .github/scripts/retry-unacquired.sh", "- run: exit"),
+            ["release-assets.yml: queues unplaced jobs again in 0 jobs instead of one"],
+        )
+
+    def test_a_retry_that_a_failure_skips(self) -> None:
+        self.assertEqual(self.broken(".github/workflows/release-assets.yml", "    if: always()\n", ""), ["release-assets.yml: retry does not run when another job fails"])
+
+    def test_a_retry_that_does_not_wait_for_a_job(self) -> None:
+        self.assertEqual(
+            self.broken(".github/workflows/release-assets.yml", "      - smoke-macos\n", ""), ["release-assets.yml: retry does not wait for smoke-macos"]
+        )
+
+    def test_a_publication_that_waits_for_too_little(self) -> None:
+        self.assertEqual(
+            self.broken(".github/workflows/release-assets.yml", "      - build-macos-arm\n", ""), ["release-assets.yml: publishes without waiting for build-macos-arm"]
+        )
+
+    def test_an_upload_that_the_plan_does_not_know(self) -> None:
+        found = self.broken(".github/workflows/release-assets.yml", "missing), 'cascade-android.apk')", "missing), 'cascade-other.apk')")
+        self.assertIn("cascade-android.apk: expected, but no job builds it", found)
+        self.assertIn("cascade-other.apk: built, but release-assets.py does not expect it", found)
+
+    def test_an_upload_without_its_checksum(self) -> None:
+        self.assertEqual(
+            self.broken(".github/workflows/release-assets.yml", " dist/cascade-android.apk.sha256 --repo", " --repo"),
+            ["release-assets.yml: release-android does not upload cascade-android.apk.sha256"],
+        )
+
+
+# Stands in for `gh`: jobs whose number is in $UNPLACED have the annotation, and $LATEST is the newest run.
+GH_RUNS = """#!/bin/sh
+case "$*" in
+  *rerun-failed-jobs*|"workflow run"*) echo "$*" >> "$CALLS" ;;
+  */attempts/*) printf '%s\\n' $FAILED ;;
+  */annotations*) id=${2%/annotations}; id=${id##*/}; case " $UNPLACED " in *" $id "*) echo 1 ;; *) echo 0 ;; esac ;;
+  */workflows/*) echo "$LATEST" ;;
+  *) echo 7 main ;;
+esac
+"""
+RERUN = "api -X POST repos/example/cascade/actions/runs/5/rerun-failed-jobs\n"
+
+
+class Retry(unittest.TestCase):
+    def requests(self, failed: str, unplaced: str, **settings: str) -> tuple[int, str]:
+        """The exit code, and the requests that started something."""
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "gh").write_text(GH_RUNS)
+            (Path(directory) / "gh").chmod(0o755)
+            calls = Path(directory) / "calls"
+            calls.write_text("")
+            environment = {
+                "PATH": f"{directory}:{os.environ['PATH']}",
+                "CALLS": str(calls),
+                "REPO": "example/cascade",
+                "RUN_ID": "5",
+                "ATTEMPT": "1",
+                "LATEST": "5",
+                "FAILED": failed,
+                "UNPLACED": unplaced,
+                **settings,
+            }
+            code = subprocess.run([str(RETRY)], env=environment, stdout=subprocess.DEVNULL).returncode
+            return code, calls.read_text()
+
+    def test_unplaced_jobs_of_ci_run_again(self) -> None:
+        self.assertEqual(self.requests("1 2", "1 2"), (0, RERUN))
+
+    def test_ci_is_left_alone(self) -> None:
+        for reason, arguments, settings in (
+            ("nothing failed", ("", ""), {}),
+            ("every job had a runner", ("1 2", ""), {}),
+            ("another job failed too", ("1 2", "1"), {}),
+            ("a newer run exists", ("1", "1"), {"LATEST": "6"}),
+        ):
+            with self.subTest(reason):
+                self.assertEqual(self.requests(*arguments, **settings), (0, ""))
+
+    def test_unplaced_asset_builds_start_another_run(self) -> None:
+        release_run = {"TAG": "cascade-v1.0.0", "TRY": "3", "REF": "main", "LATEST": "6"}
+        started = "workflow run release-assets.yml --repo example/cascade --ref main -f tag=cascade-v1.0.0 -f try=4\n"
+        self.assertEqual(self.requests("1 2", "1", **release_run), (0, started))
+        self.assertEqual(self.requests("1 2", "", **release_run), (0, ""))
+
+    def test_the_last_attempt_fails(self) -> None:
+        self.assertEqual(self.requests("1", "1", ATTEMPT="20"), (1, ""))
+        self.assertEqual(self.requests("1", "1", TAG="cascade-v1.0.0", TRY="20", REF="main"), (1, ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,2038 @@
+name: Release assets
+run-name: Release assets of ${{ inputs.tag }}
+
+# Builds the files of one release, publishes it, and then updates what installs it. The release job of ci.yml creates the release as a draft and starts this workflow. To complete a release by hand: `gh workflow run release-assets.yml -f tag=cascade-v1.2.3`, which builds only what the release lacks.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release to complete, such as cascade-v1.2.3"
+        type: string
+        required: true
+      try:
+        description: "How many runs have been started for the release, which bounds those that `retry` starts"
+        type: number
+        default: 1
+
+# A group for each tag, so that no push and no other release replaces a run that waits for a macOS runner.
+concurrency:
+  group: release-assets-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # The Homebrew tap and Scoop bucket are separate repositories that need not share this repository's owner, so each is named here and nowhere else. Everything about this repository comes from the GitHub context.
+  HOMEBREW_TAP_REPO: Mearman/homebrew-cascade
+  SCOOP_BUCKET_REPO: Mearman/scoop-cascade
+
+# A job that runs after a build carries `!failure()`, because GitHub otherwise skips it whenever a build was skipped as not missing.
+jobs:
+  plan:
+    name: Find the missing assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # GitHub shows a draft only to those who can write.
+    outputs:
+      missing: ${{ steps.plan.outputs.missing }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - id: plan
+        run: python3 scripts/release-assets.py plan "$TAG"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED_IOS: ${{ secrets.IOS_DIST_CERT_P12 != '' }}
+          TAG: ${{ inputs.tag }}
+
+  # Debug-signed, so it needs no keystore secret. It is for testing: MANAGE_DOCUMENTS registers the provider only on a system install.
+  release-android:
+    name: Release Android APK
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-android.apk')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: android-ffi
+      - name: Resolve the preinstalled NDK and JDK 17
+        shell: bash
+        run: |
+          echo "ANDROID_NDK=$(ls -d "$ANDROID_SDK_ROOT"/ndk/*/ | sort -V | tail -1)" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+      - name: Cache Gradle
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+      - name: Cache Android SDK platform and build-tools
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.ANDROID_SDK_ROOT }}/platforms/android-34
+            ${{ env.ANDROID_SDK_ROOT }}/build-tools/34.0.0
+          key: android-sdk-34-bt34-${{ runner.os }}
+      - name: Ensure the SDK platform and build-tools the app targets
+        shell: bash
+        run: |
+          set +o pipefail
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" >/dev/null
+      - name: Bootstrap (cross-compile the .so slices into jniLibs)
+        run: ./android/bootstrap.sh
+      - name: Assemble the debug APK
+        working-directory: android
+        run: ./gradlew :app:assembleDebug --no-daemon
+      - name: Package the APK with a versioned name
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/cascade-android.apk
+          shasum -a 256 dist/cascade-android.apk | awk '{print $1}' > dist/cascade-android.apk.sha256
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-android.apk dist/cascade-android.apk.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+
+  # iOS requires a provisioning profile to install on any device, so this needs Apple signing secrets, and `plan` leaves it out when IOS_DIST_CERT_P12 is not set. The secrets (see swift/CascadeFileProvideriOS/README.md): IOS_DIST_CERT_P12 (base64 .p12), IOS_DIST_CERT_PASSWORD, IOS_KEYCHAIN_PASSWORD, IOS_PROVISIONING_PROFILE (base64 .mobileprovision), IOS_TEAM_ID, IOS_EXPORT_METHOD (e.g. development / ad-hoc / app-store).
+  release-ios-ipa:
+    name: Release iOS IPA (signed)
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-ios.ipa')
+    runs-on: macos-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - name: Import signing certificate
+        env:
+          CERT_P12: ${{ secrets.IOS_DIST_CERT_P12 }}
+          CERT_PW: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          KEYCHAIN_PW: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
+        run: |
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PW" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PW" build.keychain
+          security import "$RUNNER_TEMP/cert.p12" -k build.keychain -P "$CERT_PW" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PW" build.keychain
+      - name: Install provisioning profile
+        env:
+          PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+        run: |
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$PROFILE" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/cascade.mobileprovision"
+      - name: Bootstrap (build FFI device slice, bindings, project)
+        run: ./swift/CascadeFileProvideriOS/bootstrap.sh
+      - name: Archive and export the signed IPA
+        env:
+          TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          EXPORT_METHOD: ${{ secrets.IOS_EXPORT_METHOD }}
+        working-directory: swift/CascadeFileProvideriOS
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>${EXPORT_METHOD:-development}</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>manual</string>
+          </dict></plist>
+          PLIST
+          xcodebuild -project CascadeFileProvideriOS.xcodeproj -scheme CascadeHostApp \
+            -sdk iphoneos -configuration Release -archivePath "$RUNNER_TEMP/Cascade.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM_ID" archive
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Cascade.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/ipa"
+          mkdir -p dist && cp "$RUNNER_TEMP"/ipa/*.ipa dist/cascade-ios.ipa
+          shasum -a 256 dist/cascade-ios.ipa | awk '{print $1}' > dist/cascade-ios.ipa.sha256
+      - name: Upload to release
+        working-directory: swift/CascadeFileProvideriOS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-ios.ipa dist/cascade-ios.ipa.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+
+  # Attaches the ad-hoc-signed iOS Simulator app to the release — the
+  # counterpart to the Android APK, runnable in a booted simulator with no
+  # Apple account (unzip, then drag into the simulator). A real-device build is
+  # the separate, secrets-gated release-ios-ipa job.
+  release-ios-simulator:
+    name: Release iOS Simulator app
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-ios-simulator.zip')
+    runs-on: macos-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: ios-ffi
+      - name: Cache Homebrew
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: homebrew-${{ runner.os }}-xcodegen
+          restore-keys: homebrew-${{ runner.os }}-
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - name: Bootstrap (build FFI slices, generate bindings, generate project)
+        run: ./swift/CascadeFileProvideriOS/bootstrap.sh
+      - name: Build the extension (Simulator, ad-hoc signed)
+        run: >
+          xcodebuild
+          -project swift/CascadeFileProvideriOS/CascadeFileProvideriOS.xcodeproj
+          -target CascadeHostApp -sdk iphonesimulator -configuration Debug
+          ARCHS=arm64 ONLY_ACTIVE_ARCH=NO build
+      - name: Package the Simulator app
+        run: |
+          mkdir -p dist
+          ditto -c -k --keepParent \
+            swift/CascadeFileProvideriOS/build/Debug-iphonesimulator/CascadeHostApp.app \
+            dist/cascade-ios-simulator.zip
+          shasum -a 256 dist/cascade-ios-simulator.zip | awk '{print $1}' > dist/cascade-ios-simulator.zip.sha256
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-ios-simulator.zip dist/cascade-ios-simulator.zip.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+
+  build-macos-arm:
+    name: Build macOS ARM
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-macos.tar.gz')
+    # Full-workspace release build gated on a release: see the release job —
+    # the same Cargo.lock churn + cold sccache means a near-clean compile of
+    # the whole dependency graph. 60 minutes covers the cold path on
+    # oversubscribed macOS runners; warm builds finish well inside it.
+    timeout-minutes: 60
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Install sccache
+        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
+        with:
+          tool: sccache
+      - name: Configure sccache dir
+        # runner.temp is not available in job-level env, so export SCCACHE_DIR
+        # here (bash is present on every runner OS, so this is uniform across
+        # Linux/macOS/Windows). It matches the actions/cache path below.
+        shell: bash
+        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+      - name: Restore sccache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-build-aarch64-apple-darwin-${{ github.sha }}
+          restore-keys: sccache-build-aarch64-apple-darwin-
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: build-aarch64-apple-darwin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        run: cargo build --release --target aarch64-apple-darwin -p cascade
+        env:
+          CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
+          CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
+      - name: sccache stats
+        run: sccache --show-stats
+      - name: Save sccache
+        if: github.ref == 'refs/heads/main'
+        # sccache is a build-time accelerator; an empty or failed cache save
+        # is a noisy warning, not a real failure. Continue on error so the
+        # post-build upload doesn't pollute the run summary.
+        continue-on-error: true
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-build-aarch64-apple-darwin-${{ github.sha }}
+      - name: Package archive
+        run: |
+          mkdir -p dist
+          cp target/aarch64-apple-darwin/release/cascade dist/cascade
+          cd dist
+          tar czf cascade-aarch64-macos.tar.gz cascade
+          shasum -a 256 cascade-aarch64-macos.tar.gz | awk '{print $1}' > cascade-aarch64-macos.tar.gz.sha256
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-aarch64-macos.tar.gz dist/cascade-aarch64-macos.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+
+  build-macos-x86:
+    name: Build macOS x86_64
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-macos.tar.gz')
+    # Full-workspace cross-compile gated on a release — cold sccache plus the
+    # release-plz Cargo.lock bump means a near-clean build of the whole
+    # dependency graph. 60 minutes covers the cold path; warm builds finish
+    # well inside it.
+    timeout-minutes: 60
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: x86_64-apple-darwin
+      - run: rustup target add x86_64-apple-darwin
+      - name: Install sccache
+        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
+        with:
+          tool: sccache
+      - name: Configure sccache dir
+        # runner.temp is not available in job-level env, so export SCCACHE_DIR
+        # here (bash is present on every runner OS, so this is uniform across
+        # Linux/macOS/Windows). It matches the actions/cache path below.
+        shell: bash
+        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+      - name: Restore sccache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-build-x86_64-apple-darwin-${{ github.sha }}
+          restore-keys: sccache-build-x86_64-apple-darwin-
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: build-x86_64-apple-darwin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        run: cargo build --release --target x86_64-apple-darwin -p cascade
+        env:
+          CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
+          CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
+      - name: sccache stats
+        run: sccache --show-stats
+      - name: Save sccache
+        if: github.ref == 'refs/heads/main'
+        # sccache is a build-time accelerator; an empty or failed cache save
+        # is a noisy warning, not a real failure. Continue on error so the
+        # post-build upload doesn't pollute the run summary.
+        continue-on-error: true
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-build-x86_64-apple-darwin-${{ github.sha }}
+      - name: Package archive
+        run: |
+          mkdir -p dist
+          cp target/x86_64-apple-darwin/release/cascade dist/cascade
+          cd dist
+          tar czf cascade-x86_64-macos.tar.gz cascade
+          shasum -a 256 cascade-x86_64-macos.tar.gz | awk '{print $1}' > cascade-x86_64-macos.tar.gz.sha256
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-x86_64-macos.tar.gz dist/cascade-x86_64-macos.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+
+  build-linux-x86:
+    name: Build Linux x86_64
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-linux.tar.gz')
+    # Full-workspace release build gated on a release — cold sccache plus the
+    # release-plz Cargo.lock bump means a near-clean build of the whole
+    # dependency graph. 60 minutes covers the cold path; warm builds finish
+    # well inside it.
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Install sccache
+        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
+        with:
+          tool: sccache
+      - name: Configure sccache dir
+        # runner.temp is not available in job-level env, so export SCCACHE_DIR
+        # here (bash is present on every runner OS, so this is uniform across
+        # Linux/macOS/Windows). It matches the actions/cache path below.
+        shell: bash
+        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+      - name: Restore sccache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-build-x86_64-unknown-linux-gnu-${{ github.sha }}
+          restore-keys: sccache-build-x86_64-unknown-linux-gnu-
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: build-x86_64-unknown-linux-gnu
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev
+      - name: Build
+        run: cargo build --release --target x86_64-unknown-linux-gnu -p cascade
+        env:
+          CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
+          CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
+      - name: sccache stats
+        run: sccache --show-stats
+      - name: Save sccache
+        if: github.ref == 'refs/heads/main'
+        # sccache is a build-time accelerator; an empty or failed cache save
+        # is a noisy warning, not a real failure. Continue on error so the
+        # post-build upload doesn't pollute the run summary.
+        continue-on-error: true
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-build-x86_64-unknown-linux-gnu-${{ github.sha }}
+      - name: Package archive
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/cascade dist/cascade
+          cd dist
+          tar czf cascade-x86_64-linux.tar.gz cascade
+          sha256sum cascade-x86_64-linux.tar.gz | awk '{print $1}' > cascade-x86_64-linux.tar.gz.sha256
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-x86_64-linux.tar.gz dist/cascade-x86_64-linux.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+
+  build-linux-arm:
+    name: Build Linux ARM64
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-linux.tar.gz')
+    # Full-workspace cross-compile gated on a release — cold sccache plus the
+    # release-plz Cargo.lock bump means a near-clean build of the whole
+    # dependency graph. 60 minutes covers the cold path; warm builds finish
+    # well inside it.
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - run: rustup target add aarch64-unknown-linux-gnu
+      - name: Install sccache
+        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
+        with:
+          tool: sccache
+      - name: Configure sccache dir
+        # runner.temp is not available in job-level env, so export SCCACHE_DIR
+        # here (bash is present on every runner OS, so this is uniform across
+        # Linux/macOS/Windows). It matches the actions/cache path below.
+        shell: bash
+        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+      - name: Restore sccache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-build-aarch64-unknown-linux-gnu-${{ github.sha }}
+          restore-keys: sccache-build-aarch64-unknown-linux-gnu-
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: build-aarch64-unknown-linux-gnu
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cross-compilation toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Build
+        run: cargo build --release --target aarch64-unknown-linux-gnu -p cascade
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
+          CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
+      - name: sccache stats
+        run: sccache --show-stats
+      - name: Save sccache
+        if: github.ref == 'refs/heads/main'
+        # sccache is a build-time accelerator; an empty or failed cache save
+        # is a noisy warning, not a real failure. Continue on error so the
+        # post-build upload doesn't pollute the run summary.
+        continue-on-error: true
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-build-aarch64-unknown-linux-gnu-${{ github.sha }}
+      - name: Package archive
+        run: |
+          mkdir -p dist
+          cp target/aarch64-unknown-linux-gnu/release/cascade dist/cascade
+          cd dist
+          tar czf cascade-aarch64-linux.tar.gz cascade
+          sha256sum cascade-aarch64-linux.tar.gz | awk '{print $1}' > cascade-aarch64-linux.tar.gz.sha256
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-aarch64-linux.tar.gz dist/cascade-aarch64-linux.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+
+  build-windows-x86:
+    name: Build Windows x86_64
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-windows.zip')
+    # Full-workspace release build gated on a release — cold sccache plus the
+    # release-plz Cargo.lock bump means a near-clean build of the whole
+    # dependency graph, and Windows linking is the slowest of the matrix.
+    # 60 minutes covers the cold path; warm builds finish well inside it.
+    timeout-minutes: 60
+    runs-on: windows-2025-vs2026
+    permissions:
+      contents: write
+    env:
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Install sccache
+        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
+        with:
+          tool: sccache
+      - name: Configure sccache dir
+        # runner.temp is not available in job-level env, so export SCCACHE_DIR
+        # here (bash is present on every runner OS, so this is uniform across
+        # Linux/macOS/Windows). It matches the actions/cache path below.
+        shell: bash
+        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+      - name: Restore sccache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-build-x86_64-pc-windows-msvc-${{ github.sha }}
+          restore-keys: sccache-build-x86_64-pc-windows-msvc-
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: build-x86_64-pc-windows-msvc
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        run: cargo build --release --target x86_64-pc-windows-msvc -p cascade
+        env:
+          CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
+          CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
+      - name: sccache stats
+        run: sccache --show-stats
+      - name: Save sccache
+        if: github.ref == 'refs/heads/main'
+        # sccache is a build-time accelerator; an empty or failed cache save
+        # is a noisy warning, not a real failure. Continue on error so the
+        # post-build upload doesn't pollute the run summary.
+        continue-on-error: true
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-build-x86_64-pc-windows-msvc-${{ github.sha }}
+      - name: Package archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/cascade.exe dist/cascade.exe
+          Compress-Archive -Path dist/cascade.exe -DestinationPath dist/cascade-x86_64-windows.zip
+          $hash = (Get-FileHash -Algorithm SHA256 dist/cascade-x86_64-windows.zip).Hash.ToLower()
+          $hash | Out-File -Encoding ascii -NoNewline dist/cascade-x86_64-windows.zip.sha256
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-x86_64-windows.zip dist/cascade-x86_64-windows.zip.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+
+  build-relay-macos-arm:
+    name: Build relay macOS ARM
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-macos.tar.gz')
+    timeout-minutes: 30
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --default-toolchain stable --target aarch64-apple-darwin
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install sccache
+        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
+        with:
+          tool: sccache
+      - name: Configure sccache dir
+        # runner.temp is not available in job-level env, so export SCCACHE_DIR
+        # here (bash is present on every runner OS, so this is uniform across
+        # Linux/macOS/Windows). It matches the actions/cache path below.
+        shell: bash
+        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+      - name: Restore sccache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-relay-aarch64-apple-darwin-${{ github.sha }}
+          restore-keys: sccache-relay-aarch64-apple-darwin-
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: relay-aarch64-apple-darwin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        # Retry on transient cargo registry network failures. The last
+        # attempt's exit code propagates, so permanent build errors
+        # still fail the job.
+        shell: bash
+        run: |
+          status=1
+          for i in 1 2 3; do
+            if cargo build --release --target aarch64-apple-darwin -p cascade-relay-server; then
+              status=0
+              break
+            fi
+            echo "::warning::Build attempt $i failed, retrying..."
+            sleep 10
+          done
+          exit $status
+      - name: sccache stats
+        run: sccache --show-stats
+      - name: Save sccache
+        if: github.ref == 'refs/heads/main'
+        # sccache is a build-time accelerator; an empty or failed cache save
+        # is a noisy warning, not a real failure. Continue on error so the
+        # post-build upload doesn't pollute the run summary.
+        continue-on-error: true
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-relay-aarch64-apple-darwin-${{ github.sha }}
+      - name: Package archive
+        run: |
+          mkdir -p dist
+          cp target/aarch64-apple-darwin/release/cascade-relay dist/cascade-relay
+          cd dist
+          tar czf cascade-relay-aarch64-macos.tar.gz cascade-relay
+          shasum -a 256 cascade-relay-aarch64-macos.tar.gz | awk '{print $1}' \
+            > cascade-relay-aarch64-macos.tar.gz.sha256
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-relay-aarch64-macos.tar.gz dist/cascade-relay-aarch64-macos.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+
+  build-relay-macos-x86:
+    name: Build relay macOS x86_64
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-x86_64-macos.tar.gz')
+    timeout-minutes: 30
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --default-toolchain stable --target x86_64-apple-darwin
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup target add x86_64-apple-darwin
+      - name: Install sccache
+        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
+        with:
+          tool: sccache
+      - name: Configure sccache dir
+        # runner.temp is not available in job-level env, so export SCCACHE_DIR
+        # here (bash is present on every runner OS, so this is uniform across
+        # Linux/macOS/Windows). It matches the actions/cache path below.
+        shell: bash
+        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+      - name: Restore sccache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-relay-x86_64-apple-darwin-${{ github.sha }}
+          restore-keys: sccache-relay-x86_64-apple-darwin-
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: relay-x86_64-apple-darwin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        # Retry on transient cargo registry network failures. The last
+        # attempt's exit code propagates, so permanent build errors
+        # still fail the job.
+        shell: bash
+        run: |
+          status=1
+          for i in 1 2 3; do
+            if cargo build --release --target x86_64-apple-darwin -p cascade-relay-server; then
+              status=0
+              break
+            fi
+            echo "::warning::Build attempt $i failed, retrying..."
+            sleep 10
+          done
+          exit $status
+      - name: sccache stats
+        run: sccache --show-stats
+      - name: Save sccache
+        if: github.ref == 'refs/heads/main'
+        # sccache is a build-time accelerator; an empty or failed cache save
+        # is a noisy warning, not a real failure. Continue on error so the
+        # post-build upload doesn't pollute the run summary.
+        continue-on-error: true
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-relay-x86_64-apple-darwin-${{ github.sha }}
+      - name: Package archive
+        run: |
+          mkdir -p dist
+          cp target/x86_64-apple-darwin/release/cascade-relay dist/cascade-relay
+          cd dist
+          tar czf cascade-relay-x86_64-macos.tar.gz cascade-relay
+          shasum -a 256 cascade-relay-x86_64-macos.tar.gz | awk '{print $1}' \
+            > cascade-relay-x86_64-macos.tar.gz.sha256
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-relay-x86_64-macos.tar.gz dist/cascade-relay-x86_64-macos.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+
+  build-relay-linux-x86:
+    name: Build relay Linux x86_64
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-x86_64-linux.tar.gz')
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install sccache
+        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
+        with:
+          tool: sccache
+      - name: Configure sccache dir
+        # runner.temp is not available in job-level env, so export SCCACHE_DIR
+        # here (bash is present on every runner OS, so this is uniform across
+        # Linux/macOS/Windows). It matches the actions/cache path below.
+        shell: bash
+        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+      - name: Restore sccache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-relay-x86_64-unknown-linux-gnu-${{ github.sha }}
+          restore-keys: sccache-relay-x86_64-unknown-linux-gnu-
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: relay-x86_64-unknown-linux-gnu
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev
+      - name: Build
+        # Retry on transient cargo registry network failures. The last
+        # attempt's exit code propagates, so permanent build errors
+        # still fail the job.
+        shell: bash
+        run: |
+          status=1
+          for i in 1 2 3; do
+            if cargo build --release --target x86_64-unknown-linux-gnu -p cascade-relay-server; then
+              status=0
+              break
+            fi
+            echo "::warning::Build attempt $i failed, retrying..."
+            sleep 10
+          done
+          exit $status
+      - name: sccache stats
+        run: sccache --show-stats
+      - name: Save sccache
+        if: github.ref == 'refs/heads/main'
+        # sccache is a build-time accelerator; an empty or failed cache save
+        # is a noisy warning, not a real failure. Continue on error so the
+        # post-build upload doesn't pollute the run summary.
+        continue-on-error: true
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-relay-x86_64-unknown-linux-gnu-${{ github.sha }}
+      - name: Package archive
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/cascade-relay dist/cascade-relay
+          cd dist
+          tar czf cascade-relay-x86_64-linux.tar.gz cascade-relay
+          sha256sum cascade-relay-x86_64-linux.tar.gz | awk '{print $1}' \
+            > cascade-relay-x86_64-linux.tar.gz.sha256
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-relay-x86_64-linux.tar.gz dist/cascade-relay-x86_64-linux.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+
+  build-relay-linux-arm:
+    name: Build relay Linux ARM64
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-linux.tar.gz')
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Install Rust toolchain and cross target
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup target add aarch64-unknown-linux-gnu
+      - name: Install sccache
+        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
+        with:
+          tool: sccache
+      - name: Configure sccache dir
+        # runner.temp is not available in job-level env, so export SCCACHE_DIR
+        # here (bash is present on every runner OS, so this is uniform across
+        # Linux/macOS/Windows). It matches the actions/cache path below.
+        shell: bash
+        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+      - name: Restore sccache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-relay-aarch64-unknown-linux-gnu-${{ github.sha }}
+          restore-keys: sccache-relay-aarch64-unknown-linux-gnu-
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: relay-aarch64-unknown-linux-gnu
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cross-compilation toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libfuse3-dev
+      - name: Build
+        # Retry on transient cargo registry network failures. The last
+        # attempt's exit code propagates, so permanent build errors
+        # still fail the job.
+        shell: bash
+        run: |
+          status=1
+          for i in 1 2 3; do
+            if cargo build --release --target aarch64-unknown-linux-gnu -p cascade-relay-server; then
+              status=0
+              break
+            fi
+            echo "::warning::Build attempt $i failed, retrying..."
+            sleep 10
+          done
+          exit $status
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      - name: sccache stats
+        run: sccache --show-stats
+      - name: Save sccache
+        if: github.ref == 'refs/heads/main'
+        # sccache is a build-time accelerator; an empty or failed cache save
+        # is a noisy warning, not a real failure. Continue on error so the
+        # post-build upload doesn't pollute the run summary.
+        continue-on-error: true
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-relay-aarch64-unknown-linux-gnu-${{ github.sha }}
+      - name: Package archive
+        run: |
+          mkdir -p dist
+          cp target/aarch64-unknown-linux-gnu/release/cascade-relay dist/cascade-relay
+          cd dist
+          tar czf cascade-relay-aarch64-linux.tar.gz cascade-relay
+          sha256sum cascade-relay-aarch64-linux.tar.gz | awk '{print $1}' \
+            > cascade-relay-aarch64-linux.tar.gz.sha256
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-relay-aarch64-linux.tar.gz dist/cascade-relay-aarch64-linux.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+
+  publish:
+    name: Publish the release
+    needs:
+      - release-android
+      - release-ios-ipa
+      - release-ios-simulator
+      - build-macos-arm
+      - build-macos-x86
+      - build-linux-x86
+      - build-linux-arm
+      - build-windows-x86
+      - build-relay-macos-arm
+      - build-relay-macos-x86
+      - build-relay-linux-x86
+      - build-relay-linux-arm
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      latest: ${{ steps.publish.outputs.latest }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - id: publish
+        run: python3 scripts/release-assets.py publish "$TAG"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED_IOS: ${{ secrets.IOS_DIST_CERT_P12 != '' }}
+          TAG: ${{ inputs.tag }}
+
+  update-tap:
+    name: Update Homebrew tap
+    needs: publish
+    if: ${{ !cancelled() && !failure() && needs.publish.outputs.latest == 'true' }}
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    # Each of these jobs commits to the same repository, whichever release it is for.
+    concurrency:
+      group: homebrew-tap
+      queue: max
+    steps:
+      - name: Stop unless this is still the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [ "$latest" != "$TAG" ]; then
+            echo "::error::$latest has superseded $TAG"
+            exit 1
+          fi
+      - name: Checkout tap via SSH deploy key
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: ${{ env.HOMEBREW_TAP_REPO }}
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+      - name: Download checksums
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          TAG_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${VERSION}"
+          # `--fail` makes curl exit non-zero on 4xx/5xx so a Not-Found body
+          # doesn't get piped through awk and end up in the formula (see the
+          # v0.1.33 Scoop bucket regression where `Hash: Not` shipped).
+          # `--retry` covers the small propagation window between
+          # `softprops/action-gh-release` returning success and the asset
+          # being downloadable from the public CDN. Validate that what we
+          # got is a 64-char lowercase hex sha256 before letting it through.
+          fetch_sha() {
+            local name="$1"
+            local out="$2"
+            curl -sL --fail --retry 6 --retry-delay 5 --retry-all-errors \
+              "${TAG_URL}/${name}.sha256" | awk '{print $1}' > "${out}"
+            if ! [[ "$(cat "${out}")" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::checksum for ${name} not a 64-char hex digest: $(cat "${out}")"
+              exit 1
+            fi
+          }
+          fetch_sha cascade-aarch64-macos.tar.gz sha-macos-arm
+          fetch_sha cascade-x86_64-macos.tar.gz sha-macos-x86
+          fetch_sha cascade-x86_64-linux.tar.gz sha-linux-x86
+          fetch_sha cascade-aarch64-linux.tar.gz sha-linux-arm
+      - name: Generate formula
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          VERSION_NUM="${VERSION#cascade-v}"
+          MACOS_ARM_SHA=$(cat sha-macos-arm)
+          MACOS_X86_SHA=$(cat sha-macos-x86)
+          LINUX_X86_SHA=$(cat sha-linux-x86)
+          LINUX_ARM_SHA=$(cat sha-linux-arm)
+
+          mkdir -p Formula
+          cat > Formula/cascade.rb <<EOF
+          # Auto-generated by CI — do not edit manually.
+          # Regenerated on each semantic release from ${GITHUB_REPOSITORY}.
+
+          class Cascade < Formula
+            desc "Cross-platform cloud storage filesystem client"
+            homepage "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+            version "${VERSION_NUM}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${VERSION}/cascade-aarch64-macos.tar.gz"
+                sha256 "${MACOS_ARM_SHA}"
+              else
+                url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${VERSION}/cascade-x86_64-macos.tar.gz"
+                sha256 "${MACOS_X86_SHA}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${VERSION}/cascade-aarch64-linux.tar.gz"
+                sha256 "${LINUX_ARM_SHA}"
+              else
+                url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${VERSION}/cascade-x86_64-linux.tar.gz"
+                sha256 "${LINUX_X86_SHA}"
+              end
+            end
+
+            def install
+              bin.install "cascade"
+            end
+
+            service do
+              run [opt_bin/"cascade", "start"]
+              keep_alive true
+              log_path var/"log/cascade.log"
+              error_log_path var/"log/cascade.err.log"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("\#{bin}/cascade --version")
+            end
+          end
+          EOF
+      - name: Commit and push
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/cascade.rb
+          git diff --cached --quiet || git commit -m "chore: update formula to ${VERSION}"
+          git push
+
+  update-scoop:
+    name: Update Scoop bucket
+    needs: publish
+    if: ${{ !cancelled() && !failure() && needs.publish.outputs.latest == 'true' }}
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    # Each of these jobs commits to the same repository, whichever release it is for.
+    concurrency:
+      group: scoop-bucket
+      queue: max
+    steps:
+      - name: Stop unless this is still the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [ "$latest" != "$TAG" ]; then
+            echo "::error::$latest has superseded $TAG"
+            exit 1
+          fi
+      - name: Checkout bucket via SSH deploy key
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: ${{ env.SCOOP_BUCKET_REPO }}
+          ssh-key: ${{ secrets.SCOOP_DEPLOY_KEY }}
+      - name: Download checksum
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          TAG_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${VERSION}"
+          # See the matching block in `update-tap` for the rationale —
+          # this is the regression that landed in v0.1.33 as `Hash: Not`.
+          curl -sL --fail --retry 6 --retry-delay 5 --retry-all-errors \
+            "${TAG_URL}/cascade-x86_64-windows.zip.sha256" | awk '{print $1}' > sha-windows-x86
+          if ! [[ "$(cat sha-windows-x86)" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Windows checksum not a 64-char hex digest: $(cat sha-windows-x86)"
+            exit 1
+          fi
+      - name: Generate manifest
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          VERSION_NUM="${VERSION#cascade-v}"
+          WINDOWS_X86_SHA=$(cat sha-windows-x86)
+
+          mkdir -p bucket
+          cat > bucket/cascade.json <<EOF
+          {
+              "version": "${VERSION_NUM}",
+              "description": "Cross-platform cloud storage filesystem client",
+              "homepage": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}",
+              "license": "MIT",
+              "architecture": {
+                  "64bit": {
+                      "url": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${VERSION}/cascade-x86_64-windows.zip",
+                      "hash": "${WINDOWS_X86_SHA}"
+                  }
+              },
+              "bin": "cascade.exe",
+              "checkver": {
+                  "github": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+              },
+              "autoupdate": {
+                  "architecture": {
+                      "64bit": {
+                          "url": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/v\$version/cascade-x86_64-windows.zip"
+                      }
+                  }
+              }
+          }
+          EOF
+      - name: Commit and push
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add bucket/cascade.json
+          git diff --cached --quiet || git commit -m "chore: update manifest to ${VERSION}"
+          git push
+
+  verify-brew-macos:
+    name: Verify Homebrew install (macOS)
+    needs: update-tap
+    if: ${{ !cancelled() && !failure() && needs.update-tap.result == 'success' }}
+    timeout-minutes: 15
+    runs-on: macos-latest
+    steps:
+      - name: Cache Homebrew downloads
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/Library/Caches/Homebrew/downloads
+          key: brew-cache-macos-${{ inputs.tag }}
+          restore-keys: brew-cache-macos-
+      - name: Tap Homebrew formula
+        run: brew tap "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}"
+      - name: Install via Homebrew
+        run: brew install "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}/cascade"
+      - name: Run cascade --version
+        run: |
+          cascade --version
+          # Verify the installed version matches the release tag.
+          INSTALLED=$(cascade --version | awk '{print $2}')
+          EXPECTED="${VERSION#cascade-v}"
+          if [ "$INSTALLED" != "$EXPECTED" ]; then
+            echo "version mismatch: installed=$INSTALLED expected=$EXPECTED"
+            exit 1
+          fi
+        env:
+          VERSION: ${{ inputs.tag }}
+
+  verify-brew-linux:
+    name: Verify Homebrew install (Linux)
+    needs: update-tap
+    if: ${{ !cancelled() && !failure() && needs.update-tap.result == 'success' }}
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cache Linuxbrew downloads
+        # Only cache the bottle download dir — caching the full prefix
+        # would restore an older cascade binary across versions and
+        # `brew install` would no-op, causing the version check below
+        # to fail with the previous release's version.
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/Homebrew/downloads
+          key: linuxbrew-downloads-${{ inputs.tag }}
+          restore-keys: linuxbrew-downloads-
+      - name: Install Homebrew on Linux
+        run: |
+          if ! command -v brew >/dev/null 2>&1 && ! [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+            /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/null
+          fi
+          echo "/home/linuxbrew/.linuxbrew/bin" >> $GITHUB_PATH
+      - name: Tap Homebrew formula
+        # brew tap can trigger SIGPIPE (exit 141) on Linux when its verbose
+        # output overflows the Actions runner's stdout pipe.  The tap itself
+        # succeeds — the failure is in output flushing.  Suppress stdout and
+        # verify the tap directory exists instead of relying on the exit code.
+        run: |
+          brew tap "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}" >/dev/null || true
+          # Homebrew lower-cases the tap's directory path.
+          test -d "/home/linuxbrew/.linuxbrew/Homebrew/Library/Taps/${HOMEBREW_TAP_REPO,,}"
+      - name: Install via Homebrew
+        run: brew install "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}/cascade"
+      - name: Run cascade --version
+        run: |
+          cascade --version
+          INSTALLED=$(cascade --version | awk '{print $2}')
+          EXPECTED="${VERSION#cascade-v}"
+          if [ "$INSTALLED" != "$EXPECTED" ]; then
+            echo "version mismatch: installed=$INSTALLED expected=$EXPECTED"
+            exit 1
+          fi
+        env:
+          VERSION: ${{ inputs.tag }}
+
+  verify-scoop:
+    name: Verify Scoop install (Windows)
+    needs: update-scoop
+    if: ${{ !cancelled() && !failure() && needs.update-scoop.result == 'success' }}
+    timeout-minutes: 15
+    runs-on: windows-2025-vs2026
+    steps:
+      - name: Install Scoop
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:USERPROFILE\scoop\shims\scoop.ps1")) {
+            Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+            Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression
+          }
+          Add-Content $env:GITHUB_PATH "$env:USERPROFILE\scoop\shims"
+      - name: Cache Scoop downloads
+        # Runs after Install Scoop: restoring ~\scoop\cache first creates a non-empty ~\scoop, and the installer refuses to run into it.
+        # Caching the full ~/scoop dir restores an older cascade across
+        # releases, so `scoop install` becomes a no-op and the version
+        # check fails. Cache only the bottle download dir.
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~\scoop\cache
+          key: scoop-downloads-${{ inputs.tag }}
+          restore-keys: scoop-downloads-
+      - name: Add bucket and install cascade
+        shell: pwsh
+        run: |
+          if (-not (scoop bucket list | Select-String -Quiet '^cascade')) {
+            scoop bucket add cascade "$env:GITHUB_SERVER_URL/$env:SCOOP_BUCKET_REPO"
+          }
+          scoop install cascade
+      - name: Run cascade --version
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          $output = cascade --version
+          Write-Host $output
+          $installed = ($output -split '\s+')[1]
+          $expected = $env:VERSION -replace '^cascade-v',''
+          if ($installed -ne $expected) {
+            Write-Host "version mismatch: installed=$installed expected=$expected"
+            exit 1
+          }
+
+  smoke-macos:
+    name: Smoke test (macOS — daemon + mount)
+    needs: update-tap
+    if: ${{ !cancelled() && !failure() && needs.update-tap.result == 'success' }}
+    timeout-minutes: 20
+    runs-on: macos-latest
+    steps:
+      - name: Cache Homebrew downloads
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/Library/Caches/Homebrew/downloads
+          key: brew-cache-macos-${{ inputs.tag }}
+          restore-keys: brew-cache-macos-
+      - name: Tap Homebrew formula
+        run: brew tap "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}"
+      - name: Install via Homebrew
+        run: brew install "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}/cascade"
+      - name: Prepare smoke config (local backend)
+        run: |
+          set -eux
+          SMOKE="$RUNNER_TEMP/cascade-smoke"
+          mkdir -p "$SMOKE/config" "$SMOKE/storage" "$SMOKE/mount"
+          cat > "$SMOKE/config/config.toml" <<TOML
+          [backends.smoke]
+          type = "local"
+          root_path = "$SMOKE/storage"
+          [mount]
+          point = "$SMOKE/mount"
+          TOML
+          cat > "$SMOKE/config/smoke.toml" <<TOML
+          type = "local"
+          root_path = "$SMOKE/storage"
+          id = "smoke"
+          display_name = "Smoke"
+          TOML
+          echo "SMOKE=$SMOKE" >> "$GITHUB_ENV"
+      - name: Tier 2 — daemon up with --no-mount
+        run: |
+          set -eux
+          cascade --config "$SMOKE/config" start --no-mount > "$SMOKE/daemon.log" 2>&1 &
+          DAEMON=$!
+          echo "DAEMON=$DAEMON" >> "$GITHUB_ENV"
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            sleep 1
+            cascade --config "$SMOKE/config" status 2>/dev/null | grep -q "Running: true" && break
+          done
+          cascade --config "$SMOKE/config" status | tee /tmp/status1.txt
+          grep -q "Running: true" /tmp/status1.txt
+          grep -q "smoke" /tmp/status1.txt
+          cascade --config "$SMOKE/config" stop
+          wait $DAEMON 2>/dev/null || true
+      - name: Tier 3 — actual WebDAV mount + file round-trip
+        run: |
+          set -eux
+          echo "pre-seeded" > "$SMOKE/storage/hello.txt"
+          cascade --config "$SMOKE/config" start > "$SMOKE/mount.log" 2>&1 &
+          DAEMON=$!
+          for i in $(seq 1 30); do
+            sleep 1
+            mount | grep -q "$SMOKE/mount" && break
+          done
+          mount | grep "$SMOKE/mount"
+          ls -la "$SMOKE/mount/smoke/"
+          cat "$SMOKE/mount/smoke/hello.txt" | grep -q "pre-seeded"
+          cascade --config "$SMOKE/config" stop
+          wait $DAEMON 2>/dev/null || true
+      - name: Dump daemon log on failure
+        if: failure()
+        run: |
+          echo "=== daemon.log ==="; cat "$SMOKE/daemon.log" || true
+          echo "=== mount.log ==="; cat "$SMOKE/mount.log" || true
+
+  smoke-linux:
+    name: Smoke test (Linux — daemon + FUSE mount)
+    needs: update-tap
+    if: ${{ !cancelled() && !failure() && needs.update-tap.result == 'success' }}
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install FUSE
+        # The binary links no libfuse: it mounts through fusermount3, which
+        # fuse3 provides. libfuse's own package name changes with its soname.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3
+      - name: Cache Linuxbrew downloads
+        # See verify-brew-linux above: caching the prefix breaks the
+        # per-release install.
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/Homebrew/downloads
+          key: linuxbrew-downloads-${{ inputs.tag }}
+          restore-keys: linuxbrew-downloads-
+      - name: Install Homebrew on Linux
+        run: |
+          if ! command -v brew >/dev/null 2>&1 && ! [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+            /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/null
+          fi
+          echo "/home/linuxbrew/.linuxbrew/bin" >> "$GITHUB_PATH"
+      - name: Tap Homebrew formula
+        run: |
+          brew tap "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}" >/dev/null || true
+          # Homebrew lower-cases the tap's directory path.
+          test -d "/home/linuxbrew/.linuxbrew/Homebrew/Library/Taps/${HOMEBREW_TAP_REPO,,}"
+      - name: Install via Homebrew
+        run: brew install "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}/cascade"
+      - name: Prepare smoke config (local backend)
+        run: |
+          set -eux
+          SMOKE="$RUNNER_TEMP/cascade-smoke"
+          mkdir -p "$SMOKE/config" "$SMOKE/storage" "$SMOKE/mount"
+          cat > "$SMOKE/config/config.toml" <<TOML
+          [backends.smoke]
+          type = "local"
+          root_path = "$SMOKE/storage"
+          [mount]
+          point = "$SMOKE/mount"
+          TOML
+          cat > "$SMOKE/config/smoke.toml" <<TOML
+          type = "local"
+          root_path = "$SMOKE/storage"
+          id = "smoke"
+          display_name = "Smoke"
+          TOML
+          echo "SMOKE=$SMOKE" >> "$GITHUB_ENV"
+      - name: Tier 2 — daemon up with --no-mount
+        run: |
+          set -eux
+          cascade --config "$SMOKE/config" start --no-mount > "$SMOKE/daemon.log" 2>&1 &
+          DAEMON=$!
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            sleep 1
+            cascade --config "$SMOKE/config" status 2>/dev/null | grep -q "Running: true" && break
+          done
+          cascade --config "$SMOKE/config" status | tee /tmp/status1.txt
+          grep -q "Running: true" /tmp/status1.txt
+          grep -q "smoke" /tmp/status1.txt
+          cascade --config "$SMOKE/config" stop
+          wait $DAEMON 2>/dev/null || true
+      - name: Tier 3 — actual FUSE mount + file read
+        run: |
+          set -eux
+          echo "pre-seeded" > "$SMOKE/storage/hello.txt"
+          cascade --config "$SMOKE/config" start > "$SMOKE/mount.log" 2>&1 &
+          DAEMON=$!
+          for i in $(seq 1 30); do
+            sleep 1
+            mount | grep -q "$SMOKE/mount" && break
+          done
+          mount | grep "$SMOKE/mount" || (echo "FUSE mount did not appear within 30s"; cat "$SMOKE/mount.log"; exit 1)
+          # The backend's files sit under a directory named for its id; a broken listing or read errors or hangs, so each is bounded and fatal.
+          timeout 30 ls -la "$SMOKE/mount/smoke/" > "$SMOKE/listing.txt"
+          cat "$SMOKE/listing.txt"
+          grep -q ' hello.txt$' "$SMOKE/listing.txt"
+          test "$(timeout 30 cat "$SMOKE/mount/smoke/hello.txt")" = "pre-seeded"
+          cascade --config "$SMOKE/config" stop
+          wait $DAEMON 2>/dev/null || true
+      - name: Dump daemon log on failure
+        if: failure()
+        run: |
+          echo "=== daemon.log ==="; cat "$SMOKE/daemon.log" || true
+          echo "=== mount.log ==="; cat "$SMOKE/mount.log" || true
+
+  smoke-windows:
+    name: Smoke test (Windows — daemon + WebDAV mount)
+    needs: update-scoop
+    if: ${{ !cancelled() && !failure() && needs.update-scoop.result == 'success' }}
+    timeout-minutes: 20
+    runs-on: windows-2025-vs2026
+    steps:
+      - name: Install Scoop
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:USERPROFILE\scoop\shims\scoop.ps1")) {
+            Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+            Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression
+          }
+          Add-Content $env:GITHUB_PATH "$env:USERPROFILE\scoop\shims"
+      - name: Cache Scoop downloads
+        # Runs after Install Scoop: restoring ~\scoop\cache first creates a non-empty ~\scoop, and the installer refuses to run into it.
+        # Caching the full ~/scoop dir restores an older cascade across
+        # releases, so `scoop install` becomes a no-op and the version
+        # check fails. Cache only the bottle download dir.
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~\scoop\cache
+          key: scoop-downloads-${{ inputs.tag }}
+          restore-keys: scoop-downloads-
+      - name: Add bucket and install cascade
+        shell: pwsh
+        run: |
+          if (-not (scoop bucket list | Select-String -Quiet '^cascade')) {
+            scoop bucket add cascade "$env:GITHUB_SERVER_URL/$env:SCOOP_BUCKET_REPO"
+          }
+          scoop install cascade
+      - name: Note WebClient service availability
+        shell: pwsh
+        # windows-latest is Windows Server, which does not ship the
+        # WebClient service by default (it's part of Desktop Experience).
+        # The cascade-managed `net use` mount path therefore can't be
+        # exercised here. We instead verify the WebDAV server cascade
+        # runs in-process is reachable — the `net use` call itself is
+        # a thin wrapper around the Windows redirector that requires
+        # WebClient to work.
+        run: |
+          $svc = Get-Service -Name WebClient -ErrorAction SilentlyContinue
+          if ($null -eq $svc) {
+            Write-Host "WebClient service not installed on this runner — using HTTP probe instead of net use for tier 3."
+          } else {
+            Set-Service -Name WebClient -StartupType Automatic
+            Start-Service -Name WebClient
+            Get-Service -Name WebClient
+          }
+      - name: Prepare smoke config (local backend)
+        shell: pwsh
+        run: |
+          $smoke = "$env:RUNNER_TEMP\cascade-smoke"
+          $storage = "$smoke\storage"
+          $mount = "$smoke\mount"
+          $config = "$smoke\config"
+          New-Item -ItemType Directory -Force -Path $config, $storage, $mount | Out-Null
+          $storageFwd = $storage -replace '\\','/'
+          $mountFwd = $mount -replace '\\','/'
+          @"
+          [backends.smoke]
+          type = "local"
+          root_path = "$storageFwd"
+          [mount]
+          point = "$mountFwd"
+          "@ | Out-File -Encoding utf8 -NoNewline "$config\config.toml"
+          @"
+          type = "local"
+          root_path = "$storageFwd"
+          id = "smoke"
+          display_name = "Smoke"
+          "@ | Out-File -Encoding utf8 -NoNewline "$config\smoke.toml"
+          "SMOKE=$smoke" | Add-Content -Path $env:GITHUB_ENV
+      - name: Tier 2 — daemon up with --no-mount
+        shell: pwsh
+        run: |
+          $smoke = $env:SMOKE
+          $proc = Start-Process -FilePath cascade -ArgumentList "--config","$smoke\config","start","--no-mount" -PassThru -RedirectStandardOutput "$smoke\daemon.log" -RedirectStandardError "$smoke\daemon.err"
+          for ($i = 0; $i -lt 10; $i++) {
+            Start-Sleep -Seconds 1
+            $status = (cascade --config "$smoke\config" status 2>$null)
+            if ($status -match "Running: true") { break }
+          }
+          $status = cascade --config "$smoke\config" status
+          Write-Host $status
+          if (-not ($status -match "Running: true")) { throw "daemon did not report running" }
+          if (-not ($status -match "smoke")) { throw "backend not registered" }
+          cascade --config "$smoke\config" stop
+          Wait-Process -Id $proc.Id -Timeout 10 -ErrorAction SilentlyContinue
+      - name: Tier 3 — WebDAV server reachable via HTTP
+        shell: pwsh
+        # We can't exercise `net use` without the WebClient service, but
+        # the WebDAV server cascade runs in-process is testable directly:
+        # PROPFIND on the root should return 207 Multi-Status with the
+        # registered backends as collections.
+        run: |
+          $smoke = $env:SMOKE
+          "pre-seeded" | Out-File -Encoding ascii -NoNewline "$smoke\storage\hello.txt"
+          $proc = Start-Process -FilePath cascade -ArgumentList "--config","$smoke\config","start","--no-mount" -PassThru -RedirectStandardOutput "$smoke\mount.log" -RedirectStandardError "$smoke\mount.err"
+          $port = $null
+          for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 1
+            if (Test-Path "$smoke\mount.log") {
+              $log = Get-Content "$smoke\mount.log" -Raw
+              if ($log -match 'WebDAV server started.*port[= ]+(\d+)') {
+                $port = $matches[1]; break
+              }
+              if ($log -match 'WebDAV URL: http://localhost:(\d+)') {
+                $port = $matches[1]; break
+              }
+            }
+          }
+          if (-not $port) {
+            Write-Host (Get-Content "$smoke\mount.log" -ErrorAction SilentlyContinue)
+            throw "WebDAV server port not detected in daemon log"
+          }
+          Write-Host "WebDAV port: $port"
+          # Invoke-WebRequest only knows standard HTTP verbs; WebDAV's
+          # PROPFIND isn't in its WebRequestMethod enum. curl.exe ships
+          # with Windows 10+/Server 2019+ and accepts any verb.
+          $body = curl.exe -sS -X PROPFIND -H "Depth: 1" -w "%{http_code}" -o response.xml "http://localhost:$port/"
+          Write-Host "HTTP $body"
+          if ($body -ne '207') { throw "expected 207, got $body" }
+          $content = Get-Content response.xml -Raw
+          if ($content -notmatch 'smoke') { throw "registered backend not in PROPFIND response" }
+          Write-Host "PROPFIND returned 207 with backend present."
+          cascade --config "$smoke\config" stop
+          Wait-Process -Id $proc.Id -Timeout 10 -ErrorAction SilentlyContinue
+      - name: Dump daemon log on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          $smoke = $env:SMOKE
+          if (Test-Path "$smoke\daemon.log") { Write-Host "=== daemon.log ==="; Get-Content "$smoke\daemon.log" }
+          if (Test-Path "$smoke\daemon.err") { Write-Host "=== daemon.err ==="; Get-Content "$smoke\daemon.err" }
+          if (Test-Path "$smoke\mount.log") { Write-Host "=== mount.log ==="; Get-Content "$smoke\mount.log" }
+          if (Test-Path "$smoke\mount.err") { Write-Host "=== mount.err ==="; Get-Content "$smoke\mount.err" }
+
+  # The relay image, ghcr.io/<repository>-relay. The first run for a release pushes the images under its version, so the later ones do not build them.
+  docker-amd64:
+    name: Docker image (amd64)
+    needs: plan
+    if: inputs.try == 1
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.export.outputs.digest }}
+    steps:
+      - name: Set image name
+        # ghcr.io rejects upper-case repository paths.
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}-relay" >> "$GITHUB_ENV"
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Set up buildx
+        run: |
+          docker buildx create --use --name relay-builder --driver docker-container
+          docker buildx inspect --bootstrap
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+      - name: Build and push by digest
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          VERSION="${TAG#cascade-v}"
+          docker buildx build \
+            --platform linux/amd64 \
+            --file crates/relay-server/Dockerfile \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.description=cascade-relay — opaque byte-pipe relay for Cascade peers behind NATs" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            --cache-from "type=registry,ref=ghcr.io/${IMAGE_NAME}:buildcache-amd64" \
+            --cache-to "type=registry,ref=ghcr.io/${IMAGE_NAME}:buildcache-amd64,mode=max" \
+            --output "type=image,name=ghcr.io/${IMAGE_NAME},push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file metadata.json \
+            .
+      - name: Export digest
+        id: export
+        run: |
+          DIGEST=$(python3 -c "import json; print(json.load(open('metadata.json'))['containerimage.digest'])")
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  docker-arm64:
+    name: Docker image (arm64)
+    needs: plan
+    if: inputs.try == 1
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.export.outputs.digest }}
+    steps:
+      - name: Set image name
+        # ghcr.io rejects upper-case repository paths.
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}-relay" >> "$GITHUB_ENV"
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Set up buildx
+        run: |
+          docker buildx create --use --name relay-builder --driver docker-container
+          docker buildx inspect --bootstrap
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+      - name: Build and push by digest
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          VERSION="${TAG#cascade-v}"
+          docker buildx build \
+            --platform linux/arm64 \
+            --file crates/relay-server/Dockerfile \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.description=cascade-relay — opaque byte-pipe relay for Cascade peers behind NATs" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            --cache-from "type=registry,ref=ghcr.io/${IMAGE_NAME}:buildcache-arm64" \
+            --cache-to "type=registry,ref=ghcr.io/${IMAGE_NAME}:buildcache-arm64,mode=max" \
+            --output "type=image,name=ghcr.io/${IMAGE_NAME},push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file metadata.json \
+            .
+      - name: Export digest
+        id: export
+        run: |
+          DIGEST=$(python3 -c "import json; print(json.load(open('metadata.json'))['containerimage.digest'])")
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  docker-manifest:
+    name: Docker manifest (ghcr.io)
+    needs: [docker-amd64, docker-arm64]
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set image name
+        # ghcr.io rejects upper-case repository paths.
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}-relay" >> "$GITHUB_ENV"
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+      - name: Create and push multi-arch manifest
+        env:
+          TAG: ${{ inputs.tag }}
+          DIGEST_AMD64: ${{ needs.docker-amd64.outputs.digest }}
+          DIGEST_ARM64: ${{ needs.docker-arm64.outputs.digest }}
+        run: |
+          docker buildx imagetools create \
+            --tag "ghcr.io/${IMAGE_NAME}:${TAG#cascade-v}" \
+            "ghcr.io/${IMAGE_NAME}@${DIGEST_AMD64}" \
+            "ghcr.io/${IMAGE_NAME}@${DIGEST_ARM64}"
+
+  # The daemon image, ghcr.io/<repository>. Its jobs mirror those of the relay image, under another IMAGE_NAME so that the build caches, tags and push targets stay apart.
+  docker-daemon-amd64:
+    name: Docker daemon image (amd64)
+    needs: plan
+    if: inputs.try == 1
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.export.outputs.digest }}
+    steps:
+      - name: Set image name
+        # ghcr.io rejects upper-case repository paths.
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Set up buildx
+        run: |
+          docker buildx create --use --name daemon-builder --driver docker-container
+          docker buildx inspect --bootstrap
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+      - name: Build and push by digest
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          VERSION="${TAG#cascade-v}"
+          docker buildx build \
+            --platform linux/amd64 \
+            --file crates/cascade/Dockerfile \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.description=cascade daemon — cross-platform cloud storage filesystem client" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            --cache-from "type=registry,ref=ghcr.io/${IMAGE_NAME}:buildcache-cascade-amd64" \
+            --cache-to "type=registry,ref=ghcr.io/${IMAGE_NAME}:buildcache-cascade-amd64,mode=max" \
+            --output "type=image,name=ghcr.io/${IMAGE_NAME},push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file metadata.json \
+            .
+      - name: Export digest
+        id: export
+        run: |
+          DIGEST=$(python3 -c "import json; print(json.load(open('metadata.json'))['containerimage.digest'])")
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  docker-daemon-arm64:
+    name: Docker daemon image (arm64)
+    needs: plan
+    if: inputs.try == 1
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.export.outputs.digest }}
+    steps:
+      - name: Set image name
+        # ghcr.io rejects upper-case repository paths.
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Set up buildx
+        run: |
+          docker buildx create --use --name daemon-builder --driver docker-container
+          docker buildx inspect --bootstrap
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+      - name: Build and push by digest
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          VERSION="${TAG#cascade-v}"
+          docker buildx build \
+            --platform linux/arm64 \
+            --file crates/cascade/Dockerfile \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+            --label "org.opencontainers.image.description=cascade daemon — cross-platform cloud storage filesystem client" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            --cache-from "type=registry,ref=ghcr.io/${IMAGE_NAME}:buildcache-cascade-arm64" \
+            --cache-to "type=registry,ref=ghcr.io/${IMAGE_NAME}:buildcache-cascade-arm64,mode=max" \
+            --output "type=image,name=ghcr.io/${IMAGE_NAME},push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file metadata.json \
+            .
+      - name: Export digest
+        id: export
+        run: |
+          DIGEST=$(python3 -c "import json; print(json.load(open('metadata.json'))['containerimage.digest'])")
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  docker-daemon-manifest:
+    name: Docker daemon manifest (ghcr.io)
+    needs: [docker-daemon-amd64, docker-daemon-arm64]
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set image name
+        # ghcr.io rejects upper-case repository paths.
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+      - name: Create and push multi-arch manifest
+        env:
+          TAG: ${{ inputs.tag }}
+          DIGEST_AMD64: ${{ needs.docker-daemon-amd64.outputs.digest }}
+          DIGEST_ARM64: ${{ needs.docker-daemon-arm64.outputs.digest }}
+        run: |
+          docker buildx imagetools create \
+            --tag "ghcr.io/${IMAGE_NAME}:${TAG#cascade-v}" \
+            "ghcr.io/${IMAGE_NAME}@${DIGEST_AMD64}" \
+            "ghcr.io/${IMAGE_NAME}@${DIGEST_ARM64}"
+
+  docker-latest:
+    name: Move the latest image tags
+    needs: [publish, docker-manifest, docker-daemon-manifest]
+    if: ${{ !cancelled() && !failure() && needs.publish.outputs.latest == 'true' }}
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: latest-images
+      queue: max
+    steps:
+      - name: Stop unless this is still the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [ "$latest" != "$TAG" ]; then
+            echo "::error::$latest has superseded $TAG"
+            exit 1
+          fi
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Tag the images of this release
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          # ghcr.io rejects upper-case repository paths.
+          for image in "ghcr.io/${GITHUB_REPOSITORY,,}" "ghcr.io/${GITHUB_REPOSITORY,,}-relay"; do
+            docker buildx imagetools create --tag "$image:latest" "$image:${TAG#cascade-v}"
+          done
+
+  update-tap-relay:
+    name: Update Homebrew tap (relay)
+    needs: publish
+    if: ${{ !cancelled() && !failure() && needs.publish.outputs.latest == 'true' }}
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    # Each of these jobs commits to the same repository, whichever release it is for.
+    concurrency:
+      group: homebrew-tap
+      queue: max
+    steps:
+      - name: Stop unless this is still the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [ "$latest" != "$TAG" ]; then
+            echo "::error::$latest has superseded $TAG"
+            exit 1
+          fi
+      - name: Checkout tap via SSH deploy key
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: ${{ env.HOMEBREW_TAP_REPO }}
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+      - name: Download checksums
+        env:
+          RELAY_TAG: ${{ inputs.tag }}
+        run: |
+          TAG_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${RELAY_TAG}"
+          fetch_sha() {
+            local name="$1"
+            local out="$2"
+            curl -sL --fail --retry 6 --retry-delay 5 --retry-all-errors \
+              "${TAG_URL}/${name}.sha256" | awk '{print $1}' > "${out}"
+            if ! [[ "$(cat "${out}")" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::checksum for ${name} not a 64-char hex digest: $(cat "${out}")"
+              exit 1
+            fi
+          }
+          fetch_sha cascade-relay-aarch64-macos.tar.gz sha-macos-arm
+          fetch_sha cascade-relay-x86_64-macos.tar.gz sha-macos-x86
+          fetch_sha cascade-relay-x86_64-linux.tar.gz sha-linux-x86
+          fetch_sha cascade-relay-aarch64-linux.tar.gz sha-linux-arm
+      - name: Generate formula
+        env:
+          RELAY_TAG: ${{ inputs.tag }}
+        run: |
+          VERSION="${RELAY_TAG#cascade-v}"
+          MACOS_ARM_SHA=$(cat sha-macos-arm)
+          MACOS_X86_SHA=$(cat sha-macos-x86)
+          LINUX_X86_SHA=$(cat sha-linux-x86)
+          LINUX_ARM_SHA=$(cat sha-linux-arm)
+
+          mkdir -p Formula
+          cat > Formula/cascade-relay.rb <<EOF
+          # Auto-generated by CI — do not edit manually.
+          # Regenerated on each semantic release from ${GITHUB_REPOSITORY}.
+
+          class CascadeRelay < Formula
+            desc "Opaque byte-pipe relay server for Cascade peers behind NATs"
+            homepage "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+            version "${VERSION}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${RELAY_TAG}/cascade-relay-aarch64-macos.tar.gz"
+                sha256 "${MACOS_ARM_SHA}"
+              else
+                url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${RELAY_TAG}/cascade-relay-x86_64-macos.tar.gz"
+                sha256 "${MACOS_X86_SHA}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${RELAY_TAG}/cascade-relay-aarch64-linux.tar.gz"
+                sha256 "${LINUX_ARM_SHA}"
+              else
+                url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${RELAY_TAG}/cascade-relay-x86_64-linux.tar.gz"
+                sha256 "${LINUX_X86_SHA}"
+              end
+            end
+
+            def install
+              bin.install "cascade-relay"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/cascade-relay --version")
+            end
+          end
+          EOF
+      - name: Commit and push
+        env:
+          RELAY_TAG: ${{ inputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/cascade-relay.rb
+          git diff --cached --quiet || git commit -m "chore: update cascade-relay formula to ${RELAY_TAG}"
+          git push
+
+  # Runs last, whatever became of the others, and starts another run for the jobs that no runner took.
+  retry:
+    name: Queue unplaced jobs again
+    needs:
+      - plan
+      - release-android
+      - release-ios-ipa
+      - release-ios-simulator
+      - build-macos-arm
+      - build-macos-x86
+      - build-linux-x86
+      - build-linux-arm
+      - build-windows-x86
+      - build-relay-macos-arm
+      - build-relay-macos-x86
+      - build-relay-linux-x86
+      - build-relay-linux-arm
+      - publish
+      - update-tap
+      - update-scoop
+      - verify-brew-macos
+      - verify-brew-linux
+      - verify-scoop
+      - smoke-macos
+      - smoke-linux
+      - smoke-windows
+      - docker-amd64
+      - docker-arm64
+      - docker-manifest
+      - docker-daemon-amd64
+      - docker-daemon-arm64
+      - docker-daemon-manifest
+      - docker-latest
+      - update-tap-relay
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - run: .github/scripts/retry-unacquired.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          REF: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag }}
+          TRY: ${{ inputs.try }}
