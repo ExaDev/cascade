@@ -379,6 +379,8 @@ struct PeerHandle {
     /// `ManageRequest` frames. Shared across both frame families so a manage
     /// request can never collide with a concurrent block request id.
     next_request_id: Arc<AtomicU64>,
+    /// The sessions to the same device that this one took the place of and that go on, the latest last. When this one ends the latest of them is the way to the device again: a command that dials a peer beside its own node's daemon is the same device, and must not cut the daemon off by ending.
+    replaced: Vec<Self>,
 }
 
 /// How long a session's writer may go without sending a frame before it sends
@@ -433,6 +435,16 @@ fn describe_failures(failures: &[(String, PeerFetchFailure)]) -> String {
 }
 
 impl PeerHandle {
+    /// The handle of the session whose outbound channel is `tx`: this one, or one that it replaced.
+    fn session_mut(&mut self, tx: &mpsc::UnboundedSender<BepMessage>) -> Option<&mut Self> {
+        if self.outbound.same_channel(tx) {
+            return Some(self);
+        }
+        self.replaced
+            .iter_mut()
+            .find(|session| session.outbound.same_channel(tx))
+    }
+
     /// Send a Request frame and await the matching Response payload,
     /// correlated by the `request_id` carried in both frames.
     async fn request_block(
