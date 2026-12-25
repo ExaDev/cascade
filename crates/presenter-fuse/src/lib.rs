@@ -15,6 +15,8 @@
 
 #[cfg(target_os = "linux")]
 mod connection;
+#[cfg(target_os = "linux")]
+pub mod host_tree;
 pub mod inode;
 pub mod io_uring_recall;
 pub mod live_mount;
