@@ -21,7 +21,7 @@ Cascade is what happens when you want a single tool, with a single config langua
 
 - Presents every backend — Google Drive, S3, the local filesystem — as one virtual tree under one mount point, mounted with the same shape on macOS, Linux, and Windows.
 - Streams file content on demand. Directory listings work without downloading anything; only `open()` triggers a fetch.
-- Uses the OS's native filesystem APIs — FSKit on macOS (15.4+), FUSE on Linux, WebDAV via the built-in `WebClient` on Windows — with no kernel extension, no admin escalation, no third-party driver.
+- Uses the OS's native filesystem APIs — File Provider and WebDAV on macOS, FUSE on Linux, WebDAV via the built-in `WebClient` on Windows — with no kernel extension, no admin escalation, no third-party driver.
 - Takes its rules from `.cascade` files scattered through the tree (gitignore-style precedence), so behaviour can vary per directory without restarting anything.
 - Mirrors the actual Drive web UI — `My Drive`, `Shared drives`, `Shared with me`, `Bin` — instead of pretending every account is one flat folder.
 
@@ -33,7 +33,7 @@ The bet is that one filesystem client that works the same on every laptop is mor
 
 - Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (currently 1.96.0, edition 2024). `rustup` installs it automatically on first build.
     - **rustup (recommended)** — the project pins its Rust toolchain in `rust-toolchain.toml`. Install rustup from <https://rustup.rs/> so local builds, the pre-push hook, and CI all use the same compiler.
-- macOS: Xcode Command Line Tools (for Swift File Provider and FSKit extensions). FSKit requires macOS 15.4+ (Sequoia).
+- macOS: Xcode Command Line Tools (for the Swift File Provider extension). The FSKit presenter requires macOS 26.0 or later.
 - Linux: `fusermount3` for the FUSE presenter (`apt install fuse3` on Debian/Ubuntu, `dnf install fuse3` on RHEL/Fedora). The binary links no libfuse library. NFS fallback additionally needs `mount.nfs4` (`nfs-common` or `nfs-utils`) and root to mount.
 - Windows: the built-in `WebClient` service for the WebDAV mount. It ships with Windows but is often set to manual start — `sc config WebClient start= auto` (in an elevated shell) makes it come up automatically. A native ProjFS presenter (`presenter-projfs`) is implemented and tried first by `cascade start` — it serves directory browsing and on-demand file reads through an engine-backed content provider — with WebDAV as the fallback if ProjFS cannot start (for example when the Client-ProjFS optional feature is disabled).
 
@@ -79,7 +79,6 @@ cargo build --release --features presenter-fileprovider  # macOS only
 # Including Swift extensions (macOS)
 cargo build --release
 xcodebuild -project swift/CascadeFileProvider.xcodeproj -scheme CascadeFileProviderHost -configuration Release -destination "platform=macOS" build
-cd swift/CascadeFSKit && xcodebuild
 ```
 
 The `Makefile` wraps the common workflows:
@@ -186,7 +185,7 @@ The design is documented in full at [`docs/design.md`](docs/design.md). This sec
 ```
 ┌──────────────────────────────────────────────────────────┐
 │  Platform Layer (per-OS)                                 │
-│  macOS:   File Provider · FSKit (15.4+) · WebDAV · NFS   │
+│  macOS:   File Provider · FSKit (26.0+) · WebDAV · NFS   │
 │  Linux:   FUSE · NFS (root)                              │
 │  Windows: ProjFS · WebDAV via WebClient                  │
 │  Universal fallback: NFS server · WebDAV server          │
@@ -199,9 +198,9 @@ The design is documented in full at [`docs/design.md`](docs/design.md). This sec
 └──────────────────────────────────────────────────────────┘
 ```
 
-`cascade start` tries the platform-preferred presenters in order and falls back as each one fails: on macOS that's FSKit → WebDAV → NFS; on Linux it's FUSE → NFS; on Windows it's ProjFS → WebDAV (mounted via `net use *` against the built-in `WebClient` service). The Windows ProjFS presenter implements the full callback table — directory enumeration, placeholder info, file-name queries, on-demand reads, notifications, and cancellation — and serves file contents through an engine-backed content provider. WebDAV remains the fallback for when ProjFS cannot start (for example when the Client-ProjFS optional feature is disabled on the machine).
+`cascade start` tries the platform-preferred presenters in order and falls back as each one fails: on macOS that's WebDAV → NFS; on Linux it's FUSE → NFS; on Windows it's ProjFS → WebDAV (mounted via `net use *` against the built-in `WebClient` service). The Windows ProjFS presenter implements the full callback table — directory enumeration, placeholder info, file-name queries, on-demand reads, notifications, and cancellation — and serves file contents through an engine-backed content provider. WebDAV remains the fallback for when ProjFS cannot start (for example when the Client-ProjFS optional feature is disabled on the machine).
 
-Communication between the platform layer and the engine uses a Unix domain socket with a length-prefixed JSON protocol, shared by the CLI, the macOS File Provider and FSKit extensions, and any future GUI.
+Communication between the platform layer and the engine uses a Unix domain socket with a length-prefixed JSON protocol, shared by the CLI, the macOS File Provider extension, and any future GUI.
 
 ### Workspace structure
 
@@ -224,13 +223,12 @@ crates/
   presenter-fuse/         Linux FUSE presenter
   presenter-webdav/       WebDAV server presenter (cross-platform)
   presenter-fileprovider/ macOS File Provider bridge (Rust side)
-  presenter-fskit/        macOS FSKit bridge (Rust side, macOS 15.4+)
+  presenter-fskit/        macOS FSKit presenter and extension (macOS 26.0+)
   presenter-projfs/       Windows ProjFS presenter
   cascade/                Binary crate (CLI entry point and daemon)
   relay-server/           Opaque byte-pipe relay (binary): pairs two WebSocket clients by session ID for WAN NAT traversal, HMAC-gated, never inspects payload
 swift/
   CascadeFileProvider/    macOS File Provider extension
-  CascadeFSKit/           macOS FSKit extension (15.4+)
 workers/
   announce/               Stateless announce-server Cloudflare Worker (workers-rs, KV soft state)
 ```
@@ -241,7 +239,7 @@ Integration tests live inside each crate's `tests/` directory rather than at wor
 
 - **`Backend` trait** — every cloud provider and the local filesystem implement this. The engine never sees provider-specific APIs. Each backend crate exposes `create_backend(config) -> Result<Box<dyn Backend>>`.
 - **`VfsTree`** — composes multiple backends into a single tree, routed by longest-prefix match. Cross-backend moves trigger download + upload + delete.
-- **`VfsPresenter` trait** — platform-agnostic interface for presenting the VFS to the OS. Compile-time selection: FSKit on macOS (with WebDAV and NFS fallbacks), FUSE on Linux (with NFS fallback), ProjFS on Windows with WebDAV via WebClient as fallback, NFS as universal fallback.
+- **`VfsPresenter` trait** — platform-agnostic interface for presenting the VFS to the OS. Compile-time selection: WebDAV on macOS (with NFS fallback), FUSE on Linux (with NFS fallback), ProjFS on Windows with WebDAV via WebClient as fallback, NFS as universal fallback.
 - **`.cascade` config walk** — like `.gitignore`: files in each directory layer with child-overrides-parent precedence. Four formats (gitignore-style, TOML, YAML, JSON) all deserialise to `CascadeConfig`.
 - **Expression language** — PEG grammar evaluated against `EvalContext` (file, device, disk, network, power, time, peer). Used for conditional rules in `.cascade` files.
 - **P2P engine** — based on Syncthing's BEP v1. Sits between VFS and cache as an optimisation layer, not as a backend. Cloud remains the authority for cloud-backed folders.

@@ -265,7 +265,7 @@ pub enum Commands {
         #[arg(long, conflicts_with = "p2p")]
         no_p2p: bool,
 
-        /// Serve the macOS File Provider RPC bridge instead of `FSKit`.
+        /// Serve the macOS File Provider RPC bridge instead of mounting over `WebDAV` or NFS.
         ///
         /// Stands up the File Provider Unix-socket server that the Swift
         /// extension connects to (`~/.config/cascade/fileprovider.sock`) and

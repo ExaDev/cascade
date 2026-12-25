@@ -30,7 +30,6 @@ cascade-private-fs = { path = "../private-fs" }
 cascade-replica = { path = "../replica" }
 cascade-presenter-nfs = { path = "../presenter-nfs" }
 cascade-presenter-webdav = { path = "../presenter-webdav" }
-cascade-presenter-fskit = { path = "../presenter-fskit" }
 cascade-presenter-fuse = { path = "../presenter-fuse" }
 cascade-presenter-projfs = { path = "../presenter-projfs" }
 cascade-web-api = { path = "../cascade-web-api", optional = true }

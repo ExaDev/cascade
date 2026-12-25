@@ -589,7 +589,6 @@ dependencies = [
  "cascade-node-config",
  "cascade-peer-store",
  "cascade-presenter-fileprovider",
- "cascade-presenter-fskit",
  "cascade-presenter-fuse",
  "cascade-presenter-nfs",
  "cascade-presenter-projfs",
@@ -979,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "cascade-peer-store"
-version = "0.1.198"
+version = "0.1.199"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1035,13 +1034,18 @@ name = "cascade-presenter-fskit"
 version = "0.1.199"
 dependencies = [
  "anyhow",
- "async-trait",
  "blake3",
- "cascade-engine",
- "chrono",
+ "block2",
+ "cascade-leasefs",
+ "cascade-presenter-fuse",
+ "fabric-schema",
+ "fabric-traits",
+ "libc",
+ "objc2",
+ "objc2-foundation",
+ "objc2-fs-kit",
  "proptest",
  "rustix",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3793,6 +3797,19 @@ dependencies = [
  "libc",
  "objc2",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-fs-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "58c4bcbbc5548a5e7b1dd70cb6fbcc87ba80a08a963d7499014a8e06b6e96283"
+dependencies = [
+ "bitflags 2.13.0",
+ "block2",
+ "libc",
+ "objc2",
+ "objc2-foundation",
 ]
 
 [[package]]

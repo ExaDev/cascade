@@ -55,7 +55,7 @@ cascade start [OPTIONS]
 | `--no-mount` | no | Start the server without mounting the filesystem — useful for e2e testing against localhost |
 | `--p2p` | no | Enable the P2P optimisation layer (overrides config.toml `[p2p].enabled`). When set, the daemon checks LAN peers for file blocks before falling back to the cloud backend |
 | `--no-p2p` | no | Disable the P2P optimisation layer even if config.toml enables it |
-| `--file-provider` | no | Serve the macOS File Provider RPC bridge instead of `FSKit`. Stands up the File Provider Unix-socket server that the Swift extension connects to (`~/.config/cascade/fileprovider.sock`) and drives the sync runner to populate the state DB and change feed. The Swift host app must be built, codesigned, and have registered its File Provider domain separately — see `docs/fileprovider-smoke-test.md`. No effect on Linux or Windows. |
+| `--file-provider` | no | Serve the macOS File Provider RPC bridge instead of mounting over `WebDAV` or NFS. Stands up the File Provider Unix-socket server that the Swift extension connects to (`~/.config/cascade/fileprovider.sock`) and drives the sync runner to populate the state DB and change feed. The Swift host app must be built, codesigned, and have registered its File Provider domain separately — see `docs/fileprovider-smoke-test.md`. No effect on Linux or Windows. |
 | `--web` | no | Serve the typed HTTP JSON API for the PWA alongside the mount. Overrides `[web].enabled` in config.toml |
 | `--web-bind <WEB_BIND>` | no | Bind address for the HTTP API (default 127.0.0.1:7842, loopback only) |
 | `--web-bundle-url <WEB_BUNDLE_URL>` | no | PWA bundle URL the daemon advertises in /v1/bundle |

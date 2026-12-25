@@ -8,7 +8,7 @@ step is fully offline-testable.
 
 ## Prerequisites
 
-- macOS 15.4 (Sequoia) or later — required by FSKit and the replicated File Provider API.
+- macOS 15.4 (Sequoia) or later — required by the replicated File Provider API.
   Earlier releases support `NSFileProviderReplicatedExtension` but not the sync-cursor API.
 - Xcode 16.0 or later with the Command Line Tools installed:
 
@@ -114,15 +114,14 @@ EOF
 ## Step 4 — Start the Cascade daemon
 
 The File Provider bridge is an explicit opt-in via `--file-provider`. Without the flag,
-`cascade start` uses FSKit on macOS (the default native presenter), which does not open
-the File Provider socket. The two are alternatives, not a fallback chain — both are
-macOS-native and self-mounting — so pick one:
+`cascade start` mounts over WebDAV on macOS, which does not open the File Provider socket.
+The two are alternatives, not a fallback chain, so pick one:
 
 ```bash
 ./target/release/cascade start --file-provider
 ```
 
-Unlike the FSKit and WebDAV strategies, this does not mount anything itself. It stands up
+Unlike the WebDAV strategy, this does not mount anything itself. It stands up
 the File Provider RPC server and runs the sync runner so the state database and the
 engine's change feed stay populated; the Swift extension owns the Finder mount once its
 domain is registered (step 5). The daemon prints the RPC socket path on startup.

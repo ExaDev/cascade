@@ -46,7 +46,7 @@
 //!   in-flight `GetFileData` for the matching `CommandId`, which aborts
 //!   the read at its next checkpoint with `ERROR_OPERATION_ABORTED`.
 //! - [`ProjFsPresenter::update_state`] is a no-op log line; `ProjFS` has
-//!   no equivalent of `FSKit`'s `update_state` push hook.
+//!   no hook to push the state of an item through.
 //! - [`ProjFsPresenter::evict_item`] logs and returns `Ok(())`; `ProjFS`
 //!   manages projection cache eviction at the OS layer.
 //! - [`ProjFsPresenter::fetch_contents`] fetches file contents through
@@ -944,7 +944,7 @@ impl ProjFsPresenter {
     }
 
     /// Override the mount point after construction. Mirrors the
-    /// builder-style API used by the `FSKit` and `WebDAV` presenters.
+    /// builder-style API used by the `WebDAV` presenter.
     #[must_use]
     pub fn with_mount_point(mut self, path: impl Into<PathBuf>) -> Self {
         self.mount_point = path.into();

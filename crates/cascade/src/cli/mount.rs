@@ -484,9 +484,7 @@ pub async fn start(
     }
 
     // `--file-provider` is an explicit opt-in to the macOS File Provider
-    // bridge. It is an alternative to FSKit, not a fallback in the FSKit
-    // chain — both are macOS-native and self-mounting, so trying both would
-    // be meaningless. When requested, it is the only strategy attempted.
+    // bridge. When requested, it is the only strategy attempted.
     #[cfg(not(target_os = "macos"))]
     if file_provider {
         anyhow::bail!("--file-provider is only supported on macOS");
@@ -507,27 +505,10 @@ pub async fn start(
         .await;
     }
 
-    // On macOS: FSKit first (native, kext-free, POSIX), then WebDAV (no
-    // root needed), then NFSv4.
-    //
-    // FSKit self-mounts via the Swift extension and cannot be used without
-    // mounting, so it is skipped when --no-mount is set.
+    // On macOS: WebDAV (no root needed), then NFSv4. FSKit is not among them: the engine changes this volume while it is mounted, and `cascade_presenter_fskit::policy` refuses such a volume on every version of macOS.
     #[cfg(target_os = "macos")]
     {
-        // Attempt 1: FSKit (skipped if --no-mount since FSKit always self-mounts).
-        if !no_mount {
-            let backends = rebuild_backends(&main_config, &ctx.config_dir, shared_http.clone())?;
-            tracing::info!(strategy = "fskit", "attempting FSKit mount");
-            match try_fskit(ctx, &mount_path, backends, &p2p_config, &web_options).await {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    tracing::warn!(error = %e, "FSKit mount failed, falling back to WebDAV");
-                    drop(e);
-                }
-            }
-        }
-
-        // Attempt 2: WebDAV.
+        // Attempt 1: WebDAV.
         let backends = rebuild_backends(&main_config, &ctx.config_dir, shared_http.clone())?;
         tracing::info!(strategy = "webdav", "attempting WebDAV mount");
         match try_webdav(
@@ -547,7 +528,7 @@ pub async fn start(
             }
         }
 
-        // Attempt 3: NFS.
+        // Attempt 2: NFS.
         let backends = rebuild_backends(&main_config, &ctx.config_dir, shared_http.clone())?;
         try_nfs(
             ctx,
@@ -663,118 +644,6 @@ pub async fn start(
 // macOS presenters
 // ---------------------------------------------------------------------------
 
-/// Try to mount via the `FSKit` presenter.
-///
-/// On success, blocks until Ctrl+C and then shuts down.  On failure at any
-/// stage (engine start, presenter start, mount command) every resource that
-/// was started is stopped before the error is returned, so the caller can
-/// safely attempt the next fallback.
-#[cfg(target_os = "macos")]
-async fn try_fskit(
-    ctx: &CliContext,
-    mount_path: &Path,
-    backends: Vec<cascade_engine::backend::MountedBackend>,
-    p2p: &ResolvedP2pConfig,
-    web: &WebOptions,
-) -> Result<()> {
-    let replica_backends = backends.clone();
-    let engine_config = EngineConfig {
-        db_path: ctx.db_path.clone(),
-        mount_point: mount_path.to_path_buf(),
-        backends,
-        cache_dir: None,
-        enable_p2p: p2p.enable_p2p,
-        p2p_data_dir: None,
-        p2p_posture: p2p.posture,
-        p2p_relay_endpoints: p2p.relay_endpoints.clone(),
-        p2p_relay_shared_secret: p2p.relay_shared_secret,
-        backend_factory: Some(cli_backend_factory(&this_device())),
-    };
-    let engine = daemon_engine(engine_config)?;
-    // Wire the management-plane dispatcher into every backend that serves
-    // remote management (the P2P backend). Done before the presenter starts so
-    // an inbound ManageRequest is authorised and executed rather than refused.
-    engine.wire_manage_dispatch().await;
-    let registry = super::capabilities::serve_registry(ctx, &engine).await?;
-
-    // Clone the engine handle for the HTTP API before the engine is moved into
-    // the presenter resources; the API server is started only once the winning
-    // presenter is confirmed up, so a failed attempt never binds the port.
-    let engine_for_web = engine.clone();
-
-    let presenter = Arc::new(
-        cascade_presenter_fskit::FSKitPresenter::from_default_socket()?
-            .with_mount_point(mount_path),
-    );
-
-    let sync_runner = engine.create_sync_runner(presenter.clone());
-    let cancel = engine.cancel_flag();
-    let sync_handle = tokio::spawn(async move {
-        if let Err(e) = sync_runner.run(cancel).await {
-            tracing::error!(error = %e, "sync runner exited with error");
-        }
-    });
-
-    let engine_handle = engine.start()?;
-
-    let resources = PresenterResources {
-        engine,
-        engine_handle,
-        sync_handle,
-    };
-
-    if let Err(e) = presenter.start(mount_path).await {
-        resources.shutdown().await;
-        return Err(e).with_context(|| {
-            format!(
-                "failed to start FSKit presenter at {}",
-                mount_path.display()
-            )
-        });
-    }
-
-    // FSKit presenter.start() triggers the mount internally via the Swift
-    // extension; no separate OS mount command is needed.
-
-    if let Err(e) = write_pid_file(&ctx.pid_path, std::time::Duration::ZERO) {
-        resources.shutdown().await;
-        return Err(e);
-    }
-
-    println!("Cascade started (FSKit).");
-    println!("  Mount point: {}", mount_path.display());
-    println!("  PID: {}", std::process::id());
-    println!();
-    println!("Press Ctrl+C to stop.");
-
-    // The presenter is up: spawn the HTTP API (feature-gated, when enabled) and
-    // flip the F3 data-plane readiness bit so its data routes begin serving.
-    let web_runtime = start_web(&engine_for_web, web, &registry).await?;
-    mark_web_ready(&web_runtime);
-
-    run_replicas_until_shutdown(ctx, &replica_backends).await?;
-
-    // Stop the HTTP API before tearing the rest down.
-    stop_web(web_runtime).await;
-
-    tracing::info!("Shutting down...");
-
-    finish_shutdown(
-        &ctx.pid_path,
-        Some(mount_path.to_path_buf()),
-        std::time::Duration::ZERO,
-        async move {
-            if let Err(e) = presenter.stop().await {
-                tracing::warn!(error = %e, "FSKit presenter stop returned an error");
-            }
-        },
-        async move {
-            resources.shutdown().await;
-        },
-    )
-    .await
-}
-
 /// A presenter that consumes nothing.
 ///
 /// The File Provider model is *pull-based*: Finder, via the
@@ -832,7 +701,7 @@ impl VfsPresenter for NoopPresenter {
 
 /// Try to serve the macOS File Provider RPC bridge.
 ///
-/// Unlike `FSKit`, the daemon does not mount anything here. It stands up the
+/// The daemon does not mount anything here. It stands up the
 /// Unix-socket server (`~/.config/cascade/fileprovider.sock`) that the
 /// Swift `CascadeFileProvider` extension connects to per request, and runs
 /// the sync runner so the state database and the engine's change feed stay
@@ -978,7 +847,7 @@ async fn try_fileprovider(
 /// Try to mount via the `ProjFS` presenter (Windows only).
 ///
 /// `ProjFS` (Projected File System) is the native Windows equivalent of
-/// `FSKit` on macOS and FUSE on Linux. The presenter self-mounts via
+/// FUSE on Linux. The presenter self-mounts via
 /// `PrjStartVirtualizing` — there is no separate OS mount command — so
 /// this function does not need a `no_mount` parameter and is skipped at
 /// the dispatch level when `--no-mount` is set.
@@ -1140,7 +1009,7 @@ async fn try_projfs(
 
 /// Try to mount via the `WebDAV` presenter.
 ///
-/// Same shutdown guarantees as the FSKit/FUSE presenter functions: on
+/// Same shutdown guarantees as the FUSE presenter function: on
 /// any failure during engine, presenter, or mount setup, every started
 /// resource is stopped before the error is returned. The `WebDAV`
 /// server runs on every platform; only the OS-level mount command
