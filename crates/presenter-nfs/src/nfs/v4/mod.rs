@@ -1,20 +1,13 @@
-//! `NFSv4` protocol support (RFC 5661 subset).
+//! `NFSv4.0` (RFC 7530, with the wire form of RFC 7531).
 //!
-//! Implements a minimal `NFSv4` server sufficient for macOS 26+ mount
-//! compatibility. Provides COMPOUND procedure handling with the following
-//! operations:
-//!
-//! - `PUTROOTFH`, `PUTFH`, `GETFH` — file handle manipulation
-//! - `LOOKUP` — pathname resolution
-//! - `GETATTR`, `ACCESS` — attribute retrieval
-//! - `READDIR` — directory listing
-//! - `OPEN`, `CLOSE` — file state management (minimal)
-//! - `READ`, `WRITE` — data transfer
-//! - `CREATE`, `REMOVE`, `RENAME` — namespace operations
-//! - `SAVEFH`, `RESTOREFH` — file handle stack
-//!
-//! No delegations, callbacks, or lock manager support.
+//! [`compound`] serves a [`Volume`](super::volume::Volume). It has every operation of the protocol except delegations, named attributes, and links, which a client learns from the attributes or from `NFS4ERR_NOTSUPP`. A server that restarts has lost all state, and its clients must mount again.
 
+pub mod attr;
+pub mod codec;
 pub mod compound;
+pub mod handles;
+pub mod proto;
 pub mod state;
-pub mod xdr;
+
+#[cfg(test)]
+mod tests;
