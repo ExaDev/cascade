@@ -149,6 +149,7 @@ impl NfsStatePresenter {
             presented
                 .server
                 .stop()
+                .await
                 .map_err(|e| FabricError::Transport(e.to_string()))?;
         }
         self.terms.lock().await.remove(&session);

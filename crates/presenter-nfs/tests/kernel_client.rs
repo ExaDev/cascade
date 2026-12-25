@@ -85,7 +85,7 @@ impl Server {
             // The thread ended without a word: its panic is the failure of the test.
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => steps.join().unwrap(),
         }
-        self.server.stop().unwrap();
+        self.runtime.block_on(self.server.stop()).unwrap();
         self.runtime.shutdown_background();
     }
 }

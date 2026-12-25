@@ -1531,7 +1531,7 @@ async fn try_nfs(
         mount,
         std::time::Duration::ZERO,
         async move {
-            if let Err(e) = server.stop() {
+            if let Err(e) = server.stop().await {
                 tracing::warn!(error = %e, "NFS server stop returned an error");
             }
         },
