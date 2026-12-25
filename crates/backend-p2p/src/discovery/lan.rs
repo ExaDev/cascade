@@ -88,10 +88,10 @@ pub fn listen(timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
     listen_on(DISCOVERY_PORT, timeout)
 }
 
-/// Bind a UDP socket to `port` on every IPv4 interface with the port shared.
+/// Bind a UDP socket to `port` on `ip` with the port shared.
 ///
 /// Several cascade daemons run on one host (one per `--config` directory), and each listens for LAN announcements on the same multicast port, as does each one-shot [`Discovery::resolve`] of a [`LanDiscovery`] beside the daemon's own listen loop. `SO_REUSEADDR` (and `SO_REUSEPORT` where the platform has it, which BSD-derived systems such as macOS need before a second socket may bind a port another holds) lets every such socket bind, and the kernel delivers each multicast datagram to every socket that joined the group, so each listener sees every announcement.
-fn bind_shared(port: u16) -> std::io::Result<UdpSocket> {
+fn bind_shared(ip: Ipv4Addr, port: u16) -> std::io::Result<UdpSocket> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::DGRAM,
@@ -103,13 +103,13 @@ fn bind_shared(port: u16) -> std::io::Result<UdpSocket> {
         not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
     ))]
     socket.set_reuse_port(true)?;
-    socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
+    socket.bind(&SocketAddrV4::new(ip, port).into())?;
     Ok(socket.into())
 }
 
 /// [`listen`] on `port` instead of [`DISCOVERY_PORT`].
 fn listen_on(port: u16, timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
-    let socket = bind_shared(port)
+    let socket = bind_shared(Ipv4Addr::UNSPECIFIED, port)
         .with_context(|| format!("binding discovery listener on UDP port {port}"))?;
 
     // Join multicast group.
@@ -265,9 +265,9 @@ mod tests {
     /// Two listeners bind the same discovery port, as two daemons on one host do, and the second is not refused with "address in use".
     #[test]
     fn two_listeners_share_the_discovery_port() {
-        let first = bind_shared(0).unwrap();
+        let first = bind_shared(Ipv4Addr::LOCALHOST, 0).unwrap();
         let port = first.local_addr().unwrap().port();
-        let second = bind_shared(port);
+        let second = bind_shared(Ipv4Addr::LOCALHOST, port);
         assert!(second.is_ok(), "second bind on port {port}: {second:?}");
     }
 

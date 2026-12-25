@@ -660,8 +660,10 @@ impl P2pBackend {
 
             // LAN multicast: permitted at every posture (LAN is the floor)
             // but self-activates only once a listener is bound — without an
-            // inbound port a discovered peer would have nothing to dial.
-            let lan_source = bound_port.is_some().then(LanDiscovery::new);
+            // inbound port a discovered peer would have nothing to dial — and
+            // only when that listener can be reached from the LAN.
+            let lan_source =
+                (bound_port.is_some() && on_the_lan(cfg_listen_addr)).then(LanDiscovery::new);
             if let Some(lan) = lan_source {
                 discovery.register(Box::new(lan));
             }
@@ -994,7 +996,9 @@ impl P2pBackend {
             )));
         }
         // LAN multicast is permitted at every posture — it is the floor.
-        discovery.register(Box::new(LanDiscovery::new()));
+        if on_the_lan(self.cfg.listen_addr) {
+            discovery.register(Box::new(LanDiscovery::new()));
+        }
         if self.cfg.exposure.permits_global_directory() {
             for server in &self.cfg.announce_servers {
                 match crate::discovery::announce::AnnounceDiscovery::new(
@@ -1764,6 +1768,11 @@ async fn open_dht_off_thread(
 /// the value [`LanDiscovery`] assigns to discovered LAN peers, keeping
 /// the two sides symmetric.
 const LAN_ANNOUNCE_LOCAL_PREFERENCE: u16 = u16::MAX;
+
+/// Whether a backend configured with `listen_addr` takes part in LAN discovery. A loopback listener keeps the node off the LAN: no peer there could dial it, and LAN discovery binds every interface.
+fn on_the_lan(listen_addr: Option<std::net::SocketAddr>) -> bool {
+    !listen_addr.is_some_and(|address| address.ip().is_loopback())
+}
 
 /// Build the single host candidate carried in a LAN announcement. The
 /// announcement wire shape conveys only the device ID and BEP listen
