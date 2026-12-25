@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+//! On Windows, the programs that these tests start are those of Git. One that is killed while it starts leaves the state that they all share half made, and every other one then fails to start. So a test kills a program only after it has printed something, or lets it end. Killing the shell of Git leaves what the shell started, so such a program must also end by itself once nobody reads its output.
+
 mod common;
 
 use cascade_capabilities::{LOCAL_OWNER, Ports, id, registry};
@@ -167,7 +169,7 @@ async fn a_message_that_is_not_a_control_message_ends_the_stream_with_the_reason
             None,
             LOCAL_OWNER,
             "process.open",
-            json!({"folder": dir.path().to_str().unwrap(), "argv": ["sleep", "30"]}),
+            json!({"folder": dir.path().to_str().unwrap(), "argv": ["sh", "-c", "while echo up; do sleep 1; done"]}),
         ),
     )
     .await
@@ -176,12 +178,19 @@ async fn a_message_that_is_not_a_control_message_ends_the_stream_with_the_reason
         control(&next(&mut connection).await.unwrap())["type"],
         "ready"
     );
+    let up = next(&mut connection).await.unwrap();
+    assert!(matches!(up, StreamMessage::Binary(_)), "{up:?}");
     connection
         .to_handler
         .send(StreamMessage::Text("{\"type\":\"explode\"}".to_owned()))
         .await
         .unwrap();
-    let failure = control(&next(&mut connection).await.unwrap());
+    let failure = loop {
+        // The program goes on writing until then.
+        if let message @ StreamMessage::Text(_) = next(&mut connection).await.unwrap() {
+            break control(&message);
+        }
+    };
     assert_eq!(failure["type"], "error");
     assert!(failure["message"].as_str().unwrap().contains("control"));
 }
@@ -208,7 +217,8 @@ async fn exec_authority_is_held_over_the_exact_folder_and_never_node_wide() {
             json!({"folder": folder, "argv": ["true"]}),
         )
     };
-    open(&node, process(&work)).await.unwrap();
+    let mut held = open(&node, process(&work)).await.unwrap();
+    until_exit(&mut held).await;
     // The root is node-wide and no grant satisfies a dangerous capability there.
     assert!(matches!(
         open(&node, process("/")).await,
