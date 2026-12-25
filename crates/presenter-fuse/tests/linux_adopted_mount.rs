@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Mounts directories that the reference bridge adopted.
 //!
-//! The tests need what `linux_dataplane.rs` needs, and the same CI job runs them.
+//! The tests need what `linux_dataplane.rs` needs, and the same CI job runs them. The exception is the one named `ringless_`, which needs a kernel that offers no FUSE over `io_uring`.
 
 mod common;
 
@@ -128,6 +128,21 @@ fn nothing_is_mounted_against_the_bridge() {
         assert!(
             matches!(snapshot, Err(FabricError::Denied(_))),
             "{snapshot:?}"
+        );
+        assert!(!is_mounted(&adoption.mount_point));
+    });
+}
+
+#[test]
+#[ignore = "needs a kernel whose fuse.enable_uring is off"]
+fn ringless_nothing_is_mounted_without_a_ring() {
+    run(async {
+        let adoption = Adoption::new();
+        adoption.consent();
+        let refused = adoption.open(AdoptionPosture::StrictLockstep).await;
+        assert!(
+            matches!(refused, Err(FabricError::Unsupported(_))),
+            "{refused:?}"
         );
         assert!(!is_mounted(&adoption.mount_point));
     });
