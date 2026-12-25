@@ -693,9 +693,9 @@ jobs:
           echo Y | sudo tee /sys/module/fuse/parameters/enable_uring
       - name: Build the tests
         run: |
-          cargo test -p cascade-presenter-fuse --test linux_dataplane --test linux_presenters --no-run --message-format=json \
+          cargo test -p cascade-presenter-fuse --test linux_dataplane --test linux_presenters --test linux_adopted_mount --no-run --message-format=json \
             | jq -r 'select(.executable != null) | .executable' > "$RUNNER_TEMP/test-binaries"
-          test "$(wc -l < "$RUNNER_TEMP/test-binaries")" -eq 2
+          test "$(wc -l < "$RUNNER_TEMP/test-binaries")" -eq 3
       - name: Test as an ordinary user
         run: xargs -I{} env {} --ignored --skip privileged_ < "$RUNNER_TEMP/test-binaries"
       - name: Test with the privilege that backing files need

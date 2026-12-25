@@ -14,6 +14,8 @@
 //! errors — the crate compiles but does not mount.
 
 #[cfg(target_os = "linux")]
+pub mod adopted_mount;
+#[cfg(target_os = "linux")]
 mod connection;
 #[cfg(unix)]
 pub mod held_lock;
