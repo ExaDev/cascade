@@ -1309,3 +1309,37 @@ async fn a_lan_announcement_moves_a_relayed_pair_to_a_direct_session() {
         .unwrap();
     assert_eq!(fetched, block);
 }
+
+/// A peer that accepts and then says nothing holds neither the listen loop nor the record of the peers announced after it.
+#[tokio::test(start_paused = true)]
+async fn a_silent_lan_peer_does_not_stall_the_listen_window() {
+    let (_dir, backend) = make_backend();
+    let sync = backend.sync();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let announced: Vec<_> = ["first", "second"]
+        .iter()
+        .map(|name| crate::discovery::DiscoveredPeer {
+            device_id: (*name).to_owned(),
+            address: silent.local_addr().unwrap(),
+        })
+        .collect();
+    for peer in &announced {
+        sync.trust(peer.device_id.clone()).await;
+    }
+    // Listening long enough to say what it hears.
+    let now = std::time::Instant::now();
+    for ago in [200, 100] {
+        let at = now
+            .checked_sub(std::time::Duration::from_secs(ago))
+            .unwrap();
+        sync.listened_on_lan(at).await;
+    }
+    let both = 3 * DIRECT_DIAL_TIMEOUT;
+    tokio::time::timeout(both, connect_to_lan_peers(sync, announced))
+        .await
+        .expect("the dials are bounded");
+    assert_eq!(
+        sync.lan_neighbours().await,
+        Some(vec!["first".to_owned(), "second".to_owned()])
+    );
+}

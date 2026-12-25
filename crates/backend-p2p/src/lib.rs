@@ -1942,29 +1942,34 @@ async fn discovery_listen_loop(
     .await;
 }
 
-/// Connect to every peer in `peers` that is trusted, is not this device (multicast loopback delivers our own announcement back) and has no direct session yet. One met through a relay moves to the LAN.
+/// Record every peer in `peers` that is trusted and is not this device (multicast loopback delivers our own announcement back) as heard on the local link, then dial those with no direct session yet. One met through a relay moves to the LAN.
+///
+/// Every peer is recorded before the first dial, and each dial is bounded by [`DIRECT_DIAL_TIMEOUT`], so a peer that never answers delays neither the record of the others nor the next listen window for long.
 async fn connect_to_lan_peers(sync: &SyncEngine, peers: Vec<crate::discovery::DiscoveredPeer>) {
     sync.listened_on_lan(std::time::Instant::now()).await;
+    let mut to_dial = Vec::new();
     for peer in peers {
-        if peer.device_id == sync.device_id() {
+        if peer.device_id == sync.device_id() || !sync.is_trusted(&peer.device_id).await {
             continue;
         }
-        if !sync.is_trusted(&peer.device_id).await {
-            continue;
-        }
-        // Heard whether or not a session is already up: hearing it is what
-        // says the two are on one link.
+        // Heard whether or not a session is already up: hearing it is what says the two are on one link.
         sync.heard_on_lan(&peer.device_id).await;
-        if sync.has_direct_peer(&peer.device_id).await {
-            continue;
+        if !sync.has_direct_peer(&peer.device_id).await {
+            to_dial.push(peer);
         }
-        if let Err(e) = sync
-            .connect_to(crate::sync::Peer {
+    }
+    for peer in to_dial {
+        let dialled = tokio::time::timeout(
+            DIRECT_DIAL_TIMEOUT,
+            sync.connect_to(crate::sync::Peer {
                 device_id: peer.device_id.clone(),
                 address: peer.address,
-            })
-            .await
-        {
+            }),
+        )
+        .await
+        .context("the direct dial timed out")
+        .flatten();
+        if let Err(e) = dialled {
             tracing::debug!(
                 target: "cascade::backend::p2p",
                 "LAN discovery connect to {} at {} failed: {e:#}",
