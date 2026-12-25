@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.195](https://github.com/ExaDev/cascade/compare/cascade-v0.1.194...cascade-v0.1.195) - 2026-12-25
+
+### Fixed
+
+- free the operation store when a mount attempt fails
+
 ## [0.1.194](https://github.com/ExaDev/cascade/compare/cascade-v0.1.193...cascade-v0.1.194) - 2026-12-24
 
 ### Other
