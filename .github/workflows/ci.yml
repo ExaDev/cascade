@@ -902,13 +902,13 @@ jobs:
           echo Y | sudo tee /sys/module/fuse/parameters/enable_uring
       - name: Build the tests
         run: |
-          cargo test -p cascade-presenter-fuse --test linux_dataplane --no-run --message-format=json \
-            | jq -r 'select(.executable != null) | .executable' > "$RUNNER_TEMP/test-binary"
-          test -x "$(cat "$RUNNER_TEMP/test-binary")"
+          cargo test -p cascade-presenter-fuse --test linux_dataplane --test linux_presenters --no-run --message-format=json \
+            | jq -r 'select(.executable != null) | .executable' > "$RUNNER_TEMP/test-binaries"
+          test "$(wc -l < "$RUNNER_TEMP/test-binaries")" -eq 2
       - name: Test as an ordinary user
-        run: '"$(cat "$RUNNER_TEMP/test-binary")" --ignored --skip privileged_'
+        run: xargs -I{} env {} --ignored --skip privileged_ < "$RUNNER_TEMP/test-binaries"
       - name: Test with the privilege that backing files need
-        run: 'sudo "$(cat "$RUNNER_TEMP/test-binary")" --ignored privileged_'
+        run: sudo xargs -I{} env {} --ignored privileged_ < "$RUNNER_TEMP/test-binaries"
 
   composite-scale:
     # The scaled form of the three-host composite scenario (100 files of

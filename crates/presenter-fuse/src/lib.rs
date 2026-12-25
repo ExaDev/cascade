@@ -15,7 +15,9 @@
 
 #[cfg(target_os = "linux")]
 mod connection;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
+pub mod held_lock;
+#[cfg(unix)]
 pub mod host_tree;
 pub mod inode;
 pub mod io_uring_recall;
@@ -26,7 +28,11 @@ pub mod node_fs;
 pub mod ops;
 #[cfg(any(target_os = "linux", test))]
 mod passthrough;
+#[cfg(target_os = "linux")]
+pub mod posix_presenter;
 pub mod split_dax;
+#[cfg(unix)]
+pub mod tree_presenter;
 #[cfg(target_os = "linux")]
 mod uring;
 #[cfg(any(target_os = "linux", all(unix, test)))]
