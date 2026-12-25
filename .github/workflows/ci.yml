@@ -38,6 +38,7 @@ jobs:
       web: ${{ steps.check.outputs.web }}
       ios: ${{ steps.linked.outputs.ios }}
       wasm: ${{ steps.linked.outputs.wasm }}
+      nfs: ${{ steps.linked.outputs.nfs }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -66,7 +67,7 @@ jobs:
             echo "web=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # The iOS app links cascade-ffi and the PWA loads cascade-wasm, so their jobs run only for a change to that crate, a workspace crate it is built from, or what builds it. The iOS jobs are the longest on the macOS runners, which an account gets few of at once. A pull request is compared with its base. A push is compared with the last release, not the previous push, whose run may have been superseded before these jobs ran. A manual run always builds them. No release job depends on them.
+      # The iOS app links cascade-ffi and the PWA loads cascade-wasm, so their jobs run only for a change to that crate, a workspace crate it is built from, or what builds it. The iOS jobs are the longest on the macOS runners, which an account gets few of at once. The macOS NFS mounts are gated the same way. A pull request is compared with its base. A push is compared with the last release, not the previous push, whose run may have been superseded before these jobs ran. A manual run always builds them. No release job depends on them.
       - id: linked
         shell: bash
         run: |
@@ -74,6 +75,7 @@ jobs:
             workflow_dispatch)
               echo "ios=true" >> "$GITHUB_OUTPUT"
               echo "wasm=true" >> "$GITHUB_OUTPUT"
+              echo "nfs=true" >> "$GITHUB_OUTPUT"
               exit 0
               ;;
             pull_request)
@@ -87,7 +89,7 @@ jobs:
           linked() {
             local output=$1 package=$2 target=$3 tree changed
             shift 3
-            tree=$(cargo tree -p "$package" --target "$target" --edges normal,build --prefix none --format '{p}')
+            tree=$(cargo tree -p "$package" --target "$target" --edges "${edges:-normal,build}" --prefix none --format '{p}')
             local -a crates
             mapfile -t crates < <(sed -n "s|.*($PWD/\(crates/[^)]*\)).*|\1|p" <<< "$tree" | sort -u)
             # An empty list would skip the jobs for a change to the crates, so it is a failure.
@@ -102,6 +104,8 @@ jobs:
           }
           linked ios cascade-ffi aarch64-apple-ios swift/ tools/uniffi-bindgen/ scripts/ios-simulator-destination.py
           linked wasm cascade-wasm wasm32-unknown-unknown scripts/build-wasm.sh
+          # The mounts are tests, so what only the tests link counts too.
+          edges=normal,build,dev linked nfs cascade-presenter-nfs aarch64-apple-darwin
 
   # Lints the browser crates against the wasm32 target. The host clippy in
   # `check` cannot see wasm-only code paths (and the crate-root test-cfg allow
@@ -859,13 +863,14 @@ jobs:
           key: sccache-test-${{ matrix.target }}-${{ github.sha }}
 
   nfs-kernel-client:
-    # Mounts the NFS server with the client of each operating system: the unit tests speak the protocol to themselves, so only a client from someone else shows a mistake that the tests share. GitHub hosts no older macOS than 15.
+    # Mounts the NFS server with the client of each operating system: the unit tests speak the protocol to themselves, so only a client from someone else shows a mistake that the tests share. GitHub hosts no older macOS than 15. The macOS mounts run only for a change to what the tests are built from, because an account gets few macOS runners at once; Linux always mounts.
     name: NFSv4 mount (${{ matrix.os }})
+    needs: [changes]
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26, ubuntu-latest]
+        os: ${{ fromJSON(needs.changes.outputs.nfs == 'true' && '["macos-15","macos-26","ubuntu-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
