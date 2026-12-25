@@ -712,9 +712,13 @@ jobs:
             | jq -r 'select(.executable != null) | .executable' > "$RUNNER_TEMP/test-binaries"
           test "$(wc -l < "$RUNNER_TEMP/test-binaries")" -eq 3
       - name: Test as an ordinary user
-        run: xargs -I{} env {} --ignored --skip privileged_ < "$RUNNER_TEMP/test-binaries"
+        run: xargs -I{} env {} --ignored --skip privileged_ --skip ringless_ < "$RUNNER_TEMP/test-binaries"
       - name: Test with the privilege that backing files need
         run: sudo xargs -I{} env {} --ignored privileged_ < "$RUNNER_TEMP/test-binaries"
+      - name: Test against a kernel that offers no ring
+        run: |
+          echo N | sudo tee /sys/module/fuse/parameters/enable_uring
+          xargs -I{} env {} --ignored ringless_ < "$RUNNER_TEMP/test-binaries"
 
   # Tests the FSKit classes against the first version of macOS that lets a file system control the data cache of the kernel. The runners that test everything else on macOS may have an older one, where those tests have nothing to run against.
   fskit-coherency:
