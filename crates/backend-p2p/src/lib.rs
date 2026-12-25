@@ -102,6 +102,9 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// call fails loudly rather than racing the send.
 const SESSION_REGISTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How often a session is asked whether the peer's handshake has arrived.
+const HANDSHAKE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// Default ceiling on the number of concurrent relay sessions this node
 /// will bridge when volunteering as a peer relay.
 ///
@@ -847,9 +850,20 @@ impl P2pBackend {
         device_id: &str,
     ) -> Result<crate::sync::CapabilityChannel> {
         self.ensure_session(device_id).await?;
-        self.sync
-            .open_capability_channel(device_id)
-            .await
+        // A session is usable a moment before the peer's handshake has said what the peer serves.
+        let opened = tokio::time::timeout(SESSION_REGISTER_TIMEOUT, async {
+            loop {
+                match self.sync.open_capability_channel(device_id).await {
+                    Err(crate::sync::CapabilityChannelError::Unsupported) => {
+                        tokio::time::sleep(HANDSHAKE_POLL_INTERVAL).await;
+                    }
+                    opened => return opened,
+                }
+            }
+        })
+        .await;
+        opened
+            .unwrap_or(Err(crate::sync::CapabilityChannelError::Unsupported))
             .with_context(|| format!("opening a capability channel to {device_id}"))
     }
 
