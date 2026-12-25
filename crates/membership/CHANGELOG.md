@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.198](https://github.com/ExaDev/cascade/compare/cascade-membership-v0.1.197...cascade-membership-v0.1.198) - 2026-12-25
+
+### Added
+
+- *(leasefs)* store chunks, trees, fsync epochs and swap for fabric
+- *(membership)* end a peer's access with its removal from a wire-mesh group
+
+### Other
+
+- release v0.1.197 [skip ci]
+- release v0.1.196 [skip ci]
+- release v0.1.195 [skip ci]
+- release v0.1.194 [skip ci]
+- release v0.1.193 [skip ci]
+
 ## [0.1.197](https://github.com/ExaDev/cascade/compare/cascade-membership-v0.1.196...cascade-membership-v0.1.197) - 2026-12-25
 
 ### Added

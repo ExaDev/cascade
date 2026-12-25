@@ -7,6 +7,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.198](https://github.com/ExaDev/cascade/compare/cascade-ffi-v0.1.197...cascade-ffi-v0.1.198) - 2026-12-25
+
+### Added
+
+- *(ffi)* add cascade-ffi UniFFI bridge for mobile nodes
+
+### Fixed
+
+- *(presenter-webdav)* store a PUT body without holding it in memory
+- keep a plain write over a version its client never read on every presenter
+- *(engine)* register each mounted backend under its configured type
+- *(ffi)* normalise leading-slash VFS paths from mobile callers
+- *(ffi)* rename CascadeError field message to detail for Kotlin bindings
+
+### Other
+
+- release v0.1.197 [skip ci]
+- release v0.1.196 [skip ci]
+- release v0.1.195 [skip ci]
+- release v0.1.194 [skip ci]
+- release v0.1.193 [skip ci]
+- release v0.1.192 [skip ci]
+- release v0.1.191 [skip ci]
+- release v0.1.190 [skip ci]
+- release v0.1.189 [skip ci]
+- release v0.1.188 [skip ci]
+- release v0.1.187 [skip ci]
+- release v0.1.186 [skip ci]
+- release v0.1.185 [skip ci]
+- release v0.1.184 [skip ci]
+- release v0.1.183 [skip ci]
+- release v0.1.182 [skip ci]
+- release v0.1.181 [skip ci]
+- release v0.1.180 [skip ci]
+- release v0.1.179 [skip ci]
+- release v0.1.178 [skip ci]
+- release v0.1.177 [skip ci]
+- release v0.1.176 [skip ci]
+- release v0.1.175 [skip ci]
+- release v0.1.174 [skip ci]
+- release v0.1.173 [skip ci]
+- release v0.1.172 [skip ci]
+- release v0.1.171 [skip ci]
+- release v0.1.170 [skip ci]
+- release v0.1.169 [skip ci]
+- release v0.1.168 [skip ci]
+- release v0.1.167 [skip ci]
+- release v0.1.166 [skip ci]
+- *(ffi)* build the UniFFI bindings generator outside the workspace
+- release v0.1.165 [skip ci]
+- release v0.1.164 [skip ci]
+- release v0.1.163 [skip ci]
+- release v0.1.162 [skip ci]
+- release v0.1.161 [skip ci]
+- release v0.1.160 [skip ci]
+- release v0.1.159 [skip ci]
+- release v0.1.158 [skip ci]
+- release v0.1.157 [skip ci]
+- release v0.1.156 [skip ci]
+- release v0.1.155 [skip ci]
+- release v0.1.154 [skip ci]
+- release v0.1.153 [skip ci]
+- release v0.1.152 [skip ci]
+- release v0.1.151 [skip ci]
+- release v0.1.150 [skip ci]
+- release v0.1.149 [skip ci]
+- release v0.1.148 [skip ci]
+- release v0.1.147 [skip ci]
+- release v0.1.146 [skip ci]
+- release v0.1.145 [skip ci]
+- release v0.1.144 [skip ci]
+- release v0.1.143 [skip ci]
+- release v0.1.142 [skip ci]
+- release v0.1.141 [skip ci]
+- release v0.1.140 [skip ci]
+- release v0.1.139 [skip ci]
+- Fill the read-only UI gaps: web/mobile/CLI writes, exec, TUI ([#33](https://github.com/ExaDev/cascade/pull/33))
+- release v0.1.138 [skip ci]
+- release v0.1.137 [skip ci]
+- release v0.1.136 [skip ci]
+- release v0.1.135 [skip ci]
+- release v0.1.134 [skip ci]
+- release v0.1.133 [skip ci]
+- release v0.1.132 [skip ci]
+- release v0.1.131 [skip ci]
+- release v0.1.130 [skip ci]
+- release v0.1.129 [skip ci]
+- release v0.1.128 [skip ci]
+- release v0.1.127 [skip ci]
+- release v0.1.126 [skip ci]
+- release v0.1.125 [skip ci]
+- *(ffi)* cover the CascadeNode mobile entry point; fix local list_children
+- release v0.1.124 [skip ci]
+- release v0.1.123 [skip ci]
+- release v0.1.122 [skip ci]
+- release v0.1.121 [skip ci]
+
 ## [0.1.197](https://github.com/ExaDev/cascade/compare/cascade-ffi-v0.1.196...cascade-ffi-v0.1.197) - 2026-12-25
 
 ### Added
