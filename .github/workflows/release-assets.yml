@@ -1251,7 +1251,8 @@ jobs:
         run: |
           if (-not (Test-Path "$env:USERPROFILE\scoop\shims\scoop.ps1")) {
             Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
-            Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression
+            # The host answers 503 when it is short of connections.
+            Invoke-RestMethod -Uri https://get.scoop.sh -MaximumRetryCount 6 -RetryIntervalSec 10 | Invoke-Expression
           }
           Add-Content $env:GITHUB_PATH "$env:USERPROFILE\scoop\shims"
       - name: Cache Scoop downloads
@@ -1460,7 +1461,8 @@ jobs:
         run: |
           if (-not (Test-Path "$env:USERPROFILE\scoop\shims\scoop.ps1")) {
             Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
-            Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression
+            # The host answers 503 when it is short of connections.
+            Invoke-RestMethod -Uri https://get.scoop.sh -MaximumRetryCount 6 -RetryIntervalSec 10 | Invoke-Expression
           }
           Add-Content $env:GITHUB_PATH "$env:USERPROFILE\scoop\shims"
       - name: Cache Scoop downloads
