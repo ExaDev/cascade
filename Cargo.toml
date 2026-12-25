@@ -80,10 +80,10 @@ herald-conformance = { git = "https://github.com/ExaDev/herald", tag = "herald-c
 fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "40e90da7d2a3db60086acb404dfcbee41755589e" }
 fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "40e90da7d2a3db60086acb404dfcbee41755589e" }
 # wire-mesh, every crate from one revision: a second one would link its types twice.
-wire-mesh-kernel = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68", features = ["cbor"] }
-wire-mesh-group = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68" }
-wire-mesh-invite = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68" }
-wire-mesh-tokio = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68" }
+wire-mesh-kernel = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "f647e85c9c28b1be95029d78a56df7986c5778fd", features = ["cbor"] }
+wire-mesh-group = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "f647e85c9c28b1be95029d78a56df7986c5778fd" }
+wire-mesh-invite = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "f647e85c9c28b1be95029d78a56df7986c5778fd" }
+wire-mesh-tokio = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "f647e85c9c28b1be95029d78a56df7986c5778fd" }
 # Async
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
