@@ -379,6 +379,14 @@ pub trait Backend: Send + Sync {
         Ok(vec![])
     }
 
+    /// The names of what [`Backend::list_children`] returns.
+    ///
+    /// A backend for which the rest of an entry costs more, as one that hashes each file, overrides this.
+    async fn list_names(&self, parent_native_id: &str) -> anyhow::Result<Vec<String>> {
+        let children = self.list_children(parent_native_id).await?;
+        Ok(children.into_iter().map(|child| child.name).collect())
+    }
+
     /// Whether [`Backend::list_children`] returns a directory's real contents.
     ///
     /// `false` means the backend has no directory listing, so its

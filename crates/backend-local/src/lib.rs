@@ -444,6 +444,20 @@ impl Backend for LocalBackend {
         Ok(entries)
     }
 
+    async fn list_names(&self, native_id: &str) -> anyhow::Result<Vec<String>> {
+        let dir = self.resolve_under_root(Path::new(native_id))?.0;
+        let mut names = Vec::new();
+        let mut reader = tokio::fs::read_dir(&dir).await?;
+        let mut filter = WalkFilter::new(&self.root, &self.presets);
+        while let Some(child) = reader.next_entry().await? {
+            let kind = child.file_type().await?;
+            if !filter.skips(&child.path(), kind.is_dir()) && (kind.is_dir() || kind.is_file()) {
+                names.push(child.file_name().to_string_lossy().into_owned());
+            }
+        }
+        Ok(names)
+    }
+
     async fn metadata(&self, path: &Path) -> anyhow::Result<FileEntry> {
         let (abs, relative) = self.resolve_under_root(path)?;
         if !abs.exists() {
@@ -1035,6 +1049,30 @@ mod tests {
         let config = make_config(dir.path().to_str().unwrap(), &[]);
         let backend = create_backend(&config).unwrap();
         assert_eq!(backend.poll_interval().await, Some(Duration::from_secs(5)));
+    }
+
+    /// A file whose content cannot be read shows that the names are found without it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn names_are_those_of_the_children_and_need_no_content() {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("folder")).unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"content").unwrap();
+        std::fs::write(dir.path().join(".cascade"), b"").unwrap();
+        symlink("file", dir.path().join("link")).unwrap();
+        let config = make_config(dir.path().to_str().unwrap(), &[]);
+        let backend = create_backend(&config).unwrap();
+        let children = backend.list_children("/").await.unwrap();
+        let children: BTreeSet<String> = children.into_iter().map(|child| child.name).collect();
+        assert!(children.contains("file"));
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let names = backend.list_names("/").await.unwrap();
+        assert_eq!(names.into_iter().collect::<BTreeSet<_>>(), children);
     }
 
     #[tokio::test]
