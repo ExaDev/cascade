@@ -37,9 +37,9 @@
 //! wasm-pack test --node crates/cascade-p2p-webrtc --features js-test-stub
 //! ```
 //!
-//! ## Why not `cascade_p2p::transport::Transport`
+//! ## Why not `cascade_backend_p2p::transport::Transport`
 //!
-//! The existing `Transport` trait in `cascade-p2p` is built on `tokio` IO and a
+//! The existing `Transport` trait in `cascade-backend-p2p` is built on `tokio` IO and a
 //! native TLS stack, neither of which compiles to `wasm32-unknown-unknown`. The
 //! browser's data channel is callback-driven and single-threaded, a different
 //! shape from the native `recv_frame` / `send_frame` reader-writer split. This

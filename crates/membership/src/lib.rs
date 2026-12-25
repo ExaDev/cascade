@@ -23,7 +23,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use cascade_engine::db::{PeerLink, StateDb};
 use cascade_engine::manage::{DeviceId, PeerMembership};
-use cascade_p2p::identity::PeerCertificate;
+use cascade_engine::p2p::identity::PeerCertificate;
 use wire_mesh_group::{Gate, GroupId, Standing};
 use wire_mesh_invite::verify_device_certificate;
 use wire_mesh_kernel::adapters::SystemClock;

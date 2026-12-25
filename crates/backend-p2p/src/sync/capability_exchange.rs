@@ -13,8 +13,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::protocol::{BepMessage, CapabilityDomain};
 use cascade_engine::manage::{CapabilityAnswers, CapabilityService, CapabilitySession, DeviceId};
-use cascade_p2p::protocol::{BepMessage, CapabilityDomain};
 use tokio::sync::{Mutex, RwLock, mpsc};
 
 use super::SyncEngine;

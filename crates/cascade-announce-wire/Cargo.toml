@@ -1,6 +1,6 @@
 [package]
 name = "cascade-announce-wire"
-description = "Wasm-safe announce/DHT wire types, self-certifying signature primitives, and the HMAC client-auth handshake shared by cascade-p2p, the relay-server, and the announce Worker."
+description = "Wasm-safe candidate and announce/DHT wire types, self-certifying signature primitives, and the HMAC client-auth handshake shared by the P2P backend, the relay-server, and the announce Worker."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
-use cascade_p2p::block::{BlockHash, MAX_BLOCK_SIZE};
+use cascade_engine::p2p::block::{BlockHash, MAX_BLOCK_SIZE};
 use futures_util::stream::{self, Stream, StreamExt};
 use tokio::sync::oneshot;
 use tracing::warn;

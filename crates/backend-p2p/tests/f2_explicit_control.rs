@@ -47,8 +47,8 @@ use cascade_engine::engine::{Engine, EngineConfig, NativeEngine};
 use cascade_engine::manage::{
     Capability, DataAccess, DataAuthority, DeviceId, Scope, token::CapabilityToken,
 };
-use cascade_p2p::identity::DeviceIdentity;
-use cascade_p2p::store::BlockStore;
+use cascade_engine::p2p::identity::DeviceIdentity;
+use cascade_engine::p2p::store::BlockStore;
 use chrono::{DateTime, Utc};
 
 type TempDir = tempfile::TempDir;

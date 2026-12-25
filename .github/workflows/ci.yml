@@ -757,14 +757,10 @@ jobs:
         # string_slice) are scoped out of test code at each crate root — see
         # the comment in the root Cargo.toml's [workspace.lints.clippy].
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Clippy (feature-gated discovery + integration code)
-        # The Clippy step above builds default features only, so the
-        # dht / announce / nat-integration code is never linted there. Lint it
-        # explicitly — once, on Linux, since the gated code compiles the same on
-        # every platform — so a regression in those paths fails CI rather than
-        # only surfacing for whoever happens to build the feature.
+      - name: Clippy (feature-gated integration code)
+        # The Clippy step above builds default features only, so the nat-integration tests are never linted there. Lint them once, on Linux, the only platform they run on.
         if: runner.os == 'Linux'
-        run: cargo clippy -p cascade-p2p --all-targets --features "dht announce nat-integration" -- -D warnings
+        run: cargo clippy -p cascade-backend-p2p --all-targets --features nat-integration -- -D warnings
       - name: Clippy (web and mcp features)
         # The workspace steps build default features only, so the daemon's HTTP API and MCP code in the cascade crate, and the /mcp route, are never linted there.
         if: runner.os == 'Linux'
@@ -926,8 +922,8 @@ jobs:
         # below run as root and deliberately bypass sccache (RUSTC_WRAPPER=)
         # so they never write root-owned files into the runner-owned cache dir.
         run: |
-          cargo test -p cascade-p2p --features nat-integration --test nat_integration --no-run
-          cargo test -p cascade-p2p --features nat-integration --test serverless_rungs --no-run
+          cargo test -p cascade-backend-p2p --features nat-integration --test nat_integration --no-run
+          cargo test -p cascade-backend-p2p --features nat-integration --test serverless_rungs --no-run
       - name: Run NAT integration tests (requires root for CAP_NET_ADMIN)
         # sudo -E forwards the full environment (including PATH so cargo is
         # found) and HOME so the Cargo registry cache is accessible.
@@ -935,7 +931,7 @@ jobs:
         # owned by the runner user and the save step can read it.
         run: |
           sudo -E env "PATH=$PATH" "HOME=$HOME" "RUSTC_WRAPPER=" \
-            cargo test -p cascade-p2p \
+            cargo test -p cascade-backend-p2p \
               --features nat-integration \
               --test nat_integration \
               -- --test-threads=1 --nocapture
@@ -947,7 +943,7 @@ jobs:
         # relay. Both assert a block transfer completes over the expected rung.
         run: |
           sudo -E env "PATH=$PATH" "HOME=$HOME" "RUSTC_WRAPPER=" \
-            cargo test -p cascade-p2p \
+            cargo test -p cascade-backend-p2p \
               --features nat-integration \
               --test serverless_rungs \
               -- --test-threads=1 --nocapture
@@ -1027,18 +1023,13 @@ jobs:
         with:
           key: dht-live
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Clippy the live DHT tests under their feature
-        # The standard workspace clippy job builds default features only, so the
-        # `#[cfg(feature = "dht")]` live_tests module is never linted there. The
-        # "Clippy (feature-gated discovery + integration code)" step in the check
-        # job lints it under `dht` already; re-assert it here, scoped to the same
-        # crate and feature, so this job fails on a lint regression in the live
-        # test code before it spends time bootstrapping a swarm.
-        run: cargo clippy -p cascade-p2p --all-targets --features dht -- -D warnings
+      - name: Clippy the live DHT tests
+        # Scoped to the crate that holds the live tests, so this job fails on a lint regression in them before it spends time bootstrapping a swarm.
+        run: cargo clippy -p cascade-backend-p2p --all-targets -- -D warnings
       - name: Build DHT live test binary
         # Compile up front (without running) so the run step below only has to
         # bootstrap the swarm, not build — keeping the timed run step lean.
-        run: cargo test -p cascade-p2p --features dht --lib discovery::dht::live_tests --no-run
+        run: cargo test -p cascade-backend-p2p --lib discovery::dht::live_tests --no-run
       - name: Run DHT live tests against an ephemeral local testnet
         # The live_tests module is `#[ignore]`'d so the standard offline
         # `cargo test --workspace` stays green; this job opts them in with
@@ -1050,8 +1041,7 @@ jobs:
         # hanging it (each resolve is itself bounded by DHT_RESOLVE_TIMEOUT).
         timeout-minutes: 10
         run: |
-          cargo test -p cascade-p2p \
-            --features dht \
+          cargo test -p cascade-backend-p2p \
             --lib discovery::dht::live_tests \
             -- --ignored --test-threads=1 --nocapture
       - name: sccache stats

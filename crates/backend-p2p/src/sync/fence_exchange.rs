@@ -25,9 +25,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
+use crate::protocol::{BepMessage, CapabilityDomain, FenceMark, MAX_FENCE_MARKS};
 use anyhow::{Context, Result};
 use cascade_engine::commit::{CommitError, Fence, FencingToken};
-use cascade_p2p::protocol::{BepMessage, CapabilityDomain, FenceMark, MAX_FENCE_MARKS};
 use futures_util::future::join_all;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{debug, warn};

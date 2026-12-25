@@ -6,10 +6,10 @@ use std::sync::Arc;
 use super::*;
 use crate::backend::{MountedBackend, NullBackend};
 #[cfg(feature = "p2p")]
+use crate::manage::command::{ManageCommand, ManageResult, ManageScope as WireScope};
+#[cfg(feature = "p2p")]
 use crate::manage::{Capability, ManageDispatch as _};
 use crate::manage::{DeviceId, Grant, Scope};
-#[cfg(feature = "p2p")]
-use cascade_p2p::protocol::{ManageCommand, ManageResult, ManageScope as WireScope};
 
 fn make_test_engine() -> NativeEngine {
     let dir = tempfile::tempdir().unwrap();
@@ -497,7 +497,7 @@ async fn dispatch_pin_outside_granted_scope_is_refused_against_real_engine() {
         matches!(
             result,
             ManageResult::Err {
-                kind: cascade_p2p::protocol::ManageErrorKind::Unauthorised,
+                kind: crate::manage::command::ManageErrorKind::Unauthorised,
                 ..
             }
         ),
@@ -549,7 +549,7 @@ async fn dispatch_unauthorised_pin_makes_no_change_and_audits_denial() {
         matches!(
             result,
             ManageResult::Err {
-                kind: cascade_p2p::protocol::ManageErrorKind::Unauthorised,
+                kind: crate::manage::command::ManageErrorKind::Unauthorised,
                 ..
             }
         ),
@@ -876,7 +876,7 @@ async fn dispatch_grant_add_escalation_is_refused_end_to_end() {
         .dispatch(
             &manager_id(),
             ManageCommand::GrantAdd {
-                grant: cascade_p2p::protocol::ManageGrant {
+                grant: crate::manage::command::ManageGrant {
                     grantee: "SUBORDINATE".to_owned(),
                     capability: "pin:write".to_owned(),
                     scope: WireScope::Folder {
@@ -897,7 +897,7 @@ async fn dispatch_grant_add_escalation_is_refused_end_to_end() {
         matches!(
             result,
             ManageResult::Err {
-                kind: cascade_p2p::protocol::ManageErrorKind::Unauthorised,
+                kind: crate::manage::command::ManageErrorKind::Unauthorised,
                 ..
             }
         ),

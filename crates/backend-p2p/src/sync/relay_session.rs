@@ -4,16 +4,16 @@
 //! the same `impl SyncEngine` surface with full private access.
 
 use super::{
-    Arc, AtomicU64, BepMessage, BlockHash, ByteMeter, CapabilityDomain, ConnectionManager, Context,
-    DeviceId, DiscoveredPeer, Folder, FramedHalfReader, FramedHalfWriter, FramedPeer,
-    FramedSession, HashMap, IndexSession, IndexState, KEEPALIVE_INTERVAL, ManageCommand,
-    ManageErrorKind, ManageResult, ManageScope, Mutex, PROTOCOL_VERSION, Peer, PeerHandle,
-    PunchedTransport, RelayTransport, Result, SESSION_READ_DEADLINE, SessionReaderBoxed,
-    SessionRoute, SessionWriterBoxed, SocketAddr, SyncEngine, SyncPunchAgreement, Transport, debug,
-    gather_local_candidates, info, mpsc, oneshot, peer_relay, unix_timestamp_seconds,
+    Arc, AtomicU64, BepMessage, BlockHash, CapabilityDomain, ConnectionManager, Context, DeviceId,
+    DiscoveredPeer, Folder, FramedHalfReader, FramedHalfWriter, FramedPeer, FramedSession, HashMap,
+    IndexSession, IndexState, KEEPALIVE_INTERVAL, ManageCommand, ManageErrorKind, ManageResult,
+    ManageScope, Mutex, PROTOCOL_VERSION, Peer, PeerHandle, PunchedTransport, RelayTransport,
+    Result, SESSION_READ_DEADLINE, SessionReaderBoxed, SessionRoute, SessionWriterBoxed,
+    SocketAddr, SyncEngine, SyncPunchAgreement, Transport, debug, gather_local_candidates, info,
+    mpsc, oneshot, peer_relay, unix_timestamp_seconds,
 };
+use crate::relay::{RelayClient, meeting_session_id};
 use crate::sealed::SealedTransport;
-use cascade_p2p::relay::{RelayClient, meeting_session_id};
 use std::collections::HashSet;
 use std::sync::PoisonError;
 
@@ -426,7 +426,7 @@ impl SyncEngine {
     /// repeat call for the same device ID overwrites the recorded
     /// address with the latest one — that matches the realistic case
     /// of a peer reconnecting from a new IP. The contact time is
-    /// stamped via [`PeerBook::mark_seen`](cascade_p2p::wan::PeerBook::mark_seen) so subsequent gossip
+    /// stamped via [`PeerBook::mark_seen`](crate::wan::PeerBook::mark_seen) so subsequent gossip
     /// broadcasts can carry an accurate per-peer `last_seen` instead of
     /// falling back to the broadcast time.
     pub(crate) async fn record_peer(&self, device_id: &str, address: SocketAddr) {
@@ -1341,7 +1341,7 @@ impl SyncEngine {
                 // Manager-side routing: deliver stdout/stderr bytes to the
                 // consumer registered for this (peer, session) pair, then ack
                 // so the node's producer honours the backpressure window.
-                let Some(kind) = cascade_p2p::exec_stream::WireStreamKind::from_wire(stream) else {
+                let Some(kind) = crate::exec_stream::WireStreamKind::from_wire(stream) else {
                     debug!(
                         target: "cascade::backend::p2p",
                         peer = %peer_device_id,
@@ -1356,8 +1356,8 @@ impl SyncEngine {
                     let consumers = self.exec_stream_consumers.lock().await;
                     consumers.get(&key).is_some_and(|sender| {
                         sender
-                            .send(cascade_p2p::exec_stream::ExecStreamEvent::Output(
-                                cascade_p2p::exec_stream::ExecStreamFrame {
+                            .send(crate::exec_stream::ExecStreamEvent::Output(
+                                crate::exec_stream::ExecStreamFrame {
                                     session,
                                     stream: kind,
                                     bytes: bytes.clone(),
@@ -1385,7 +1385,7 @@ impl SyncEngine {
                 let _ = outbound.send(BepMessage::ExecStreamAck {
                     session,
                     ack_seq: seq,
-                    window: cascade_p2p::exec_stream::DEFAULT_CREDIT_WINDOW,
+                    window: crate::exec_stream::DEFAULT_CREDIT_WINDOW,
                 });
                 Ok(())
             }
@@ -1437,10 +1437,7 @@ impl SyncEngine {
                     let consumers = self.exec_stream_consumers.lock().await;
                     consumers.get(&key).is_some_and(|sender| {
                         sender
-                            .send(cascade_p2p::exec_stream::ExecStreamEvent::Exited {
-                                code,
-                                signal,
-                            })
+                            .send(crate::exec_stream::ExecStreamEvent::Exited { code, signal })
                             .is_ok()
                     })
                 };

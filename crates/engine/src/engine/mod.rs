@@ -74,7 +74,7 @@ pub struct EngineConfig {
     /// case where a cloud-backed node also wants block sharing with a specific
     /// reach.
     #[cfg(feature = "p2p")]
-    pub p2p_posture: Option<cascade_p2p::DiscoveryReach>,
+    pub p2p_posture: Option<crate::p2p::DiscoveryReach>,
     /// Relay endpoint addresses for WAN NAT traversal of the optimisation-layer P2P.
     ///
     /// Each entry is a resolved `host:port` of a `cascade-relay` server. Empty
@@ -275,7 +275,7 @@ impl Engine<TokioRuntimeHandle, NativeClock> {
                     .unwrap_or_else(|| Path::new("."))
                     .join("p2p")
             });
-            let p2p_engine = cascade_p2p::P2pEngine::new(&p2p_dir)?;
+            let p2p_engine = crate::p2p::P2pEngine::new(&p2p_dir)?;
             info!(device_id = %p2p_engine.device_id(), "P2P engine initialised");
             let bridge_config = crate::p2p_bridge::P2pBridgeConfig {
                 posture: config.p2p_posture,
@@ -979,7 +979,7 @@ impl<R: RuntimeHandle, C: Clock> Engine<R, C> {
     /// which case the node has no device identity to sign or verify against.
     #[must_use]
     #[cfg(feature = "p2p")]
-    pub fn device_identity(&self) -> Option<&cascade_p2p::identity::DeviceIdentity> {
+    pub fn device_identity(&self) -> Option<&crate::p2p::identity::DeviceIdentity> {
         self.p2p.as_ref().map(|bridge| bridge.engine().identity())
     }
 

@@ -373,7 +373,10 @@ fn resolve_p2p_bridge_config_parses_public_posture_and_relay() {
     })
     .unwrap();
     assert!(cfg.enable_p2p);
-    assert_eq!(cfg.posture, Some(cascade_p2p::DiscoveryReach::Public));
+    assert_eq!(
+        cfg.posture,
+        Some(cascade_engine::p2p::DiscoveryReach::Public)
+    );
     assert_eq!(cfg.relay_endpoints.len(), 1);
     assert!(cfg.relay_shared_secret.is_some());
 }
@@ -388,7 +391,10 @@ fn resolve_p2p_bridge_config_parses_lan_only_posture() {
         relay_shared_secret: None,
     })
     .unwrap();
-    assert_eq!(cfg.posture, Some(cascade_p2p::DiscoveryReach::LanOnly));
+    assert_eq!(
+        cfg.posture,
+        Some(cascade_engine::p2p::DiscoveryReach::LanOnly)
+    );
     assert!(cfg.relay_endpoints.is_empty());
 }
 
@@ -402,7 +408,10 @@ fn resolve_p2p_bridge_config_parses_private_posture() {
         relay_shared_secret: None,
     })
     .unwrap();
-    assert_eq!(cfg.posture, Some(cascade_p2p::DiscoveryReach::Private));
+    assert_eq!(
+        cfg.posture,
+        Some(cascade_engine::p2p::DiscoveryReach::Private)
+    );
 }
 
 #[test]

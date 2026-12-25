@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use cascade_engine::holdings::{
     BlockHolder, HoldState, HolderBlocks, PeerHoldings, PeerQueryError, StorageBudget,
 };
-use cascade_p2p::block::BlockHash;
+use cascade_engine::p2p::block::BlockHash;
 use futures_util::StreamExt;
 
 use crate::P2pBackend;

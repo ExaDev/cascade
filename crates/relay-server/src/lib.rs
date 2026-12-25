@@ -41,6 +41,7 @@ pub mod metrics;
 pub mod pipe;
 pub mod server;
 pub mod session;
+pub mod shuttle;
 
 pub use config::RelayConfig;
 pub use server::run_relay;

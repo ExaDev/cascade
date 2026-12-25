@@ -1,4 +1,3 @@
-#![cfg(feature = "exec")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -24,14 +23,14 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use cascade_exec::{ExecProvider, ExecSessionId, LocalExecProvider, ProcSpec};
-use cascade_p2p::exec_stream::{
+use cascade_backend_p2p::exec_stream::{
     DEFAULT_CREDIT_WINDOW, ExecStreamConsumer, ExecStreamCredit, ExecStreamSink,
     pump_session_output, run_exec_stream_loop,
 };
-use cascade_p2p::framed::{FramedSession, SessionWriter};
-use cascade_p2p::protocol::BepMessage;
-use cascade_p2p::transport::{Transport, TransportReader, TransportWriter};
+use cascade_backend_p2p::framed::{FramedSession, SessionWriter};
+use cascade_backend_p2p::protocol::BepMessage;
+use cascade_backend_p2p::transport::{Transport, TransportReader, TransportWriter};
+use cascade_exec::{ExecProvider, ExecSessionId, LocalExecProvider, ProcSpec};
 use tokio::sync::{Mutex, mpsc};
 
 // ── In-memory channel transport (test double for a real peer link) ──

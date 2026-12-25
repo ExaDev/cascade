@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use cascade_engine::db::StateDb;
 use cascade_engine::manage::{DeviceId, PeerMembership as _};
+use cascade_engine::p2p::identity::DeviceIdentity;
 use cascade_membership::{Import, Membership, MembershipError};
-use cascade_p2p::identity::DeviceIdentity;
 use pool::{ManualClock, Pool, WINDOW};
 use wire_mesh_invite::{device_certificate_id, issue_device_certificate};
 use wire_mesh_kernel::adapters::NodeIdentity;

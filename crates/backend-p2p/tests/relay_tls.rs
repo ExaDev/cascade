@@ -8,8 +8,8 @@
     clippy::string_slice
 )]
 
-use cascade_p2p::discovery::announce::SHARED_SECRET_LEN;
-use cascade_p2p::relay::RelayClient;
+use cascade_backend_p2p::discovery::announce::SHARED_SECRET_LEN;
+use cascade_backend_p2p::relay::RelayClient;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 

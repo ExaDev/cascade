@@ -35,7 +35,7 @@ struct FakeStore {
     /// tokens issued for token-verify tests, and `manage_node_device_id`
     /// reports its derived device id, so a presented token's chain roots in
     /// the same identity that signed it.
-    node_identity: cascade_p2p::identity::DeviceIdentity,
+    node_identity: crate::p2p::identity::DeviceIdentity,
     /// The revoked token ids the verify path consults.
     revoked: std::collections::HashSet<String>,
     /// Live exec sessions addressable by id, so `exec_session_scope` can
@@ -49,7 +49,7 @@ impl FakeStore {
             grants,
             stored: Vec::new(),
             audit: Mutex::new(Vec::new()),
-            node_identity: cascade_p2p::identity::DeviceIdentity::generate()
+            node_identity: crate::p2p::identity::DeviceIdentity::generate()
                 .expect("generate node identity"),
             revoked: std::collections::HashSet::new(),
             exec_sessions: Vec::new(),
@@ -65,7 +65,7 @@ impl FakeStore {
 
     /// Build a store whose node identity is a specific [`DeviceIdentity`], so a
     /// delegation chain rooted in that identity verifies against this store.
-    fn with_node_identity(node_identity: cascade_p2p::identity::DeviceIdentity) -> Self {
+    fn with_node_identity(node_identity: crate::p2p::identity::DeviceIdentity) -> Self {
         Self {
             grants: Vec::new(),
             stored: Vec::new(),
@@ -1503,7 +1503,7 @@ async fn token_signed_by_another_node_is_refused() {
     let executor = FakeExecutor::default();
     // A different node, with its own identity and certificate, signs the
     // token. Its root issuer is not this node, so verification rejects it.
-    let other_node = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
+    let other_node = crate::p2p::identity::DeviceIdentity::generate().unwrap();
     let foreign = CapabilityToken::issue(
         "tok-foreign",
         &other_node,
@@ -2186,9 +2186,9 @@ async fn delegated_exec_token_cannot_widen_scope() {
     // widens the scope (/work -> /) is refused at mint, so a widened token can
     // never exist to present. The narrowed child authorises only within its
     // narrowed scope.
-    let node = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
-    let delegator = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
-    let sub = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
+    let node = crate::p2p::identity::DeviceIdentity::generate().unwrap();
+    let delegator = crate::p2p::identity::DeviceIdentity::generate().unwrap();
+    let sub = crate::p2p::identity::DeviceIdentity::generate().unwrap();
     let delegator_id = DeviceId::new(delegator.device_id.clone());
     let sub_id = DeviceId::new(sub.device_id.clone());
 

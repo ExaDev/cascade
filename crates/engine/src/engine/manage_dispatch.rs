@@ -10,7 +10,7 @@
 //! With the `p2p` feature enabled, the engine implements
 //! [`ManageGrantStore`](crate::manage::ManageGrantStore),
 //! [`ManageCommandExecutor`](crate::manage::ManageCommandExecutor), and
-//! the `ManageDispatch` trait from the `cascade_p2p` protocol module.
+//! the [`ManageDispatch`](crate::manage::ManageDispatch) trait.
 
 use std::collections::HashSet;
 
@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 #[cfg(feature = "p2p")]
-use cascade_p2p::protocol::{ManageCommand, ManageResult, ManageScope as WireScope};
+use crate::manage::command::{ManageCommand, ManageResult, ManageScope as WireScope};
 
 use super::Engine;
 use crate::db::AuditEntry;
@@ -150,7 +150,7 @@ impl<R: RuntimeHandle, C: Clock> crate::manage::ManageCommandExecutor for Engine
 
     async fn manage_config_push(
         &self,
-        format: cascade_p2p::protocol::ManageConfigFormat,
+        format: crate::manage::command::ManageConfigFormat,
         folder: &str,
         body: &str,
     ) -> Result<String> {

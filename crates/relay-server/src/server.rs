@@ -28,7 +28,7 @@ use crate::metrics::Counters;
 use crate::session::{RegisterOutcome, SessionRegistry};
 
 /// Path prefix the relay accepts. Mirrors the existing client in
-/// [`cascade-p2p`](../../../p2p/src/relay.rs).
+/// `cascade-backend-p2p`'s `relay` module.
 pub const RELAY_JOIN_PATH: &str = "/join/";
 
 /// Handle returned by [`spawn`]. Drop to stop the server.

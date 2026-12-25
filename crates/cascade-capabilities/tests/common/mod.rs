@@ -7,11 +7,11 @@
 )]
 
 use cascade_capabilities::{Caller, Node, OwnerIdentity, Ports, id, registry};
+use cascade_engine::p2p::identity::DeviceIdentity;
 use cascade_engine::{
     db::StateDb,
     manage::{Capability, DeviceId, Grant, Scope},
 };
-use cascade_p2p::identity::DeviceIdentity;
 use herald::{Context, DispatchError, Outcome, Request, Resource, cancellation};
 use serde_json::Value;
 use std::{

@@ -42,7 +42,7 @@ crates/cascade-web-api/
 ```
 
 Dependencies: `axum`, `tower-http`, `serde`, `serde_json`, `tokio`,
-`chrono`, `cascade-engine`, `cascade-p2p`, `tracing`, `tracing-subscriber`,
+`chrono`, `cascade-engine`, `tracing`, `tracing-subscriber`,
 `thiserror`. The daemon crate adds a feature-gated dependency so `axum`
 does not pull in when the operator never asks for `--web`.
 

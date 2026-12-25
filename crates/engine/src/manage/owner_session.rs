@@ -2,7 +2,7 @@
 //!
 //! An owner session is the one session class that may mint any capability token and revoke any token, so it follows only from evidence that the caller controls the node: a pairing code the node's CLI printed, the shared secret the node's CLI printed, or a device code the node's CLI (or an existing owner session) approved. Each login mints a root token this node signs and records it in the owner-session registry; [`is_owner_session`] is the only test for the class. A token's claims alone never make an owner: every token the node signs names the node as its issuer, and a peer can name any bearer in a delegation.
 
-use cascade_p2p::identity::DeviceIdentity;
+use crate::p2p::identity::DeviceIdentity;
 use chrono::{DateTime, Duration, Utc};
 use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD, HEXLOWER};
 use ring::rand::{SecureRandom, SystemRandom};

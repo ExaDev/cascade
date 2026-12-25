@@ -52,10 +52,7 @@
 //! over that contract, so its [`Discovery`] behaviour — the device-id-to-key
 //! mapping, the candidate (de)serialisation, the dedupe-on-read — is exercised
 //! against an in-memory node in tests without touching the network. The live
-//! node, `MainlineDht`, wraps the maintained `mainline` crate and lives behind
-//! the `dht` cargo feature, exactly as the announce-server HTTP client lives
-//! behind `announce`: the contract, the resolver, and the key mapping are
-//! always compiled; only the network-facing backend is gated.
+//! node, `MainlineDht`, wraps the maintained `mainline` crate.
 //!
 //! The stored value is the same self-certifying [`SignedCandidates`] envelope
 //! the announce server carries: the announcing device signs its candidate set,
@@ -81,8 +78,8 @@ pub use cascade_announce_wire::seed::{DHT_KEY_LEN, DhtKey, signing_key_for_seed}
 use super::Discovery;
 use super::announce::WireCandidate;
 use super::signing::{self, SignedCandidates};
-use crate::candidate::Candidate;
 use crate::traversal::{Clock, SystemClock};
+use cascade_announce_wire::candidate::Candidate;
 
 // `DhtKey`, `DHT_KEY_LEN`, the device-id → BEP44 seed derivation, and the
 // seed→keypair construction (`signing_key_for_seed`) are owned by the wasm-safe
@@ -419,10 +416,8 @@ impl<N: DhtNode> Discovery for DhtDiscovery<N> {
     }
 }
 
-#[cfg(feature = "dht")]
 pub use live::{DEFAULT_DHT_BOOTSTRAP_NODES, MainlineDht};
 
-#[cfg(feature = "dht")]
 mod live {
     use std::net::SocketAddr;
 
@@ -674,8 +669,8 @@ mod tests {
 
     use tokio::sync::Mutex;
 
-    use crate::candidate::CandidateKind;
     use crate::traversal::Clock;
+    use cascade_announce_wire::candidate::CandidateKind;
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
@@ -1056,9 +1051,9 @@ mod tests {
 /// store-and-fetch and republish-supersession paths the offline `MockDht` tests
 /// cannot, but because they bind UDP and bootstrap a swarm they are
 /// `#[ignore]`'d so the standard offline `cargo test` run stays green. Run them
-/// explicitly with `cargo test -p cascade-p2p --features dht -- --ignored`; the
+/// explicitly with `cargo test -p cascade-backend-p2p --lib discovery::dht::live_tests -- --ignored`; the
 /// `DHT live tests (local mainline testnet)` CI job runs exactly this.
-#[cfg(all(test, feature = "dht"))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod live_tests {
     use std::net::SocketAddr;
@@ -1066,8 +1061,8 @@ mod live_tests {
     use mainline::Testnet;
 
     use super::{DhtDiscovery, MainlineDht};
-    use crate::candidate::{Candidate, CandidateKind};
     use crate::discovery::Discovery;
+    use cascade_announce_wire::candidate::{Candidate, CandidateKind};
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))

@@ -158,12 +158,12 @@ fn folder_id(node: &Node, name: &str) -> Result<String, Failure> {
     };
     known
         .iter()
-        .find(|id| cascade_p2p::folder_id::name_of_folder_id(id) == Some(name))
+        .find(|id| cascade_engine::p2p::folder_id::name_of_folder_id(id) == Some(name))
         .cloned()
         .ok_or_else(|| {
             let names: Vec<&str> = known
                 .iter()
-                .filter_map(|id| cascade_p2p::folder_id::name_of_folder_id(id))
+                .filter_map(|id| cascade_engine::p2p::folder_id::name_of_folder_id(id))
                 .collect();
             refused(
                 "not_found",
@@ -325,7 +325,8 @@ async fn share_list(node: Arc<Node>, value: Value) -> Result<Value, Failure> {
                 };
                 Some(Share {
                     peer,
-                    folder: cascade_p2p::folder_id::name_of_folder_id(&scope).map(str::to_owned),
+                    folder: cascade_engine::p2p::folder_id::name_of_folder_id(&scope)
+                        .map(str::to_owned),
                     scope,
                     posture: posture.label().to_owned(),
                 })

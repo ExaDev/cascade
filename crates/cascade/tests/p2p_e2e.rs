@@ -11,9 +11,9 @@
 //! and verify the second engine can reassemble the data.
 
 use cascade_engine::db::StateDb;
+use cascade_engine::p2p::P2pEngine;
 use cascade_engine::p2p_bridge::P2pBridge;
 use cascade_engine::types::{FileEntry, ItemId};
-use cascade_p2p::P2pEngine;
 use std::sync::Arc;
 
 /// 128 KB block size — matches the P2P engine's default for files under 250 MB.

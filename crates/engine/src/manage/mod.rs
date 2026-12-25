@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "p2p")]
 pub mod capability;
 #[cfg(feature = "p2p")]
+pub mod command;
+#[cfg(feature = "p2p")]
 pub mod dispatch;
 #[cfg(feature = "p2p")]
 pub mod membership;
@@ -49,7 +51,7 @@ pub use token::{
 /// A device identity — the principal of the management plane.
 ///
 /// This is the base32-encoded SHA-256 of a device's TLS certificate, the same
-/// identity used by the P2P data plane (see `cascade_p2p::identity`). It is
+/// identity used by the P2P data plane (see `crate::p2p::identity`). It is
 /// kept as a distinct newtype so a device ID can never be confused with an
 /// arbitrary string at a call site.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

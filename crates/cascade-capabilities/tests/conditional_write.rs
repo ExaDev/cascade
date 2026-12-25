@@ -160,8 +160,8 @@ async fn racing_conditional_writes_on_a_p2p_backend() {
     let folder = Served::new("p2p", |dir| {
         Arc::new(
             cascade_backend_p2p::P2pBackend::open(cascade_backend_p2p::P2pBackendConfig {
-                instance_id: cascade_p2p::folder_id::folder_id_for("shared"),
-                folder_id: cascade_p2p::folder_id::folder_id_for("shared"),
+                instance_id: cascade_engine::p2p::folder_id::folder_id_for("shared"),
+                folder_id: cascade_engine::p2p::folder_id::folder_id_for("shared"),
                 display_name: "shared".into(),
                 index_path: dir.join("index.db"),
                 block_store_root: dir.join("blocks"),

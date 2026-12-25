@@ -9,7 +9,6 @@ license.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 cascade-engine = { path = "../engine" }
-cascade-p2p = { path = "../p2p" }
 cascade-private-fs = { path = "../private-fs" }
 chrono.workspace = true
 thiserror.workspace = true

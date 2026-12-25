@@ -261,7 +261,7 @@ fn test_audit_is_append_only_and_ordered() {
 fn sample_token() -> CapabilityToken {
     // The store only persists and reloads token JSON, so any validly-signed
     // token serves. Sign with a freshly generated node identity.
-    let node = cascade_p2p::identity::DeviceIdentity::generate().unwrap();
+    let node = crate::p2p::identity::DeviceIdentity::generate().unwrap();
     CapabilityToken::issue(
         "tok-store-1",
         &node,

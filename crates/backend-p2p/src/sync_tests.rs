@@ -5,9 +5,9 @@
 
 use super::merge::incoming_wins_conflict;
 use super::*;
-use cascade_p2p::framed::MAX_FRAME_BODY;
-use cascade_p2p::identity::DeviceIdentity;
-use cascade_p2p::protocol::encode_message;
+use crate::framed::MAX_FRAME_BODY;
+use crate::protocol::encode_message;
+use cascade_engine::p2p::identity::DeviceIdentity;
 use tempfile::tempdir;
 
 fn make_engine(folder_id: &str) -> (tempfile::TempDir, SyncEngine) {
@@ -981,7 +981,7 @@ async fn a_write_waits_for_an_atomic_decision_in_progress() {
 #[tokio::test]
 async fn a_conflict_whose_merged_vector_is_too_long_keeps_the_local_row() {
     let (_dir, engine) = make_engine("f");
-    let full: Vec<(u64, u64)> = (0..u64::from(cascade_p2p::protocol::MAX_VERSION_COUNTERS))
+    let full: Vec<(u64, u64)> = (0..u64::from(crate::protocol::MAX_VERSION_COUNTERS))
         .map(|id| (id, 1))
         .collect();
     seed_doc(&engine, 100, full.clone(), 1).await;
@@ -1308,8 +1308,8 @@ async fn gossip_introduced_peers_broadcast_with_zero_last_seen() {
         let mut book = engine.peer_book.write().await;
         // Simulate a peer learned solely through gossip — never
         // confirmed reachable by us.
-        let message = cascade_p2p::wan::GossipMessage {
-            peers: vec![cascade_p2p::wan::GossipPeer {
+        let message = crate::wan::GossipMessage {
+            peers: vec![crate::wan::GossipPeer {
                 device_id: "DEVICE-C".to_string(),
                 addresses: vec!["127.0.0.1:22002".parse().unwrap()],
             }],
@@ -2500,7 +2500,7 @@ fn decide_connectivity_chooses_relay_when_both_symmetric_with_relay() {
     // Symmetric ↔ Symmetric is doomed for direct punch — the table
     // routes through Relay when one is configured. Without a
     // relay, falls back to a best-effort punch (covered by the
-    // upstream `cascade_p2p::traversal` tests).
+    // upstream `crate::traversal` tests).
     let relay: SocketAddr = "198.51.100.7:3478".parse().unwrap();
     let strategy = decide_connectivity(NatType::Symmetric, NatType::Symmetric, &[], &[], &[relay]);
     assert_eq!(
@@ -3690,7 +3690,7 @@ async fn heterogeneous_exec_capability_is_negotiated() {
 /// signal. This is the manager-side half of the exit-code propagation chain.
 #[tokio::test]
 async fn handle_message_routes_exec_exit_to_consumer() {
-    use cascade_p2p::exec_stream::ExecStreamEvent;
+    use crate::exec_stream::ExecStreamEvent;
 
     let (_dir, engine) = make_engine("test");
 
@@ -3905,8 +3905,8 @@ async fn a_silent_peer_session_ends_within_the_read_deadline() {
 
 // ── Fence exchange ──
 
-fn mark(scope: &str, token: Option<u64>) -> cascade_p2p::protocol::FenceMark {
-    cascade_p2p::protocol::FenceMark {
+fn mark(scope: &str, token: Option<u64>) -> crate::protocol::FenceMark {
+    crate::protocol::FenceMark {
         scope: scope.into(),
         token,
     }

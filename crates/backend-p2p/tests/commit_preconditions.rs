@@ -457,7 +457,7 @@ async fn a_block_size_over_the_frame_limit_is_refused() {
     let error = node
         .backend
         .commit(&Commit {
-            block_size: Some(cascade_p2p::block::MAX_BLOCK_SIZE + 1),
+            block_size: Some(cascade_engine::p2p::block::MAX_BLOCK_SIZE + 1),
             ..commit("doc.txt", b"x", Precondition::CreateIfAbsent)
         })
         .await

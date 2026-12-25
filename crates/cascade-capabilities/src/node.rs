@@ -2,12 +2,12 @@
 
 use crate::{Declaration, query, schema};
 use cascade_engine::engine::NativeEngine;
+use cascade_engine::p2p::identity::DeviceIdentity;
 use cascade_engine::{
     db::{AuditEntry, StateDb},
     manage::{DeviceId, Grant, PeerMembership as _},
 };
 use cascade_membership::Membership;
-use cascade_p2p::identity::DeviceIdentity;
 use herald::{Cancellation, Contract, Handler, Outcome, PortFuture, Request};
 use schemars::JsonSchema;
 use serde::Serialize;

@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
 
-use crate::candidate::Candidate;
+use cascade_announce_wire::candidate::Candidate;
 
 /// Detected `NAT` classification for one peer.
 ///
@@ -727,7 +727,7 @@ impl PunchTransport for UdpPunchTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::candidate::{Candidate, CandidateKind};
+    use cascade_announce_wire::candidate::{Candidate, CandidateKind};
     use std::net::{IpAddr, Ipv4Addr};
 
     fn addr(port: u16) -> SocketAddr {

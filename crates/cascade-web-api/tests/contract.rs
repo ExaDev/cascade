@@ -20,7 +20,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use cascade_engine::engine::{Engine, EngineConfig};
 use cascade_engine::manage::{Capability, CapabilityToken, DeviceId, Scope};
-use cascade_p2p::identity::DeviceIdentity;
+use cascade_engine::p2p::identity::DeviceIdentity;
 use cascade_web_api::auth::BEARER_DEVICE_HEADER;
 use cascade_web_api::request_id::{REQUEST_ID_HEADER, is_valid_request_id};
 use cascade_web_api::state::{AppState, BindConfig, NodeIdentity, Readiness};

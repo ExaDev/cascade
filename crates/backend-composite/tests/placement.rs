@@ -391,7 +391,7 @@ async fn a_cold_cache_streams_only_the_blocks_it_reads() {
         .await
         .unwrap();
     assert_eq!(read.len(), READ as usize);
-    let block = u64::from(cascade_p2p::block::block_size_for_file(LEN as u64));
+    let block = u64::from(cascade_engine::p2p::block::block_size_for_file(LEN as u64));
     let holdings = cache.path_holdings(Path::new(&path)).await.unwrap();
     let stored = holdings.holders[0].held_blocks * block;
     let wire = mesh.link_bytes(0, 1) - before;

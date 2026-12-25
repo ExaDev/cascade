@@ -10,7 +10,7 @@ use crate::{
     schema::Failure,
 };
 use cascade_engine::manage::ManageCommandExecutor;
-use cascade_p2p::protocol::ManageConfigFormat;
+use cascade_engine::manage::command::ManageConfigFormat;
 use herald::Contract;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

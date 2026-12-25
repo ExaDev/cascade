@@ -4,12 +4,12 @@
 //! Cloudflare Worker that hosts the same HTTP contract on soft state) shares a
 //! small set of types and crypto primitives that must compile identically on the
 //! native targets *and* on `wasm32-unknown-unknown`. This crate is that shared
-//! core, deliberately free of the connectivity stack (`cascade-p2p`), tokio,
-//! rustls, and reqwest so it builds clean for a Worker:
+//! core, deliberately free of the connectivity stack (`cascade-backend-p2p`),
+//! tokio, rustls, and reqwest so it builds clean for a Worker:
 //!
-//! - [`candidate::WireCandidate`] — the JSON-serialisable projection of one
-//!   reachable address. `cascade-p2p` owns the `From<Candidate>` and
-//!   `to_candidate` conversions; this crate owns the wire shape.
+//! - [`candidate::Candidate`] — one address a device may be reached at, with
+//!   its kind and priority, and [`candidate::WireCandidate`], its
+//!   JSON-serialisable projection.
 //! - [`seed`] — the device-id → BEP44 ed25519 seed derivation and the single
 //!   seed→keypair construction, shared by the announce and DHT signing paths.
 //! - [`signing::SignedCandidates`] — the self-certifying envelope and its
@@ -32,7 +32,7 @@ pub mod seed;
 pub mod signing;
 pub mod wire;
 
-pub use candidate::WireCandidate;
+pub use candidate::{Candidate, CandidateKind, WireCandidate};
 pub use seed::{DhtKey, keypair_for_device, signing_key_for_seed, verifying_key_for_device};
 pub use signing::{SignedCandidates, VerifyError};
 pub use wire::{AnnounceRequest, LookupResponse, MAX_ANNOUNCE_CANDIDATES};

@@ -309,7 +309,7 @@ pub(super) fn entry_from_file_info(file: &FileInfo, version: Vec<(u64, u64)>) ->
     IndexEntry {
         // A peer sends the block size its content is split into; the
         // size-adaptive one is stored as `None`, the same as a local row.
-        block_size: (file.block_size != cascade_p2p::block::block_size_for_file(file.size))
+        block_size: (file.block_size != cascade_engine::p2p::block::block_size_for_file(file.size))
             .then_some(file.block_size),
         path: file.name.clone(),
         is_dir: false,

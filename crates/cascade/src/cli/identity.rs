@@ -10,7 +10,7 @@ use cascade_node_config::CascadeConfig;
 /// The local node owner's full device identity, certificate and private key, read from the first configured P2P backend (the device-wide identity the data plane also uses) for the node whose files are in `config_dir`. A node without a P2P backend has no identity, so this fails rather than inventing one.
 pub(super) fn resolve_owner_identity(
     config_dir: &Path,
-) -> Result<cascade_p2p::identity::DeviceIdentity> {
+) -> Result<cascade_engine::p2p::identity::DeviceIdentity> {
     let main_config_path = config_dir.join("config.toml");
     let main_config: CascadeConfig = if main_config_path.exists() {
         let raw = std::fs::read_to_string(&main_config_path)

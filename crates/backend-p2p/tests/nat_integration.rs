@@ -123,7 +123,7 @@ fn run_peer_subprocess(role: &str) {
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     rt.block_on(async {
-        let connection = cascade_p2p::relay::RelayClient::connect_with_secret(
+        let connection = cascade_backend_p2p::relay::RelayClient::connect_with_secret(
             &relay_url, session_id, device_id, &secret,
         )
         .await

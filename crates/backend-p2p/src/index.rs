@@ -120,7 +120,7 @@ pub struct IndexEntry {
     pub version: Vec<(u64, u64)>,
     /// The block size the content was split into, when a scope policy chose
     /// it. `None` means the block store's size-adaptive choice for `size`
-    /// ([`cascade_p2p::block::block_size_for_file`]), which every row written
+    /// ([`cascade_engine::p2p::block::block_size_for_file`]), which every row written
     /// before per-scope block sizes existed used.
     pub block_size: Option<u32>,
 }
@@ -130,7 +130,7 @@ impl IndexEntry {
     #[must_use]
     pub fn effective_block_size(&self) -> u32 {
         self.block_size
-            .unwrap_or_else(|| cascade_p2p::block::block_size_for_file(self.size))
+            .unwrap_or_else(|| cascade_engine::p2p::block::block_size_for_file(self.size))
     }
 }
 
@@ -1021,7 +1021,7 @@ impl FolderIndex {
     }
 
     /// What this index holds of `peer_device_id`'s index: the id of that
-    /// index and the highest [`FileInfo::sequence`](cascade_p2p::protocol::FileInfo::sequence)
+    /// index and the highest [`FileInfo::sequence`](crate::protocol::FileInfo::sequence)
     /// received from it. Both are zero for a peer never heard from, and the
     /// id is zero for a peer recorded before index ids existed.
     pub fn peer_index(&self, peer_device_id: &str) -> Result<PeerIndex> {

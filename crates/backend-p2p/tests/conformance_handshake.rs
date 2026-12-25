@@ -14,7 +14,7 @@
 //! is usable only when both ends advertise it, and a frame for a domain the peer
 //! did not advertise is refused rather than honoured.
 
-use cascade_p2p::protocol::{CapabilityDomain, negotiate_domains};
+use cascade_backend_p2p::protocol::{CapabilityDomain, negotiate_domains};
 
 /// Parse a list of domain wire identifiers, failing loudly on an unknown one so
 /// a malformed vector is a test failure rather than a silent drop.
