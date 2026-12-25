@@ -1034,6 +1034,12 @@ impl SyncEngine {
     /// How a session through a relay may look for a direct path now: with the configured STUN servers and the volunteering peers, each of which answers STUN at the port it offers.
     pub(crate) async fn direct_paths(&self) -> Option<HolePunchConfig> {
         let mut direct_paths = self.direct_paths.clone()?;
+        // A node listening on loopback is reached from loopback only, so its paths bind no other interface either.
+        if let Some(listening) = self.local_listen_addr().await
+            && listening.ip().is_loopback()
+        {
+            direct_paths.bind = SocketAddr::new(listening.ip(), 0);
+        }
         let volunteers = self.peer_relays().await;
         let offered = volunteers.iter().flat_map(|relay| &relay.addresses);
         direct_paths

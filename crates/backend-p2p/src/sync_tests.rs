@@ -15,7 +15,13 @@ fn make_engine(folder_id: &str) -> (tempfile::TempDir, SyncEngine) {
     let index = Arc::new(FolderIndex::open(&dir.path().join("idx.db")).unwrap());
     let blocks = Arc::new(BlockStore::new(&dir.path().join("blocks")).unwrap());
     let identity = DeviceIdentity::generate().unwrap();
-    let engine = SyncEngine::new(folder_id.to_string(), index, blocks, identity);
+    // Direct paths stay on loopback: a test binary that binds another interface raises a firewall alert.
+    let engine = SyncEngine::new(folder_id.to_string(), index, blocks, identity).with_direct_paths(
+        Some(HolePunchConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            stun_servers: Vec::new(),
+        }),
+    );
     (dir, engine)
 }
 

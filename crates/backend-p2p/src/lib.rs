@@ -716,7 +716,7 @@ impl P2pBackend {
                 // unreachable resolver cannot stall this worker, mirroring
                 // `resolve_first`'s off-thread DNS.
                 let bootstrap = cfg_dht.bootstrap_nodes.clone();
-                match open_dht_off_thread(bootstrap).await {
+                match open_dht_off_thread(bootstrap, cfg_listen_addr).await {
                     Ok(node) => {
                         let source = crate::discovery::DhtDiscovery::new(node);
                         discovery.register(Box::new(source.clone()));
@@ -1020,7 +1020,7 @@ impl P2pBackend {
             // on DNS. See `open_dht_off_thread`. The DHT is posture-gated by the
             // `permits_global_directory()` check above, not by config presence.
             let bootstrap = self.cfg.dht.bootstrap_nodes.clone();
-            match open_dht_off_thread(bootstrap).await {
+            match open_dht_off_thread(bootstrap, self.cfg.listen_addr).await {
                 Ok(node) => {
                     discovery.register(Box::new(crate::discovery::DhtDiscovery::new(node)));
                 }
@@ -1756,10 +1756,17 @@ async fn resolve_first(raw: &str) -> Result<std::net::SocketAddr> {
 /// [`resolve_first`]'s DNS does.
 async fn open_dht_off_thread(
     bootstrap_nodes: Vec<std::net::SocketAddr>,
+    listen_addr: Option<std::net::SocketAddr>,
 ) -> Result<crate::discovery::MainlineDht> {
-    tokio::task::spawn_blocking(move || crate::discovery::MainlineDht::open(&bootstrap_nodes))
-        .await
-        .context("DHT open task panicked")?
+    tokio::task::spawn_blocking(move || {
+        if on_the_lan(listen_addr) {
+            crate::discovery::MainlineDht::open(&bootstrap_nodes)
+        } else {
+            crate::discovery::MainlineDht::open_on(&bootstrap_nodes, std::net::Ipv4Addr::LOCALHOST)
+        }
+    })
+    .await
+    .context("DHT open task panicked")?
 }
 
 /// Local preference for the single LAN host candidate this device
