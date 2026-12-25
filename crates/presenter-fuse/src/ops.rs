@@ -1,14 +1,15 @@
 //! FUSE filesystem operations.
 //!
-//! On Linux, translates FUSE callbacks into VFS queries via the engine protocol.
-//! On other platforms, provides compile-time stubs.
+//! Answers the requests of a mount from the VFS tree, whichever transport carries them.
 
 use cascade_engine::types::{DirEntry, FileEntry, ItemId, VfsItem};
 use cascade_engine::vfs::VfsTree;
 
-use crate::inode::{InodeMap, ROOT_PATH};
+use crate::inode::{InodeMap, ROOT_INODE, ROOT_PATH};
+use crate::node_fs::{FsError, FsResult, NodeAttr, NodeEntry, NodeFs, S_IFDIR, S_IFREG, Timestamp};
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -147,23 +148,23 @@ impl FileAttr {
 /// reports 0.
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn current_gid() -> u32 {
+pub(crate) fn current_gid() -> u32 {
     unsafe { libc::getgid() }
 }
 
 #[cfg(not(unix))]
-const fn current_uid() -> u32 {
+pub(crate) const fn current_uid() -> u32 {
     0
 }
 
 #[cfg(not(unix))]
-const fn current_gid() -> u32 {
+pub(crate) const fn current_gid() -> u32 {
     0
 }
 
@@ -406,381 +407,97 @@ impl FuseOps {
     }
 }
 
-// --- Linux: implement fuser::Filesystem -----------------------------------
-#[cfg(target_os = "linux")]
-mod linux {
-    use std::ffi::OsStr;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    use fuser::{
-        Errno, FileAttr as FuseFileAttr, FileHandle, FileType, Filesystem, Generation, INodeNo,
-        KernelConfig, LockOwner, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyWrite,
-        Request,
-    };
-
-    use super::{DirEntry, FileAttr, FuseOps};
-
-    impl From<FileAttr> for FuseFileAttr {
-        fn from(attr: FileAttr) -> Self {
-            let kind = if attr.is_dir {
-                FileType::Directory
-            } else {
-                FileType::RegularFile
-            };
-            Self {
-                ino: INodeNo(attr.inode),
-                size: attr.size,
-                blocks: attr.size.div_ceil(512),
-                atime: UNIX_EPOCH,
-                mtime: UNIX_EPOCH,
-                ctime: UNIX_EPOCH,
-                crtime: UNIX_EPOCH,
-                kind,
-                perm: u16::try_from(attr.mode).unwrap_or(0o777),
-                nlink: attr.nlink,
-                uid: attr.uid,
-                gid: attr.gid,
-                rdev: 0,
-                blksize: 4096,
-                flags: 0,
-            }
+impl From<FileAttr> for NodeAttr {
+    fn from(attr: FileAttr) -> Self {
+        let kind = if attr.is_dir { S_IFDIR } else { S_IFREG };
+        Self {
+            ino: attr.inode,
+            size: attr.size,
+            blocks: attr.size.div_ceil(512),
+            accessed: Timestamp::default(),
+            modified: Timestamp::default(),
+            changed: Timestamp::default(),
+            mode: kind | attr.mode,
+            nlink: attr.nlink,
+            uid: attr.uid,
+            gid: attr.gid,
+            rdev: 0,
         }
     }
+}
 
-    impl Filesystem for FuseOps {
-        fn init(&mut self, _req: &Request, _config: &mut KernelConfig) -> std::io::Result<()> {
-            tracing::info!("FUSE filesystem initialised");
-            Ok(())
+impl FuseOps {
+    /// The stored VFS path of a node that the kernel learned from this filesystem.
+    fn node_path(&self, ino: u64) -> FsResult<String> {
+        self.inode_map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .path_for(ino)
+            .map(ToOwned::to_owned)
+            .ok_or(FsError(libc::ENOENT))
+    }
+
+    /// The node number of a path, which stays the same for the whole mount.
+    fn node_for(&self, path: &str) -> u64 {
+        self.inode_map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allocate_path(path)
+    }
+
+    /// Attributes of the child `name` of a directory.
+    ///
+    /// The parent is listed through the VFS, which merges backend children with injected child mounts, so a synthetic mount directory is found although it has no `FileEntry`. A listing that fails is an I/O error, because the name may well exist.
+    fn child_attr(&self, parent: &str, name: &str, ino: Option<u64>) -> FsResult<NodeAttr> {
+        let entries = self.read_dir_sync(parent).map_err(|_| FsError(libc::EIO))?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .ok_or(FsError(libc::ENOENT))?;
+        let ino = ino.unwrap_or_else(|| self.node_for(&child_vfs_path(parent, name)));
+        Self::entry_attr(ino, entry)
+            .map(NodeAttr::from)
+            .ok_or(FsError(libc::EIO))
+    }
+}
+
+/// The tree is read-only: a mount of it refuses every change before it reaches this implementation.
+impl NodeFs for FuseOps {
+    fn time_to_live(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+
+    fn lookup(&self, parent: u64, name: &OsStr) -> FsResult<NodeAttr> {
+        let parent = self.node_path(parent)?;
+        // The VFS holds UTF-8 names only.
+        let name = name.to_str().ok_or(FsError(libc::ENOENT))?;
+        self.child_attr(&parent, name, None)
+    }
+
+    fn getattr(&self, ino: u64) -> FsResult<NodeAttr> {
+        if ino == ROOT_INODE {
+            return Ok(FileAttr::directory(ino).into());
         }
+        let (parent, name) = split_vfs_path(&self.node_path(ino)?);
+        self.child_attr(&parent, &name, Some(ino))
+    }
 
-        fn destroy(&mut self) {
-            tracing::info!("FUSE filesystem destroyed");
-        }
+    fn read_dir(&self, ino: u64) -> FsResult<Vec<NodeEntry>> {
+        let path = self.node_path(ino)?;
+        // The kernel lists only what it knows to be a directory, so a listing that fails is an I/O error.
+        let entries = self.read_dir_sync(&path).map_err(|_| FsError(libc::EIO))?;
+        let children = entries.into_iter().map(|entry| NodeEntry {
+            ino: self.node_for(&child_vfs_path(&path, &entry.name)),
+            mode: if entry.is_dir { S_IFDIR } else { S_IFREG },
+            name: entry.name.into(),
+        });
+        Ok(children.collect())
+    }
 
-        fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-            let name_str = name.to_string_lossy();
-            let parent_u64 = u64::from(parent);
-            tracing::debug!(parent = parent_u64, name = %name_str, "lookup");
-
-            // Resolve the parent inode to its stored VFS path.
-            let parent_path = {
-                let map = self
-                    .inode_map
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.path_for(parent_u64).map(ToOwned::to_owned)
-            };
-
-            let Some(parent_path) = parent_path else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-
-            // List the parent through the VFS — this merges backend children
-            // with injected child-mount directories — and find the named entry.
-            // Using the listing (rather than a metadata probe) means an injected
-            // synthetic mount directory resolves correctly even though it has no
-            // backing `FileEntry`. A listing that fails is an I/O error: the
-            // name may well exist, so ENOENT would be a false answer.
-            let Ok(entries) = self.read_dir_sync(&parent_path) else {
-                reply.error(Errno::EIO);
-                return;
-            };
-            let Some(entry) = entries.iter().find(|e| e.name == name_str) else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-
-            let child_path = super::child_vfs_path(&parent_path, &name_str);
-            let inode = {
-                let mut map = self
-                    .inode_map
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.allocate_path(&child_path)
-            };
-            let Some(attr) = Self::entry_attr(inode, entry) else {
-                reply.error(Errno::EIO);
-                return;
-            };
-            let fuse_attr: FuseFileAttr = attr.into();
-            reply.entry(&Duration::from_secs(1), &fuse_attr, Generation(0));
-        }
-
-        fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-            let ino_u64 = u64::from(ino);
-
-            // The neutral root is always a directory.
-            if ino_u64 == crate::inode::ROOT_INODE {
-                let attr = FileAttr::directory(ino_u64);
-                let fuse_attr: FuseFileAttr = attr.into();
-                reply.attr(&Duration::from_secs(1), &fuse_attr);
-                return;
-            }
-
-            // Resolve the inode to its stored VFS path. An unknown inode is
-            // ENOENT.
-            let path = {
-                let map = self
-                    .inode_map
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.path_for(ino_u64).map(ToOwned::to_owned)
-            };
-            let Some(path) = path else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-
-            // Determine whether the path is a directory by listing its parent
-            // through the VFS — this recognises injected synthetic mount
-            // directories, which have no backing `FileEntry`.
-            // A failed listing or a file of unknown size is an I/O error.
-            let (parent_path, name) = super::split_vfs_path(&path);
-            let Ok(entries) = self.read_dir_sync(&parent_path) else {
-                reply.error(Errno::EIO);
-                return;
-            };
-            let Some(entry) = entries.iter().find(|e| e.name == name) else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-            let Some(attr) = Self::entry_attr(ino_u64, entry) else {
-                reply.error(Errno::EIO);
-                return;
-            };
-            let fuse_attr: FuseFileAttr = attr.into();
-            reply.attr(&Duration::from_secs(1), &fuse_attr);
-        }
-
-        fn readdir(
-            &self,
-            _req: &Request,
-            ino: INodeNo,
-            _fh: FileHandle,
-            offset: u64,
-            mut reply: ReplyDirectory,
-        ) {
-            let ino_u64 = u64::from(ino);
-
-            // Resolve the inode to its stored VFS path. Any inode — root or
-            // nested — is eligible; ENOENT is correct for an unknown inode.
-            let dir_path = {
-                let map = self
-                    .inode_map
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.path_for(ino_u64).map(ToOwned::to_owned)
-            };
-
-            let Some(dir_path) = dir_path else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-
-            // List the directory through the VFS. `read_dir` already merges
-            // backend children with injected, deduped child-mount directories.
-            // The kernel only sends readdir for an inode it knows is a
-            // directory, so a failed listing is an I/O error, not ENOTDIR.
-            let Ok(entries) = self.read_dir_sync(&dir_path) else {
-                reply.error(Errno::EIO);
-                return;
-            };
-
-            // Allocate a stable inode for each child path before emitting any
-            // directory entry, so a later lookup() on a seen name resolves to
-            // the same inode.
-            let child_inodes: Vec<(u64, &DirEntry)> = {
-                let mut map = self
-                    .inode_map
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                entries
-                    .iter()
-                    .map(|entry| {
-                        let child_path = super::child_vfs_path(&dir_path, &entry.name);
-                        (map.allocate_path(&child_path), entry)
-                    })
-                    .collect()
-            };
-
-            if offset == 0 {
-                let _ = reply.add(INodeNo(ino_u64), 1, FileType::Directory, ".");
-            }
-            if offset <= 1 {
-                let _ = reply.add(INodeNo(ino_u64), 2, FileType::Directory, "..");
-            }
-
-            // Emit children, skipping any that fall before the kernel's
-            // resume offset. Offsets start at 3 because . and .. occupy 1
-            // and 2 (FUSE offset convention).
-            let mut entry_offset = 2u64;
-            for (child_inode, entry) in &child_inodes {
-                entry_offset += 1;
-                if entry_offset <= offset {
-                    continue;
-                }
-                let kind = if entry.is_dir {
-                    FileType::Directory
-                } else {
-                    FileType::RegularFile
-                };
-                let full = reply.add(INodeNo(*child_inode), entry_offset, kind, &entry.name);
-                if full {
-                    // Buffer is full; the kernel will call readdir again
-                    // with the current offset to resume.
-                    reply.ok();
-                    return;
-                }
-            }
-
-            reply.ok();
-        }
-
-        fn read(
-            &self,
-            _req: &Request,
-            ino: INodeNo,
-            _fh: FileHandle,
-            offset: u64,
-            size: u32,
-            _flags: fuser::OpenFlags,
-            _lock_owner: Option<LockOwner>,
-            reply: ReplyData,
-        ) {
-            let ino_u64 = u64::from(ino);
-            tracing::debug!(ino = ino_u64, offset, size, "read");
-
-            let path = {
-                let map = self
-                    .inode_map
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                map.path_for(ino_u64).map(ToOwned::to_owned)
-            };
-
-            let Some(path) = path else {
-                reply.error(Errno::ENOENT);
-                return;
-            };
-
-            match self.read_sync(&path, offset, size) {
-                Ok(data) => reply.data(&data),
-                Err(_) => reply.error(Errno::EIO),
-            }
-        }
-
-        fn write(
-            &self,
-            _req: &Request,
-            ino: INodeNo,
-            _fh: FileHandle,
-            offset: u64,
-            data: &[u8],
-            _write_flags: fuser::WriteFlags,
-            _flags: fuser::OpenFlags,
-            _lock_owner: Option<LockOwner>,
-            reply: ReplyWrite,
-        ) {
-            tracing::debug!(ino = u64::from(ino), offset, len = data.len(), "write");
-            // Phase 1: read-only filesystem.
-            reply.error(Errno::EROFS);
-        }
-
-        fn create(
-            &self,
-            _req: &Request,
-            parent: INodeNo,
-            name: &OsStr,
-            _mode: u32,
-            _umask: u32,
-            _flags: i32,
-            reply: fuser::ReplyCreate,
-        ) {
-            tracing::debug!(
-                parent = u64::from(parent),
-                name = %name.to_string_lossy(),
-                "create"
-            );
-            reply.error(Errno::EROFS);
-        }
-
-        fn mkdir(
-            &self,
-            _req: &Request,
-            parent: INodeNo,
-            name: &OsStr,
-            _mode: u32,
-            _umask: u32,
-            reply: ReplyEntry,
-        ) {
-            tracing::debug!(
-                parent = u64::from(parent),
-                name = %name.to_string_lossy(),
-                "mkdir"
-            );
-            reply.error(Errno::EROFS);
-        }
-
-        fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
-            tracing::debug!(
-                parent = u64::from(parent),
-                name = %name.to_string_lossy(),
-                "unlink"
-            );
-            reply.error(Errno::EROFS);
-        }
-
-        fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
-            tracing::debug!(
-                parent = u64::from(parent),
-                name = %name.to_string_lossy(),
-                "rmdir"
-            );
-            reply.error(Errno::EROFS);
-        }
-
-        fn rename(
-            &self,
-            _req: &Request,
-            parent: INodeNo,
-            name: &OsStr,
-            newparent: INodeNo,
-            newname: &OsStr,
-            _flags: fuser::RenameFlags,
-            reply: fuser::ReplyEmpty,
-        ) {
-            tracing::debug!(
-                parent = u64::from(parent),
-                name = %name.to_string_lossy(),
-                newparent = u64::from(newparent),
-                newname = %newname.to_string_lossy(),
-                "rename"
-            );
-            reply.error(Errno::EROFS);
-        }
-
-        fn setattr(
-            &self,
-            _req: &Request,
-            ino: INodeNo,
-            mode: Option<u32>,
-            uid: Option<u32>,
-            gid: Option<u32>,
-            size: Option<u64>,
-            _atime: Option<fuser::TimeOrNow>,
-            _mtime: Option<fuser::TimeOrNow>,
-            _ctime: Option<SystemTime>,
-            _fh: Option<FileHandle>,
-            _crtime: Option<SystemTime>,
-            _chgtime: Option<SystemTime>,
-            _bkuptime: Option<SystemTime>,
-            _flags: Option<fuser::BsdFileFlags>,
-            reply: ReplyAttr,
-        ) {
-            tracing::debug!(ino = u64::from(ino), ?mode, ?uid, ?gid, ?size, "setattr");
-            reply.error(Errno::EROFS);
-        }
+    fn read(&self, ino: u64, _handle: u64, offset: u64, size: u32) -> FsResult<Vec<u8>> {
+        let path = self.node_path(ino)?;
+        self.read_sync(&path, offset, size)
+            .map_err(|_| FsError(libc::EIO))
     }
 }
 

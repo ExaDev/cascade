@@ -658,7 +658,14 @@ procedure handlers.
 
 ### FUSE presenter (Linux)
 
-Uses the [`fuser`](https://crates.io/crates/fuser) crate. Implements `fuser::Filesystem` trait with `lookup`, `read`, `write`, `readdir`, `getattr`, `setattr`, `mkdir`, `rmdir`, `rename`, `unlink` etc. Each callback routes to the engine's VFS.
+A filesystem implements the crate's own `NodeFs` trait, and one mount path serves it by whichever transport the kernel offers:
+
+- **`io_uring`**, where the kernel is built with `CONFIG_FUSE_IO_URING` and `/sys/module/fuse/parameters/enable_uring` is `Y`. One thread holds a ring entry for every possible processor and answers requests there. Write-back and `RELEASE` requests of a batch are served first. If that thread dies, the connection is aborted, so callers get an error and do not hang.
+- **`/dev/fuse`** through the [`fuser`](https://crates.io/crates/fuser) crate otherwise. `fuser` also mounts, negotiates the connection, and receives what the kernel never sends through a ring.
+
+On a read-only mount, a `NodeFs` can name a regular file that holds the content of an open file, and the kernel then reads it without asking the process (`FOPEN_PASSTHROUGH`). That needs `CAP_SYS_ADMIN`, and without it the process serves the reads. A writable mount never does this, because a recall has to see every write.
+
+The VFS tree is mounted read-only, and its reads route to the engine's VFS.
 
 No file badges or native placeholder support — CLI provides visibility instead.
 

@@ -13,11 +13,22 @@
 //! served via the `fuser` crate. On other platforms, all operations return
 //! errors — the crate compiles but does not mount.
 
+#[cfg(target_os = "linux")]
+mod connection;
 pub mod inode;
 pub mod io_uring_recall;
 pub mod live_mount;
+#[cfg(target_os = "linux")]
+pub mod mount;
+pub mod node_fs;
 pub mod ops;
+#[cfg(any(target_os = "linux", test))]
+mod passthrough;
 pub mod split_dax;
+#[cfg(target_os = "linux")]
+mod uring;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+mod wire;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -57,7 +68,7 @@ pub struct FusePresenter {
     /// Active FUSE background session. Populated by `start()`, cleared by `stop()`.
     /// Dropping the session unmounts the filesystem and joins the FUSE thread.
     #[cfg(target_os = "linux")]
-    session: Arc<std::sync::Mutex<Option<fuser::BackgroundSession>>>,
+    session: Arc<std::sync::Mutex<Option<mount::FuseMount>>>,
 }
 
 impl FusePresenter {
@@ -221,15 +232,15 @@ impl VfsPresenter for FusePresenter {
                 Arc::clone(&self.vfs),
                 self.runtime.clone(),
             );
-            let mp = mount_point.to_path_buf();
-            let mut config = fuser::Config::default();
-            config.mount_options = vec![
-                fuser::MountOption::RO,
-                fuser::MountOption::FSName("cascade".to_string()),
-                fuser::MountOption::DefaultPermissions,
-            ];
-
-            let bg = fuser::spawn_mount2(ops, &mp, &config)?;
+            let plan = mount::MountPlan {
+                mount_point: mount_point.to_path_buf(),
+                name: "cascade".to_string(),
+                read_only: true,
+                io_uring: true,
+                // The content comes from backends, so there is no file for the kernel to read.
+                passthrough: false,
+            };
+            let bg = mount::FuseMount::new(&plan, Arc::new(ops))?;
 
             // Store the session; acquiring and immediately releasing the lock
             // so no lock is held across an await point.
@@ -263,9 +274,9 @@ impl VfsPresenter for FusePresenter {
         #[cfg(target_os = "linux")]
         {
             // Take the session out of the Option while holding the lock, then
-            // release the lock *before* dropping the session. BackgroundSession's
-            // Drop calls umount_and_join, which blocks until the FUSE thread
-            // exits — never block while holding a lock.
+            // release the lock *before* dropping the session, whose Drop
+            // unmounts and blocks until the threads that serve it have
+            // exited — never block while holding a lock.
             let session = {
                 let mut guard = self
                     .session
@@ -275,10 +286,10 @@ impl VfsPresenter for FusePresenter {
             };
 
             if let Some(bg) = session {
-                // umount_and_join blocks the calling thread; run it off the
+                // Unmounting blocks the calling thread; run it off the
                 // async executor so we don't starve the Tokio runtime.
                 tokio::task::spawn_blocking(move || {
-                    if let Err(e) = bg.umount_and_join() {
+                    if let Err(e) = bg.unmount() {
                         tracing::warn!(error = %e, "error while unmounting FUSE session");
                     }
                 })

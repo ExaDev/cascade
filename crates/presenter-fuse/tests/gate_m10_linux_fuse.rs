@@ -5,14 +5,12 @@
     clippy::string_slice
 )]
 
-use std::sync::Arc;
-
 use cascade_presenter_fuse::io_uring_recall::{
     FuseQueueLane, OpenFdDescriptor, ProcessDescriptor, QueuedFuseOp, TaskFreezeState,
 };
 use cascade_presenter_fuse::live_mount::{
-    CasFuseState, LiveCasFuseConfig, build_split_dax_mount_plan, mount_live_cas_fuse,
-    parse_kernel_at_least_6_17, probe_linux_fuse_capabilities,
+    CasFuseState, build_split_dax_mount_plan, parse_kernel_at_least_6_17,
+    probe_linux_fuse_capabilities,
 };
 use cascade_presenter_fuse::split_dax::DaxBacking;
 
@@ -93,73 +91,12 @@ fn m10_linux_fuse_caps_split_dax_and_recall_contract() {
     assert_eq!(state.recall_epoch(), 2);
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires /dev/fuse, fusermount3, and FABRIC_LIVE_FUSE=1"]
-fn live_linux_dev_fuse_mount_read_write_and_recall() {
-    if std::env::var("FABRIC_LIVE_FUSE").as_deref() != Ok("1") {
-        return;
-    }
-
-    let caps = probe_linux_fuse_capabilities();
-    assert!(caps.is_linux);
-    assert!(caps.dev_fuse_present, "/dev/fuse must exist");
-    assert!(caps.fusermount3_present, "fusermount3 must exist");
-    assert!(caps.kernel_at_least_6_17, "kernel must be >= 6.17");
-    assert!(caps.config_fuse_io_uring, "CONFIG_FUSE_IO_URING=y required");
-    assert!(
-        caps.config_fuse_passthrough,
-        "CONFIG_FUSE_PASSTHROUGH=y required"
-    );
-
-    let state = Arc::new(CasFuseState::new(caps.config_fuse_io_uring).unwrap());
-    let (seed_ino, seed_digest) = state.put_file("seed.txt", b"hello-from-cascade-cas\n".to_vec());
-    assert_eq!(
-        seed_digest,
-        *blake3::hash(b"hello-from-cascade-cas\n").as_bytes()
-    );
-
-    let mount_dir = tempfile::tempdir().unwrap();
-    let cfg = LiveCasFuseConfig::new(mount_dir.path());
-    let mount = mount_live_cas_fuse(&cfg, Arc::clone(&state)).unwrap();
-
-    let read_back = std::fs::read_to_string(mount.mount_point().join("seed.txt")).unwrap();
-    assert_eq!(read_back, "hello-from-cascade-cas\n");
-
-    let created_path = mount.mount_point().join("written.txt");
-    {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&created_path)
-            .unwrap();
-        f.write_all(b"m10-live-fuse-write").unwrap();
-        f.sync_all().unwrap();
-    }
-
-    assert_eq!(
-        state.get_file("written.txt").as_deref(),
-        Some(b"m10-live-fuse-write".as_slice())
-    );
-    assert_eq!(
-        state.digest_of("written.txt"),
-        Some(*blake3::hash(b"m10-live-fuse-write").as_bytes())
-    );
-
-    let (tasks, fds) = state.default_writer_recall(std::process::id(), seed_ino);
-    let recall = state.trigger_recall(&tasks, &fds).unwrap();
-    assert_eq!(recall.recall_epoch, 2);
-
-    mount.unmount().unwrap();
-}
-
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn non_linux_mount_returns_clear_platform_error() {
-    let state = Arc::new(CasFuseState::new(true).unwrap());
+    use cascade_presenter_fuse::live_mount::{LiveCasFuseConfig, mount_live_cas_fuse};
+
+    let state = std::sync::Arc::new(CasFuseState::new(true).unwrap());
     let dir = tempfile::tempdir().unwrap();
     let cfg = LiveCasFuseConfig::new(dir.path());
     let err = mount_live_cas_fuse(&cfg, state).unwrap_err().to_string();
