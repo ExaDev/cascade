@@ -25,7 +25,7 @@ An offer goes to a device id, and a node has one for each of its peer-to-peer fo
 cascade store keep checkpoint.bin --on HOLDER-BBBB,HOLDER-CCCC,HOLDER-DDDD --copies 2
 ```
 
-This encrypts the file, stores it with the first two peers of the list that take it, and prints its name. It fails when fewer took it, and says why. The key is written to `store/kept.db` in the configuration directory and nowhere else: back that file up, since without it every copy is unreadable.
+This encrypts the file, stores it with the first two peers of the list that take it, and prints its name. It fails when fewer took it, and says why. The copies that were made stay. The key is written to `store/kept.db` in the configuration directory and nowhere else: back that file up, since without it every copy is unreadable.
 
 What a holder has is the ciphertext. It sees the size, when it is stored and read, and by whom. It is not told the file's name or the hash of what is in it, and storing the same file twice gives two names.
 
@@ -35,7 +35,7 @@ cascade store repair <content> --on HOLDER-EEEE
 cascade store forget <content>
 ```
 
-`fetch` asks each holder in turn and checks every part against the name. A holder that sends anything else is asked for nothing more, and the next one is. `repair` counts the holders that answer and still have all of it, and makes the missing copies from one of them; the original file is not needed. Nothing runs it for you: run it when a holder is gone. A holder that finds a stored part damaged when it is read reports it as missing, and `repair` then replaces it.
+`fetch` reads from the first holder that answers and checks every part against the name. A holder that sends anything else is asked for nothing more, and the next one is. `repair` counts the holders that answer and still have all of it, and makes the missing copies from one of them; the original file is not needed. Nothing runs it for you: run it when a holder is gone. A holder that finds a stored part damaged when it is read reports it as missing, and `repair` then replaces it.
 
 `forget` asks every holder to remove its copy and destroys the key. That a holder removed anything cannot be proven, but without the key what it has cannot be read. If a holder is not reachable the key is kept so that you can ask again, unless you pass `--anyway`.
 
