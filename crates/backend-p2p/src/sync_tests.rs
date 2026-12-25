@@ -2259,6 +2259,7 @@ async fn an_ended_session_leaves_a_newer_session_handle_in_place() {
         pending: Arc::new(Mutex::new(HashMap::new())),
         manage_pending: Arc::new(Mutex::new(HashMap::new())),
         next_request_id: Arc::new(AtomicU64::new(0)),
+        replaced: Vec::new(),
     };
     let (older, _older_rx) = mpsc::unbounded_channel();
     let (newer, _newer_rx) = mpsc::unbounded_channel();
@@ -2275,6 +2276,43 @@ async fn an_ended_session_leaves_a_newer_session_handle_in_place() {
     assert!(!engine.release_session_handle("peer-x", &older).await);
     assert!(engine.has_peer("peer-x").await, "the newer handle stays");
     assert!(engine.release_session_handle("peer-x", &newer).await);
+    assert!(!engine.has_peer("peer-x").await);
+}
+
+/// When the latest of several sessions to a device ends, the latest that goes on takes over, and one that ended meanwhile does not.
+#[tokio::test]
+async fn an_ended_session_gives_way_to_the_one_it_replaced() {
+    let (_dir, engine) = make_engine("f");
+    let handle = |tx: &mpsc::UnboundedSender<BepMessage>, replaced| PeerHandle {
+        route: SessionRoute::Direct,
+        peer_domains: vec![CapabilityDomain::Content],
+        outbound: tx.clone(),
+        pending: Arc::new(Mutex::new(HashMap::new())),
+        manage_pending: Arc::new(Mutex::new(HashMap::new())),
+        next_request_id: Arc::new(AtomicU64::new(0)),
+        replaced,
+    };
+    let (first, _first_rx) = mpsc::unbounded_channel();
+    let (second, _second_rx) = mpsc::unbounded_channel();
+    let (dead, dead_rx) = mpsc::unbounded_channel();
+    let (latest, _latest_rx) = mpsc::unbounded_channel();
+    drop(dead_rx);
+    let replaced = [&first, &second, &dead].map(|tx| handle(tx, Vec::new()));
+    engine
+        .peers
+        .lock()
+        .await
+        .insert("peer-x".into(), handle(&latest, replaced.into()));
+    let current = async |tx: &mpsc::UnboundedSender<BepMessage>| {
+        let peers = engine.peers.lock().await;
+        peers["peer-x"].outbound.same_channel(tx)
+    };
+    // One in the middle ends, which changes nothing for the latest.
+    assert!(!engine.release_session_handle("peer-x", &second).await);
+    assert!(current(&latest).await);
+    assert!(engine.release_session_handle("peer-x", &latest).await);
+    assert!(current(&first).await);
+    assert!(engine.release_session_handle("peer-x", &first).await);
     assert!(!engine.has_peer("peer-x").await);
 }
 
@@ -3736,6 +3774,7 @@ async fn a_relayed_session_leaves_a_live_direct_one_in_place() {
             pending: pending.clone(),
             manage_pending: Arc::new(Mutex::new(HashMap::new())),
             next_request_id: Arc::new(AtomicU64::new(0)),
+            replaced: Vec::new(),
         };
     let (direct_tx, mut direct_rx) = mpsc::unbounded_channel();
     let direct_pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =

@@ -601,6 +601,16 @@ impl SyncEngine {
                 }
                 _ => {}
             }
+            // What this one takes the place of goes on, unless it was a relayed session told to close above.
+            let mut replaced = Vec::new();
+            if let Some(mut last) = peers.remove(&device_id) {
+                replaced.append(&mut last.replaced);
+                replaced.push(last);
+                let kind = std::mem::discriminant(&route);
+                replaced.retain(|session| {
+                    std::mem::discriminant(&session.route) == kind && !session.outbound.is_closed()
+                });
+            }
             peers.insert(
                 device_id.clone(),
                 PeerHandle {
@@ -610,6 +620,7 @@ impl SyncEngine {
                     pending: pending.clone(),
                     manage_pending: manage_pending.clone(),
                     next_request_id: next_request_id.clone(),
+                    replaced,
                 },
             );
         }
@@ -751,7 +762,10 @@ impl SyncEngine {
         // frame.
         {
             let mut peers = self.peers.lock().await;
-            if let Some(handle) = peers.get_mut(&device_id) {
+            // Another session may have taken this one's place already.
+            if let Some(latest) = peers.get_mut(&device_id)
+                && let Some(handle) = latest.session_mut(&tx)
+            {
                 handle.peer_domains.clone_from(&peer_domains);
             }
         }
@@ -939,20 +953,32 @@ impl SyncEngine {
     /// Remove `device_id`'s session handle if it is still the one this
     /// session registered (its outbound channel is `tx`), and say whether it
     /// was. A newer session to the same device replaces the handle when it
-    /// starts, and an older session ending must not remove it.
+    /// starts, and an older session ending must not remove it. The latest
+    /// session that this one replaced and that goes on takes over from it.
     pub(crate) async fn release_session_handle(
         &self,
         device_id: &str,
         tx: &mpsc::UnboundedSender<BepMessage>,
     ) -> bool {
         let mut peers = self.peers.lock().await;
-        let current = peers
-            .get(device_id)
-            .is_some_and(|handle| handle.outbound.same_channel(tx));
-        if current {
+        let Some(latest) = peers.get_mut(device_id) else {
+            return false;
+        };
+        if !latest.outbound.same_channel(tx) {
+            latest
+                .replaced
+                .retain(|session| !session.outbound.same_channel(tx));
+            return false;
+        }
+        let mut replaced = std::mem::take(&mut latest.replaced);
+        replaced.retain(|session| !session.outbound.is_closed());
+        if let Some(mut last) = replaced.pop() {
+            last.replaced = replaced;
+            *latest = last;
+        } else {
             peers.remove(device_id);
         }
-        current
+        true
     }
 
     /// Dispatch one incoming message.
