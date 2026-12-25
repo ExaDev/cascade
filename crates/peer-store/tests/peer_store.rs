@@ -7,10 +7,9 @@
 //! Machines that keep content for each other, each with its own store, joined by calls that say which peer is calling, as a transport that proved it would.
 
 use async_trait::async_trait;
-use cascade_engine::manage::{DeviceId, PeerMembership};
 use cascade_peer_store::{
-    ContentKey, Copies, FetchError, Hash, Holder, HolderError, Packed, Parts as _, PlaceError,
-    Refusal, Root, Service, StoreError,
+    Admission, ContentKey, Copies, FetchError, Hash, Holder, HolderError, Packed, Parts as _,
+    PlaceError, Refusal, Root, Service, StoreError,
     content::{BLOB_BYTES, Part},
     fetch, place, withdraw,
 };
@@ -44,9 +43,13 @@ impl Group {
 }
 
 #[async_trait]
-impl PeerMembership for Group {
-    async fn admits(&self, peer: &DeviceId) -> anyhow::Result<bool> {
-        Ok(!self.0.lock().unwrap().contains(peer.as_str()))
+impl Admission for Group {
+    async fn admits(&self, peer: &str) -> bool {
+        !self.0.lock().unwrap().contains(peer)
+    }
+
+    async fn stands(&self, owner: &str) -> bool {
+        self.admits(owner).await
     }
 }
 
@@ -145,6 +148,10 @@ impl Link {
 impl Holder for Link {
     fn id(&self) -> &str {
         self.holder
+    }
+
+    async fn reach(&self) -> Result<(), HolderError> {
+        self.up().map(drop)
     }
 
     async fn begin(&self, root: &[u8]) -> Result<Vec<u64>, HolderError> {
@@ -920,6 +927,9 @@ struct Forgetful;
 impl Holder for Forgetful {
     fn id(&self) -> &'static str {
         "FORGETFUL"
+    }
+    async fn reach(&self) -> Result<(), HolderError> {
+        Ok(())
     }
     async fn begin(&self, _: &[u8]) -> Result<Vec<u64>, HolderError> {
         Ok(vec![1])

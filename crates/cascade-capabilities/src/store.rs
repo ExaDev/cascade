@@ -15,14 +15,32 @@ use crate::{
     operation, operation_as, query_as,
     schema::{Failure, Nothing},
 };
+use async_trait::async_trait;
 use cascade_config::MaxSize;
-use cascade_peer_store::{Contents, Hash, HeldContent, Refusal, StoreError};
+use cascade_engine::manage::{DeviceId, PeerMembership};
+use cascade_peer_store::{Admission, Contents, Hash, HeldContent, Refusal, StoreError};
 use data_encoding::BASE64;
 use herald::Contract;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
+
+/// The store's admission by the groups that peers are linked to. A peer that is linked to none is admitted, and a failure to tell is a refusal.
+#[derive(Debug)]
+pub(crate) struct Admitted(pub(crate) Arc<dyn PeerMembership>);
+
+#[async_trait]
+impl Admission for Admitted {
+    async fn admits(&self, peer: &str) -> bool {
+        self.0.admits(&DeviceId::new(peer)).await.unwrap_or(false)
+    }
+
+    /// Membership is read from this node's own records, so it is the same whether the peer is there or not.
+    async fn stands(&self, owner: &str) -> bool {
+        self.admits(owner).await
+    }
+}
 
 /// Space to offer a peer.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]

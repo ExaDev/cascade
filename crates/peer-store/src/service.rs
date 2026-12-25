@@ -4,22 +4,30 @@ use crate::{
     content::Hash,
     store::{Contents, HeldContent, Offer, Store, StoreError, Usage},
 };
-use cascade_engine::manage::{DeviceId, PeerMembership};
+use async_trait::async_trait;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
 
+/// Whom the application that has the store lets use it. It is asked anew for every request, so what it says counts from the next one on.
+#[async_trait]
+pub trait Admission: Send + Sync + std::fmt::Debug {
+    /// Whether `peer` may make a request now. The application need not have said no before it calls the [`Service`]: one that this refuses can do nothing by any method that takes a peer.
+    async fn admits(&self, peer: &str) -> bool;
+
+    /// Whether what `owner` stored is still open to those it shared it with, and may be removed as any other. When it is not, it is *frozen*. The owner need not be reachable, so this must not depend on that.
+    async fn stands(&self, owner: &str) -> bool;
+}
+
 /// Why a request was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum Refusal {
-    /// The group the peer is linked to does not admit it.
-    #[error("the group this peer is linked to does not admit it")]
+    /// [`Admission::admits`] says no.
+    #[error("this machine does not admit this peer")]
     NotAdmitted,
-    /// The content's owner is not admitted, and the request did not say to remove what is frozen.
-    #[error(
-        "the group the owner of this content is linked to does not admit it, so the content is frozen"
-    )]
+    /// [`Admission::stands`] says no of the content's owner, and the request did not say to remove what is frozen.
+    #[error("the owner of this content is not admitted here any more, so the content is frozen")]
     Frozen,
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -30,33 +38,25 @@ pub enum Refusal {
 pub struct Status {
     /// What it offers, by peer.
     pub offers: Vec<Offer>,
-    /// What it holds, by owner, and whether it is frozen because its owner is not admitted.
+    /// What it holds, by owner, and whether it is frozen because its owner does not stand.
     pub contents: Vec<(Contents, bool)>,
 }
 
-/// A [`Store`] with the membership that says whose contents are frozen.
+/// A [`Store`] with the [`Admission`] that says who may use it and whose contents are frozen.
 #[derive(Debug, Clone)]
 pub struct Service {
     store: Arc<Store>,
-    members: Arc<dyn PeerMembership>,
+    admission: Arc<dyn Admission>,
 }
 
 impl Service {
     /// The service of the store in `directory`, which the first offer or publication creates.
     #[must_use]
-    pub fn new(directory: &Path, members: Arc<dyn PeerMembership>) -> Self {
+    pub fn new(directory: &Path, admission: Arc<dyn Admission>) -> Self {
         Self {
             store: Arc::new(Store::new(directory)),
-            members,
+            admission,
         }
-    }
-
-    /// Whether the group `peer` is linked to admits it, or it is linked to none. A failure to tell is a refusal.
-    async fn admits(&self, peer: &str) -> bool {
-        self.members
-            .admits(&DeviceId::new(peer))
-            .await
-            .unwrap_or(false)
     }
 
     async fn on_store<T: Send + 'static>(
@@ -76,7 +76,7 @@ impl Service {
         peer: &str,
         work: impl FnOnce(&Store, &str) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<T, Refusal> {
-        if !self.admits(peer).await {
+        if !self.admission.admits(peer).await {
             return Err(Refusal::NotAdmitted);
         }
         let peer = peer.to_owned();
@@ -123,7 +123,7 @@ impl Service {
         .await
     }
 
-    /// `peer` reads one part of content that is its own, that its owner shared with it, or that this machine publishes. What an owner that is not admitted has here is frozen for those it shared it with too.
+    /// `peer` reads one part of content that is its own, that its owner shared with it, or that this machine publishes. What an owner that does not stand has here is frozen for those it shared it with too.
     ///
     /// # Errors
     ///
@@ -134,7 +134,7 @@ impl Service {
             .await?;
         for owner in owners {
             if let Some(owner) = &owner
-                && !self.admits(owner).await
+                && !self.admission.stands(owner).await
             {
                 continue;
             }
@@ -229,7 +229,7 @@ impl Service {
         let mut contents = Vec::with_capacity(held.len());
         for owned in held {
             let frozen = match &owned.owner {
-                Some(owner) => !self.admits(owner).await,
+                Some(owner) => !self.admission.stands(owner).await,
                 None => false,
             };
             contents.push((owned, frozen));
@@ -243,7 +243,7 @@ impl Service {
     ///
     /// [`Refusal::Frozen`], or [`Refusal::Store`].
     pub async fn evict(&self, owner: String, content: Hash, frozen: bool) -> Result<bool, Refusal> {
-        if !frozen && !self.admits(&owner).await {
+        if !frozen && !self.admission.stands(&owner).await {
             return Err(Refusal::Frozen);
         }
         self.on_store(move |store| store.remove(Some(&owner), content))
