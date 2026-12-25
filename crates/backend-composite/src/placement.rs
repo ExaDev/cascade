@@ -19,7 +19,9 @@ use cascade_engine::holdings::{
     BlockHolder, HoldState, HolderBlocks, MAX_LISTED_UNDER_REPLICATED, PathHoldings, PeerHoldings,
     ReplicationStatus, StorageBudget, UnderReplicated,
 };
-use cascade_engine::replication::{Placement, ReplicationPolicy, Target, TargetState, place};
+use cascade_engine::replication::{
+    Placement, ReplicationPolicy, Target, TargetState, infer_zones, place,
+};
 use cascade_engine::types::{Change, FileEntry};
 
 use crate::verify::Ledger;
@@ -153,6 +155,7 @@ struct Plan<'a> {
 /// file and count its verified copies.
 async fn plan<'a>(
     inner: &Inner,
+    targets: &[Target],
     holder: Option<&dyn BlockHolder>,
     me: Option<&str>,
     connected: &[String],
@@ -204,10 +207,8 @@ async fn plan<'a>(
         let mut asks: HashMap<String, Vec<String>> = HashMap::new();
         for ((path, entry), policy) in files.iter().zip(&policies) {
             let size = entry.size.unwrap_or(0);
-            let base = place_verified(path, size, policy, &inner.targets, budgets, &live, &|_| {
-                false
-            });
-            let now = place_verified(path, size, policy, &inner.targets, budgets, &live, &|t| {
+            let base = place_verified(path, size, policy, targets, budgets, &live, &|_| false);
+            let now = place_verified(path, size, policy, targets, budgets, &live, &|t| {
                 ledger.stalled(t, path)
             });
             let named: HashSet<&String> = base.holders.iter().chain(&now.holders).collect();
@@ -234,6 +235,10 @@ async fn plan<'a>(
     let mut status = ReplicationStatus {
         files: files.len(),
         budgets: budgets.iter().map(|(t, b)| (t.clone(), *b)).collect(),
+        zones: targets
+            .iter()
+            .filter_map(|t| Some((t.name.clone(), t.zone.clone()?)))
+            .collect(),
         ..ReplicationStatus::default()
     };
     let mut seen: Vec<(Placement, Placement, Vec<HolderBlocks>)> = Vec::with_capacity(files.len());
@@ -252,13 +257,10 @@ async fn plan<'a>(
         }
         for ((path, entry), policy) in files.iter().zip(&policies) {
             let size = entry.size.unwrap_or(0);
-            let base = place_verified(path, size, policy, &inner.targets, budgets, &live, &|_| {
-                false
+            let base = place_verified(path, size, policy, targets, budgets, &live, &|_| false);
+            let placement = place_verified(path, size, policy, targets, budgets, &live, &|t| {
+                ledger.stalled(t, path)
             });
-            let placement =
-                place_verified(path, size, policy, &inner.targets, budgets, &live, &|t| {
-                    ledger.stalled(t, path)
-                });
             if placement.holders != base.holders {
                 status.promoted_files += 1;
             }
@@ -298,12 +300,12 @@ async fn plan<'a>(
         }
         let required = usize::try_from(policy.min_copies).unwrap_or(usize::MAX);
         let missing_required = policy.must_hold.iter().any(|n| !verified.contains(n));
-        let missing_zones = policy.zones_short(&verified, &inner.targets);
+        let missing_zones = policy.zones_short(&verified, targets);
         let settled =
             settled_holders(&verified, policy.wanted_copies(), missing_required).map(|held| {
                 // Copies short only of zones are all kept, and one is added for
                 // each missing zone placement can name.
-                policy.spread(&held, &placement.holders, &inner.targets)
+                policy.spread(&held, &placement.holders, targets)
             });
         if verified.len() >= required {
             status.met_min_copies += 1;
@@ -341,7 +343,7 @@ async fn plan<'a>(
         // it is: figures drifting across a band edge, or two nodes reading
         // them at different moments, never name a further target for it.
         if let Some(held) = settled {
-            placement.shortfall = policy.zones_short(&held, &inner.targets);
+            placement.shortfall = policy.zones_short(&held, targets);
             placement.holders = held;
         }
         plans.push(Plan {
@@ -435,6 +437,41 @@ async fn target_budgets(
     budgets
 }
 
+/// The targets with the zone each undeclared machine's local link implies,
+/// after asking this node and every connected machine what it hears.
+async fn zoned_targets(
+    inner: &Inner,
+    holder: Option<&dyn BlockHolder>,
+    me: Option<&str>,
+    connected: &[String],
+) -> Vec<Target> {
+    let mut answers = Vec::new();
+    if let Some(holder) = holder {
+        for device in inner.targets.iter().filter_map(|t| t.device.as_deref()) {
+            let answer = if me == Some(device) {
+                Ok(holder.own_neighbours().await)
+            } else if connected.iter().any(|c| c == device) {
+                holder.peer_neighbours(device).await
+            } else {
+                continue;
+            };
+            answers.push((device.to_owned(), answer));
+        }
+    }
+    let mut neighbours = inner
+        .neighbours
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (device, answer) in answers {
+        // A machine that cannot tell (it has just started) or did not answer
+        // keeps what it said before.
+        if let Ok(Some(heard)) = answer {
+            neighbours.insert(device, heard);
+        }
+    }
+    infer_zones(&inner.targets, &neighbours)
+}
+
 pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
     let mut report = ReconcileReport::default();
     let mesh = inner
@@ -472,8 +509,10 @@ pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
+    let targets = zoned_targets(inner, mesh.map(|(_, h)| h), me.as_deref(), &connected).await;
     let (plans, status) = plan(
         inner,
+        &targets,
         mesh.map(|(_, h)| h),
         me.as_deref(),
         &connected,
@@ -544,7 +583,7 @@ pub async fn reconcile(inner: &Inner) -> Result<ReconcileReport> {
     if let (Some(own), Some((_, holder))) = (&own, mesh)
         && own.role == TargetRole::Cache
     {
-        evict_cache(inner, own, holder, &plans, &mut report).await?;
+        evict_cache(inner, &targets, own, holder, &plans, &mut report).await?;
     }
     Ok(report)
 }
@@ -579,6 +618,7 @@ fn publish(inner: &Inner, status: &ReplicationStatus) {
 /// or `min_zones`.
 async fn evict_cache(
     inner: &Inner,
+    targets: &[Target],
     own: &Target,
     holder: &dyn BlockHolder,
     plans: &[Plan<'_>],
@@ -623,7 +663,7 @@ async fn evict_cache(
             }
         }
         if verified.len() < usize::try_from(policy.min_copies).unwrap_or(usize::MAX)
-            || policy.zones_short(&verified, &inner.targets) > 0
+            || policy.zones_short(&verified, targets) > 0
         {
             continue;
         }

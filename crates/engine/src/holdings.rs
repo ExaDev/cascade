@@ -141,6 +141,10 @@ pub struct ReplicationStatus {
     /// missing, copies are shared evenly.
     #[serde(default)]
     pub budgets: BTreeMap<String, u64>,
+    /// The zone placement gave each store or cache target this pass, declared
+    /// or inferred from the local link; a target missing here has none.
+    #[serde(default)]
+    pub zones: BTreeMap<String, String>,
 }
 
 /// What a peer told this node about its blocks of some files.
@@ -300,6 +304,18 @@ pub trait BlockHolder: Send + Sync {
     ///
     /// [`PeerQueryError`] when the peer cannot be asked or does not answer.
     async fn peer_budget(&self, peer: &str) -> Result<StorageBudget, PeerQueryError>;
+
+    /// The device ids this node hears on its local link, or `None` when it
+    /// does not listen and so cannot say.
+    async fn own_neighbours(&self) -> Option<Vec<String>>;
+
+    /// What the peer `peer` (a device id) hears on its local link, as
+    /// [`own_neighbours`](Self::own_neighbours).
+    ///
+    /// # Errors
+    ///
+    /// [`PeerQueryError`] when the peer cannot be asked or does not answer.
+    async fn peer_neighbours(&self, peer: &str) -> Result<Option<Vec<String>>, PeerQueryError>;
 
     /// Ask peers for missing blocks in this order (device ids, first tried
     /// first); peers not named are tried after, in any order.

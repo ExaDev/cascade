@@ -565,6 +565,7 @@ version 1; kind query; needs `status:read`; scoped by `/folder`; idempotent; off
 | `stalled_targets` | array | yes | Targets placement moved files away from because they stopped confirming copies. |
 | `under_replicated` | array | yes | The first of those files by path, at most [`MAX_LISTED_UNDER_REPLICATED`] of them. |
 | `under_replicated_files` | integer | yes | How many files are below `min_copies` verified copies, span fewer than `min_zones` zones, or are missing a copy on a `must_hold` target. |
+| `zones` | object | no | The zone placement gave each store or cache target this pass, declared or inferred from the local link; a target missing here has none. |
 
 ## `folder.replication.watch`
 

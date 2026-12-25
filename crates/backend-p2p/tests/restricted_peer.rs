@@ -12,6 +12,7 @@ mod pool;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cascade_backend_p2p::{P2pBackend, open_from_config};
 use cascade_engine::backend::{Backend, BackendFactory, MountedBackend, NullBackend};
@@ -307,4 +308,57 @@ async fn a_member_reads_its_share_until_the_group_removes_it() {
     assert!(!member.has("later.txt").await);
     assert_eq!(ungranted.names().await, Vec::<String>::new());
     assert!(engine.db().revoke_grant(grant).unwrap());
+}
+
+/// Which devices are near a node is told only to a peer that may read the folder, and names only devices that may read it too.
+#[tokio::test]
+async fn the_devices_a_node_hears_are_told_only_to_readers_of_the_folder() {
+    let state = tempfile::tempdir().unwrap();
+    let engine = engine(&state);
+    let mut owner = Node::new("owner");
+    let mut owner_private = owner.also_in_folder("owner-private", PRIVATE);
+    let guest = Node::new("guest");
+    let guest_private = guest.also_in_folder("guest-private", PRIVATE);
+    let friend = Node::new("friend");
+    let stranger = Node::new("stranger");
+    for node in [&owner, &owner_private] {
+        node.backend.sync().set_data_authority(engine.clone()).await;
+    }
+    for peer in [&guest, &stranger] {
+        engine
+            .db()
+            .restrict_peer(&peer.id(), chrono::Utc::now())
+            .unwrap();
+    }
+    share(&engine, &guest.id(), FOLDER);
+    trust_all(&[&owner, &guest, &friend]).await;
+    trust_all(&[&owner_private, &guest_private]).await;
+    let _link = link(&guest, &mut owner).await;
+    let _private_link = link(&guest_private, &mut owner_private).await;
+
+    // The owner has listened long enough to say what it hears.
+    let now = Instant::now();
+    for owner_side in [&owner, &owner_private] {
+        let sync = owner_side.backend.sync();
+        for ago in [200, 100, 0] {
+            sync.listened_on_lan(now.checked_sub(Duration::from_secs(ago)).unwrap())
+                .await;
+        }
+        for device in [friend.id(), stranger.id()] {
+            sync.heard_on_lan(&device).await;
+        }
+    }
+
+    let owner_id = owner.id();
+    assert_eq!(
+        guest.backend.sync().request_sites(&owner_id).await,
+        Ok(Some(vec![friend.id()]))
+    );
+    // No answer at all about a folder it is not shared.
+    let refused = tokio::time::timeout(
+        Duration::from_secs(2),
+        guest_private.backend.sync().request_sites(&owner_id),
+    )
+    .await;
+    assert!(refused.is_err(), "answered {refused:?}");
 }

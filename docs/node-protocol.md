@@ -93,6 +93,7 @@ design.
 | `fences`        | `FenceAdvance` / `FenceAck` fence high-water marks              | 5        | frozen (v1)                  |
 | `budget`        | `BudgetRequest` / `BudgetResponse` stored and free bytes        | 6        | frozen (v1)                  |
 | `capabilities`  | `CapabilityRequest` / `CapabilityResponse` Herald frames        | 7        | frozen (v1)                  |
+| `sites`         | `SitesRequest` / `SitesResponse` devices heard on the local link | 8        | frozen (v1)                                              |
 
 The `oplog` envelope is frozen; the *entry payload* it carries is opaque, so a
 node may advertise `oplog` only once it has agreed the entry schema with its
@@ -230,6 +231,8 @@ some) followed, when present, by the value.
 | 29   | `BudgetResponse`   | budget        | yes    |
 | 30   | `CapabilityRequest`  | capabilities | yes   |
 | 31   | `CapabilityResponse` | capabilities | yes   |
+| 32   | `SitesRequest`     | sites         | yes    |
+| 33   | `SitesResponse`    | sites         | yes    |
 
 Transport frames (the handshake itself, keepalive, NAT-traversal, and relay
 frames) are domain-independent: every peer speaks them regardless of the
@@ -372,6 +375,8 @@ carries `signal`; the CLI maps it to `128 + signal` per the shell convention.
 
 - `BudgetRequest` (28): `u64 request_id`, string `folder`.
 - `BudgetResponse` (29): `u64 request_id` (echoing the request's), `u64 stored_bytes` (what the answering node's block store holds), `u64 free_bytes` (free on the disk that block store is on). A node answers only a peer that may read the folder, and a request for another folder gets no answer.
+- `SitesRequest` (32): `u64 request_id`, `string folder`. Answered only for a peer that may read the folder.
+- `SitesResponse` (33): `u64 request_id` (echoing the request's), `u32 listening` (0 when the node listens for no LAN announcements and so cannot say), `u32 count` (at most 1024), then `count` strings, each the id of a device heard on the local link lately that may also read the folder.
 
 A node sends these frames only to a peer that advertised `budget`. A placement pass weighs each store target by `stored_bytes + free_bytes`.
 

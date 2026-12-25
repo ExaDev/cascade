@@ -52,6 +52,7 @@ mod placement;
 mod policy;
 mod verify;
 
+use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -183,6 +184,10 @@ struct Inner {
     /// The last weight placement used for each store target, so a machine
     /// that fails to answer one pass keeps its last measured figure.
     budgets: std::sync::Mutex<HashMap<String, u64>>,
+    /// What each machine last said it hears on its local link, by device id.
+    /// A machine that does not answer keeps its last report, so it keeps its
+    /// inferred zone.
+    neighbours: std::sync::Mutex<BTreeMap<String, Vec<String>>>,
     /// The last placement pass's verified replication counts.
     replication: std::sync::Mutex<Option<ReplicationStatus>>,
     /// Woken after each pass publishes its status.
@@ -281,6 +286,7 @@ impl CompositeBackend {
             reads: AtomicU64::new(0),
             ledger: std::sync::Mutex::new(verify::Ledger::default()),
             budgets: std::sync::Mutex::new(HashMap::new()),
+            neighbours: std::sync::Mutex::default(),
             replication: std::sync::Mutex::new(None),
             replication_observers: cascade_engine::observers::Observers::default(),
         };

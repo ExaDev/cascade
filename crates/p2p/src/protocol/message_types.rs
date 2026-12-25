@@ -63,3 +63,7 @@ pub(super) const MSG_BUDGET_RESPONSE: u32 = 29;
 pub(super) const MSG_CAPABILITY_REQUEST: u32 = 30;
 /// A capability frame from a node: one Herald answer, as JSON. FROZEN at 31.
 pub(super) const MSG_CAPABILITY_RESPONSE: u32 = 31;
+/// Sites domain: ask a peer which devices it hears on its local link.
+pub(super) const MSG_SITES_REQUEST: u32 = 32;
+/// Sites domain: the answer to a sites request.
+pub(super) const MSG_SITES_RESPONSE: u32 = 33;
