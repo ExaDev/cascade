@@ -508,8 +508,7 @@ pub async fn start(
     }
 
     // On macOS: FSKit first (native, kext-free, POSIX), then WebDAV (no
-    // root needed), then NFSv4/v3 fallback.  NFS already has the v4 → v3 →
-    // escalation chain inside mount_nfs().
+    // root needed), then NFSv4.
     //
     // FSKit self-mounts via the Swift extension and cannot be used without
     // mounting, so it is skipped when --no-mount is set.
@@ -548,7 +547,7 @@ pub async fn start(
             }
         }
 
-        // Attempt 3: NFS (v4 → v3 escalation inside mount_nfs).
+        // Attempt 3: NFS.
         let backends = rebuild_backends(&main_config, &ctx.config_dir, shared_http.clone())?;
         try_nfs(
             ctx,
@@ -1491,9 +1490,14 @@ async fn try_nfs(
     let nfs_port = server.local_addr.port();
     tracing::info!(port = nfs_port, "NFS server started");
 
-    if !no_mount && let Err(e) = mount_nfs(mount_path, nfs_port) {
-        resources.shutdown().await;
-        return Err(e);
+    if !no_mount {
+        // The client of the system waits for answers from the server above, so it must not hold a thread that serves them.
+        let path = mount_path.to_path_buf();
+        let mounted = tokio::task::spawn_blocking(move || mount_nfs(&path, nfs_port)).await;
+        if let Err(e) = mounted.map_err(anyhow::Error::from).flatten() {
+            resources.shutdown().await;
+            return Err(e);
+        }
     }
 
     if let Err(e) = write_pid_file(&ctx.pid_path, std::time::Duration::ZERO) {
@@ -2000,80 +2004,37 @@ fn unmount_path(mount_point: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Mount NFS filesystem using the OS mount command (macOS).
+/// Mounts the NFS server on `port` of this host, over `NFSv4` only.
 ///
-/// On macOS 26+, `NFSv3` mounts fail with permission errors. `NFSv4` works
-/// without admin escalation (matching FUSE-T's approach). We try v4 first,
-/// then fall back to v3 with osascript escalation.
+/// There is no other version to fall back to: a mount without the locks of `NFSv4` would look the same to a program that relies on them.
 #[cfg(target_os = "macos")]
 fn mount_nfs(mount_point: &Path, port: u16) -> Result<()> {
     ensure_directory(mount_point, "NFS mount point")?;
-
-    let nfs_spec = "127.0.0.1:/".to_string();
-    tracing::info!(spec = %nfs_spec, port, mount = %mount_point.display(), "mounting NFS");
-
-    // Try `NFSv4` first — works on macOS 26+ without admin privileges.
-    let v4_output = std::process::Command::new("/sbin/mount_nfs")
-        .arg("-o")
-        .arg(format!("vers=4,resvport,port={port}"))
-        .arg(&nfs_spec)
-        .arg(mount_point)
-        .output();
-
-    match v4_output {
-        Ok(output) if output.status.success() => {
-            tracing::info!(path = %mount_point.display(), "`NFSv4` mounted");
-            return Ok(());
+    let command = nfs_mount_command(mount_point, port);
+    if let Err(error) = command.run() {
+        if !is_permission_error(&error.to_string()) {
+            return Err(error).context("NFSv4 mount failed");
         }
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::debug!(
-                path = %mount_point.display(),
-                error = %stderr,
-                "`NFSv4` mount failed, falling back to v3"
-            );
-        }
-        Err(e) => {
-            tracing::debug!(
-                path = %mount_point.display(),
-                error = %e,
-                "mount_nfs command failed for v4, falling back to v3"
+        tracing::info!(path = %mount_point.display(), "retrying mount with administrator privileges");
+        let output = osascript_command(&command).output()?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "NFSv4 mount failed even with administrator privileges: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
             );
         }
     }
-
-    // Fall back to `NFSv3`.
-    let output = std::process::Command::new("/sbin/mount_nfs")
-        .arg("-o")
-        .arg(format!("rw,resvport,port={port}"))
-        .arg(&nfs_spec)
-        .arg(mount_point)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if is_mounted(mount_point) {
-            tracing::warn!(path = %mount_point.display(), "already mounted");
-            return Ok(());
-        }
-
-        // Retry with administrator privileges on permission errors.
-        if is_permission_error(&stderr) {
-            tracing::info!(path = %mount_point.display(), "retrying mount with administrator privileges");
-            let escalated = osascript_mount_command(mount_point, port).output()?;
-            if escalated.status.success() {
-                tracing::info!(path = %mount_point.display(), "NFS mounted (via administrator privileges)");
-                return Ok(());
-            }
-            let esc_stderr = String::from_utf8_lossy(&escalated.stderr);
-            anyhow::bail!("mount_nfs failed even with administrator privileges: {esc_stderr}");
-        }
-
-        anyhow::bail!("mount_nfs failed: {stderr}");
-    }
-
-    tracing::info!(path = %mount_point.display(), "`NFSv3` mounted");
+    tracing::info!(path = %mount_point.display(), "NFSv4 mounted");
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn nfs_mount_command(
+    mount_point: &Path,
+    port: u16,
+) -> cascade_presenter_nfs::host_mount::MountCommand {
+    let server = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    cascade_presenter_nfs::host_mount::MountCommand::new(server, mount_point)
 }
 
 /// Check if a `mount_nfs` stderr indicates a permission error.
@@ -2082,17 +2043,26 @@ fn is_permission_error(stderr: &str) -> bool {
     stderr.contains("Operation not permitted")
 }
 
-/// Build an osascript command that mounts NFS with administrator privileges.
+/// Runs its arguments as a command with administrator privileges, each quoted for the shell.
 #[cfg(target_os = "macos")]
-fn osascript_mount_command(mount_point: &Path, port: u16) -> std::process::Command {
-    let mount_cmd = format!(
-        "/sbin/mount_nfs -o rw,resvport,port={port} 127.0.0.1:/ {mp}",
-        mp = mount_point.display()
-    );
-    let script = format!("do shell script \"{mount_cmd}\" with administrator privileges");
-    let mut cmd = std::process::Command::new("osascript");
-    cmd.arg("-e").arg(&script);
-    cmd
+const RUN_AS_ADMINISTRATOR: &str = r#"on run argv
+    set command to ""
+    repeat with argument in argv
+        set command to command & quoted form of (argument as text) & " "
+    end repeat
+    do shell script command with administrator privileges
+end run"#;
+
+/// The same mount with administrator privileges, for which macOS asks the user.
+#[cfg(target_os = "macos")]
+fn osascript_command(
+    mount: &cascade_presenter_nfs::host_mount::MountCommand,
+) -> std::process::Command {
+    let mut command = std::process::Command::new("osascript");
+    command
+        .args(["-e", RUN_AS_ADMINISTRATOR, mount.program])
+        .args(&mount.arguments);
+    command
 }
 
 // ---------------------------------------------------------------------------
@@ -2179,77 +2149,32 @@ fn is_mounted(path: &Path) -> bool {
     mounts.contains(&*path.to_string_lossy())
 }
 
-/// Mount the cascade NFS server on Linux using `mount -t nfs`.
+/// Mounts the NFS server on `port` of this host, over `NFSv4` only.
 ///
-/// The cascade NFS server speaks `NFSv3`, so we always request v3 and
-/// connect over TCP. `mount(8)` on Linux requires root for NFS mounts;
-/// when we hit `EACCES` or a "must be root" / "permission denied" stderr
-/// we surface a clear hint to retry with `sudo` rather than letting the
-/// raw `mount` error reach the user.
+/// `mount(8)` on Linux requires root for NFS mounts, so a refusal for that reason says to retry with `sudo`.
 #[cfg(target_os = "linux")]
 fn mount_nfs(mount_point: &Path, port: u16) -> Result<()> {
     ensure_directory(mount_point, "NFS mount point")?;
-
-    let mut cmd = linux_nfs_mount_command(mount_point, port);
-    tracing::info!(
-        mount = %mount_point.display(),
-        port,
-        "mounting NFS (Linux, v3 over TCP)"
-    );
-
-    let output = cmd
-        .output()
-        .context("failed to invoke /bin/mount (is it installed?)")?;
-
-    if output.status.success() {
-        tracing::info!(path = %mount_point.display(), "NFS mounted");
-        return Ok(());
+    if let Err(error) = nfs_mount_command(mount_point, port).run() {
+        if is_linux_permission_error(&error.to_string()) {
+            anyhow::bail!(
+                "NFS mounts on Linux require root. Re-run with sudo (e.g. `sudo cascade start`) or grant CAP_SYS_ADMIN. Original error: {error}"
+            );
+        }
+        return Err(error).context("NFSv4 mount failed");
     }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if is_linux_permission_error(&stderr, output.status.code()) {
-        anyhow::bail!(
-            "mount: NFS mounts on Linux require root. Re-run with sudo (e.g. `sudo cascade start`) or grant CAP_SYS_ADMIN. Original error: {}",
-            stderr.trim()
-        );
-    }
-    anyhow::bail!("mount -t nfs failed: {}", stderr.trim());
+    tracing::info!(path = %mount_point.display(), "NFSv4 mounted");
+    Ok(())
 }
 
-/// Build the Linux `mount -t nfs` command for the cascade server.
-///
-/// Extracted from `mount_nfs` so tests can assert argument construction
-/// without invoking the kernel (which would need root and a live server).
+/// Detect whether a Linux `mount` invocation failed because we lacked root. Linux `mount` writes "must be root", "permission denied", or "only root" depending on distro and version. Its exit code tells nothing: 32 stands for every failure of a mount.
 #[cfg(target_os = "linux")]
-fn linux_nfs_mount_command(mount_point: &Path, port: u16) -> std::process::Command {
-    let options = format!("port={port},mountport={port},proto=tcp,vers=3");
-    let mut cmd = std::process::Command::new("mount");
-    cmd.arg("-t")
-        .arg("nfs")
-        .arg("-o")
-        .arg(&options)
-        .arg("127.0.0.1:/")
-        .arg(mount_point);
-    cmd
-}
-
-/// Detect whether a Linux `mount` invocation failed because we lacked
-/// root. Linux `mount` writes "must be root", "permission denied", or
-/// "only root" depending on distro and version; we check all three plus
-/// the EACCES exit code (32 on util-linux ≥ 2.34).
-#[cfg(target_os = "linux")]
-fn is_linux_permission_error(stderr: &str, exit_code: Option<i32>) -> bool {
+fn is_linux_permission_error(stderr: &str) -> bool {
     let lower = stderr.to_lowercase();
-    if lower.contains("must be root")
+    lower.contains("must be root")
         || lower.contains("permission denied")
         || lower.contains("only root")
         || lower.contains("operation not permitted")
-    {
-        return true;
-    }
-    // util-linux convention: exit code 32 means "mount failure" with
-    // permission as the most common cause when running unprivileged.
-    matches!(exit_code, Some(32))
 }
 
 /// NFS mount stub for platforms with neither macOS nor Linux support.
