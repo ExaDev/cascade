@@ -22,6 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
@@ -35,6 +36,12 @@ use serde::{Deserialize, Serialize};
 
 /// Content-addressed chunk granularity (`4 KiB`).
 pub const CAS_CHUNK_SIZE: usize = 4096;
+
+/// Extension of the files that hold a chunk.
+const CHUNK_EXTENSION: &str = "blk";
+
+/// Makes the name of every temporary file of this process unique.
+static TEMPORARY_FILES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
@@ -119,7 +126,7 @@ impl LocalCasLeaseStore {
             policy,
             state: Mutex::new(state),
         };
-        store.persist_state()?;
+        store.update_state(|_| Ok(()))?;
         Ok(store)
     }
 
@@ -138,65 +145,30 @@ impl LocalCasLeaseStore {
         Ok(guard.persisted_gen)
     }
 
-    fn persist_state(&self) -> FabricResult<()> {
-        let bytes = {
-            let guard = self
-                .state
-                .lock()
-                .map_err(|_| FabricError::Transport("lock poisoned".into()))?;
-            minicbor::to_vec(&*guard)
-                .map_err(|e| FabricError::Transport(format!("encode fence wal: {e}")))?
-        };
-        let wal_dir = self.root_dir.join("wal");
-        let tmp_path = wal_dir.join("fence.cbor.tmp");
-        let final_path = wal_dir.join("fence.cbor");
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp_path)
-                .map_err(|e| FabricError::Transport(format!("open fence tmp: {e}")))?;
-            file.write_all(&bytes)
-                .and_then(|()| durability::sync_file_durable(&file))
-                .map_err(|e| FabricError::Transport(format!("sync fence tmp: {e}")))?;
-        }
-        fs::rename(&tmp_path, &final_path)
-            .map_err(|e| FabricError::Transport(format!("rename fence wal: {e}")))?;
-        durability::sync_dir_durable(&wal_dir)
-            .map_err(|e| FabricError::Transport(format!("sync wal dir: {e}")))?;
-        Ok(())
+    /// Apply `change` to the state and make the result durable before anyone sees it. On an error the state stays as it was, in memory and on disk.
+    fn update_state<T>(
+        &self,
+        change: impl FnOnce(&mut PersistedFenceState) -> FabricResult<T>,
+    ) -> FabricResult<T> {
+        // Held across the write, so that the file always holds the newest state.
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| FabricError::Transport("lock poisoned".into()))?;
+        let mut next = guard.clone();
+        let out = change(&mut next)?;
+        let bytes = minicbor::to_vec(&next)
+            .map_err(|e| FabricError::Transport(format!("encode fence wal: {e}")))?;
+        write_file_durable(&self.root_dir.join("wal"), "fence.cbor", &bytes)?;
+        *guard = next;
+        Ok(out)
     }
 
     fn write_chunk(&self, data: &[u8]) -> FabricResult<Digest32> {
         let digest = Digest32(*blake3::hash(data).as_bytes());
-        let path = self.chunk_path(digest);
-        if !path.exists() {
-            let mut wrote_new = false;
-            {
-                let mut file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&path)
-                    .or_else(|e| {
-                        if e.kind() == std::io::ErrorKind::AlreadyExists {
-                            OpenOptions::new().read(true).open(&path)
-                        } else {
-                            Err(e)
-                        }
-                    })
-                    .map_err(|e| FabricError::Transport(format!("open chunk: {e}")))?;
-                if file.metadata().map_or(0, |m| m.len()) == 0 && !data.is_empty() {
-                    file.write_all(data)
-                        .and_then(|()| durability::sync_file_durable(&file))
-                        .map_err(|e| FabricError::Transport(format!("write chunk: {e}")))?;
-                    wrote_new = true;
-                }
-            }
-            if wrote_new {
-                durability::sync_dir_durable(&self.root_dir.join("chunks"))
-                    .map_err(|e| FabricError::Transport(format!("sync chunks dir: {e}")))?;
-            }
+        if !self.chunk_path(digest).exists() {
+            let name = format!("{}.{CHUNK_EXTENSION}", encode_hex(&digest.0));
+            write_file_durable(&self.root_dir.join("chunks"), &name, data)?;
         }
         Ok(digest)
     }
@@ -248,25 +220,8 @@ impl LocalCasLeaseStore {
         let encoded = minicbor::to_vec(rec)
             .map_err(|e| FabricError::InvalidState(format!("encode wal shard index: {e}")))?;
 
-        let wal_dir = self.root_dir.join("wal");
         let name = format!("stripe_{}_{idx_u32}.cbor", encode_hex(&stripe_id));
-        let tmp_path = wal_dir.join(format!("{name}.tmp"));
-        let final_path = wal_dir.join(name);
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&tmp_path)
-                .map_err(|e| FabricError::Transport(format!("open wal shard tmp: {e}")))?;
-            file.write_all(&encoded)
-                .and_then(|()| durability::sync_file_durable(&file))
-                .map_err(|e| FabricError::Transport(format!("sync wal shard tmp: {e}")))?;
-        }
-        fs::rename(&tmp_path, &final_path)
-            .map_err(|e| FabricError::Transport(format!("rename wal shard index: {e}")))?;
-        durability::sync_dir_durable(&wal_dir)
-            .map_err(|e| FabricError::Transport(format!("sync wal dir: {e}")))?;
+        write_file_durable(&self.root_dir.join("wal"), &name, &encoded)?;
         Ok(stored)
     }
 
@@ -303,7 +258,7 @@ impl LocalCasLeaseStore {
     fn chunk_path(&self, digest: Digest32) -> PathBuf {
         self.root_dir
             .join("chunks")
-            .join(format!("{}.blk", encode_hex(&digest.0)))
+            .join(format!("{}.{CHUNK_EXTENSION}", encode_hex(&digest.0)))
     }
 
     fn manifest_path(&self, root: Digest32) -> PathBuf {
@@ -316,19 +271,9 @@ impl LocalCasLeaseStore {
         let bytes = minicbor::to_vec(manifest)
             .map_err(|e| FabricError::Transport(format!("encode manifest: {e}")))?;
         let digest = Digest32(*blake3::hash(&bytes).as_bytes());
-        let path = self.manifest_path(digest);
-        if !path.exists() {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&path)
-                .map_err(|e| FabricError::Transport(format!("open manifest: {e}")))?;
-            f.write_all(&bytes)
-                .and_then(|()| durability::sync_file_durable(&f))
-                .map_err(|e| FabricError::Transport(format!("write manifest: {e}")))?;
-            durability::sync_dir_durable(&self.root_dir.join("manifests"))
-                .map_err(|e| FabricError::Transport(format!("sync manifests dir: {e}")))?;
+        if !self.manifest_path(digest).exists() {
+            let name = format!("{}.cbor", encode_hex(&digest.0));
+            write_file_durable(&self.root_dir.join("manifests"), &name, &bytes)?;
         }
         Ok(digest)
     }
@@ -353,11 +298,36 @@ impl LocalCasLeaseStore {
         let entries = fs::read_dir(self.root_dir.join("chunks"))
             .map_err(|e| FabricError::Transport(format!("read chunks dir: {e}")))?;
         for entry in entries {
-            let _ = entry.map_err(|e| FabricError::Transport(e.to_string()))?;
-            count = count.saturating_add(1);
+            let entry = entry.map_err(|e| FabricError::Transport(e.to_string()))?;
+            // A write in progress has a temporary file of another extension here.
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|e| e == CHUNK_EXTENSION)
+            {
+                count = count.saturating_add(1);
+            }
         }
         Ok(count)
     }
+}
+
+/// Durably create or replace the file `name` in `dir`. A reader, or a restart after a crash, finds the old content or all of the new.
+fn write_file_durable(dir: &Path, name: &str, bytes: &[u8]) -> FabricResult<()> {
+    let sequence = TEMPORARY_FILES.fetch_add(1, Ordering::Relaxed);
+    let temporary = dir.join(format!("{name}.{}.{sequence}.tmp", std::process::id()));
+    let written = File::create(&temporary)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            durability::sync_file_durable(&file)
+        })
+        .and_then(|()| fs::rename(&temporary, dir.join(name)))
+        .and_then(|()| durability::sync_dir_durable(dir));
+    written.map_err(|e| {
+        // Gone already when only the last step failed.
+        let _ = fs::remove_file(&temporary);
+        FabricError::Transport(format!("write {name}: {e}"))
+    })
 }
 
 /// Fenced positional block guard for `P1` volume scopes (replaces `volume_class_disabled()` under lease fences).
@@ -468,12 +438,8 @@ impl CasLeaseStore for LocalCasLeaseStore {
             ));
         }
 
-        let (prev_root, next_fence) = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| FabricError::Transport("lock poisoned".into()))?;
-            if let Some(&prev) = guard.last_fences.get(&lease.lease_id)
+        self.update_state(|state| {
+            if let Some(&prev) = state.last_fences.get(&lease.lease_id)
                 && lease.fencing_token < prev
             {
                 return Err(FabricError::StaleFence {
@@ -481,47 +447,31 @@ impl CasLeaseStore for LocalCasLeaseStore {
                     incoming: lease.fencing_token,
                 });
             }
-            let next = lease.fencing_token.next_seq()?;
-            guard.last_fences.insert(lease.lease_id, next);
-            (guard.latest_root, next)
-        };
+            let applied_fence = lease.fencing_token.next_seq()?;
+            state.last_fences.insert(lease.lease_id, applied_fence);
 
-        let mut manifest = self.load_manifest(prev_root)?;
-        for (write_off, payload) in writes {
-            let mut pos = 0usize;
-            while pos < payload.len() {
-                let end = (pos.saturating_add(CAS_CHUNK_SIZE)).min(payload.len());
-                if let Some(slice) = payload.get(pos..end) {
+            let mut manifest = self.load_manifest(state.latest_root)?;
+            for (write_off, payload) in writes {
+                let mut chunk_off = *write_off;
+                for slice in payload.chunks(CAS_CHUNK_SIZE) {
                     let digest = self.write_chunk(slice)?;
-                    let chunk_off = write_off.saturating_add(u64::try_from(pos).unwrap_or(0));
                     let len_u32 = u32::try_from(slice.len()).unwrap_or(u32::MAX);
                     manifest.extents.push(ExtentRef {
                         offset: chunk_off,
                         chunk_digest: digest,
                         len: len_u32,
                     });
-                    manifest.total_len = manifest
-                        .total_len
-                        .max(chunk_off.saturating_add(u64::from(len_u32)));
+                    chunk_off = chunk_off.saturating_add(u64::from(len_u32));
+                    manifest.total_len = manifest.total_len.max(chunk_off);
                 }
-                pos = end;
             }
-        }
+            state.latest_root = self.store_manifest(&manifest)?;
 
-        let new_root = self.store_manifest(&manifest)?;
-        {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| FabricError::Transport("lock poisoned".into()))?;
-            guard.latest_root = new_root;
-        }
-        self.persist_state()?;
-
-        Ok(ExtentCommitResult {
-            applied_fence: next_fence,
-            new_cas_root: new_root,
-            active_rolled_c1_signed: true,
+            Ok(ExtentCommitResult {
+                applied_fence,
+                new_cas_root: state.latest_root,
+                active_rolled_c1_signed: true,
+            })
         })
     }
 
@@ -530,12 +480,8 @@ impl CasLeaseStore for LocalCasLeaseStore {
         lease_id: [u8; 16],
         next: FencingToken,
     ) -> FabricResult<FencingToken> {
-        {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| FabricError::Transport("lock poisoned".into()))?;
-            if let Some(&prev) = guard.last_fences.get(&lease_id)
+        self.update_state(|state| {
+            if let Some(&prev) = state.last_fences.get(&lease_id)
                 && next <= prev
             {
                 return Err(FabricError::StaleFence {
@@ -543,10 +489,9 @@ impl CasLeaseStore for LocalCasLeaseStore {
                     incoming: next,
                 });
             }
-            guard.last_fences.insert(lease_id, next);
-        }
-        self.persist_state()?;
-        Ok(next)
+            state.last_fences.insert(lease_id, next);
+            Ok(next)
+        })
     }
 
     async fn snapshot_cow(&self, source_root: Digest32) -> FabricResult<Digest32> {
@@ -583,15 +528,10 @@ impl CasLeaseStore for LocalCasLeaseStore {
     async fn pin_cas_pack(&self, root: &ArtifactRoot, ttl_ms: u64) -> FabricResult<Digest32> {
         let deadline = BootTime::now().checked_add_ms(ttl_ms)?;
         let digest = Digest32(root.root_hash);
-        {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| FabricError::Transport("lock poisoned".into()))?;
-            guard.pinned.insert(digest.0, deadline);
-        }
-        self.persist_state()?;
-        Ok(digest)
+        self.update_state(|state| {
+            state.pinned.insert(digest.0, deadline);
+            Ok(digest)
+        })
     }
 }
 
@@ -695,6 +635,40 @@ mod tests {
         drop(store);
         let reopened = LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
         assert_eq!(reopened.persisted_gen().unwrap(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_commits_all_reach_the_newest_root() {
+        const WRITERS: u8 = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let open = || LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
+        let store = std::sync::Arc::new(open());
+        let block = |writer: u8| vec![writer + 1; CAS_CHUNK_SIZE];
+        let offset = |writer: u8| u64::from(writer) * CAS_CHUNK_SIZE as u64;
+
+        let mut commits = tokio::task::JoinSet::new();
+        for writer in 0..WRITERS {
+            let store = std::sync::Arc::clone(&store);
+            let write = (offset(writer), block(writer));
+            commits.spawn(async move {
+                let lease = test_lease(writer, FencingToken::new(1, 1));
+                store.commit_extents_fenced(&lease, &[write]).await.unwrap();
+            });
+        }
+        commits.join_all().await;
+
+        let reopened = open();
+        let root = reopened.state.lock().unwrap().latest_root;
+        for writer in 0..WRITERS {
+            let read = reopened
+                .fetch_range(root, offset(writer), CAS_CHUNK_SIZE as u64)
+                .await
+                .unwrap();
+            assert!(
+                read == block(writer),
+                "the commit of writer {writer} is lost"
+            );
+        }
     }
 
     #[tokio::test]
