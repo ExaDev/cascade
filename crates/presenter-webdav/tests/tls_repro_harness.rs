@@ -108,7 +108,10 @@ fn self_signed_cert() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) 
 /// Returns the port it is listening on.
 async fn start_tls_server(count: usize, delay_ms: u64) -> u16 {
     let (certs, key) = self_signed_cert();
-    let config = ServerConfig::builder()
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .unwrap();

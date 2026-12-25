@@ -155,6 +155,8 @@ impl RelayClient {
 
         let join_url = relay_join_url(relay_url, session_id);
 
+        // For a `wss://` relay, whose TLS configuration the WebSocket client builds.
+        crate::connection::ensure_crypto_provider();
         let outcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let (mut socket, _) = connect_async(&join_url).await.map_err(|err| {
                 RelayAuthError::Connect(

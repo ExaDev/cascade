@@ -26,10 +26,8 @@ use crate::identity::DeviceIdentity;
 
 /// Ensure a process-level `CryptoProvider` is installed.
 ///
-/// rustls 0.23 requires explicit crypto provider installation.
-/// This must be called before any TLS operations. Calling it multiple
-/// times is safe — it only installs once.
-fn ensure_crypto_provider() {
+/// rustls picks one by itself only when a single provider is compiled in, and a program that also links wire-mesh has two. This must therefore come before anything that builds a TLS configuration without naming a provider. Only the first call installs one.
+pub(crate) fn ensure_crypto_provider() {
     let _ = tokio_rustls::rustls::crypto::CryptoProvider::install_default(
         tokio_rustls::rustls::crypto::ring::default_provider(),
     );
