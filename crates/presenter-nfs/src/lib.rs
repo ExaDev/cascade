@@ -39,7 +39,7 @@ use nfs::xdr::NfsFh3;
 /// Directory used for cached file contents.
 const CACHE_DIR_NAME: &str = "cascade/cache";
 
-/// NFS presenter using an `NFSv3` server on loopback.
+/// Serves the engine's tree on loopback, over `NFSv4.0` and `NFSv3`.
 #[derive(Debug)]
 pub struct NfsPresenter {
     #[allow(dead_code)] // Used for mount/unmount commands
