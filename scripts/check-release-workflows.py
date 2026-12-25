@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Fail if the workflows can leave a release without its files.
+
+GitHub keeps one running and one waiting run for each concurrency group, and a newer run replaces the waiting one. It also gives up on a job that no runner takes. So a job that attaches files to a release must not belong to a run that a later push can replace, and must be re-runnable long after that push:
+
+- A workflow that uploads release files is started by hand or by another workflow, with the tag as its input. Its concurrency group names that tag, and it cancels no run.
+- A workflow that runs `release-plz release` starts each uploading workflow.
+- release-plz creates its releases as drafts, so that none is public before its files are attached.
+- An uploading workflow ends with a job that queues again those that no runner took. It waits for every other job, however they ended. A `workflow_run` trigger cannot do this, since GitHub starts none for a run that another workflow dispatched.
+- The job that publishes a release waits for every job that uploads to it.
+- Each asset that `release-assets.py` expects is built by the job whose condition names it, which uploads it with its checksum.
+
+Needs PyYAML. Run from anywhere: `python3 scripts/check-release-workflows.py [repository]`. Exits 1 and lists every violation, and fails with an error if there is nothing to check.
+"""
+
+import importlib.util
+import re
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+RETRY_SCRIPT = ".github/scripts/retry-unacquired.sh"
+
+UPLOAD_COMMAND = re.compile(r"\bgh release (?:upload|create)\b")
+PLANNED = re.compile(r"contains\(fromJSON\(needs\.plan\.outputs\.missing\), '([^']+)'\)")
+
+
+def expected_assets(repository: Path) -> set[str]:
+    spec = importlib.util.spec_from_file_location("release_assets", repository / "scripts" / "release-assets.py")
+    if spec is None or spec.loader is None:
+        sys.exit("error: cannot load scripts/release-assets.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(module)
+    return set(module.expected(True))
+
+
+# A workflow is untyped YAML, and only the keys that GitHub defines are read from it.
+def runs(job: dict[str, Any]) -> list[str]:
+    return [step["run"] for step in job.get("steps", []) if "run" in step]
+
+
+def uploads(job: dict[str, Any]) -> bool:
+    actions = [step["uses"] for step in job.get("steps", []) if "uses" in step]
+    return any("gh-release" in action for action in actions) or any(UPLOAD_COMMAND.search(run) for run in runs(job))
+
+
+def triggers(workflow: dict[Any, Any]) -> Any:
+    # YAML 1.1 reads the key `on` as true.
+    return workflow[True]
+
+
+def violations(repository: Path) -> list[str]:
+    paths = sorted((repository / ".github" / "workflows").glob("*.yml"))
+    workflows = {path.name: yaml.safe_load(path.read_text(encoding="utf-8")) for path in paths}
+    uploading = {name: w for name, w in workflows.items() if any(uploads(job) for job in w["jobs"].values())}
+    if not uploading:
+        sys.exit("error: no workflow uploads release files")
+    found = []
+
+    for name, workflow in uploading.items():
+        if set(triggers(workflow)) != {"workflow_dispatch"}:
+            found.append(f"{name}: uploads release files, but starts on more than a dispatch")
+        concurrency = workflow.get("concurrency", {})
+        if "inputs.tag" not in concurrency.get("group", ""):
+            found.append(f"{name}: uploads release files, but its concurrency group does not name the tag")
+        if concurrency.get("cancel-in-progress", False) is not False:
+            found.append(f"{name}: uploads release files, but can cancel a run")
+        retrying = [key for key, job in workflow["jobs"].items() if RETRY_SCRIPT in runs(job)]
+        if len(retrying) != 1:
+            found.append(f"{name}: queues unplaced jobs again in {len(retrying)} jobs instead of one")
+            continue
+        retry = workflow["jobs"][retrying[0]]
+        if retry.get("if") != "always()":
+            found.append(f"{name}: {retrying[0]} does not run when another job fails")
+        found.extend(f"{name}: {retrying[0]} does not wait for {key}" for key in workflow["jobs"] if key not in (retrying[0], *retry["needs"]))
+
+    releasing = [n for n, w in workflows.items() if any("release-plz release" in run for job in w["jobs"].values() for run in runs(job))]
+    if not releasing:
+        sys.exit("error: no workflow runs release-plz release")
+    for name in releasing:
+        for upload in uploading:
+            if not any(f"gh workflow run {upload}" in run for job in workflows[name]["jobs"].values() for run in runs(job)):
+                found.append(f"{name}: creates releases, but does not start {upload}")
+
+    plan = tomllib.loads((repository / "release-plz.toml").read_text(encoding="utf-8"))
+    for package in plan["package"]:
+        settings = {**plan["workspace"], **package}
+        if settings.get("git_release_enable", True) and not settings.get("git_release_draft", False):
+            found.append(f"release-plz.toml: publishes a release of {package['name']} before its files are attached")
+
+    built: list[str] = []
+    for name, workflow in uploading.items():
+        for publisher in workflow["jobs"].values():
+            if any("release-assets.py publish" in run for run in runs(publisher)):
+                early = [key for key, job in workflow["jobs"].items() if uploads(job) and key not in publisher["needs"]]
+                found.extend(f"{name}: publishes without waiting for {key}" for key in early)
+        for key, job in workflow["jobs"].items():
+            if not uploads(job):
+                continue
+            assets = PLANNED.findall(str(job.get("if", "")))
+            if len(assets) != 1:
+                found.append(f"{name}: {key} uploads release files, but its condition names no planned asset")
+                continue
+            built.append(assets[0])
+            attached = " ".join(run for run in runs(job) if UPLOAD_COMMAND.search(run))
+            for file in (assets[0], f"{assets[0]}.sha256"):
+                if not re.search(rf"(?<=/){re.escape(file)}(?=\s|$)", attached):
+                    found.append(f"{name}: {key} does not upload {file}")
+    for asset in sorted(expected_assets(repository) ^ set(built)):
+        found.append(f"{asset}: {'expected, but no job builds it' if asset not in built else 'built, but release-assets.py does not expect it'}")
+    return found
+
+
+def main() -> None:
+    found = violations(Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT)
+    for violation in found:
+        print(violation)
+    if found:
+        sys.exit(1)
+    print("Every release is a draft until its files are attached, and no push can replace the run that attaches them.")
+
+
+if __name__ == "__main__":
+    main()

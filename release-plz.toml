@@ -12,6 +12,8 @@ name = "cascade"
 release = true
 git_tag_enable = true
 git_release_enable = true
+# `.github/workflows/release-assets.yml` publishes the draft once every file is attached.
+git_release_draft = true
 # All workspace crates share the same version.
 version_group = "workspace"
 # Pin the tag name. release-plz defaults to a bare `v{version}` tag when only a
