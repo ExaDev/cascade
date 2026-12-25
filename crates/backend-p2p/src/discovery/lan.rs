@@ -12,7 +12,7 @@
 //! goes on the wire.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -77,8 +77,8 @@ pub fn announce(device_id: &str, listen_port: u16) -> Result<()> {
 
 /// Listen for discovery announcements from other peers.
 ///
-/// Blocks until `timeout` elapses with no new announcements, returning
-/// all peers discovered during the listening window.
+/// Blocks until `timeout` has elapsed, returning all peers discovered during
+/// the listening window.
 ///
 /// # Errors
 ///
@@ -112,19 +112,29 @@ fn listen_on(port: u16, timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
     let socket = bind_shared(port)
         .with_context(|| format!("binding discovery listener on UDP port {port}"))?;
 
-    socket
-        .set_read_timeout(Some(timeout))
-        .context("setting discovery read timeout")?;
-
     // Join multicast group.
     socket
         .join_multicast_v4(&MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)
         .context("joining multicast group")?;
 
+    collect(&socket, timeout)
+}
+
+/// The announcements that arrive on `socket` until `window` has passed, however many there are.
+fn collect(socket: &UdpSocket, window: Duration) -> Result<Vec<DiscoveredPeer>> {
+    let deadline = Instant::now() + window;
     let mut peers = Vec::new();
     let mut buf = [0u8; 4096];
 
     loop {
+        // The read timeout is per datagram, so it is what is left of the window each time: on a network where announcements keep arriving, a constant one would never pass.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        socket
+            .set_read_timeout(Some(left))
+            .context("setting discovery read timeout")?;
         match socket.recv_from(&mut buf) {
             Ok((len, src)) => {
                 if let Some(slice) = buf.get(..len)
@@ -259,6 +269,32 @@ mod tests {
         let port = first.local_addr().unwrap().port();
         let second = bind_shared(port);
         assert!(second.is_ok(), "second bind on port {port}: {second:?}");
+    }
+
+    /// A listener returns when its window has passed although announcements never stop, as on a network of many nodes.
+    #[test]
+    fn a_window_ends_while_announcements_keep_arriving() {
+        /// Far more than the window has room for, so the sender is still at it when the window ends.
+        const ANNOUNCEMENTS: usize = 1_000;
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let sender = std::thread::spawn(move || {
+            let payload = serde_json::to_vec(&Announcement {
+                device_id: "DEVICE".to_owned(),
+                listen_port: 22000,
+            })
+            .unwrap();
+            let from = UdpSocket::bind("127.0.0.1:0").unwrap();
+            for _ in 0..ANNOUNCEMENTS {
+                // The listener is gone once it has returned, which the sender may be told of.
+                from.send_to(&payload, address).ok();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let peers = collect(&socket, Duration::from_millis(200)).unwrap();
+        assert!(!sender.is_finished(), "it listened until nobody announced");
+        assert_eq!(peers.first().unwrap().device_id, "DEVICE");
+        sender.join().unwrap();
     }
 
     #[test]
