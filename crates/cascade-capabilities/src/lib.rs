@@ -2,6 +2,8 @@
 //!
 //! Every surface that reaches the node (the command line, the MCP server, and later the HTTP API and the peer protocol) goes through the registry [`registry`] builds, so a capability has one name, one set of schemas and one handler, whichever surface a caller used.
 
+#![forbid(unsafe_code)]
+
 pub mod adopt;
 pub mod authority;
 pub mod cache;

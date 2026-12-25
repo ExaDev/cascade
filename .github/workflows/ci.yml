@@ -213,6 +213,10 @@ jobs:
         run: python3 scripts/check-source-file-length.py
       - name: Check no workflow or deploy file hard-codes a repository owner
         run: python3 scripts/check-repo-owner.py
+      - name: Test the check of the crates' sources
+        run: python3 scripts/test_check_crate_sources.py
+      - name: Check every crate forbids unsafe code and holds only Rust
+        run: python3 scripts/check-crate-sources.py
 
   # Builds the iOS File Provider extension: cross-compiles the cascade-ffi
   # static slices, generates the UniFFI Swift bindings, and ad-hoc-signs the

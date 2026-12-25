@@ -7,6 +7,8 @@
 //! Usage:
 //! `cargo run -p cascade-backend-gdrive --example cleanup_macos_junk -- personal work`
 
+#![forbid(unsafe_code)]
+
 use std::time::Duration;
 
 use anyhow::Context as _;

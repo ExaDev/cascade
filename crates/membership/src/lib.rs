@@ -8,6 +8,7 @@
 //!
 //! **Several processes** (the daemon and the command line) use the same store. An import takes an exclusive lock and changes the store's revision before it writes, and a reader whose copy has another revision reads the store again under a shared lock, so an import by any of them counts from the next decision of each.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(
     test,
     allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)

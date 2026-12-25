@@ -2,6 +2,8 @@
 //!
 //! The registry in `cascade-capabilities` declares each capability once, with its input, output and error schemas. A browser cannot link that crate (it is built on the node's files and database), but it must validate against exactly what the daemon registers. The build script of this crate builds the registry on the host and embeds its contracts, so the PWA's core and the in-browser worker read the same declaration the daemon serves, and a change to a capability changes them in the same build.
 
+#![forbid(unsafe_code)]
+
 pub mod typescript;
 
 use herald::Contract;

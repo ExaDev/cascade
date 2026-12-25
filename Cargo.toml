@@ -162,6 +162,9 @@ debug = "line-tables-only"
 # `#[allow]` attributes for hygiene — tracing emits #[allow(unused_imports,
 # unused_must_use)], pest_derive emits #[allow(unused_variables)], and so on.
 # Forbidding any of those would break every macro call site.
+#
+# `unsafe_code` is forbidden all the same, by an attribute at the root of every crate
+# but those that scripts/check-crate-sources.py lists.
 unsafe_code = "deny"
 unused_imports = "deny"
 dead_code = "deny"
