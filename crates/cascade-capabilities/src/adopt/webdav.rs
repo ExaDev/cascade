@@ -9,7 +9,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll, ready};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -140,18 +140,45 @@ async fn send(request: RequestBuilder) -> Result<Response> {
     Ok(response)
 }
 
-/// The body of a `PUT`: the first `size` bytes of a local file. A file that cannot supply them fails the request from this side, which `fault` records so that it is not taken for a server that went away.
+/// The body of a `PUT`: the first `size` bytes of a local file. A file that cannot supply them, or that changed while they were read, fails the request from this side, which `fault` records so that it is not taken for a server that went away. The chunk that completes the body is withheld until the file is seen to be unchanged, so the server never receives the whole of a content the file did not have, and stores nothing.
 struct LocalBody {
     inner: ReaderStream<Take<File>>,
+    source: Snapshot,
     remaining: u64,
     fault: Arc<OnceLock<String>>,
 }
 
+/// A file as it was when it was opened.
+struct Snapshot {
+    file: std::fs::File,
+    size: u64,
+    modified: SystemTime,
+}
+
+impl Snapshot {
+    /// Why the file is no longer the `size` bytes it was opened with, or `None` while it is.
+    fn fault(&self) -> Option<String> {
+        match self
+            .file
+            .metadata()
+            .and_then(|now| Ok((now.len(), now.modified()?)))
+        {
+            Ok((len, modified)) if len == self.size && modified == self.modified => None,
+            Ok((len, _)) if len != self.size => {
+                Some(format!("changed size from {} to {len} bytes", self.size))
+            }
+            Ok(_) => Some("was written to while it was being read".to_owned()),
+            Err(error) => Some(format!("could not be checked: {error}")),
+        }
+    }
+}
+
 impl LocalBody {
-    fn new(file: File, size: u64) -> Self {
+    fn new(file: File, source: Snapshot) -> Self {
         Self {
-            inner: ReaderStream::new(file.take(size)),
-            remaining: size,
+            remaining: source.size,
+            inner: ReaderStream::new(file.take(source.size)),
+            source,
             fault: Arc::default(),
         }
     }
@@ -166,7 +193,7 @@ impl Stream for LocalBody {
             Some(Ok(chunk)) => {
                 let read = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
                 self.remaining = self.remaining.saturating_sub(read);
-                None
+                (self.remaining == 0).then(|| self.source.fault()).flatten()
             }
             Some(Err(error)) => Some(format!("could not be read: {error}")),
             None => (self.remaining > 0).then(|| {
@@ -176,11 +203,12 @@ impl Stream for LocalBody {
                 )
             }),
         };
-        if let Some(fault) = fault {
-            // The first fault is the cause; a later one only follows from it.
-            let _ = self.fault.set(fault);
-        }
-        Poll::Ready(next)
+        let Some(fault) = fault else {
+            return Poll::Ready(next);
+        };
+        // The first fault is the cause; a later one only follows from it.
+        let _ = self.fault.set(fault.clone());
+        Poll::Ready(Some(Err(std::io::Error::other(fault))))
     }
 }
 
@@ -280,9 +308,21 @@ impl Remote for WebDavRemote {
         let file = tokio::fs::File::open(source)
             .await
             .with_context(|| format!("cannot open {} to store {rel}", source.display()))?;
-        // The size came from the walk. A file that has grown since would be sent cut to that length and stored as if it were whole, so the handle's size is checked again once the upload is done.
-        let handle = file.try_clone().await?;
-        let body = LocalBody::new(file, size);
+        // The size came from the walk, so the file is compared with it again before the body is complete.
+        let handle = file.try_clone().await?.into_std().await;
+        let modified = handle.metadata()?.modified()?;
+        let source = Snapshot {
+            file: handle,
+            size,
+            modified,
+        };
+        // An empty body is never polled, so it is checked here.
+        if size == 0
+            && let Some(fault) = source.fault()
+        {
+            bail!("{rel} {fault}, so it was not stored: adopt it again");
+        }
+        let body = LocalBody::new(file, source);
         let fault = Arc::clone(&body.fault);
         // The server may take one allowance to receive the body and another to store it.
         let deadline = allowance(size).saturating_mul(2);
@@ -298,17 +338,11 @@ impl Remote for WebDavRemote {
             bail!("{rel} {fault}, so it was not stored: adopt it again");
         }
         let response = sent?;
-        let put = match response.status() {
-            StatusCode::PRECONDITION_FAILED => return Ok(Put::Exists),
-            status if status.is_success() => Put::Created,
+        match response.status() {
+            StatusCode::PRECONDITION_FAILED => Ok(Put::Exists),
+            status if status.is_success() => Ok(Put::Created),
             status => bail!("PUT {rel} answered {status}"),
-        };
-        if handle.metadata().await?.len() != size {
-            bail!(
-                "{rel} changed size while it was being stored, so the stored copy may be cut short: adopt it again"
-            );
         }
-        Ok(put)
     }
 }
 
