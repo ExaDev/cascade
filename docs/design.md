@@ -667,6 +667,8 @@ On a read-only mount, a `NodeFs` can name a regular file that holds the content 
 
 The VFS tree is mounted read-only, and its reads route to the engine's VFS.
 
+`PosixFusePresenter` uses the same mount path to serve a directory of the host through `HostTree`. It is the `posix-fuse` implementation of the `StatePresenter` trait of `fabric-traits`. It materialises the tree of an artifact from the content store into a staging directory and mounts that. Quiescing a writable presentation unmounts it and then stores its files as a new tree. The staging directory is the only copy of those writes until the store has them, so a session whose writes were not stored cannot be presented again before it is quiesced. `TreePresenter` holds these rules for every kind of mount. The mount refuses to create symbolic links, because the store follows them when it takes a tree in.
+
 No file badges or native placeholder support — CLI provides visibility instead.
 
 ### macOS File Provider presenter

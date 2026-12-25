@@ -16,12 +16,20 @@ dirs.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = "0.17"
 io-uring = "0.7"
-rustix = { version = "1", features = ["fs", "mount", "param"] }
+rustix = { version = "1", features = ["mount", "param"] }
+
+[target.'cfg(unix)'.dependencies]
+fabric-schema.workspace = true
+fabric-traits.workspace = true
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
 tempfile = "3"
 proptest = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+cascade-leasefs = { path = "../leasefs" }
 
 [lints]
 workspace = true

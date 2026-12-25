@@ -6,23 +6,29 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::FileExt;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rustix::fd::OwnedFd;
-use rustix::fs::{AtFlags, Dir, FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Gid, Mode, OFlags, RawMode, Stat, Timespec, Timestamps, Uid,
+};
 
 use crate::inode::ROOT_INODE;
 use crate::node_fs::{
     FsError, FsResult, NewTime, NodeAttr, NodeEntry, NodeFs, S_IFREG, SetAttr, Timestamp, Usage,
 };
 
-/// Flags to open a directory on the way to a file, which needs no permission to list it.
-const STEP: OFlags = OFlags::PATH
+/// How to open a directory on the way to a file. Linux needs no permission to list it.
+#[cfg(target_os = "linux")]
+const STEP_ACCESS: OFlags = OFlags::PATH;
+#[cfg(not(target_os = "linux"))]
+const STEP_ACCESS: OFlags = OFlags::RDONLY;
+
+const STEP: OFlags = STEP_ACCESS
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
@@ -172,43 +178,76 @@ pub struct HostTree {
     nodes: Mutex<Nodes>,
 }
 
-fn attr_of(ino: u64, meta: &std::fs::Metadata) -> NodeAttr {
-    let time = |seconds, nanoseconds: i64| Timestamp {
+/// The attributes of the node `ino`, from what `stat(2)` says of its file. The fields of that have other widths on other systems, and none of their values is out of range here.
+#[allow(
+    clippy::useless_conversion,
+    clippy::unnecessary_cast,
+    clippy::unnecessary_fallible_conversions
+)]
+fn attr_of(ino: u64, stat: &Stat) -> NodeAttr {
+    let time = |seconds, nanoseconds| Timestamp {
         seconds,
         nanoseconds: u32::try_from(nanoseconds).unwrap_or_default(),
     };
-    let narrow = |wide: u64| u32::try_from(wide).unwrap_or(u32::MAX);
     NodeAttr {
         ino,
-        size: meta.size(),
-        blocks: meta.blocks(),
-        accessed: time(meta.atime(), meta.atime_nsec()),
-        modified: time(meta.mtime(), meta.mtime_nsec()),
-        changed: time(meta.ctime(), meta.ctime_nsec()),
-        mode: meta.mode(),
-        nlink: narrow(meta.nlink()),
-        uid: meta.uid(),
-        gid: meta.gid(),
-        rdev: narrow(meta.rdev()),
+        size: u64::try_from(stat.st_size).unwrap_or_default(),
+        blocks: u64::try_from(stat.st_blocks).unwrap_or_default(),
+        accessed: time(stat.st_atime, stat.st_atime_nsec),
+        modified: time(stat.st_mtime, stat.st_mtime_nsec),
+        changed: time(stat.st_ctime, stat.st_ctime_nsec),
+        mode: u32::from(stat.st_mode),
+        nlink: u32::try_from(stat.st_nlink).unwrap_or(u32::MAX),
+        uid: stat.st_uid,
+        gid: stat.st_gid,
+        rdev: u32::try_from(stat.st_rdev).unwrap_or_default(),
     }
 }
 
-/// Flags that open the last name of a path to look at it, without reading it or following it.
-const LOOK: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
-
-fn look(dir: &OwnedFd, name: &OsStr) -> io::Result<File> {
-    Ok(rustix::fs::openat(dir, name, LOOK, Mode::empty())?.into())
+// The types depend on the system, and any distinct number names a device.
+#[allow(
+    trivial_numeric_casts,
+    clippy::unnecessary_cast,
+    clippy::cast_sign_loss
+)]
+const fn identity_of(stat: &Stat) -> Identity {
+    (stat.st_dev as u64, stat.st_ino as u64)
 }
 
-/// Set permission bits on a file that [`look`] opened.
-fn set_mode(file: &File, mode: Mode) -> io::Result<()> {
-    // fchmod(2) takes no descriptor opened with O_PATH. This name leads to the open file itself.
+fn stat_of(file: &File) -> io::Result<Stat> {
+    Ok(rustix::fs::fstat(file)?)
+}
+
+fn look(dir: &OwnedFd, name: &OsStr) -> io::Result<Stat> {
+    Ok(rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?)
+}
+
+/// Set the permission bits of what `name` leads to, without following it.
+#[cfg(target_os = "linux")]
+fn set_mode(dir: &OwnedFd, name: &OsStr, mode: Mode) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = rustix::fs::openat(dir, name, flags, Mode::empty())?;
+    // fchmod(2) takes no descriptor opened with O_PATH, and fchmodat(2) no flag. This name leads to the open file itself.
     let path = format!("/proc/self/fd/{}", file.as_raw_fd());
     Ok(rustix::fs::chmod(path, mode)?)
 }
 
+/// Set the permission bits of what `name` leads to, without following it.
+#[cfg(not(target_os = "linux"))]
+fn set_mode(dir: &OwnedFd, name: &OsStr, mode: Mode) -> io::Result<()> {
+    Ok(rustix::fs::chmodat(
+        dir,
+        name,
+        mode,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?)
+}
+
+#[allow(trivial_numeric_casts, clippy::unnecessary_cast)] // The width of a mode depends on the system.
 const fn permissions(mode: u32) -> Mode {
-    Mode::from_raw_mode(mode & 0o7777)
+    // The mask leaves twelve bits, which every type for a mode has room for.
+    Mode::from_raw_mode((mode & 0o7777) as RawMode)
 }
 
 fn timespec(time: Option<NewTime>) -> Timespec {
@@ -262,6 +301,14 @@ impl HostTree {
         })
     }
 
+    /// The directory that holds the node, or `None` for the root and for a node that no name leads to.
+    #[must_use]
+    pub fn parent(&self, ino: u64) -> Option<u64> {
+        let nodes = self.nodes();
+        let node = nodes.by_ino.get(&ino).filter(|node| node.linked)?;
+        Some(node.parent)
+    }
+
     fn walk(&self, names: &[OsString]) -> FsResult<OwnedFd> {
         let mut dir = self.root.try_clone()?;
         for name in names {
@@ -283,22 +330,20 @@ impl HostTree {
         Ok((self.walk(&path)?, name))
     }
 
-    /// Open the node to look at it, and check that its name still leads to it.
-    fn look_at(&self, ino: u64) -> FsResult<File> {
+    /// Look at the node, and check that its name still leads to it.
+    fn look_at(&self, ino: u64) -> FsResult<Stat> {
         let (dir, name) = self.place(ino)?;
-        let file = look(&dir, &name)?;
-        let meta = file.metadata()?;
+        let stat = look(&dir, &name)?;
         let expected = self.nodes().by_ino.get(&ino).and_then(|node| node.identity);
-        if expected.is_some_and(|identity| identity != (meta.dev(), meta.ino())) {
+        if expected.is_some_and(|identity| identity != identity_of(&stat)) {
             return Err(FsError(libc::ESTALE));
         }
-        Ok(file)
+        Ok(stat)
     }
 
-    fn entry(&self, parent: u64, name: &OsStr, file: &File) -> FsResult<NodeAttr> {
-        let meta = file.metadata()?;
-        let ino = self.nodes().look_up(parent, name, (meta.dev(), meta.ino()));
-        Ok(attr_of(ino, &meta))
+    fn entry(&self, parent: u64, name: &OsStr, stat: &Stat) -> NodeAttr {
+        let ino = self.nodes().look_up(parent, name, identity_of(stat));
+        attr_of(ino, stat)
     }
 
     fn insert_open(&self, ino: u64, file: File) -> u64 {
@@ -336,13 +381,13 @@ impl NodeFs for HostTree {
     }
 
     fn lookup(&self, parent: u64, name: &OsStr) -> FsResult<NodeAttr> {
-        let file = look(&self.directory(parent)?, name)?;
-        self.entry(parent, name, &file)
+        let stat = look(&self.directory(parent)?, name)?;
+        Ok(self.entry(parent, name, &stat))
     }
 
     fn getattr(&self, ino: u64) -> FsResult<NodeAttr> {
         match self.look_at(ino) {
-            Ok(file) => Ok(attr_of(ino, &file.metadata()?)),
+            Ok(stat) => Ok(attr_of(ino, &stat)),
             // A file without a name lives on while it is open.
             Err(FsError(libc::ESTALE | libc::ENOENT)) => {
                 let file = self
@@ -351,7 +396,7 @@ impl NodeFs for HostTree {
                     .values()
                     .find_map(|(opened, file)| (*opened == ino).then(|| Arc::clone(file)));
                 let file = file.ok_or(FsError(libc::ESTALE))?;
-                Ok(attr_of(ino, &file.metadata()?))
+                Ok(attr_of(ino, &stat_of(&file)?))
             }
             Err(error) => Err(error),
         }
@@ -373,7 +418,9 @@ impl NodeFs for HostTree {
                 mode: match entry.file_type() {
                     // The type is a hint, which the lookup of the name corrects.
                     FileType::Unknown => S_IFREG,
-                    known => known.as_raw_mode(),
+                    #[allow(clippy::useless_conversion)]
+                    // The width of a mode depends on the system.
+                    known => u32::from(known.as_raw_mode()),
                 },
                 name: name.to_owned(),
             });
@@ -463,16 +510,15 @@ impl NodeFs for HostTree {
             }
             Err(error) => return Err(error.into()),
         };
-        let attr = self.entry(parent, name, &file)?;
+        let attr = self.entry(parent, name, &stat_of(&file)?);
         Ok((attr, self.insert_open(attr.ino, file)))
     }
 
     fn mkdir(&self, parent: u64, name: &OsStr, mode: u32) -> FsResult<NodeAttr> {
         let dir = self.directory(parent)?;
         rustix::fs::mkdirat(&dir, name, permissions(mode)).map_err(io::Error::from)?;
-        let new = look(&dir, name)?;
-        set_mode(&new, permissions(mode))?;
-        self.entry(parent, name, &new)
+        set_mode(&dir, name, permissions(mode))?;
+        Ok(self.entry(parent, name, &look(&dir, name)?))
     }
 
     fn unlink(&self, parent: u64, name: &OsStr) -> FsResult<()> {
@@ -516,7 +562,7 @@ impl NodeFs for HostTree {
         }
         let dir = self.directory(parent)?;
         rustix::fs::symlinkat(target, &dir, name).map_err(io::Error::from)?;
-        self.entry(parent, name, &look(&dir, name)?)
+        Ok(self.entry(parent, name, &look(&dir, name)?))
     }
 
     fn read_link(&self, ino: u64) -> FsResult<Vec<u8>> {
@@ -538,7 +584,8 @@ impl NodeFs for HostTree {
             }
         }
         if let Some(mode) = change.mode {
-            set_mode(&self.look_at(ino)?, permissions(mode))?;
+            let (dir, name) = self.place(ino)?;
+            set_mode(&dir, &name, permissions(mode))?;
         }
         if change.uid.is_some() || change.gid.is_some() {
             let (dir, name) = self.place(ino)?;

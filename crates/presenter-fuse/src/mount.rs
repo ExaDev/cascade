@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -191,6 +192,31 @@ impl FuseMount {
             _ => written_back,
         }
     }
+}
+
+/// Take down a FUSE mount that a process left behind on the canonical path `mount_point`. A path without one is left as it is.
+///
+/// # Errors
+/// Fails when the filesystem is still mounted.
+pub fn detach(mount_point: &Path) -> io::Result<()> {
+    if connection::number_of(mount_point)?.is_none()
+        || rustix::mount::unmount(mount_point, UnmountFlags::DETACH).is_ok()
+    {
+        return Ok(());
+    }
+    // An ordinary user may not unmount, and this program does it for the user who mounted.
+    let output = Command::new("fusermount3")
+        .args(["-u", "-z", "--"])
+        .arg(mount_point)
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{} is still mounted: {}",
+        mount_point.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
 }
 
 /// The thread that reads `/dev/fuse`. The rest of the session is dropped, which unmounts.
