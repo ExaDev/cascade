@@ -7,7 +7,7 @@
 )]
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -324,4 +324,133 @@ async fn guest_memory_reaches_neither_the_disk_nor_a_debug_print() {
     assert_eq!(files_under(dir.path()), files);
     let printed = format!("{store:?}");
     assert!(!printed.contains(&format!("{0}, {0}", 0xab)), "{printed}");
+}
+
+/// Commits `writes` above `fence`, which it advances, and returns the new root.
+async fn commit(
+    store: &dyn CasLeaseStore,
+    fence: &mut FencingToken,
+    writes: &[(u64, Vec<u8>)],
+) -> Digest32 {
+    // Granted anew each time, so that a slow disk does not outlast it.
+    let lease = LeaseRecord {
+        fencing_token: *fence,
+        ..lease()
+    };
+    let commit = store.commit_extents_fenced(&lease, writes).await.unwrap();
+    *fence = commit.applied_fence;
+    commit.new_cas_root
+}
+
+/// How often the manifests of the store in `dir` name one of `chunks`: the extents that all commits together have written, as no manifest goes away.
+fn extents_written(dir: &Path, chunks: &BTreeSet<[u8; 32]>) -> usize {
+    files_under(&dir.join("manifests"))
+        .values()
+        .map(|manifest| {
+            manifest
+                .windows(32)
+                .filter(|bytes| chunks.contains(*bytes))
+                .count()
+        })
+        .sum()
+}
+
+/// A page that no other `number` has.
+fn page(number: usize) -> Vec<u8> {
+    let mut page = vec![0xa5; CAS_CHUNK_BYTES];
+    page[..8].copy_from_slice(&(number as u64).to_le_bytes());
+    page
+}
+
+fn chunks(pages: std::ops::Range<usize>) -> BTreeSet<[u8; 32]> {
+    pages.map(|number| digest(&page(number)).0).collect()
+}
+
+#[tokio::test]
+async fn commits_of_one_range_write_only_that_range() {
+    const COMMITS: usize = 32;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, mut fence) = (open(dir.path()), FencingToken::new(1, 1));
+    for number in 0..COMMITS {
+        commit(store.as_ref(), &mut fence, &[(0, page(number))]).await;
+    }
+    assert_eq!(extents_written(dir.path(), &chunks(0..COMMITS)), COMMITS);
+}
+
+#[tokio::test]
+async fn a_commit_of_one_page_does_not_write_the_rest_of_a_large_volume_again() {
+    const VOLUME: usize = 64;
+    const COMMITS: usize = 16;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, mut fence) = (open(dir.path()), FencingToken::new(1, 1));
+    let volume = (0..VOLUME).flat_map(page).collect();
+    commit(store.as_ref(), &mut fence, &[(0, volume)]).await;
+    for number in VOLUME..VOLUME + COMMITS {
+        commit(store.as_ref(), &mut fence, &[(PAGE, page(number))]).await;
+    }
+    assert_eq!(
+        extents_written(dir.path(), &chunks(0..VOLUME + COMMITS)),
+        VOLUME + COMMITS
+    );
+}
+
+/// Each extent is written once for its commit, and again only into a layer of twice the size.
+#[tokio::test]
+async fn commits_of_new_pages_write_each_extent_a_logarithmic_number_of_times() {
+    const COMMITS: usize = 64;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, mut fence) = (open(dir.path()), FencingToken::new(1, 1));
+    for number in 0..COMMITS {
+        let write = (number as u64 * PAGE, page(number));
+        commit(store.as_ref(), &mut fence, &[write]).await;
+    }
+    let written = extents_written(dir.path(), &chunks(0..COMMITS));
+    let most = COMMITS * (COMMITS.ilog2() as usize + 1);
+    assert!(
+        (COMMITS..=most).contains(&written),
+        "{COMMITS} commits wrote {written} extents, more than {most}"
+    );
+}
+
+/// Writes at any offset and of any length, several to a commit, against a plain buffer.
+#[tokio::test]
+async fn every_root_keeps_the_content_of_its_commit() {
+    const LENGTH: u64 = 6 * PAGE;
+    const COMMITS: u64 = 48;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, mut fence) = (open(dir.path()), FencingToken::new(1, 1));
+    // SplitMix64 from a fixed seed, so that a failure repeats.
+    let mut seed = 0_u64;
+    let mut below = |bound: u64| {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % bound
+    };
+    let mut content = vec![0; usize::try_from(LENGTH).unwrap()];
+    let mut snapshots = Vec::new();
+    for _ in 0..COMMITS {
+        let writes: Vec<(u64, Vec<u8>)> = (0..=below(3))
+            .map(|_| {
+                let start = below(LENGTH);
+                let longest = [PAGE / 4, 2 * PAGE][usize::try_from(below(2)).unwrap()];
+                let length = 1 + below(longest.min(LENGTH - start));
+                let byte = u8::try_from(1 + below(255)).unwrap();
+                (start, vec![byte; usize::try_from(length).unwrap()])
+            })
+            .collect();
+        for (start, bytes) in &writes {
+            let start = usize::try_from(*start).unwrap();
+            content[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        let root = commit(store.as_ref(), &mut fence, &writes).await;
+        snapshots.push((root, content.clone()));
+    }
+    drop(store);
+    let store = open(dir.path());
+    for (number, (root, content)) in snapshots.iter().enumerate() {
+        let read = store.fetch_range(*root, 0, LENGTH).await.unwrap();
+        assert!(read == *content, "the root of commit {number} has changed");
+    }
 }
