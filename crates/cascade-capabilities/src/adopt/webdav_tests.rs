@@ -330,6 +330,7 @@ async fn a_file_that_grew_since_the_walk_is_reported_not_stored_as_whole() {
     let (_dir, path) = local(b"0123456789");
     let error = remote.put_new("f", &path, 4).await.unwrap_err();
     assert!(error.to_string().contains("changed size"), "{error:#}");
+    assert!(!tree.lock().unwrap().files.contains_key("shared/f"));
 }
 
 fn tree_with(files: &[(&str, &[u8])], digest: Option<DigestKind>) -> Arc<std::sync::Mutex<Tree>> {

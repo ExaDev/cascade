@@ -162,3 +162,29 @@ async fn a_local_file_that_cannot_fill_the_body_fails_alone_and_by_name() {
     }
     server.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_grew_leaves_nothing_stored_so_a_later_run_stores_it() {
+    let store = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (server, base) = server(&store, &cache).await;
+    let (dir, _) = source();
+    let remote = WebDavRemote::new(&base).unwrap();
+    let client = reqwest::Client::new();
+    // The sizes a walk would have recorded before each file grew: several blocks, a few bytes and none.
+    for (rel, walked) in [
+        ("big.bin", 2 * u64::from(block_size())),
+        ("small.txt", 3),
+        ("d/nested.txt", 0),
+    ] {
+        let path = dir.path().join(rel);
+        let error = remote.put_new(rel, &path, walked).await.unwrap_err();
+        assert!(!error.is::<Unreachable>(), "{error:#}");
+        assert!(error.to_string().contains("changed size"), "{error:#}");
+        let head = client.head(format!("{base}{rel}")).send().await.unwrap();
+        assert_eq!(head.status(), StatusCode::NOT_FOUND, "{rel}");
+    }
+    let rerun = adopt(&base, &dir).await;
+    assert_eq!((rerun.added, rerun.variants), (4, 0), "{rerun:?}");
+    server.stop().await.unwrap();
+}
