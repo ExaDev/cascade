@@ -3,6 +3,7 @@
 //! `#[cfg(test)] #[path = "protocol_tests.rs"] mod tests;`, so it stays a child
 //! module with full access to the parent's private items.
 
+use super::manage::{MANAGE_CMD_CONFIG_PUSH, MANAGE_CMD_POLICY_SET, MANAGE_CMD_STATUS_READ};
 use super::xdr::OPTION_NONE;
 use super::*;
 
