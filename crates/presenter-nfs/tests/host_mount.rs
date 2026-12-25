@@ -10,13 +10,20 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cascade_presenter_nfs::cas::presenter::{NfsStatePresenter, VolumeTerms};
+use cascade_presenter_nfs::host_mount::MountCommand;
+use cascade_presenter_nfs::nfs::rpc::{Call, Refusal, read_record, record};
+use cascade_presenter_nfs::nfs::v4::proto::NFS_V4;
+use cascade_presenter_nfs::nfs::xdr::{NFS_PROGRAM, NFS_V3};
 use common::{Fixture, MODE, artifact, held, lease, presenter, terms};
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::MediaType;
 use fabric_traits::{CasLeaseStore, StatePresenter};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
 
 /// How long the steps of one test may take. A client waits for ever for a server that does not answer.
 const PATIENCE: Duration = Duration::from_mins(2);
@@ -135,6 +142,62 @@ fn fsync_waits_for_a_commit_under_the_lease() {
         drop(file);
         let stored = mounted.end();
         assert_eq!(stored.get(..content.len()), Some(&content[..]));
+    });
+}
+
+/// Answers the calls of every connection as a server that has only `NFSv3` does, and records the program and version of each.
+async fn serve_version_3(listener: TcpListener, calls: Arc<Mutex<Vec<(u32, u32)>>>) {
+    loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let calls = Arc::clone(&calls);
+        tokio::spawn(async move {
+            while let Ok(Some(message)) = read_record(&mut stream, 1 << 20).await {
+                let call = Call::decode(&message).unwrap();
+                calls.lock().unwrap().push((call.program, call.version));
+                let result = if call.version == NFS_V4 {
+                    Err(Refusal::VersionMismatch {
+                        low: NFS_V3,
+                        high: NFS_V3,
+                    })
+                } else {
+                    // The result of NULL, which is what a client that looks for a version calls.
+                    Ok(Vec::new())
+                };
+                if stream
+                    .write_all(&record(&call.reply(result)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// A server without `NFSv4` makes the mount fail, and is not asked for another version.
+#[test]
+#[ignore = "mounts a file system"]
+fn a_server_without_version_4_is_not_mounted() {
+    let point = tempfile::tempdir().unwrap();
+    let path = point.path().canonicalize().unwrap();
+    let mount_point = path.clone();
+    patiently(&path, move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let address = listener.local_addr().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        runtime.spawn(serve_version_3(listener, Arc::clone(&calls)));
+
+        let error = MountCommand::new(address, &mount_point).run().unwrap_err();
+        println!("{error}");
+        assert!(!is_mounted(&mount_point));
+        let calls = calls.lock().unwrap();
+        assert!(calls.contains(&(NFS_PROGRAM, NFS_V4)));
+        assert!(
+            calls.iter().all(|call| *call == (NFS_PROGRAM, NFS_V4)),
+            "{calls:?}"
+        );
     });
 }
 
