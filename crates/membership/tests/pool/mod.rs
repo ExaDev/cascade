@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use cascade_membership::Import;
-use wire_mesh_core::adapters::{MemoryStorage, NodeIdentity};
-use wire_mesh_core::domain::device_id_from_hex;
-use wire_mesh_core::ports::{Clock, Identity};
 use wire_mesh_group::{
     Admin, AdminClaims, Claims, Freshness, GroupStore, Record, Signer, SignerRecord, Terms,
 };
+use wire_mesh_kernel::adapters::{MemoryStorage, NodeIdentity};
+use wire_mesh_kernel::domain::device_id_from_hex;
+use wire_mesh_kernel::ports::{Clock, Identity};
 
 /// How long a statement lasts.
 pub const WINDOW: Duration = Duration::from_hours(1);
@@ -87,10 +87,11 @@ impl Pool {
         records(&self.store.group().await.records())
     }
 
-    /// Admits the member with this wire-mesh id. The record alone says nothing of being the last.
+    /// Admits the member with this wire-mesh id, undoing every removal of it. The record alone says nothing of being the last.
     pub async fn admit(&self, member: &str) -> Import {
         let member = device_id_from_hex(member).unwrap();
-        records(&[&self.admin.admit(member).await.unwrap()])
+        let removals = self.store.group().await.removals_of(&member);
+        records(&[&self.admin.admit(member, &removals).await.unwrap()])
     }
 
     /// Removes the member with this wire-mesh id.

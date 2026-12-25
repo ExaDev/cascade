@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "e88d8d3c9f95805e465064389b3cbc48cc26a348" }
+fabric-schema.workspace = true
+fabric-traits.workspace = true
 async-trait.workspace = true
 blake3 = "1.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast", "zeroize"] }

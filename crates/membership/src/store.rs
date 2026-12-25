@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
-use wire_mesh_core::adapters::{FsStorage, NodeIdentity};
-use wire_mesh_core::domain::RevocationStore;
-use wire_mesh_core::ports::{Clock, Identity, KeyValueStorage};
 use wire_mesh_group::{Accepted, Freshness, GroupId, GroupStore, Record, StoreError};
-use wire_mesh_wire::management::RevocationEntry;
-use wire_mesh_wire::tokens::CoseSign1;
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::RevocationStore;
+use wire_mesh_kernel::ports::{Clock, Identity, KeyValueStorage};
+use wire_mesh_kernel::wire::management::RevocationEntry;
+use wire_mesh_kernel::wire::tokens::CoseSign1;
+use wire_mesh_tokio::adapters::FsStorage;
 
 use crate::{Import, MembershipError, NotTaken};
 
