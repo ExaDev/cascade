@@ -508,6 +508,18 @@ mod live {
             Self::open_inner(bootstrap_nodes, None)
         }
 
+        /// [`Self::open`] with the socket pinned to `bind_ip`, for a node that listens on loopback only and so has nothing to tell another interface.
+        ///
+        /// # Errors
+        ///
+        /// Fails as [`Self::open`] does.
+        pub fn open_on(
+            bootstrap_nodes: &[SocketAddr],
+            bind_ip: std::net::Ipv4Addr,
+        ) -> Result<Self> {
+            Self::open_inner(bootstrap_nodes, Some(bind_ip))
+        }
+
         /// Shared constructor for [`Self::open`] and the test helper.
         ///
         /// `bind_ip`, when set, pins the DHT UDP socket to a specific local

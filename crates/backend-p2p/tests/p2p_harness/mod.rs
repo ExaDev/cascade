@@ -80,7 +80,7 @@ impl Node {
         Self::open(dir, name, folder)
     }
 
-    /// A node that listens for nobody and is configured to look for its peers through an operated relay, as a daemon's backend behind a firewall is. It shares nothing until it is given an authority or told that it is ready.
+    /// A node that no peer can dial and is configured to look for its peers through an operated relay, as a daemon's backend behind a firewall is. It shares nothing until it is given an authority or told that it is ready.
     pub fn through_relay(node: RelayedNode<'_>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         node.identity.save(&dir.path().join("identity")).unwrap();
@@ -88,6 +88,8 @@ impl Node {
             peers: node.peers,
             relay_endpoints: vec![node.relay],
             relay_shared_secret: Some(node.secret),
+            // Nobody is given the address. A loopback listener is what keeps the node's direct paths off every other interface.
+            listen_addr: Some("127.0.0.1:0".parse().unwrap()),
             ..config_in(&dir, node.name, node.folder)
         })
         .unwrap();
