@@ -15,6 +15,10 @@ tracing.workspace = true
 dirs.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+fabric-schema.workspace = true
+fabric-traits.workspace = true
+hex.workspace = true
+minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", "derive"] }
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
@@ -22,6 +26,7 @@ tokio = { workspace = true, features = ["test-util", "macros"] }
 tempfile = "3"
 proptest = "1"
 cascade-backend-local = { path = "../backend-local" }
+cascade-leasefs = { path = "../leasefs" }
 toml.workspace = true
 
 [lints]

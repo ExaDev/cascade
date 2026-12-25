@@ -17,6 +17,8 @@ use super::volume::{
 pub struct DirectoryVolume {
     root: PathBuf,
     writable: bool,
+    /// Whether the drive keeps what the methods of [`Volume`] promise to keep.
+    durable: bool,
 }
 
 impl From<std::io::Error> for VolumeError {
@@ -46,7 +48,24 @@ impl DirectoryVolume {
         Self {
             root: root.into(),
             writable,
+            durable: true,
         }
+    }
+
+    /// The working copy of a volume that is durable elsewhere, for which waiting for the drive gains nothing.
+    pub(crate) fn scratch(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            writable: true,
+            durable: false,
+        }
+    }
+
+    fn sync(&self, file: &File) -> VolumeResult<()> {
+        if self.durable {
+            file.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Where the file at `path` is on this host.
@@ -71,7 +90,7 @@ impl DirectoryVolume {
     /// Makes the entries of the directory that holds `path` durable.
     fn sync_parent(&self, path: &str) -> VolumeResult<()> {
         let parent = parent_path(path).ok_or(VolumeError::Invalid)?;
-        Ok(File::open(self.host_path(parent))?.sync_all()?)
+        self.sync(&File::open(self.host_path(parent))?)
     }
 }
 
@@ -152,7 +171,7 @@ impl Volume for DirectoryVolume {
         let file = OpenOptions::new().write(true).open(self.host_path(path))?;
         file.write_all_at(data, offset)?;
         if durable {
-            file.sync_all()?;
+            self.sync(&file)?;
             Ok(Stability::Durable)
         } else {
             Ok(Stability::Unstable)
@@ -160,7 +179,7 @@ impl Volume for DirectoryVolume {
     }
 
     fn commit(&self, path: &str) -> VolumeResult<()> {
-        Ok(File::open(self.host_path(path))?.sync_all()?)
+        self.sync(&File::open(self.host_path(path))?)
     }
 
     fn create_file(&self, path: &str) -> VolumeResult<()> {
@@ -191,7 +210,7 @@ impl Volume for DirectoryVolume {
         if let Some(modified) = change.modified {
             file.set_times(FileTimes::new().set_modified(modified))?;
         }
-        Ok(file.sync_all()?)
+        self.sync(&file)
     }
 
     fn remove(&self, path: &str) -> VolumeResult<()> {
