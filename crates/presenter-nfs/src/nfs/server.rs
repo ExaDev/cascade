@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 use super::context::NfsContext;
 use super::engine_volume::EngineVolume;
@@ -82,6 +82,7 @@ pub struct NfsServer {
     /// The address that the server is bound to, with the port that the system chose if the configuration left it open.
     pub local_addr: SocketAddr,
     shutdown: oneshot::Sender<()>,
+    task: JoinHandle<()>,
 }
 
 impl std::fmt::Debug for NfsServer {
@@ -128,22 +129,24 @@ impl NfsServer {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let (shutdown, stopped) = oneshot::channel();
-        tokio::spawn(run_server(listener, stopped, Arc::new(service)));
+        let task = tokio::spawn(run_server(listener, stopped, Arc::new(service)));
         tracing::info!(addr = %local_addr, "NFS server started");
         Ok(Self {
             local_addr,
             shutdown,
+            task,
         })
     }
 
-    /// Stops the server and closes its connections. Unmount its volumes first: a client waits for a server that is gone.
+    /// Stops the server, and returns when its address is free and its connections are closed. Unmount its volumes first: a client waits for a server that is gone.
     ///
     /// # Errors
     ///
-    /// Never fails; the result has the form of the other presenters' stop methods.
-    pub fn stop(self) -> anyhow::Result<()> {
+    /// Fails when the server had stopped by a panic.
+    pub async fn stop(self) -> anyhow::Result<()> {
         // The receiver is gone only when the server has already stopped.
         let _ = self.shutdown.send(());
+        self.task.await?;
         tracing::info!("NFS server stopped");
         Ok(())
     }
@@ -289,7 +292,7 @@ mod tests {
         let ctx = test_ctx();
         let server = NfsServer::start(config, ctx).await.unwrap();
         assert!(server.local_addr.port() > 0);
-        server.stop().unwrap();
+        server.stop().await.unwrap();
     }
 
     /// Drive a real WRITE through the spawned server connection task, over TCP,
@@ -378,7 +381,7 @@ mod tests {
         let written = std::fs::read(dir.path().join("server-write.txt")).unwrap();
         assert_eq!(written, payload);
 
-        server.stop().unwrap();
+        server.stop().await.unwrap();
     }
 
     fn test_ctx() -> Arc<NfsContext> {
