@@ -6,8 +6,7 @@
 use cascade_engine::types::DirEntry;
 use cascade_engine::vfs::VfsTree;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 /// Context shared between NFS procedure handlers and the VFS tree.
 ///
@@ -20,7 +19,12 @@ pub struct NfsContext {
     fh_map: RwLock<HashMap<u64, String>>,
     /// Root file handle key — always maps to "/".
     root_fh_key: u64,
+    /// Each held while a file whose path has its number is read, patched and stored.
+    rewrites: [Mutex<()>; REWRITE_LOCKS],
 }
+
+/// More than the calls that a server handles at once for a few clients, so that writes to different files seldom wait for each other.
+const REWRITE_LOCKS: usize = 64;
 
 impl std::fmt::Debug for NfsContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -49,7 +53,18 @@ impl NfsContext {
             vfs,
             fh_map: RwLock::new(fh_map),
             root_fh_key,
+            rewrites: std::array::from_fn(|_| Mutex::new(())),
         }
+    }
+
+    /// Keeps other calls from changing the content of the file at `path` until the guard is dropped.
+    ///
+    /// A client sends the parts of a long file at once, and the engine stores a file only as a whole. Without this, each part would be stored over the others, or tried again until it gives up.
+    pub(crate) fn rewriting(&self, path: &str) -> Option<MutexGuard<'_, ()>> {
+        let number = usize::try_from(Self::path_to_key(path) % REWRITE_LOCKS as u64).ok()?;
+        self.rewrites
+            .get(number)
+            .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Convert a VFS path to a file handle key.

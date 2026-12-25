@@ -208,6 +208,7 @@ fn splice(
     let (backend, relative) = resolve(ctx, path);
     let off = usize::try_from(offset).map_err(|_| WriteError::Invalid)?;
 
+    let _alone = ctx.rewriting(path);
     block_on(rewrite(
         backend.as_ref(),
         &relative,
@@ -428,6 +429,7 @@ pub fn truncate_file(ctx: &NfsContext, path: &str, size: u64) -> Result<(), Writ
     let (backend, relative) = resolve(ctx, path);
     let target = usize::try_from(size).map_err(|_| WriteError::Invalid)?;
 
+    let _alone = ctx.rewriting(path);
     block_on(rewrite(backend.as_ref(), &relative, true, |mut buf| {
         buf.resize(target, 0);
         Ok(buf)
@@ -808,6 +810,37 @@ mod concurrency_tests {
                 String::from_utf8_lossy(&content)
             );
         }
+    }
+
+    /// A client sends the parts of a long file at once, so many more writers race than the store is tried again for one of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_crowd_of_writes_to_one_file_loses_no_bytes() {
+        const WRITERS: u64 = 64;
+        let dir = tempfile::tempdir().unwrap();
+        let config: toml::Value =
+            toml::from_str(&format!("root_path = {:?}", dir.path().to_str().unwrap())).unwrap();
+        let backend: Arc<dyn Backend> =
+            Arc::from(cascade_backend_local::create_backend(&config).unwrap());
+        let ctx = Arc::new(NfsContext::new(Arc::new(RwLock::new(VfsTree::new(
+            backend,
+        )))));
+        let start = Arc::new(tokio::sync::Barrier::new(usize::try_from(WRITERS).unwrap()));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|offset| {
+                let (ctx, start) = (Arc::clone(&ctx), Arc::clone(&start));
+                tokio::spawn(async move {
+                    start.wait().await;
+                    tokio::task::spawn_blocking(move || write_file(&ctx, "/file", offset, b"x"))
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
+        let content = std::fs::read(dir.path().join("file")).unwrap();
+        assert_eq!(content, [b'x'].repeat(64));
     }
 
     /// Two GUARDED creates of one name, racing: exactly one creates the file
