@@ -139,6 +139,12 @@ pub(crate) fn conferral(
     requested: Option<DateTime<Utc>>,
 ) -> Result<Conferral, Failure> {
     for capability in capabilities {
+        if *capability == Capability::StoreUse {
+            return Err(refused(
+                "invalid_input",
+                "`store:use` is not granted: offer the peer space with `store.offer`".to_owned(),
+            ));
+        }
         // A dangerous capability is never satisfied by a node-wide grant, and the data verbs key on a folder id there is no node-wide form of, so such a grant could never authorise what it names. Refusing all of them first keeps the call all or nothing.
         if scope.is_node_wide() && (capability.is_dangerous() || capability.is_data_verb()) {
             return Err(refused(

@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow};
 use cascade_capabilities::{
     EngineSource, Node, OwnerIdentity, Ports, Reach, authority, cache, config, exposure, files,
     folders, grants, id, membership, node, peers, policy, push, registry, replicas, session,
-    shares, tokens,
+    shares, store, tokens,
 };
 use herald::{Dispatcher, Outcome, cancellation};
 use herald_cli::{Derived, Invocation, Naming, Overrides, derive, invoke};
@@ -162,6 +162,30 @@ fn overrides() -> Overrides {
                 .positional("folder")
                 .positional("path"),
         )
+        .name(
+            id("store.offer"),
+            Naming::new(["store", "offer"])
+                .positional("peer")
+                .positional("cap"),
+        )
+        .name(
+            id("store.withdraw"),
+            Naming::new(["store", "withdraw"]).positional("peer"),
+        )
+        .name(
+            id("store.evict"),
+            Naming::new(["store", "evict"])
+                .positional("owner")
+                .positional("content"),
+        )
+        .name(
+            id("store.publish"),
+            Naming::new(["store", "publish"]).positional("path"),
+        )
+        .name(
+            id("store.unpublish"),
+            Naming::new(["store", "unpublish"]).positional("content"),
+        )
         .group(["folder"], "Read and change what a folder holds")
         .group(["cache"], "Cache management commands")
         .group(["policy"], "Lifecycle policy management")
@@ -196,6 +220,12 @@ fn overrides() -> Overrides {
         .human(id("share.restrict"), shares::restricted_text)
         .human(id("share.unrestrict"), shares::restricted_text)
         .human(id("share.list"), shares::list_text)
+        .human(id("store.offer"), store::offered_text)
+        .human(id("store.withdraw"), store::withdrawn_text)
+        .human(id("store.status"), store::status_text)
+        .human(id("store.evict"), store::removed_text)
+        .human(id("store.publish"), store::published_text)
+        .human(id("store.unpublish"), store::removed_text)
         .human(id("token.issue"), tokens::issued_text)
         .human(id("token.revoke"), tokens::revoked_text)
         .human(id("token.list"), authority::tokens_text)
@@ -852,6 +882,28 @@ mod parity {
         (
             "p2p-identity",
             "reads and creates this host's identity files",
+        ),
+        (
+            "store keep",
+            "seals a file of this host and stores it with peers it dials, and its key stays in this host's record",
+        ),
+        ("store kept", "reads this host's record, which holds keys"),
+        ("store repair", "copies between peers that this host dials"),
+        (
+            "store share",
+            "writes a key to a file of this host and tells the peers it dials; store.share is what each of them does",
+        ),
+        (
+            "store unshare",
+            "tells the peers that this host dials; store.unshare is what each of them does",
+        ),
+        (
+            "store fetch",
+            "reads from peers that this host dials into a file of this host; store.read is what each of them does",
+        ),
+        (
+            "store forget",
+            "tells the peers that this host dials and destroys the key in this host's record; store.remove is what each of them does",
         ),
     ];
 

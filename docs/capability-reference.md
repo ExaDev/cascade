@@ -1129,6 +1129,252 @@ version 1; kind operation; needs `grant:admin`; confirmation; destructive; idemp
 | `peer` | string | yes |  |
 | `restricted` | boolean | yes | Whether it is restricted now. |
 
+## `store.begin`
+
+Begin storing a content. Set aside the space for a sealed content, or resume one, and learn which parts to send. Call it again once they are sent, until none is missing.
+
+version 1; kind query; needs `store:use`; idempotent; offered to peers over the node protocol only.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `root` | string | yes | The content's root in base64, whose hash is the content's name. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `missing` | array | yes | The numbers of the parts that are missing, or of the first of them. All of the content is here when there are none. |
+
+## `store.evict`
+
+Evict a peer's content. Remove one content that a peer stored here, to have the space back. Its owner is not asked, and may have no other copy.
+
+version 1; kind operation; needs `store:use`; confirmation; destructive; idempotent; offered on the command line and over local MCP only.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `content` | string | yes | The content's name. |
+| `frozen` | boolean | no | Remove it although it is frozen. Its owner may be admitted again, and then finds it gone. |
+| `owner` | string | yes | The device id of the peer that stored it. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `removed` | boolean | yes | Whether there was one to remove. |
+
+## `store.held`
+
+List what you store here. What you may store on this machine, how much of that you use, and the contents.
+
+version 1; kind query; needs `store:use`; idempotent; offered to peers over the node protocol only.
+
+**Input**
+
+None.
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `cap` | integer or null | no | The most bytes it may store, or nothing when it has no offer. |
+| `contents` | array | yes |  |
+| `used` | integer | yes | How many it does. |
+
+## `store.offer`
+
+Offer a peer space. Let a peer store content on this machine, up to a cap. It stores ciphertext and keeps the key, so this machine cannot read it, and sees only its size and when it is used. A peer has nothing until it is offered some.
+
+version 1; kind operation; needs `store:use`; idempotent; offered on the command line and over local MCP only.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `cap` | string | yes | The most its content may take here, such as `200GB` or `512MiB`. A plain number is bytes. It replaces what the peer was offered before, and removes nothing when that is less than it uses. |
+| `peer` | string | yes | The device id of the peer. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `cap` | integer | yes | The most bytes its content may take here. |
+| `peer` | string | yes |  |
+| `used` | integer | yes | How many it takes. |
+
+## `store.publish`
+
+Publish a file. Let every peer this machine trusts read a file, by the name this answers with, which is a hash that fixes every byte of it. It is not encrypted: publish what may be public, such as model weights. A restricted peer reads it too, and one that its group does not admit does not.
+
+version 1; kind operation; needs `store:use`; idempotent; offered on the command line and over local MCP only.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `path` | string | yes | The file on this machine. A copy of it is kept, so it may change or go afterwards. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `content` | string | yes | The content's name. |
+
+## `store.put`
+
+Store one part. Store one part of a content that was begun. Its hash has to be the one that names it, so the pages go before the chunks they name.
+
+version 1; kind query; needs `store:use`; idempotent; offered to peers over the node protocol only.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `bytes` | string | yes | Its bytes in base64. |
+| `content` | string | yes |  |
+| `part` | integer | yes | The part's number. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `part` | integer | yes |  |
+
+## `store.read`
+
+Read one part. Read one part of a content that you stored here, that its owner shared with you, or that this machine publishes.
+
+version 1; kind query; needs `store:use`; idempotent; offered to peers over the node protocol only.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `content` | string | yes |  |
+| `part` | integer | yes | The part's number. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `bytes` | string | yes | Its bytes in base64. Compare their hash with the one that names the part. |
+
+## `store.remove`
+
+Remove a content. Remove a content that you stored here. That it was removed cannot be proven to you: a copy that is left is unreadable once you destroy the key.
+
+version 1; kind operation; needs `store:use`; destructive; offered to peers over the node protocol only.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `content` | string | yes | The content's name. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `removed` | boolean | yes | Whether there was one to remove. |
+
+## `store.share`
+
+Share a content. Let another device read a content that you stored here. It needs the key as well, which you give it yourself, and this machine has to trust it.
+
+version 1; kind operation; needs `store:use`; idempotent; offered to peers over the node protocol only.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `content` | string | yes |  |
+| `reader` | string | yes | The device id of the peer that reads it. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `changed` | boolean | yes | That is a change. |
+| `shared` | boolean | yes | It can read it now. |
+
+## `store.status`
+
+Show the store. What this machine offers its peers, what each stores and whether that is frozen, and what this machine publishes.
+
+version 1; kind query; needs `store:use`; idempotent; offered on the command line and over local MCP only.
+
+**Input**
+
+None.
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `offers` | array | yes |  |
+| `published` | array | yes | What this node publishes itself. |
+| `stored` | array | yes |  |
+
+## `store.unpublish`
+
+Stop publishing a file. Stop publishing a content and remove this machine's copy of it. Peers that read it keep theirs.
+
+version 1; kind operation; needs `store:use`; idempotent; offered on the command line and over local MCP only.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `content` | string | yes | The content's name. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `removed` | boolean | yes | Whether there was one to remove. |
+
+## `store.unshare`
+
+Stop sharing a content. Stop a device reading a content that you stored here. It keeps the key and whatever it read.
+
+version 1; kind operation; needs `store:use`; idempotent; offered to peers over the node protocol only.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `content` | string | yes |  |
+| `reader` | string | yes | The device id of the peer that reads it. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `changed` | boolean | yes | That is a change. |
+| `shared` | boolean | yes | It can read it now. |
+
+## `store.withdraw`
+
+Withdraw an offer of space. Let a peer store nothing more here. What it stored stays, and it can still read and remove it, until you evict it.
+
+version 1; kind operation; needs `store:use`; idempotent; offered on the command line and over local MCP only.
+
+**Input**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `peer` | string | yes | The device id of the peer. |
+
+**Output**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `withdrawn` | boolean | yes | Whether the peer had an offer. |
+
 ## `sync.progress`
 
 Watch the sync. How far each backend's sync has got, counted in cycles and changes applied, and why the latest cycle failed when it did.

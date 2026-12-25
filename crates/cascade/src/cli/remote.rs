@@ -444,6 +444,12 @@ pub fn backend_add(
 /// cannot administer a remote node — the command fails loudly rather than
 /// inventing a transport.
 fn open_p2p_backend(ctx: &CliContext) -> Result<P2pBackend> {
+    cascade_backend_p2p::open_from_config(&p2p_config(ctx)?)
+        .context("opening P2P backend for remote administration")
+}
+
+/// The configuration of the backend that [`open_p2p_backend`] opens.
+pub(super) fn p2p_config(ctx: &CliContext) -> Result<toml::Value> {
     let main_config_path = ctx.config_dir.join("config.toml");
     if !main_config_path.exists() {
         anyhow::bail!(
@@ -474,10 +480,8 @@ fn open_p2p_backend(ctx: &CliContext) -> Result<P2pBackend> {
     let backend_config_path = ctx.config_dir.join(format!("{p2p_name}.toml"));
     let backend_raw = std::fs::read_to_string(&backend_config_path)
         .with_context(|| format!("reading {}", backend_config_path.display()))?;
-    let backend_config: toml::Value = toml::from_str(&backend_raw)
-        .with_context(|| format!("parsing {}", backend_config_path.display()))?;
-    cascade_backend_p2p::open_from_config(&backend_config)
-        .context("opening P2P backend for remote administration")
+    toml::from_str(&backend_raw)
+        .with_context(|| format!("parsing {}", backend_config_path.display()))
 }
 
 /// `cascade remote <device-id> <subcommand>`.

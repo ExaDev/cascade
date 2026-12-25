@@ -60,8 +60,11 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
     let args = cli::Cli::from_arg_matches(&matches)?;
-    // This opens the peer-to-peer backend for one command. Its LAN discovery listens on a thread that cannot be interrupted, and the command does not wait for that to end. Everything else is waited for, since the daemon may still be writing.
-    let one_command = matches!(args.command, cli::Commands::Remote { .. });
+    // These open the peer-to-peer backend for one command. Its LAN discovery listens on a thread that cannot be interrupted, and the command does not wait for that to end. Everything else is waited for, since the daemon may still be writing.
+    let one_command = matches!(
+        args.command,
+        cli::Commands::Remote { .. } | cli::Commands::Store { .. }
+    );
     let result = rt.block_on(args.run(&ctx));
     if one_command {
         rt.shutdown_background();

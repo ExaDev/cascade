@@ -114,6 +114,9 @@ fn render() -> String {
                 (true, true) => "offered on the command line, MCP and the HTTP API",
                 (true, false) => "offered on the command line and over local MCP only",
                 (false, true) => "offered on the HTTP API and network MCP only",
+                (false, false) if network.exposes(Surface::Peer, &id.clone()) => {
+                    "offered to peers over the node protocol only"
+                }
                 (false, false) => "offered nowhere",
             }
             .to_owned(),

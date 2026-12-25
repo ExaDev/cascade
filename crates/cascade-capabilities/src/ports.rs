@@ -171,6 +171,15 @@ impl Ports {
         if !self.node.admits(&caller.device).await {
             return false;
         }
+        // The operator's offers and the owners' shares say who uses the store, and no grant or token does.
+        if need.capability == Capability::StoreUse {
+            return self
+                .node
+                .store()
+                .is_open_to(caller.device.as_str())
+                .await
+                .unwrap_or(false);
+        }
         let (node, caller) = (Arc::clone(&self.node), caller.clone());
         tokio::task::spawn_blocking(move || {
             let mut grants = node.grants().ok()?;

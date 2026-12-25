@@ -576,13 +576,16 @@ dependencies = [
  "cascade-engine",
  "cascade-exec",
  "cascade-expr",
+ "cascade-membership",
  "cascade-node-config",
+ "cascade-peer-store",
  "cascade-presenter-fileprovider",
  "cascade-presenter-fskit",
  "cascade-presenter-fuse",
  "cascade-presenter-nfs",
  "cascade-presenter-projfs",
  "cascade-presenter-webdav",
+ "cascade-private-fs",
  "cascade-replica",
  "cascade-web-api",
  "chrono",
@@ -773,7 +776,9 @@ dependencies = [
  "cascade-exec",
  "cascade-membership",
  "cascade-node-config",
+ "cascade-peer-store",
  "cascade-presenter-webdav",
+ "cascade-relay-server",
  "cascade-replica",
  "chrono",
  "data-encoding",
@@ -793,6 +798,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
+ "wire-mesh-group",
+ "wire-mesh-kernel",
 ]
 
 [[package]]
@@ -959,6 +966,28 @@ dependencies = [
  "thiserror 2.0.18",
  "wasm-bindgen",
  "wasm-bindgen-test",
+]
+
+[[package]]
+name = "cascade-peer-store"
+version = "0.1.198"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "async-trait",
+ "cascade-engine",
+ "cascade-private-fs",
+ "data-encoding",
+ "futures-util",
+ "getrandom 0.4.4",
+ "hkdf",
+ "rusqlite",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -1512,6 +1541,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
+ "rand_core 0.6.4",
  "typenum",
 ]
 

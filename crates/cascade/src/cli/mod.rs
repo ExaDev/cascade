@@ -20,6 +20,7 @@ pub mod reference;
 pub mod remote;
 mod replica_daemon;
 pub mod service;
+pub mod store;
 pub mod tui;
 
 use std::path::PathBuf;
@@ -460,6 +461,12 @@ pub enum Commands {
     Auth {
         #[command(subcommand)]
         command: AuthCommands,
+    },
+
+    /// Store encrypted content with peers, and store and publish content for them
+    Store {
+        #[command(subcommand)]
+        command: store::StoreCommands,
     },
 
     /// List the immediate children of a directory (no mount required)
@@ -985,6 +992,7 @@ impl Cli {
             } => mount_watch::run(&url, &dir, interval_secs, check).await,
             Commands::Adopt { command } => adopt::run(&command),
             Commands::Auth { command } => auth::pwa_auth(ctx, command),
+            Commands::Store { command } => store::run(ctx, command).await,
             Commands::Ls { path } => files::ls(ctx, &path).await,
             Commands::Cat { path } => files::cat(ctx, &path).await,
             Commands::Mkdir { path } => files::mkdir(ctx, &path).await,
