@@ -42,6 +42,9 @@ pub trait Holder: Send + Sync {
     /// The holder's device id.
     fn id(&self) -> &str;
 
+    /// Connects to the holder if that is yet to be done, so that the first to answer of several can be found. Asking it for anything does the same.
+    async fn reach(&self) -> Result<(), HolderError>;
+
     /// Begins or resumes storing the content with this root. Returns the numbers of missing parts, or of the first few thousand.
     async fn begin(&self, root: &[u8]) -> Result<Vec<u64>, HolderError>;
 
@@ -84,6 +87,15 @@ pub struct Fault {
     pub reason: String,
 }
 
+impl Fault {
+    pub(crate) fn new(holder: &str, error: &HolderError) -> Self {
+        Self {
+            holder: holder.to_owned(),
+            reason: error.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.holder, self.reason)
@@ -122,7 +134,7 @@ pub enum PlaceError {
 pub async fn place(
     parts: &dyn Parts,
     holders: &[Arc<dyn Holder>],
-    copies: usize,
+    copies: u32,
 ) -> Result<Placement, PlaceError> {
     if !parts.root().is_sealed() {
         return Err(PlaceError::Open);
@@ -130,7 +142,7 @@ pub async fn place(
     let mut placement = Placement::default();
     let mut asked = HashSet::new();
     for holder in holders {
-        if placement.on.len() == copies {
+        if u64::try_from(placement.on.len()).is_ok_and(|made| made >= u64::from(copies)) {
             break;
         }
         if !asked.insert(holder.id()) {
@@ -144,10 +156,7 @@ pub async fn place(
                 if begun || matches!(error, HolderError::NoAnswer(_)) {
                     placement.partly.push(holder.id().to_owned());
                 }
-                placement.faults.push(Fault {
-                    holder: holder.id().to_owned(),
-                    reason: error.to_string(),
-                });
+                placement.faults.push(Fault::new(holder.id(), &error));
             }
         }
     }
@@ -159,10 +168,7 @@ pub async fn withdraw(content: Hash, holders: &[Arc<dyn Holder>]) -> Vec<Fault> 
     let mut left = Vec::new();
     for holder in holders {
         if let Err(error) = holder.remove(content).await {
-            left.push(Fault {
-                holder: holder.id().to_owned(),
-                reason: error.to_string(),
-            });
+            left.push(Fault::new(holder.id(), &error));
         }
     }
     left
@@ -228,7 +234,7 @@ pub enum FetchError {
 }
 
 /// Each fault on a line of its own, after whatever it is appended to.
-fn listed(faults: &[Fault]) -> String {
+pub fn listed(faults: &[Fault]) -> String {
     faults.iter().fold(String::new(), |mut lines, fault| {
         lines.push_str("\n  ");
         lines.push_str(&fault.to_string());

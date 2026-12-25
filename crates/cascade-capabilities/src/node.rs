@@ -160,7 +160,10 @@ impl Node {
         Self {
             db_path: config_dir.join("state.db"),
             pid_path: config_dir.join("cascade.pid"),
-            store: cascade_peer_store::Service::new(&config_dir.join("store"), membership.clone()),
+            store: cascade_peer_store::Service::new(
+                &config_dir.join("store"),
+                Arc::new(crate::store::Admitted(membership.clone())),
+            ),
             membership,
             config_dir,
             alive,

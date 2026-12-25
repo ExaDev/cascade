@@ -85,6 +85,17 @@ Chunks are sealed with AES-256-GCM. The key for a content is derived from its ow
 
 Peers use the store through the capabilities `store.begin`, `store.put`, `store.read`, `store.held`, `store.share`, `store.unshare` and `store.remove` over the [node protocol](node-protocol.md), so it works over every connection that proves a device, relayed ones included. They need the capability `store:use`, which cannot be granted: a peer has it when it has an offer, a content, or something it may read. Each call is in the audit log.
 
-`crates/peer-store` holds all of it apart from those capabilities, and opens no connection itself.
+`crates/peer-store` holds all of it apart from those capabilities.
 
 On disk, in `store/` in the configuration directory: `ledger.db` and `blobs/` are what the machine stores for others and publishes, and are created by the first offer or publication. `kept.db` is the record of what it stores with others.
+
+## In another application
+
+An application that has identities, rules and connections of its own can use the crate `cascade-peer-store` by itself. It then uses the store under those rules, with none of Cascade's grants, groups, relay, discovery or listeners: the crate opens no connection, and neither does anything it is built from. A test holds its dependencies to that, so there is nothing to turn off.
+
+To store for others, make a `Service` with a directory and an `Admission`, and call it with the id of the peer that the application proved. The id is any text of ASCII letters and digits, so it can be a device's or a person's. Nothing is made on disk before the first `offer` or `publish`. The service asks the `Admission` at every request:
+
+- `admits`: whether this peer may make a request now. When it says no, none of the methods that take a peer does anything.
+- `stands`: whether what this owner stored is still open to those it shared it with. When it says no, that content is frozen. It is another question, because an owner that is switched off, or that may ask for nothing at this hour, has not been removed.
+
+To store with others, make an `Owner` with a `Kept`, the file its record is in, and a `Peers`, which gives a `Holder` for each id that may be sent anything. `Owner` keeps, reads, repairs, shares and forgets contents as the commands above do.

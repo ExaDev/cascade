@@ -4,10 +4,17 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::{
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 /// The version of the schemas here, in the file's `user_version`.
 const SCHEMA_VERSION: i64 = 1;
+
+/// How long to wait for another process's transaction before failing with "database is locked". The longest one removes a large content.
+const BUSY_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// How long to wait before trying a switch to write-ahead-log mode again.
+const WAL_SWITCH_RETRY: Duration = Duration::from_millis(10);
 
 pub struct Ledger {
     path: PathBuf,
@@ -23,12 +30,28 @@ impl std::fmt::Debug for Ledger {
     }
 }
 
+/// Puts the file in write-ahead-log mode. When two connections do that to a new file at once, `SQLite` refuses one of them as busy without waiting, and has it try again.
+fn enable_wal(connection: &Connection) -> rusqlite::Result<()> {
+    let started = Instant::now();
+    loop {
+        match connection.execute_batch("PRAGMA journal_mode=WAL;") {
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy
+                    && started.elapsed() < BUSY_TIMEOUT =>
+            {
+                std::thread::sleep(WAL_SWITCH_RETRY);
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Opens the file and brings it to the schema this version has.
 fn open(path: &Path, schema: &str) -> anyhow::Result<Connection> {
     cascade_private_fs::ensure_private_file(path)?;
     let mut connection = Connection::open(path)?;
-    connection.busy_timeout(cascade_engine::db::OPEN_BUSY_TIMEOUT)?;
-    cascade_engine::db::enable_wal(&connection)?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    enable_wal(&connection)?;
     // A holder that says it has a part has to have it after a power cut.
     connection.execute_batch("PRAGMA synchronous=FULL;")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;

@@ -189,6 +189,14 @@ impl Holder for PeerHolder {
         &self.id
     }
 
+    /// The connection was there when this was made.
+    async fn reach(&self) -> Result<(), HolderError> {
+        if self.requests.is_closed() {
+            return Err(HolderError::Unreachable("the connection closed".to_owned()));
+        }
+        Ok(())
+    }
+
     async fn begin(&self, root: &[u8]) -> Result<Vec<u64>, HolderError> {
         let root = BASE64.encode(root);
         self.call::<StoreMissing>("store.begin", &StoreBegin { root }, None)
