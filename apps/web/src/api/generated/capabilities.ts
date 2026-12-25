@@ -331,6 +331,9 @@ export interface CapabilityMap {
         verified: string[];
       }>;
       under_replicated_files: number;
+      zones?: {
+        [key: string]: string;
+      };
     };
   };
   'folder.replication.watch': {
@@ -369,6 +372,9 @@ export interface CapabilityMap {
         verified: string[];
       }>;
       under_replicated_files: number;
+      zones?: {
+        [key: string]: string;
+      };
     };
   };
   'folder.search': {

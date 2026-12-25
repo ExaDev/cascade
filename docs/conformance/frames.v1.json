@@ -1,6 +1,6 @@
 {
   "protocol_version": 1,
-  "description": "Frame encode/decode conformance vectors for protocol version 1. A conformant codec must decode each wire_hex to the described message and re-encode that message to exactly wire_hex. wire_hex is the lowercase hex of the full frame: a 4-byte big-endian body length, a 4-byte big-endian message-type discriminant, then the XDR body. The message field documents the frame for a human and a cross-language implementation; the byte-exact contract is wire_hex. This file covers the handshake, the holdings, fences, budget and capability exchanges, exec, and oplog frames frozen alongside the exec and oplog capabilities, and the ClusterConfig index-state section of the delta index exchange; the pre-existing content and management frames are exercised by the in-crate round-trip tests and are appended here as the protocol crate gains serialisable message representations. For the oplog frames the envelope (peer id, sequence, length-prefixed opaque entries) is frozen; the internal byte shape of an entry, its signature, and the deterministic reduce/merge are deliberately not frozen and are the oplog co-design items, so the vector entries carry arbitrary opaque bytes.",
+  "description": "Frame encode/decode conformance vectors for protocol version 1. A conformant codec must decode each wire_hex to the described message and re-encode that message to exactly wire_hex. wire_hex is the lowercase hex of the full frame: a 4-byte big-endian body length, a 4-byte big-endian message-type discriminant, then the XDR body. The message field documents the frame for a human and a cross-language implementation; the byte-exact contract is wire_hex. This file covers the handshake, the holdings, fences, budget, capability and sites exchanges, exec, and oplog frames frozen alongside the exec and oplog capabilities, and the ClusterConfig index-state section of the delta index exchange; the pre-existing content and management frames are exercised by the in-crate round-trip tests and are appended here as the protocol crate gains serialisable message representations. For the oplog frames the envelope (peer id, sequence, length-prefixed opaque entries) is frozen; the internal byte shape of an entry, its signature, and the deterministic reduce/merge are deliberately not frozen and are the oplog co-design items, so the vector entries carry arbitrary opaque bytes.",
   "vectors": [
     {
       "name": "handshake_v1_content_management_exec",
@@ -322,6 +322,38 @@
         "payload": "{\"type\":\"end\",\"id\":1}"
       },
       "wire_hex": "000000200000001f000000157b2274797065223a22656e64222c226964223a317d000000"
+    },
+    {
+      "name": "sites_request",
+      "msg_type": 32,
+      "message": {
+        "kind": "SitesRequest",
+        "request_id": 7,
+        "folder": "f"
+      },
+      "wire_hex": "000000140000002000000000000000070000000166000000"
+    },
+    {
+      "name": "sites_response_listening",
+      "msg_type": 33,
+      "message": {
+        "kind": "SitesResponse",
+        "request_id": 7,
+        "heard": [
+          "A"
+        ]
+      },
+      "wire_hex": "0000001c00000021000000000000000700000001000000010000000141000000"
+    },
+    {
+      "name": "sites_response_cannot_tell",
+      "msg_type": 33,
+      "message": {
+        "kind": "SitesResponse",
+        "request_id": 7,
+        "heard": null
+      },
+      "wire_hex": "000000140000002100000000000000070000000000000000"
     }
   ]
 }

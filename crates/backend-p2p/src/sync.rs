@@ -770,6 +770,8 @@ pub struct SyncEngine {
     holdings: Arc<holdings_exchange::HoldingsState>,
     /// The budget exchange: requests awaiting an answer.
     budget: Arc<budget_exchange::BudgetState>,
+    /// The site exchange and what this node hears on its link.
+    sites: Arc<sites_exchange::SiteState>,
     /// The capability exchange: the registry served to peers and the sessions
     /// and channels built on it.
     capability: Arc<capability_exchange::CapabilityState>,
@@ -848,6 +850,7 @@ impl SyncEngine {
             exec_stream_consumers: Arc::new(Mutex::new(HashMap::new())),
             holdings: Arc::new(holdings_exchange::HoldingsState::default()),
             budget: Arc::new(budget_exchange::BudgetState::default()),
+            sites: Arc::new(sites_exchange::SiteState::default()),
             capability: Arc::new(capability_exchange::CapabilityState::default()),
             fences: Arc::new(fence_exchange::FenceState::default()),
         }
@@ -2258,6 +2261,7 @@ mod holdings_exchange;
 // The storage budget a node reports to its peers lives in a child module of
 // its own.
 mod budget_exchange;
+mod sites_exchange;
 
 // The capability exchange: Herald frames carried between peers.
 mod capability_exchange;

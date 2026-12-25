@@ -7,98 +7,98 @@
       "local_domains": ["content", "management", "exec"],
       "peer_domains": ["content", "management", "exec"],
       "expected_negotiated": ["content", "management", "exec"],
-      "expected_refusals": ["oplog", "holdings", "fences", "budget", "capabilities"]
+      "expected_refusals": ["oplog", "holdings", "fences", "budget", "capabilities", "sites"]
     },
     {
       "name": "peer_listed_out_of_order",
       "local_domains": ["content", "management", "exec"],
       "peer_domains": ["exec", "content", "management"],
       "expected_negotiated": ["content", "management", "exec"],
-      "expected_refusals": ["oplog", "holdings", "fences", "budget", "capabilities"]
+      "expected_refusals": ["oplog", "holdings", "fences", "budget", "capabilities", "sites"]
     },
     {
       "name": "local_offers_exec_peer_does_not",
       "local_domains": ["content", "management", "exec"],
       "peer_domains": ["content", "management"],
       "expected_negotiated": ["content", "management"],
-      "expected_refusals": ["exec", "oplog", "holdings", "fences", "budget", "capabilities"]
+      "expected_refusals": ["exec", "oplog", "holdings", "fences", "budget", "capabilities", "sites"]
     },
     {
       "name": "peer_offers_exec_local_does_not",
       "local_domains": ["content", "management"],
       "peer_domains": ["content", "management", "exec"],
       "expected_negotiated": ["content", "management"],
-      "expected_refusals": ["exec", "oplog", "holdings", "fences", "budget", "capabilities"]
+      "expected_refusals": ["exec", "oplog", "holdings", "fences", "budget", "capabilities", "sites"]
     },
     {
       "name": "pre_version_peer_baseline",
       "local_domains": ["content", "management", "exec"],
       "peer_domains": ["content", "management"],
       "expected_negotiated": ["content", "management"],
-      "expected_refusals": ["exec", "oplog", "holdings", "fences", "budget", "capabilities"]
+      "expected_refusals": ["exec", "oplog", "holdings", "fences", "budget", "capabilities", "sites"]
     },
     {
       "name": "oplog_both_sides",
       "local_domains": ["content", "management", "exec", "oplog"],
       "peer_domains": ["content", "management", "oplog"],
       "expected_negotiated": ["content", "management", "oplog"],
-      "expected_refusals": ["exec", "holdings", "fences", "budget", "capabilities"]
+      "expected_refusals": ["exec", "holdings", "fences", "budget", "capabilities", "sites"]
     },
     {
       "name": "content_only_intersection",
       "local_domains": ["content", "exec"],
       "peer_domains": ["content", "management"],
       "expected_negotiated": ["content"],
-      "expected_refusals": ["management", "exec", "oplog", "holdings", "fences", "budget", "capabilities"]
+      "expected_refusals": ["management", "exec", "oplog", "holdings", "fences", "budget", "capabilities", "sites"]
     },
     {
       "name": "disjoint_no_overlap",
       "local_domains": ["exec"],
       "peer_domains": ["oplog"],
       "expected_negotiated": [],
-      "expected_refusals": ["content", "management", "exec", "oplog", "holdings", "fences", "budget", "capabilities"]
+      "expected_refusals": ["content", "management", "exec", "oplog", "holdings", "fences", "budget", "capabilities", "sites"]
     },
     {
       "name": "holdings_both_sides",
       "local_domains": ["content", "management", "holdings"],
       "peer_domains": ["holdings", "content", "management"],
       "expected_negotiated": ["content", "management", "holdings"],
-      "expected_refusals": ["exec", "oplog", "fences", "budget", "capabilities"]
+      "expected_refusals": ["exec", "oplog", "fences", "budget", "capabilities", "sites"]
     },
     {
       "name": "holdings_peer_predates_it",
       "local_domains": ["content", "management", "exec", "holdings"],
       "peer_domains": ["content", "management", "exec"],
       "expected_negotiated": ["content", "management", "exec"],
-      "expected_refusals": ["oplog", "holdings", "fences", "budget", "capabilities"]
+      "expected_refusals": ["oplog", "holdings", "fences", "budget", "capabilities", "sites"]
     },
     {
       "name": "fences_on_both_sides",
       "local_domains": ["content", "management", "holdings", "fences"],
       "peer_domains": ["fences", "content", "management"],
       "expected_negotiated": ["content", "management", "fences"],
-      "expected_refusals": ["exec", "oplog", "holdings", "budget", "capabilities"]
+      "expected_refusals": ["exec", "oplog", "holdings", "budget", "capabilities", "sites"]
     },
     {
       "name": "budget_on_both_sides",
       "local_domains": ["content", "management", "budget"],
       "peer_domains": ["budget", "content", "management"],
       "expected_negotiated": ["content", "management", "budget"],
-      "expected_refusals": ["exec", "oplog", "holdings", "fences", "capabilities"]
+      "expected_refusals": ["exec", "oplog", "holdings", "fences", "capabilities", "sites"]
     },
     {
       "name": "capabilities_on_both_sides",
       "local_domains": ["content", "management", "capabilities"],
       "peer_domains": ["capabilities", "content", "management"],
       "expected_negotiated": ["content", "management", "capabilities"],
-      "expected_refusals": ["exec", "oplog", "holdings", "fences", "budget"]
+      "expected_refusals": ["exec", "oplog", "holdings", "fences", "budget", "sites"]
     },
     {
       "name": "capabilities_only_the_peer_speaks",
       "local_domains": ["content", "management"],
       "peer_domains": ["content", "management", "capabilities"],
       "expected_negotiated": ["content", "management"],
-      "expected_refusals": ["exec", "oplog", "holdings", "fences", "budget", "capabilities"]
+      "expected_refusals": ["exec", "oplog", "holdings", "fences", "budget", "capabilities", "sites"]
     }
   ]
 }

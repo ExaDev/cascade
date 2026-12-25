@@ -37,6 +37,10 @@ pub enum CapabilityDomain {
     /// with the schemas its contract states, so a peer runs any capability the
     /// node registers, as the peer the TLS handshake named.
     Capabilities,
+    /// Site exchange: `SitesRequest` / `SitesResponse`, which tell a peer the
+    /// devices this node hears on its local link, so placement can tell
+    /// machines on one link from machines apart.
+    Sites,
 }
 
 /// Wire discriminant for [`CapabilityDomain::Content`]. FROZEN.
@@ -55,6 +59,8 @@ const CAP_DOMAIN_FENCES: u32 = 5;
 const CAP_DOMAIN_BUDGET: u32 = 6;
 /// Wire discriminant for [`CapabilityDomain::Capabilities`]. FROZEN.
 const CAP_DOMAIN_CAPABILITIES: u32 = 7;
+/// Wire discriminant for [`CapabilityDomain::Sites`]. FROZEN.
+const CAP_DOMAIN_SITES: u32 = 8;
 
 impl CapabilityDomain {
     /// The stable wire/storage identifier for this domain.
@@ -69,6 +75,7 @@ impl CapabilityDomain {
             Self::Fences => "fences",
             Self::Budget => "budget",
             Self::Capabilities => "capabilities",
+            Self::Sites => "sites",
         }
     }
 
@@ -85,6 +92,7 @@ impl CapabilityDomain {
             "fences" => Some(Self::Fences),
             "budget" => Some(Self::Budget),
             "capabilities" => Some(Self::Capabilities),
+            "sites" => Some(Self::Sites),
             _ => None,
         }
     }
@@ -101,6 +109,7 @@ impl CapabilityDomain {
             Self::Fences => CAP_DOMAIN_FENCES,
             Self::Budget => CAP_DOMAIN_BUDGET,
             Self::Capabilities => CAP_DOMAIN_CAPABILITIES,
+            Self::Sites => CAP_DOMAIN_SITES,
         }
     }
 
@@ -118,6 +127,7 @@ impl CapabilityDomain {
             CAP_DOMAIN_FENCES => Some(Self::Fences),
             CAP_DOMAIN_BUDGET => Some(Self::Budget),
             CAP_DOMAIN_CAPABILITIES => Some(Self::Capabilities),
+            CAP_DOMAIN_SITES => Some(Self::Sites),
             _ => None,
         }
     }
@@ -125,7 +135,7 @@ impl CapabilityDomain {
     /// Every domain this protocol version knows, in their frozen discriminant
     /// order. The canonical ordering for a negotiated set, so two implementations
     /// that intersect the same inputs produce the same ordered result.
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Content,
         Self::Management,
         Self::Exec,
@@ -134,6 +144,7 @@ impl CapabilityDomain {
         Self::Fences,
         Self::Budget,
         Self::Capabilities,
+        Self::Sites,
     ];
 }
 

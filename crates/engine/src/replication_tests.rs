@@ -447,3 +447,64 @@ fn min_zones_above_max_copies_is_refused() {
         Err(ReplicationError::ZonesAboveMax { zones: 2, max: 1 })
     );
 }
+
+const MACHINES: &str =
+    ":target name=a device=A\n:target name=b device=B\n:target name=c device=C\n";
+
+fn heard(rows: &[(&str, &[&str])]) -> std::collections::BTreeMap<String, Vec<String>> {
+    rows.iter()
+        .map(|(d, others)| {
+            (
+                (*d).to_owned(),
+                others.iter().map(|o| (*o).to_owned()).collect(),
+            )
+        })
+        .collect()
+}
+
+fn zones(targets: &[Target]) -> Vec<Option<&str>> {
+    targets.iter().map(|t| t.zone.as_deref()).collect()
+}
+
+/// Machines that hear each other, one way or both, are one site; a machine apart is another.
+#[test]
+fn machines_on_one_link_are_one_inferred_zone() {
+    let inferred = infer_zones(&targets(MACHINES), &heard(&[("B", &["A"]), ("C", &[])]));
+    assert_eq!(
+        zones(&inferred),
+        [Some("lan:A"), Some("lan:A"), Some("lan:C")]
+    );
+}
+
+/// An undeclared machine heard by a declared one takes its zone, so one link never counts twice.
+#[test]
+fn an_undeclared_machine_takes_the_zone_declared_on_its_link() {
+    let declared =
+        ":target name=a device=A zone=home\n:target name=b device=B\n:target name=c device=C\n";
+    let inferred = infer_zones(&targets(declared), &heard(&[("A", &["B"])]));
+    assert_eq!(zones(&inferred), [Some("home"), Some("home"), None]);
+}
+
+/// Nothing is known of a machine that never reported and was never heard.
+#[test]
+fn an_unknown_machine_has_no_zone() {
+    let inferred = infer_zones(&targets(MACHINES), &heard(&[("A", &[]), ("B", &[])]));
+    assert_eq!(zones(&inferred), [Some("lan:A"), Some("lan:B"), None]);
+}
+
+/// A fleet on one link with nothing declared places exactly as one with no zones.
+#[test]
+fn a_single_site_with_nothing_declared_is_left_unzoned() {
+    let inferred = infer_zones(&targets(MACHINES), &heard(&[("A", &["B", "C"])]));
+    assert_eq!(inferred, targets(MACHINES));
+}
+
+/// Two copies on one inferred site are still short of a second zone, so neither may be evicted for the other.
+#[test]
+fn one_inferred_site_does_not_meet_min_zones() {
+    let inferred = infer_zones(&targets(MACHINES), &heard(&[("A", &["B"]), ("C", &[])]));
+    let policy = policy("min_zones=2").unwrap();
+    let held = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    assert_eq!(policy.zones_short(&held(&["a", "b"]), &inferred), 1);
+    assert_eq!(policy.zones_short(&held(&["a", "c"]), &inferred), 0);
+}

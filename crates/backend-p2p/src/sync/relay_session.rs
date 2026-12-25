@@ -568,6 +568,7 @@ impl SyncEngine {
         }
         local_domains.push(CapabilityDomain::Fences);
         local_domains.push(CapabilityDomain::Budget);
+        local_domains.push(CapabilityDomain::Sites);
         if self.advertise_capabilities().await {
             local_domains.push(CapabilityDomain::Capabilities);
         }
@@ -1495,6 +1496,25 @@ impl SyncEngine {
                     peer = %peer_device_id,
                     "dropping budget frame: the budget domain was not negotiated",
                 );
+                Ok(())
+            }
+            BepMessage::SitesRequest { .. } | BepMessage::SitesResponse { .. }
+                if !peer_domains.contains(&CapabilityDomain::Sites) =>
+            {
+                debug!(
+                    target: "cascade::backend::p2p",
+                    peer = %peer_device_id,
+                    "dropping sites frame: the sites domain was not negotiated",
+                );
+                Ok(())
+            }
+            BepMessage::SitesRequest { request_id, folder } => {
+                self.answer_sites(peer_device_id, request_id, &folder, outbound)
+                    .await;
+                Ok(())
+            }
+            BepMessage::SitesResponse { request_id, heard } => {
+                self.deliver_sites(peer_device_id, request_id, heard).await;
                 Ok(())
             }
             BepMessage::CapabilityRequest { token, payload } => {

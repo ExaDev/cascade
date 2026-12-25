@@ -107,6 +107,14 @@ impl BlockHolder for P2pBackend {
         })
     }
 
+    async fn own_neighbours(&self) -> Option<Vec<String>> {
+        self.sync.lan_neighbours().await
+    }
+
+    async fn peer_neighbours(&self, peer: &str) -> Result<Option<Vec<String>>, PeerQueryError> {
+        self.sync.request_sites(peer).await
+    }
+
     async fn own_budget(&self) -> Result<StorageBudget> {
         self.sync.own_budget()
     }

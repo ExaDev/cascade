@@ -1928,6 +1928,7 @@ async fn connect_to_lan_peers(
     sync: &SyncEngine,
     peers: Vec<cascade_p2p::discovery::DiscoveredPeer>,
 ) {
+    sync.listened_on_lan(std::time::Instant::now()).await;
     for peer in peers {
         if peer.device_id == sync.device_id() {
             continue;
@@ -1935,6 +1936,9 @@ async fn connect_to_lan_peers(
         if !sync.is_trusted(&peer.device_id).await {
             continue;
         }
+        // Heard whether or not a session is already up: hearing it is what
+        // says the two are on one link.
+        sync.heard_on_lan(&peer.device_id).await;
         if sync.has_direct_peer(&peer.device_id).await {
             continue;
         }

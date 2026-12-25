@@ -18,7 +18,7 @@ use message_types::{
     MSG_HOLDINGS_REQUEST, MSG_HOLDINGS_RESPONSE, MSG_INDEX, MSG_INDEX_UPDATE, MSG_MANAGE_REQUEST,
     MSG_MANAGE_RESPONSE, MSG_OBSERVED_ADDRESS, MSG_OPLOG_DATA, MSG_OPLOG_HAVE, MSG_OPLOG_REQUEST,
     MSG_PING, MSG_RELAY_CONNECT, MSG_RELAY_DATA, MSG_RELAY_INBOUND, MSG_RELAY_OFFER, MSG_REQUEST,
-    MSG_RESPONSE, MSG_SYNC_PUNCH,
+    MSG_RESPONSE, MSG_SITES_REQUEST, MSG_SITES_RESPONSE, MSG_SYNC_PUNCH,
 };
 
 /// The protocol version this implementation speaks. FROZEN; a version bump is
@@ -1072,6 +1072,23 @@ pub enum BepMessage {
         /// The folder whose stored bytes are asked.
         folder: String,
     },
+    /// Ask a peer which devices it hears on its local link, for `folder`.
+    /// Sent only to a peer that advertised [`CapabilityDomain::Sites`];
+    /// answered with a [`BepMessage::SitesResponse`] echoing `request_id`.
+    SitesRequest {
+        /// Echoed by the answer.
+        request_id: u64,
+        /// The folder placement is deciding for.
+        folder: String,
+    },
+    /// The answer to a [`BepMessage::SitesRequest`].
+    SitesResponse {
+        /// The request's id.
+        request_id: u64,
+        /// The devices heard on the local link lately, or `None` when the
+        /// node listens on none and so cannot say.
+        heard: Option<Vec<String>>,
+    },
     /// The answer to a [`BepMessage::BudgetRequest`].
     BudgetResponse {
         /// Echoes the request's `request_id`.
@@ -1131,6 +1148,8 @@ impl BepMessage {
             Self::FenceAck { .. } => MSG_FENCE_ACK,
             Self::BudgetRequest { .. } => MSG_BUDGET_REQUEST,
             Self::BudgetResponse { .. } => MSG_BUDGET_RESPONSE,
+            Self::SitesRequest { .. } => MSG_SITES_REQUEST,
+            Self::SitesResponse { .. } => MSG_SITES_RESPONSE,
             Self::CapabilityRequest { .. } => MSG_CAPABILITY_REQUEST,
             Self::CapabilityResponse { .. } => MSG_CAPABILITY_RESPONSE,
         }
@@ -1185,6 +1204,7 @@ impl BepMessage {
             Self::BudgetRequest { .. } | Self::BudgetResponse { .. } => {
                 Some(CapabilityDomain::Budget)
             }
+            Self::SitesRequest { .. } | Self::SitesResponse { .. } => Some(CapabilityDomain::Sites),
             Self::Ping
             | Self::Close { .. }
             | Self::Gossip { .. }
@@ -1435,6 +1455,12 @@ pub fn encode_message(msg: &BepMessage) -> Result<Vec<u8>> {
             stored_bytes,
             free_bytes,
         } => budget::encode_response(&mut body, *request_id, *stored_bytes, *free_bytes),
+        BepMessage::SitesRequest { request_id, folder } => {
+            sites::encode_request(&mut body, *request_id, folder)?;
+        }
+        BepMessage::SitesResponse { request_id, heard } => {
+            sites::encode_response(&mut body, *request_id, heard.as_deref())?;
+        }
         BepMessage::CapabilityRequest { token, payload } => {
             capabilities::encode_request(&mut body, token.as_deref(), payload)?;
         }
@@ -1844,6 +1870,8 @@ pub fn decode_message(frame: &[u8]) -> Result<BepMessage> {
         MSG_FENCE_ACK => fences::decode_ack(rest),
         MSG_BUDGET_REQUEST => budget::decode_request(rest),
         MSG_BUDGET_RESPONSE => budget::decode_response(rest),
+        MSG_SITES_REQUEST => sites::decode_request(rest),
+        MSG_SITES_RESPONSE => sites::decode_response(rest),
         MSG_CAPABILITY_REQUEST => capabilities::decode_request(rest),
         MSG_CAPABILITY_RESPONSE => capabilities::decode_response(rest),
         _ => anyhow::bail!("unknown message type: {msg_type}"),
@@ -2485,6 +2513,7 @@ mod budget;
 mod capabilities;
 mod fences;
 mod message_types;
+mod sites;
 pub use fences::{FenceMark, MAX_FENCE_MARKS};
 
 use xdr::{

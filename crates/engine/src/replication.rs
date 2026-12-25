@@ -256,6 +256,64 @@ pub fn resolve_targets(configs: &[TargetConfig]) -> Result<Vec<Target>, Replicat
     Ok(targets)
 }
 
+/// Give every machine target without a declared `zone` the zone its local
+/// link implies.
+///
+/// `heard` maps a device id to the devices it hears; machines
+/// joined by hearing, either way round, are one site. A site takes the least
+/// declared zone among its targets, else a name from its least device id.
+///
+/// A target stays without a zone when nothing is known of its device, and
+/// every target does when nothing is declared and all would share one site,
+/// which spreads copies exactly as no zones do.
+#[must_use]
+pub fn infer_zones(targets: &[Target], heard: &BTreeMap<String, Vec<String>>) -> Vec<Target> {
+    // Each device's site, named by the least device id in it.
+    let mut site: BTreeMap<&str, &str> = BTreeMap::new();
+    for (device, others) in heard {
+        for name in std::iter::once(device).chain(others) {
+            site.insert(name, name);
+        }
+    }
+    for (device, others) in heard {
+        for other in others {
+            let (Some(&a), Some(&b)) = (site.get(device.as_str()), site.get(other.as_str())) else {
+                continue;
+            };
+            let (keep, merged) = (a.min(b), a.max(b));
+            for name in site.values_mut().filter(|name| **name == merged) {
+                *name = keep;
+            }
+        }
+    }
+    let site_of = |target: &Target| target.device.as_deref().and_then(|d| site.get(d).copied());
+    let mut declared: BTreeMap<&str, &str> = BTreeMap::new();
+    for target in targets {
+        if let (Some(site), Some(zone)) = (site_of(target), target.zone.as_deref()) {
+            let least = declared.entry(site).or_insert(zone);
+            *least = (*least).min(zone);
+        }
+    }
+    let sites: BTreeSet<&str> = targets.iter().filter_map(site_of).collect();
+    if targets.iter().all(|t| t.zone.is_none()) && sites.len() < 2 {
+        return targets.to_vec();
+    }
+    targets
+        .iter()
+        .map(|target| {
+            let mut zoned = target.clone();
+            if zoned.zone.is_none() {
+                zoned.zone = site_of(target).map(|site| {
+                    declared
+                        .get(site)
+                        .map_or_else(|| format!("lan:{site}"), |zone| (*zone).to_owned())
+                });
+            }
+            zoned
+        })
+        .collect()
+}
+
 /// What placement knows about a target right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetState {
