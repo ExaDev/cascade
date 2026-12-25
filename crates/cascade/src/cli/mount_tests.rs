@@ -264,39 +264,6 @@ fn is_linux_permission_error_rejects_other_failures() {
     ));
 }
 
-// --- Fallback ordering ---
-
-/// Verifies the macOS strategy order by checking that each
-/// `try_*` function returns an error when its server/presenter cannot
-/// start, rather than silently succeeding.
-///
-/// We cannot run a full engine in this test (it needs real config),
-/// so we verify the module-level invariant: `try_fskit` is defined
-/// on macOS and calls `FSKitPresenter::new`, confirming the import
-/// path is wired correctly.
-#[cfg(target_os = "macos")]
-#[test]
-fn fskit_presenter_import_is_wired() {
-    // Construct an FSKitPresenter (does not require macOS runtime).
-    let presenter = cascade_presenter_fskit::FSKitPresenter::new("/tmp/test.sock");
-    assert_eq!(presenter.mount_point(), Path::new("/Volumes/Cascade"));
-
-    let custom = presenter.with_mount_point("/tmp/custom-mount");
-    assert_eq!(custom.mount_point(), Path::new("/tmp/custom-mount"));
-}
-
-/// On non-macOS the `FSKit` presenter is not compiled into the binary
-/// path — confirm that the default NFS path is used instead.
-#[cfg(not(target_os = "macos"))]
-#[test]
-fn non_macos_does_not_include_fskit() {
-    // On non-macOS the unmount stub is a no-op.
-    let dir = TempDir::new().unwrap();
-    let mount_point = dir.path().join("Cloud");
-    // Should succeed (no-op).
-    unmount_path(&mount_point).unwrap();
-}
-
 // --- PresenterResources cleanup ---
 
 /// Verify that `PresenterResources::shutdown` does not panic when called

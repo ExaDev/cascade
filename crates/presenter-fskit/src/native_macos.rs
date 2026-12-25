@@ -1,14 +1,4 @@
-#![cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::indexing_slicing,
-        clippy::string_slice
-    )
-)]
-//! Pure-Rust native macOS `FSKit` / File Provider capability selection, APFS `F_FULLFSYNC`
-//! CAS directory projection (`virtio-fs`), and local `AF_UNIX` bridge server.
+//! What the file system interfaces of this Mac can do, and the projection of stored files into a directory that `virtio-fs` shares.
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -16,6 +6,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+
+use crate::policy::{GENERIC_URL_SINCE, MacOsVersion};
 
 /// Selected native macOS filesystem presentation backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +30,18 @@ pub struct MacOsFsCapabilities {
     pub apfs_fullfsync_supported: bool,
 }
 
-/// Choose `FSKit` on `macOS >= 15.4`, falling back cleanly to File Provider on `macOS 14..15.3`.
+impl MacOsFsCapabilities {
+    /// The version of macOS, which is 0.0 elsewhere.
+    #[must_use]
+    pub const fn version(&self) -> MacOsVersion {
+        MacOsVersion {
+            major: self.os_major,
+            minor: self.os_minor,
+        }
+    }
+}
+
+/// Choose `FSKit` where it can mount a URL, and File Provider on the versions before.
 #[must_use]
 pub const fn select_macos_backend(
     os_major: u32,
@@ -46,7 +49,10 @@ pub const fn select_macos_backend(
     fskit_present: bool,
     file_provider_present: bool,
 ) -> MacOsFsBackend {
-    if (os_major > 15 || (os_major == 15 && os_minor >= 4)) && fskit_present {
+    let since = GENERIC_URL_SINCE;
+    let mounts_urls =
+        os_major > since.major || (os_major == since.major && os_minor >= since.minor);
+    if mounts_urls && fskit_present {
         MacOsFsBackend::FsKit
     } else if os_major >= 14 && file_provider_present {
         MacOsFsBackend::FileProvider
@@ -89,7 +95,7 @@ fn durable_sync_file(file: &std::fs::File) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// Probe macOS `FSKit` (`>= 15.4`), File Provider (`>= 14`), and APFS `F_FULLFSYNC` support.
+/// Probe `FSKit`, File Provider, and APFS `F_FULLFSYNC` support.
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn probe_macos_fs_capabilities() -> MacOsFsCapabilities {
@@ -259,194 +265,3 @@ fn collect_projected_files(
     }
     Ok(())
 }
-
-#[cfg(target_os = "macos")]
-mod macos_bridge {
-    use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
-
-    use anyhow::Result;
-    use cascade_engine::protocol::{Request, Response, encode_message};
-    use serde_json::json;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixListener;
-
-    use crate::items::FSKitItem;
-    use crate::native_macos::VirtioFsCasProjector;
-
-    /// Pure-Rust local `AF_UNIX` server implementing Cascade's `FSKitBridge` wire protocol.
-    #[derive(Debug)]
-    pub struct FSKitLocalBridgeServer {
-        socket_path: PathBuf,
-        projector: VirtioFsCasProjector,
-        task: tokio::task::JoinHandle<()>,
-    }
-
-    #[derive(Debug, Default)]
-    struct BridgeState {
-        items: BTreeMap<String, FSKitItem>,
-    }
-
-    impl FSKitLocalBridgeServer {
-        /// Bind an `AF_UNIX` `FSKit` protocol server projecting files into `root_dir`.
-        pub fn bind(socket_path: impl Into<PathBuf>, root_dir: impl Into<PathBuf>) -> Result<Self> {
-            let socket_path = socket_path.into();
-            if let Some(parent) = socket_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            if socket_path.exists() {
-                let _ = std::fs::remove_file(&socket_path);
-            }
-            let projector = VirtioFsCasProjector::new(root_dir);
-            std::fs::create_dir_all(projector.root_dir())?;
-            let listener = UnixListener::bind(&socket_path)?;
-            let shared_state = Arc::new(Mutex::new(BridgeState::default()));
-            let proj_clone = projector.clone();
-
-            let task = tokio::spawn(async move {
-                while let Ok((mut stream, _)) = listener.accept().await {
-                    let mut len_buf = [0u8; 4];
-                    if stream.read_exact(&mut len_buf).await.is_err() {
-                        continue;
-                    }
-                    let body_len =
-                        usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
-                    let mut body = vec![0u8; body_len];
-                    if stream.read_exact(&mut body).await.is_err() {
-                        continue;
-                    }
-                    let Ok(req) = serde_json::from_slice::<Request>(&body) else {
-                        continue;
-                    };
-                    let resp = handle_bridge_request(&req, &proj_clone, &shared_state);
-                    if let Ok(encoded) = encode_message(&resp) {
-                        let _ = stream.write_all(&encoded).await;
-                    }
-                }
-            });
-
-            Ok(Self {
-                socket_path,
-                projector,
-                task,
-            })
-        }
-
-        /// Socket path where [`crate::FSKitPresenter`] connects.
-        #[must_use]
-        pub fn socket_path(&self) -> &Path {
-            &self.socket_path
-        }
-
-        /// Underlying CAS directory projector for `virtio-fs` inspection.
-        #[must_use]
-        pub const fn projector(&self) -> &VirtioFsCasProjector {
-            &self.projector
-        }
-
-        /// Stop the background listener and remove the Unix socket file.
-        pub fn shutdown(self) {
-            self.task.abort();
-            let _ = std::fs::remove_file(&self.socket_path);
-        }
-    }
-
-    impl Drop for FSKitLocalBridgeServer {
-        fn drop(&mut self) {
-            self.task.abort();
-            let _ = std::fs::remove_file(&self.socket_path);
-        }
-    }
-
-    fn handle_bridge_request(
-        req: &Request,
-        projector: &VirtioFsCasProjector,
-        state: &Arc<Mutex<BridgeState>>,
-    ) -> Response {
-        match req.method.as_str() {
-            "startPresenter" | "stopPresenter" | "updateState" => Response::ok(req.id, json!({})),
-            "upsertItem" => {
-                let Some(item_val) = req.params.get("item") else {
-                    return Response::error(req.id, "missing item field");
-                };
-                let Ok(item) = serde_json::from_value::<FSKitItem>(item_val.clone()) else {
-                    return Response::error(req.id, "invalid FSKitItem payload");
-                };
-                if !item.is_directory {
-                    let target = projector.root_dir().join(&item.filename);
-                    if !target.exists() {
-                        let payload = format!("fskit-projected:{}", item.id);
-                        if let Err(e) = projector.project_file(&item.filename, payload.as_bytes()) {
-                            return Response::error(req.id, format!("project file: {e}"));
-                        }
-                    }
-                }
-                let mut guard = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.items.insert(item.id.clone(), item);
-                Response::ok(req.id, json!({}))
-            }
-            "fetchContents" => {
-                let Some(id) = req.params.get("id").and_then(|v| v.as_str()) else {
-                    return Response::error(req.id, "missing id field");
-                };
-                let filename = {
-                    let guard = state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard
-                        .items
-                        .get(id)
-                        .map_or_else(|| id.replace(':', "_"), |item| item.filename.clone())
-                };
-                let target = projector.root_dir().join(&filename);
-                if !target.exists()
-                    && let Err(e) = projector.project_file(&filename, b"")
-                {
-                    return Response::error(req.id, format!("materialize content: {e}"));
-                }
-                Response::ok(req.id, json!({ "path": target }))
-            }
-            "evictItem" => {
-                let Some(id) = req.params.get("id").and_then(|v| v.as_str()) else {
-                    return Response::error(req.id, "missing id field");
-                };
-                let filename = {
-                    let guard = state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.items.get(id).map(|item| item.filename.clone())
-                };
-                if let Some(rel) = filename
-                    && let Err(e) = projector.remove_file(&rel)
-                {
-                    return Response::error(req.id, format!("evict file: {e}"));
-                }
-                Response::ok(req.id, json!({}))
-            }
-            "deleteItem" => {
-                let Some(id) = req.params.get("id").and_then(|v| v.as_str()) else {
-                    return Response::error(req.id, "missing id field");
-                };
-                let removed = {
-                    let mut guard = state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.items.remove(id)
-                };
-                if let Some(item) = removed
-                    && let Err(e) = projector.remove_file(&item.filename)
-                {
-                    return Response::error(req.id, format!("delete file: {e}"));
-                }
-                Response::ok(req.id, json!({}))
-            }
-            other => Response::error(req.id, format!("unsupported method: {other}")),
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub use macos_bridge::FSKitLocalBridgeServer;

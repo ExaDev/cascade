@@ -706,6 +706,24 @@ jobs:
       - name: Test with the privilege that backing files need
         run: sudo xargs -I{} env {} --ignored privileged_ < "$RUNNER_TEMP/test-binaries"
 
+  # Tests the FSKit classes against the first version of macOS that lets a file system control the data cache of the kernel. The runners that test everything else on macOS may have an older one, where those tests have nothing to run against.
+  fskit-coherency:
+    name: FSKit cache coherency (macOS 27)
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: "1.96.0"
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          key: fskit-coherency
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Require a system with the classes
+        run: test "$(sw_vers -productVersion | cut -d. -f1)" -ge 27
+      - run: cargo test -p cascade-presenter-fskit
+
   composite-scale:
     # The scaled form of the three-host composite scenario (100 files of
     # 16 MiB through three stores, every file hashed on every node) moves

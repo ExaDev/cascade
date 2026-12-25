@@ -4,23 +4,30 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-cascade-engine = { path = "../engine" }
-async-trait.workspace = true
-blake3 = "1.5"
-serde.workspace = true
-serde_json.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "net"] }
 anyhow.workspace = true
-tracing.workspace = true
-chrono.workspace = true
+blake3 = "1.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+cascade-presenter-fuse = { path = "../presenter-fuse" }
+fabric-traits.workspace = true
+libc = "0.2"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSBundle", "NSData", "NSError", "NSFileManager", "NSObject", "NSProcessInfo", "NSString", "NSURL", "NSUUID"] }
+objc2-fs-kit = "0.3.2"
 rustix = { version = "1", features = ["fs"] }
+tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
-tempfile = "3"
 proptest = "1"
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+cascade-leasefs = { path = "../leasefs" }
+fabric-schema.workspace = true
+rustix = { version = "1", features = ["process"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

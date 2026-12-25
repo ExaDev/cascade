@@ -31,7 +31,7 @@ A cross-platform cloud storage filesystem client built in Rust. Combines on-dema
 ┌──────────────────────────────────────────────────────────┐
 │  Platform Layer (per-OS)                                 │
 │                                                          │
-│  macOS: File Provider (Swift) · FSKit (15.4+) · WebDAV · NFS │
+│  macOS: File Provider (Swift) · FSKit (26.0+) · WebDAV · NFS │
 │  Linux: FUSE · NFS (root)                                │
 │  Windows: ProjFS · WebDAV via WebClient                  │
 │  Universal fallback: NFS server · WebDAV server          │
@@ -1771,7 +1771,7 @@ The install scope is resolved in this order:
 
 The chosen scope and the reason for the choice are always printed before any action is taken, so the operator is never surprised by a silent escalation.
 
-The `System` scope is part of the `ServiceScope` enum and the `ServiceManager` contract. On Linux, `--system` writes a systemd system unit to `/etc/systemd/system/` and manages it with `systemctl` (without `--user`), which requires root. On macOS and Windows the `System` scope errors clearly: File Provider, FSKit, ProjFS, and WebDAV all require a user session, so a session-0 system service cannot drive the native filesystem mount. This is a documented platform limitation, not a missing feature.
+The `System` scope is part of the `ServiceScope` enum and the `ServiceManager` contract. On Linux, `--system` writes a systemd system unit to `/etc/systemd/system/` and manages it with `systemctl` (without `--user`), which requires root. On macOS and Windows the `System` scope errors clearly: File Provider, ProjFS, and WebDAV all require a user session, so a session-0 system service cannot drive the native filesystem mount. This is a documented platform limitation, not a missing feature.
 
 ### Homebrew integration
 
@@ -1849,7 +1849,7 @@ cargo test -p backend-gdrive
 
 ## Node management plane
 
-Data-plane trust is flat: `trusted_device_ids` gates whether a peer may sync the folders you share with it, and nothing more, while every administrative command (`pin`, `cache evict`, `stop`) is run by the CLI in its own process against the node's `state.db` and the daemon's pid file; the Unix socket in `crates/engine/src/protocol.rs` is the wire between the engine and the Swift File Provider and FSKit extensions, not an administrative channel. The management plane adds a second, authenticated front-end onto the *same* command handlers the local CLI drives, so a trusted device can administer another. The constraint that keeps it honest: a manager can never do anything to a node that the node could not already do to itself, and no command logic is duplicated.
+Data-plane trust is flat: `trusted_device_ids` gates whether a peer may sync the folders you share with it, and nothing more, while every administrative command (`pin`, `cache evict`, `stop`) is run by the CLI in its own process against the node's `state.db` and the daemon's pid file; the Unix socket in `crates/engine/src/protocol.rs` is the wire between the engine and the Swift File Provider extension, not an administrative channel. The management plane adds a second, authenticated front-end onto the *same* command handlers the local CLI drives, so a trusted device can administer another. The constraint that keeps it honest: a manager can never do anything to a node that the node could not already do to itself, and no command logic is duplicated.
 
 The principal is the existing [device identity](#device-identity) (the TLS-certificate SHA-256), carried as a `DeviceId` newtype in `crates/engine/src/manage/`. Authority is modelled as **capabilities, not roles** — each a verb over a scope — held as grants *on the managed node*, mirroring the consent direction of the introducer relationship: you grant authority to a manager; a manager cannot assert it.
 
