@@ -148,7 +148,7 @@ Keep secrets out of shell history. Prefer reading from a file or a secrets manag
 
 - **LAN discovery** — UDP multicast on the local network; runs without any server.
 - **Gossip** — peers exchange peer-book snapshots over established connections; runs without any server.
-- **NAT hole-punching** — coordinated by the two peers themselves over existing connections; no server needed beyond the relay for the initial rendezvous.
+- **NAT hole-punching** — coordinated by the two peers themselves through the session they already share over a relay, or over a peer that volunteers as one; no further server needed.
 - **Mainline DHT** — uses the public BitTorrent DHT bootstrap nodes; no operator deployment needed, just set `exposure = "public"`.
 
 ---

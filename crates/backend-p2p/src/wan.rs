@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::traversal::{NatType, SyncPunchAgreement};
+use crate::traversal::NatType;
 use cascade_announce_wire::candidate::Candidate;
 
 /// A known peer, potentially learned via introducer gossip.
@@ -82,34 +82,13 @@ pub struct GossipPeer {
     pub addresses: Vec<SocketAddr>,
 }
 
-/// Ephemeral per-peer traversal state — remote candidates received via
-/// `BepMessage::Candidates` and the most recent `SyncPunch` agreement.
-///
-/// Not persisted: candidates are valid only for the lifetime of the
-/// negotiation that produced them, and a punch agreement is meaningful
-/// only until its deadline passes. Re-deriving both on reconnect is
-/// cheaper than the storage and migration cost of writing them to disk.
-#[derive(Debug, Clone, Default)]
-pub struct RemotePunchState {
-    /// Reachable addresses the remote advertised most recently. Replaced
-    /// in full on every `set_remote_candidates` call — peers do not send
-    /// deltas.
-    pub candidates: Vec<Candidate>,
-    /// Latest `SyncPunch` agreement received from the peer. `None` until
-    /// the peer signals readiness for a punch attempt.
-    pub agreement: Option<SyncPunchAgreement>,
-}
-
 /// Local peer database — tracks known peers and introducer relationships.
 #[derive(Debug, Clone, Default)]
 pub struct PeerBook {
     /// Device ID → known peer entry.
     peers: HashMap<String, KnownPeer>,
-    /// Device ID → ephemeral hole-punch state. Kept out of `KnownPeer`
-    /// because `Candidate` and `SyncPunchAgreement` are not serde types
-    /// and the values are valid only across a single connection
-    /// negotiation.
-    punch: HashMap<String, RemotePunchState>,
+    /// Device ID → the reachable addresses the peer advertised most recently. Kept out of `KnownPeer` and so never persisted: they are learned anew on every session, and older ones may lead nowhere.
+    candidates: HashMap<String, Vec<Candidate>>,
 }
 
 impl PeerBook {
@@ -206,10 +185,9 @@ impl PeerBook {
     /// the removal so it isn't immediately re-added.
     pub fn remove_peer(&mut self, device_id: &str) {
         self.peers.remove(device_id);
-        // Drop any ephemeral punch state too — keeping it around after
-        // the peer record is gone leaks memory and risks acting on
-        // stale candidates if the same id later re-registers.
-        self.punch.remove(device_id);
+        // Drop its candidates too, so that a peer that later registers
+        // again under the id is not dialled at an old address.
+        self.candidates.remove(device_id);
     }
 
     /// Remove all peers introduced by a specific introducer.
@@ -218,13 +196,7 @@ impl PeerBook {
         let introducer = introducer_id.to_string();
         self.peers
             .retain(|_, peer| !peer.introduced_by.contains(&introducer));
-        // Mirror the retention on the punch-state map: any peer that
-        // has just been dropped from `peers` should not retain its
-        // candidates or agreement either. Borrow-checker note: collect
-        // the surviving IDs first so the `peers` map isn't borrowed
-        // while `punch` is being mutated.
-        let surviving: std::collections::HashSet<String> = self.peers.keys().cloned().collect();
-        self.punch.retain(|id, _| surviving.contains(id));
+        self.candidates.retain(|id, _| self.peers.contains_key(id));
     }
 
     /// Get a peer by device ID.
@@ -279,35 +251,14 @@ impl PeerBook {
     /// frame — there is no delta protocol — so the stored value is
     /// always the latest snapshot.
     pub fn set_remote_candidates(&mut self, device_id: &str, candidates: Vec<Candidate>) {
-        self.punch
-            .entry(device_id.to_string())
-            .or_default()
-            .candidates = candidates;
+        self.candidates.insert(device_id.to_string(), candidates);
     }
 
     /// Reachable addresses the remote most recently advertised, or
     /// `None` when no candidates have been received yet.
     #[must_use]
     pub fn remote_candidates(&self, device_id: &str) -> Option<&[Candidate]> {
-        self.punch.get(device_id).map(|s| s.candidates.as_slice())
-    }
-
-    /// Record the peer's `SyncPunch` agreement so a subsequent
-    /// `run_hole_punch` call can read back the negotiated nonce and
-    /// deadline. Replaces any prior agreement — the most recent signal
-    /// wins.
-    pub fn start_punch_with(&mut self, device_id: &str, agreement: SyncPunchAgreement) {
-        self.punch
-            .entry(device_id.to_string())
-            .or_default()
-            .agreement = Some(agreement);
-    }
-
-    /// Latest `SyncPunch` agreement received from `device_id`, or
-    /// `None` when the peer has not signalled a punch attempt.
-    #[must_use]
-    pub fn current_punch_agreement(&self, device_id: &str) -> Option<SyncPunchAgreement> {
-        self.punch.get(device_id).and_then(|s| s.agreement)
+        self.candidates.get(device_id).map(Vec::as_slice)
     }
 
     /// Build a gossip message to send to a specific peer. Excludes
@@ -597,19 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn start_punch_with_records_agreement() {
-        let mut book = PeerBook::new();
-        let agreement = SyncPunchAgreement {
-            nonce: 42,
-            deadline_unix_ms: 1_700_000_000_000,
-        };
-        book.start_punch_with("DEVICE-A", agreement);
-        assert_eq!(book.current_punch_agreement("DEVICE-A"), Some(agreement));
-        assert_eq!(book.current_punch_agreement("OTHER"), None);
-    }
-
-    #[test]
-    fn remove_peer_drops_punch_state_too() {
+    fn remove_peer_drops_candidates_too() {
         use cascade_announce_wire::candidate::{Candidate, CandidateKind};
         let mut book = PeerBook::new();
         book.add_peer("DEVICE-A".to_string(), vec![addr(22000)]);
@@ -617,16 +556,8 @@ mod tests {
             "DEVICE-A",
             vec![Candidate::new(addr(22000), CandidateKind::Host, 0)],
         );
-        book.start_punch_with(
-            "DEVICE-A",
-            SyncPunchAgreement {
-                nonce: 1,
-                deadline_unix_ms: 0,
-            },
-        );
         book.remove_peer("DEVICE-A");
         assert!(book.remote_candidates("DEVICE-A").is_none());
-        assert!(book.current_punch_agreement("DEVICE-A").is_none());
     }
 
     #[test]

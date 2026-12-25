@@ -19,6 +19,13 @@ fn make_engine(folder_id: &str) -> (tempfile::TempDir, SyncEngine) {
     (dir, engine)
 }
 
+/// The route of a session through a relay that has found no direct path.
+fn relayed() -> SessionRoute {
+    SessionRoute::Relayed {
+        over_direct_path: tokio::sync::watch::channel(false).1,
+    }
+}
+
 /// Two engines on loopback. A uploads a file, B should see it in
 /// its index after the `IndexUpdate` broadcast.
 #[tokio::test]
@@ -2473,10 +2480,17 @@ async fn decide_connectivity_chooses_direct_when_both_peers_open() {
         None,
         Vec::new(),
     );
-    let strategy = decide_connectivity(NatType::Open, NatType::Open, &candidates, &[], &[]);
+    let strategy = decide_connectivity(
+        NatType::Open,
+        NatType::Open,
+        &candidates,
+        &[],
+        &[],
+        host_addr,
+    );
     match strategy {
         ConnectivityStrategy::Direct { addr } => assert_eq!(addr, host_addr),
-        other => panic!("expected Direct, got {other:?}"),
+        other @ ConnectivityStrategy::Relay { .. } => panic!("expected Direct, got {other:?}"),
     }
 }
 
@@ -2497,12 +2511,16 @@ async fn local_external_addr_round_trips_via_setter() {
 
 #[test]
 fn decide_connectivity_chooses_relay_when_both_symmetric_with_relay() {
-    // Symmetric ↔ Symmetric is doomed for direct punch — the table
-    // routes through Relay when one is configured. Without a
-    // relay, falls back to a best-effort punch (covered by the
-    // upstream `crate::traversal` tests).
+    // Symmetric ↔ Symmetric goes through a relay when one is configured. What happens without one is covered by the `crate::traversal` tests.
     let relay: SocketAddr = "198.51.100.7:3478".parse().unwrap();
-    let strategy = decide_connectivity(NatType::Symmetric, NatType::Symmetric, &[], &[], &[relay]);
+    let strategy = decide_connectivity(
+        NatType::Symmetric,
+        NatType::Symmetric,
+        &[],
+        &[],
+        &[relay],
+        relay,
+    );
     assert_eq!(
         strategy,
         ConnectivityStrategy::Relay {
@@ -2532,6 +2550,7 @@ async fn recorded_peer_relay_is_preferred_over_operated_endpoint() {
         &[],
         &peer_relays,
         &[operated],
+        operated,
     );
     assert_eq!(
         strategy,
@@ -2853,46 +2872,10 @@ async fn candidates_frame_updates_peer_book() {
 }
 
 #[tokio::test]
-async fn sync_punch_frame_records_agreement_on_peer_book() {
-    // Inbound `SyncPunch` must record the peer's nonce and
-    // deadline. The matching `run_hole_punch` call reads them back
-    // via `PeerBook::current_punch_agreement`.
-    let (_dir, engine) = make_engine("f");
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<u8>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let manage_pending: Arc<Mutex<HashMap<u64, oneshot::Sender<ManageResult>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-
-    engine
-        .handle_message(
-            "PEER-A",
-            BepMessage::SyncPunch {
-                nonce: 0xCAFE_BABE,
-                deadline_unix_ms: 1_700_000_000_000,
-            },
-            &[CapabilityDomain::Content, CapabilityDomain::Management],
-            &tx,
-            &pending,
-            &manage_pending,
-            &IndexSession::new().0,
-        )
-        .await
-        .unwrap();
-
-    let book = engine.peer_book.read().await;
-    let agreement = book
-        .current_punch_agreement("PEER-A")
-        .expect("agreement should be stored under PEER-A");
-    assert_eq!(agreement.nonce, 0xCAFE_BABE);
-    assert_eq!(agreement.deadline_unix_ms, 1_700_000_000_000);
-}
-
-#[tokio::test]
 async fn local_nat_type_defaults_to_unknown_until_detection_publishes() {
     // No detection has run yet — the engine must report Unknown.
     // This is the conservative reading the strategy table treats
-    // as "route through Relay (or best-effort punch)" rather than
+    // as "route through a relay if there is one" rather than
     // a brittle optimistic Direct.
     let (_dir, engine) = make_engine("f");
     assert_eq!(engine.local_nat_type().await, NatType::Unknown);
@@ -2906,49 +2889,6 @@ async fn set_local_nat_type_publishes_to_strategy_input() {
     let (_dir, engine) = make_engine("f");
     engine.set_local_nat_type(NatType::FullCone).await;
     assert_eq!(engine.local_nat_type().await, NatType::FullCone);
-}
-
-#[tokio::test]
-async fn ensure_sync_punch_agreement_reuses_fresh_peer_agreement() {
-    // When the peer signals first, we honour their nonce instead
-    // of allocating a new one — both sides must probe with the
-    // same value or `run_hole_punch` will treat the matched probe
-    // as a wrong-nonce stray and time out.
-    let (_dir, engine) = make_engine("f");
-    let peer_agreement = SyncPunchAgreement {
-        nonce: 0xDEAD_BEEF,
-        deadline_unix_ms: unix_now_ms() + 10_000,
-    };
-    {
-        let mut book = engine.peer_book.write().await;
-        book.start_punch_with("PEER-A", peer_agreement);
-    }
-    let got = engine.ensure_sync_punch_agreement("PEER-A").await.unwrap();
-    assert_eq!(got.nonce, 0xDEAD_BEEF);
-}
-
-#[tokio::test]
-async fn ensure_sync_punch_agreement_replaces_expired() {
-    // An expired agreement is treated as absent: a fresh nonce
-    // and deadline are minted. Otherwise `run_hole_punch` would
-    // reject the call with `DeadlinePassed` and burn a punch
-    // budget on a doomed attempt. We stamp the stored nonce with
-    // `u64::MAX` so the freshly-allocated one (drawn from the
-    // monotonic process counter) cannot collide.
-    let (_dir, engine) = make_engine("f");
-    {
-        let mut book = engine.peer_book.write().await;
-        book.start_punch_with(
-            "PEER-A",
-            SyncPunchAgreement {
-                nonce: u64::MAX,
-                deadline_unix_ms: 0,
-            },
-        );
-    }
-    let got = engine.ensure_sync_punch_agreement("PEER-A").await.unwrap();
-    assert!(got.deadline_unix_ms > unix_now_ms());
-    assert_ne!(got.nonce, u64::MAX);
 }
 
 #[tokio::test]
@@ -3826,7 +3766,7 @@ async fn a_relayed_session_leaves_a_live_direct_one_in_place() {
     // Turned away at once, while the relay still carries.
     tokio::time::timeout(
         Duration::from_secs(10),
-        engine.run_transport_session("source".into(), SessionRoute::Relayed, transport),
+        engine.run_transport_session("source".into(), relayed(), transport),
     )
     .await
     .unwrap()
@@ -3834,7 +3774,7 @@ async fn a_relayed_session_leaves_a_live_direct_one_in_place() {
 
     let peers = engine.peers.lock().await;
     let current = peers.get("source").unwrap();
-    assert_eq!(current.route, SessionRoute::Direct);
+    assert!(matches!(current.route, SessionRoute::Direct));
     assert!(current.outbound.same_channel(&direct_tx));
     drop(peers);
     let fetched = engine
@@ -3868,7 +3808,7 @@ async fn a_silent_peer_session_ends_within_the_read_deadline() {
     let running = engine.clone();
     let session = tokio::spawn(async move {
         running
-            .run_transport_session("silent".into(), SessionRoute::Relayed, transport)
+            .run_transport_session("silent".into(), relayed(), transport)
             .await
     });
     // Count what this side sends while the peer stays silent.
@@ -4029,44 +3969,125 @@ async fn a_budget_request_is_answered_only_for_a_peer_that_may_read_the_folder()
 
 // ── Sessions that are not direct ──
 
-/// The two ends of a punched flow share data as over a direct connection.
-#[tokio::test]
-async fn a_punched_session_carries_blocks_between_proven_peers() {
-    let (_dir_a, engine_a) = make_engine("shared");
-    let (_dir_b, engine_b) = make_engine("shared");
-    for engine in [&engine_a, &engine_b] {
+/// Join the two ends of a relayed session as a volunteer would, passing on what one sends to the other while `open`.
+fn volunteer_between(open: watch::Receiver<bool>) -> [crate::peer_relay::PeerRelayTransport; 2] {
+    let (to_a, from_b) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+    let (into_a, into_b) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+    for (mut from, to) in [(to_a.1, into_b.0), (from_b.1, into_a.0)] {
+        let open = open.clone();
+        tokio::spawn(async move {
+            while let Some(BepMessage::RelayData { payload }) = from.recv().await {
+                if *open.borrow() && to.send(payload).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    [
+        crate::peer_relay::PeerRelayTransport::new(to_a.0, into_a.1),
+        crate::peer_relay::PeerRelayTransport::new(from_b.0, into_b.1),
+    ]
+}
+
+/// Two engines that share a folder, with a session between them through a volunteer that carries frames while the sender given back says so.
+async fn relayed_pair(
+    direct_paths: Option<HolePunchConfig>,
+) -> ([(tempfile::TempDir, SyncEngine); 2], watch::Sender<bool>) {
+    let pair = [(); 2].map(|()| {
+        let (dir, engine) = make_engine("shared");
+        (dir, engine.with_direct_paths(direct_paths.clone()))
+    });
+    let (carrying, open) = watch::channel(true);
+    let [(_, a), (_, b)] = &pair;
+    for ((engine, peer), transport) in [(a, b), (b, a)].into_iter().zip(volunteer_between(open)) {
         engine
             .set_data_authority(FixedDataAuthority::new(true, true))
             .await;
-    }
-    // Larger than any datagram.
-    let block = vec![7_u8; 1024 * 1024];
-    let hash = BlockHash::from_data(&block);
-    engine_b.blocks.store_block(&hash, &block).await.unwrap();
-
-    let socket_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let socket_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let (to_a, to_b) = (
-        socket_a.local_addr().unwrap(),
-        socket_b.local_addr().unwrap(),
-    );
-    for (engine, peer, socket, remote) in [
-        (&engine_a, &engine_b, socket_a, to_b),
-        (&engine_b, &engine_a, socket_b, to_a),
-    ] {
         let (engine, peer) = (engine.clone(), peer.device_id().to_string());
-        tokio::spawn(async move { engine.run_punched_session(peer, socket, remote).await });
+        engine.trust(peer.clone()).await;
+        tokio::spawn(async move { engine.run_relayed_session(peer, transport).await });
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !engine_a.has_direct_peer(engine_b.device_id()).await {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !(a.has_peer(b.device_id()).await && b.has_peer(a.device_id()).await) {
         assert!(tokio::time::Instant::now() < deadline, "no session");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    (pair, carrying)
+}
+
+/// Block bytes larger than any datagram, held by `holder`.
+async fn held_block(holder: &SyncEngine) -> (Vec<u8>, BlockHash) {
+    let block = vec![7_u8; 1024 * 1024];
+    let hash = BlockHash::from_data(&block);
+    holder.blocks.store_block(&hash, &block).await.unwrap();
+    (block, hash)
+}
+
+/// Two peers that met at a relay move their session to a direct path, over which they share data though the relay carries nothing any more.
+#[tokio::test]
+async fn a_session_through_a_relay_moves_to_a_direct_path() {
+    let on_loopback = HolePunchConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        stun_servers: Vec::new(),
+    };
+    let (pair, carrying) = relayed_pair(Some(on_loopback)).await;
+    let [(_, engine_a), (_, engine_b)] = &pair;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !(engine_a.reaches_directly(engine_b.device_id()).await
+        && engine_b.reaches_directly(engine_a.device_id()).await)
+    {
+        assert!(tokio::time::Instant::now() < deadline, "no direct path");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!engine_a.has_direct_peer(engine_b.device_id()).await);
+
+    carrying.send_replace(false);
+    let (block, hash) = held_block(engine_b).await;
     let fetched = engine_a
         .fetch_block("x.bin", 0, u32::try_from(block.len()).unwrap(), hash.0)
         .await
         .unwrap();
     assert_eq!(fetched, block);
+}
+
+/// Without leave to look for a direct path, as at [`crate::DiscoveryReach::LanOnly`], the session shares data through the relay.
+#[tokio::test]
+async fn a_session_without_direct_paths_stays_on_the_relay() {
+    let (pair, _carrying) = relayed_pair(None).await;
+    let [(_, engine_a), (_, engine_b)] = &pair;
+    let (block, hash) = held_block(engine_b).await;
+    let fetched = engine_a
+        .fetch_block("x.bin", 0, u32::try_from(block.len()).unwrap(), hash.0)
+        .await
+        .unwrap();
+    assert_eq!(fetched, block);
+    assert!(!engine_a.reaches_directly(engine_b.device_id()).await);
+}
+
+/// A listening node that may relay answers STUN at the port it offers to relay at, and its peers ask it. One that does not relay answers nothing.
+#[tokio::test]
+async fn a_volunteer_answers_stun_beside_its_listener() {
+    use tokio::net::UdpSocket;
+    for (policy, answers) in [
+        (RelayVolunteer::default(), true),
+        (RelayVolunteer::Off, false),
+    ] {
+        let (_dir, volunteer) = make_engine("f");
+        let volunteer = volunteer.with_relay_volunteer(policy);
+        let (_cancel, cancelled) = watch::channel(false);
+        let (address, _task) = volunteer
+            .start_listener("127.0.0.1:0".parse().unwrap(), cancelled)
+            .await
+            .unwrap();
+        // The port is taken exactly when something answers there.
+        assert_eq!(UdpSocket::bind(address).await.is_err(), answers);
+
+        let (_dir_peer, peer) = make_engine("f");
+        peer.record_relay_offer(volunteer.device_id().to_owned(), vec![address])
+            .await;
+        let asked = peer.direct_paths().await.unwrap().stun_servers;
+        assert_eq!(asked, [address.to_string()]);
+    }
 }
 
 /// A volunteer names the device it says it carries for. One that is not trusted here is sent nothing, not even this device's certificate.

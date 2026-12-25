@@ -11,18 +11,9 @@ Two test binaries live behind the feature:
 - `nat_integration` — the operated-relay rung. A relay server
   (`crates/relay-server/`) bridges two NAT'd peers; a peer sends a frame and
   asserts the echo.
-- `serverless_rungs` — the two **serverless** rungs, proven with no operated
-  servers of any kind (no STUN endpoint, no announce/rendezvous server, no
-  operated relay):
-  - `peer_as_stun_then_hole_punch` (rungs 3 + 4) — two cone-NAT peers learn
-    their own reflexive mappings from a third *participating* peer that echoes
-    the observed source back (`BepMessage::ObservedAddress`, the peer-as-STUN
-    mechanism), then hole-punch and transfer a block over the punched UDP flow.
-  - `symmetric_pair_via_peer_relay` (rung 5) — a symmetric-NAT pair cannot
-    punch, so they bridge through a third, open peer acting as a peer relay
-    (`BepMessage::RelayConnect` / `RelayRoute::Peer`) and transfer a block
-    end-to-end through it. The relay is a participating cascade peer, not an
-    operated relay server.
+- `serverless_rungs` — the two **serverless** rungs, with no operated server of any kind (no STUN server, no announce server, no operated relay). Two peers behind NATs of their own share a block with only a third peer's help, which volunteers as a relay and answers STUN beside its listener:
+  - `peer_as_stun_then_hole_punch` (rung 4): behind cone NATs, the session starts through the volunteer, punches through both NATs and moves to that path before the block crosses it.
+  - `symmetric_pair_via_peer_relay` (rung 5): behind symmetric NATs the two look for a path in the same way and find none, and the block crosses through the volunteer.
 
 ## Prerequisites
 
@@ -68,7 +59,7 @@ output surface in the terminal so you can see where the relay is bound.
 
 ## Network topology
 
-The harness creates three network namespaces:
+The harness of `nat_integration` creates three network namespaces:
 
 ```
  cascade-peer-a (10.0.1.2/24)
@@ -108,7 +99,8 @@ behind. Clean them up manually:
 
 ```bash
 for ns in cascade-internet cascade-peer-a cascade-peer-b \
-          cascade-sl-internet cascade-sl-peer-a cascade-sl-peer-b; do
+          cascade-sl-internet cascade-sl-router-a cascade-sl-router-b \
+          cascade-sl-peer-a cascade-sl-peer-b; do
   sudo ip netns delete "$ns" 2>/dev/null || true
 done
 ```
@@ -126,34 +118,21 @@ anything and `cargo test` reports it as passed.
 
 ## Serverless-rung topology (`serverless_rungs`)
 
-This binary uses the same three-namespace shape but renames the namespaces
-(`cascade-sl-internet`, `cascade-sl-peer-a`, `cascade-sl-peer-b`) on the
-`10.10.x.x` range, and the third node is a participating peer rather than an
-operated server.
+Each peer sits behind a router of its own, and both routers are on one open network with the volunteer:
 
-The egress NAT mode differs per scenario:
+```
+ peer-a ── router-a ──┐
+ 10.10.1.2            ├── internet (volunteer, 203.0.113.1)
+ peer-b ── router-b ──┘
+ 10.10.2.2
+```
 
-| Scenario | Egress NAT | Decision | Third node |
-|----------|-----------|----------|------------|
-| `peer_as_stun_then_hole_punch` | MASQUERADE (cone) | `HolePunch` | peer-as-STUN observer + candidate rendezvous |
-| `symmetric_pair_via_peer_relay` | MASQUERADE `--random` (symmetric) | `Relay { RelayRoute::Peer }` | open peer relay |
+A router hides its peer behind its own address and lets in only answers to what the peer sent, as a home router does. Two rules matter for that:
 
-`--random` forces a fresh source-port allocation per destination, turning the
-endpoint-independent default into an endpoint-dependent (symmetric) mapping the
-partner cannot predict — so the punch is impossible and the peer-relay rung is
-the only path.
+- Everything else that arrives from outside is dropped, on its way to the peer and to the router itself. Otherwise a probe that comes before the peer's own would take the port that the peer's socket is about to be shown at, and the NAT would pick another.
+- `MASQUERADE` keeps a socket's port whatever it sends to, which makes a cone NAT. With `--random` it picks a port for each destination, which makes a symmetric one.
 
-The binary re-invokes itself as a subprocess via `CASCADE_SERVERLESS_ROLE`
-(`stun-hub`, `punch-a`, `punch-b`, `relay-hub`, `relay-a`, `relay-b`). The
-orchestrator generates one shared device identity, saves it to a temp
-directory passed via `CASCADE_SERVERLESS_IDENTITY_DIR`, and every participant
-loads it so the TLS device-id pinning is symmetric — the test exercises the
-connectivity rung, not the trust model. The hub prints its bound ports on a
-`HUBPORTS …` stdout line; the orchestrator reads that line, then spawns the two
-NAT'd peers. Each scenario asserts a BEP block `Request`/`Response` completes
-over the expected rung.
-
-No STUN, announce, or relay server runs in either serverless scenario.
+The binary runs itself again inside the namespaces, with `CASCADE_SERVERLESS_ROLE` as `hub` (the volunteer), `holder` (the peer that has the block) or `requester` (the one that wants it). Each role has an identity of its own and runs a real `SyncEngine`. The two peers know the volunteer's address and no address of each other. Each checks for itself whether its session sends straight to the other, and the requester then fetches the block.
 
 ## Adding new scenarios
 

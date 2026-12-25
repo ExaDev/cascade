@@ -141,8 +141,8 @@ cascade/
 │   │       │   ├── announce.rs   # Announce-server source
 │   │       │   └── dht.rs        # Mainline DHT BEP44 source
 │   │       ├── relay.rs          # WebSocket relay client (blind byte-pipe, sealed sessions through it)
-│   │       ├── punched.rs        # QUIC with mutual TLS over a punched UDP flow
-│   │       ├── traversal.rs      # Connectivity strategy + hole-punch state machine
+│   │       ├── sealed.rs         # Session through a relay, which moves to a direct path when there is one
+│   │       ├── traversal.rs      # Whether to dial a peer or go through a relay
 │   │       ├── nat.rs            # STUN binding requests, NAT-type detection, candidate gathering
 │   │       └── sync.rs           # Runs a session with each peer
 │   ├── cascade-announce-wire/    # Candidate, announce and DHT wire types shared with the relay server and the announce Worker
@@ -1208,15 +1208,7 @@ The announce server and the DHT are both blind, untrusted directories — neithe
 
 Verification derives the verifying key from the device ID being resolved — the envelope carries no public key — so a set signed by device A only verifies when resolved as A. The claimed ID must match the resolved ID, the signature must verify against the canonical bytes, and the expiry must be unexpired; any failure is a hard, logged rejection, never a panic and never a silent acceptance. `AnnounceDiscovery` and `DhtDiscovery` both verify on read through that shared path. The DHT stores the same envelope and re-signs the set after the byte-budget trim so the signature always covers exactly the stored bytes; the relay-server announce directory stores and serves the opaque blob verbatim and never inspects it.
 
-The guarantee is deliberately bounded. Because the verifying key is derivable from the public device ID (itself a hash of the TLS certificate exchanged on every handshake), so is the signing key — anyone who knows the ID can re-derive the keypair and mint a valid envelope. The construction therefore resists substitution, relabelling, single-ID tampering, and replay, but it is not forgery- or MITM-resistant against a party that already knows the ID. The authenticated TLS handshake (trusted fingerprints pinned at the rustls verifier) is the connect-time backstop: a forged candidate set at most points at the wrong address, and the handshake fails for any peer whose certificate does not match the pinned ID. Binding the signature to the TLS private key instead would break the ID-derivable-verifying-key property the rendezvous depends on, so the weaker guarantee is the documented limitation.
-
-#### Rendezvous-by-presence
-
-The lookup-style discovery sources (announce server, DHT) turn a device id into a candidate set that may have been published minutes earlier. Rendezvous-by-presence is a complementary *live-pairing* path for two peers that happen to be online at the same instant but have no prior relationship.
-
-Both peers register under the same rendezvous key with the `RendezvousBroker` — a distinct in-memory component hosted by the relay server alongside, but separate from, the relay server's `SessionRegistry`. `SessionRegistry` pairs sockets for byte-pipe forwarding; `RendezvousBroker` exchanges `RendezvousOffer` structs (candidate sets plus a `SyncPunchAgreement`) so peers can attempt direct connections — no byte-pipe forwarding is involved. The broker holds **no persistent state** — a registration is an in-memory slot, alive only while the registering peer holds its handle, and swept after a TTL if no counterpart arrives. When the second peer registers, the broker exchanges each side's offer and both sides immediately drive `run_hole_punch` to open a direct or hole-punched connection, without the broker carrying any further traffic.
-
-Activation requires both the `public` posture and a configured rendezvous endpoint. The broker itself is posture-agnostic; gating happens at the site that decides whether to register a presence at all, mirroring how other server-assisted discovery sources activate. Broker capacity is bounded by an absolute count (matching the relay session cap via `DEFAULT_MAX_PRESENCES`) to prevent a flood of half-open registrations exhausting memory.
+The guarantee is deliberately bounded. Because the verifying key is derivable from the public device ID (itself a hash of the TLS certificate exchanged on every handshake), so is the signing key — anyone who knows the ID can re-derive the keypair and mint a valid envelope. The construction therefore resists substitution, relabelling, single-ID tampering, and replay, but it is not forgery- or MITM-resistant against a party that already knows the ID. The authenticated TLS handshake is the connect-time backstop: a forged candidate set at most points at the wrong address, and the connection is given up for any peer whose certificate does not hash to the expected ID. Binding the signature to the TLS private key instead would break the ID-derivable-verifying-key property the rendezvous depends on, so the weaker guarantee is the documented limitation.
 
 #### Deployment
 
@@ -1264,9 +1256,10 @@ when the posture permits and a server is configured.
 
 Each device generates a TLS certificate on first run. The device ID is the SHA-256 of the certificate, encoded as a base32 string (same as Syncthing). Every P2P session is encrypted between its two ends and has proved the peer's device ID before it starts, whichever way it goes, so grants, restrictions, group membership and management authority mean the same on each:
 
-- **Direct** — mutual TLS over TCP. Trusted fingerprints are pinned at the rustls verifier, so the handshake fails for any unapproved peer before a byte is exchanged.
-- **Punched** — QUIC on the punched UDP socket, with the same certificates pinned the same way (`punched.rs`). QUIC also delivers frames larger than a datagram, as blocks are, whole and in order.
-- **Relayed** (operated relay or volunteering peer) — a [wire-mesh](https://github.com/ExaDev/wire-mesh) secure channel through the relay, carrying the session as one flow-controlled stream (`crates/backend-p2p/src/sealed.rs`). Each end sends its certificate, which has to hash to the expected device ID, and signs the channel's handshake with that certificate's key. The relay sees the two certificates, sizes and timing, and neither content nor file names. An unsealed frame is dropped, so a relay cannot strip the protection.
+- **Direct** — mutual TLS 1.3 over TCP (`connection.rs`). Each end hashes the certificate the handshake proved the other to hold, and closes the connection to an unapproved device before a byte of the session is exchanged.
+- **Relayed** (operated relay or volunteering peer) — a [wire-mesh](https://github.com/ExaDev/wire-mesh) secure channel through the relay, carrying the session as one flow-controlled stream (`crates/backend-p2p/src/sealed.rs`). Each end sends its certificate, which has to hash to the expected device ID, and the channel is mutual TLS 1.3 between those two certificates' keys. The relay sees the two certificates, sizes and timing, and neither content nor file names. An unsealed frame is dropped, so a relay cannot strip the protection. When the two ends find a direct path, the session's traffic moves to it: QUIC between the same two keys, carrying the same sealed frames.
+
+The TLS and QUIC transports are wire-mesh's (`wire-mesh-tokio`), whose only key exchange is X25519MLKEM768.
 
 A relayed session gives way to a direct one and never takes one's place.
 
@@ -1277,17 +1270,17 @@ Once discovery yields candidates, the connectivity ladder climbs from the cheape
 1. **LAN multicast** — devices on the same segment find and dial each other directly. Serverless.
 2. **Static / gossip candidates** — addresses configured statically or learned through introducer gossip, dialled directly. Serverless.
 3. **Observed (server-reflexive) direct** — a STUN binding request (`nat.rs`, RFC 5389; full NAT-type classification via the RFC 5780 two-server probe) reveals the device's externally observed mapping, advertised as a server-reflexive candidate so a peer can dial the mapping directly. STUN is a query-only echo, not a relay — but it is an operated endpoint.
-4. **Hole punch** — when both ends sit behind punchable NATs, `traversal.rs` runs a synchronised, deterministic probe burst (ICE-style pairing per RFC 8445, coordinated over the existing gossip channel à la libp2p DCUtR). Serverless apart from the STUN endpoint already used to gather candidates.
+4. **Hole punch** — a session that starts through a relay, of either kind below, at once looks for a direct path past both NATs and moves to the one it finds ([`nat-hole-punching.md`](nat-hole-punching.md)). The two ends coordinate through the session itself. Serverless with a volunteering peer, which carries the session's start and answers STUN beside its listener.
 5. **Peer relay** — an `Open`- or `FullCone`-typed device whose volunteer policy permits it advertises itself as a relay (`BepMessage::RelayOffer`); a stuck pair bridges through it (`BepMessage::RelayConnect`, `RelayRoute::Peer`). Serverless — the relay is just another participating device.
 6. **Operated relay** — last resort. Traffic tunnels through a configured relay server (`relay.rs`, `RelayRoute::Operated`) as a blind byte-pipe: the two ends seal the session *through* the tunnel, so the operator sees only opaque ciphertext. They meet in a relay session named by a hash of both device IDs and the folder, so both must use the same relay. This is the one rung that requires a dedicated operated server (`crates/relay-server/`).
 
-`decide_connectivity` (`traversal.rs`) picks the strategy from the local and remote NAT types and the remote's advertised candidates, preferring a volunteering peer relay over an operated one whenever a punch is not viable. So the only rungs that depend on an operated server are the optional announce-server discovery source, the STUN endpoint used to observe reflexive mappings, and the operated-relay fallback; everything else — LAN multicast, static/gossip candidates, hole punching, and peer relays — is fully serverless.
+`decide_connectivity` (`traversal.rs`) picks between dialling and a relay from the local and remote NAT types and the remote's advertised candidates, preferring a volunteering peer relay over an operated one. So the only rungs that depend on an operated server are the optional announce-server discovery source, the STUN endpoint used to classify a device's own NAT, and the operated-relay fallback; everything else — LAN multicast, static/gossip candidates, hole punching, and peer relays — is fully serverless.
 
 The daemon keeps a session to each configured peer by dialling it directly and, while that fails, meeting it at the first configured operated relay that answers. It goes on trying the direct dial, which replaces the relayed session once it works.
 
 The [`stun-rs`](https://crates.io/crates/stun-rs) crate handles STUN binding requests.
 
-The connectivity ladder is exercised end to end on Linux network namespaces. The `nat-integration` CI job (`.github/workflows/ci.yml`, behind the `nat-integration` cargo feature) builds the test binaries without privilege, then runs them under `sudo` for `CAP_NET_ADMIN`. The `nat_integration` test drives the operated-relay rung; the `serverless_rungs` test proves the fully serverless rungs with no operated servers of any kind — a cone-NAT pair connecting via peer-as-STUN observed-address learning plus hole punch, and a symmetric-NAT pair bridging through a third open peer acting as a peer relay — each asserting a block transfer completes over the expected rung.
+The connectivity ladder is exercised end to end on Linux network namespaces. The `nat-integration` CI job (`.github/workflows/ci.yml`, behind the `nat-integration` cargo feature) builds the test binaries without privilege, then runs them under `sudo` for `CAP_NET_ADMIN`. The `nat_integration` test drives the operated-relay rung; the `serverless_rungs` test proves the fully serverless rungs with no operated servers of any kind — two pairs that meet through a third, open peer: behind cone NATs the session moves to a punched path, and behind symmetric NATs it stays on the relay. A block crosses each.
 
 ## State database
 
@@ -1907,7 +1900,7 @@ Grants are kept as a local list with the connection's authenticated device ID as
 | v6 | Adopt existing directories (local backend, adopt-and-sync, adopt-in-place) | +4-6 weeks | +2,000 |
 | v7 | P2P block sharing (LAN) | +10-14 weeks | +6,000 |
 | v8 | Linux FUSE presenter + Windows native ProjFS presenter (implemented) | +4-6 weeks | +2,000 |
-| v9 | Full P2P (WAN discovery, NAT traversal), implemented — includes rendezvous-by-presence | +8-12 weeks | +4,000 |
+| v9 | Full P2P (WAN discovery, NAT traversal), implemented | +8-12 weeks | +4,000 |
 | v10 | Node management plane (capability grants, remote administration over BEP), implemented — includes signed capability tokens, delegation chains, and revocation | +6-10 weeks | +3,000 |
 | v11 | OS background service (`cascade service install|start|stop|status|uninstall`): per-user LaunchAgent on macOS, systemd `--user` unit on Linux, logon Scheduled Task on Windows, implemented | +1-2 weeks | +500 |
 
@@ -1924,8 +1917,7 @@ Grants are kept as a local list with the connection's authenticated device ID as
 | `google-drive3` | Google Drive API client | v1 |
 | `reqwest` | HTTP client (backends) | v1 |
 | `rustls` | TLS (P2P connections, HTTPS backends) | v1 |
-| `quinn` | QUIC over punched UDP flows | v9 |
-| `wire-mesh-kernel`, `wire-mesh-tokio` | Secure channel and stream of relayed sessions | v9 |
+| `wire-mesh-kernel`, `wire-mesh-tokio` | Peer TLS, secure channel and stream of relayed sessions, hole punching | v9 |
 | `fuser` | FUSE presenter (Linux) | v8 |
 | `windows` (Win32_Storage_ProjectedFileSystem) | Native ProjFS presenter (Windows) | v8 |
 | `stun-rs` | STUN NAT traversal | v9 |

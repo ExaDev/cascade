@@ -1,26 +1,19 @@
 //! Unified frame-level transport for BEP message exchange.
 //!
-//! BEP messages are produced by [`crate::protocol::encode_message`] as complete length-prefixed byte frames: the first four bytes carry the body length and the remainder is the encoded message body. The [`Transport`] trait carries them over whatever connects two peers, so the BEP session loop does not need to know which it is:
-//!
-//! - direct TLS over TCP ([`TlsTransport`]),
-//! - QUIC over a UDP socket that a hole punch opened ([`crate::punched::PunchedTransport`]),
-//! - a WebSocket through a relay ([`RelayTransport`]), whose frames the relay can read. A session is therefore sealed before it is run over one.
+//! BEP messages are produced by [`crate::protocol::encode_message`] as complete length-prefixed byte frames: the first four bytes carry the body length and the remainder is the encoded message body. The [`Transport`] trait carries them over whatever connects two peers that have no direct connection ([`crate::framed::FramedPeer`]): a WebSocket through an operated relay ([`RelayTransport`]), or a volunteering peer ([`crate::peer_relay::PeerRelayTransport`]). Both can read the frames, so a session is sealed ([`crate::sealed::SealedTransport`], itself a transport) before it is run over one.
 //!
 //! Each adapter splits into a [`TransportReader`] / [`TransportWriter`] pair so the session can drive a concurrent reader task and a writer task independently.
 //!
-//! `Transport` operates at the frame level, not the byte level, because a relay message already has boundaries of its own: re-splitting a stream the lower layer already split would be wasted work and a source of framing bugs. An adapter over a byte stream ([`StreamFrameReader`], [`StreamFrameWriter`]) reads the length prefix and assembles the body before it returns the frame.
+//! `Transport` operates at the frame level, not the byte level, because a relay message already has boundaries of its own: re-splitting a stream the lower layer already split would be wasted work and a source of framing bugs.
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::framed::MAX_FRAME_BODY;
 use crate::relay::RelayConnection;
 
 /// Read half of a frame-level transport.
@@ -69,116 +62,6 @@ pub trait Transport: Send {
 
     /// Split into independent read and write halves.
     fn split(self) -> (Self::Reader, Self::Writer);
-}
-
-// ── TLS adapter ──
-
-/// Adapter wrapping a direct TLS stream as a [`Transport`].
-///
-/// The TLS stream is byte-oriented, so the reader half consumes the
-/// four length-prefix bytes, validates the body length against
-/// [`MAX_FRAME_BODY`], and assembles the full frame in a single
-/// allocation before returning it. The writer half writes the
-/// caller-provided frame verbatim (its length prefix is already
-/// present) and flushes before returning.
-#[derive(Debug)]
-pub struct TlsTransport {
-    stream: TlsStream<TcpStream>,
-}
-
-impl TlsTransport {
-    /// Wrap a fully-handshaken TLS stream.
-    #[must_use]
-    pub const fn new(stream: TlsStream<TcpStream>) -> Self {
-        Self { stream }
-    }
-}
-
-impl Transport for TlsTransport {
-    type Reader = StreamFrameReader<ReadHalf<TlsStream<TcpStream>>>;
-    type Writer = StreamFrameWriter<WriteHalf<TlsStream<TcpStream>>>;
-
-    fn split(self) -> (Self::Reader, Self::Writer) {
-        let (reader, writer) = tokio::io::split(self.stream);
-        (
-            StreamFrameReader::new(reader),
-            StreamFrameWriter::new(writer),
-        )
-    }
-}
-
-/// Reads BEP frames off a byte stream, such as the read half of a TLS or QUIC stream.
-#[derive(Debug)]
-pub struct StreamFrameReader<R> {
-    inner: R,
-}
-
-impl<R> StreamFrameReader<R> {
-    /// Read frames from `inner`, which must be at the start of one.
-    pub const fn new(inner: R) -> Self {
-        Self { inner }
-    }
-}
-
-#[async_trait]
-impl<R: AsyncRead + Unpin + Send> TransportReader for StreamFrameReader<R> {
-    async fn recv_frame(&mut self) -> Result<Option<Vec<u8>>> {
-        let mut len_buf = [0u8; 4];
-        match self.inner.read_exact(&mut len_buf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e).context("reading BEP frame length"),
-        }
-        let body_len = u32::from_be_bytes(len_buf) as usize;
-        if body_len > MAX_FRAME_BODY {
-            anyhow::bail!("BEP frame body length {body_len} exceeds limit {MAX_FRAME_BODY}");
-        }
-        let mut frame = vec![0u8; 4 + body_len];
-        let (header, body) = frame.split_at_mut(4);
-        header.copy_from_slice(&len_buf);
-        self.inner
-            .read_exact(body)
-            .await
-            .context("reading BEP frame body")?;
-        Ok(Some(frame))
-    }
-}
-
-/// Writes BEP frames to a byte stream, such as the write half of a TLS or QUIC stream.
-#[derive(Debug)]
-pub struct StreamFrameWriter<W> {
-    inner: W,
-}
-
-impl<W> StreamFrameWriter<W> {
-    /// Write frames to `inner`.
-    pub const fn new(inner: W) -> Self {
-        Self { inner }
-    }
-
-    /// The stream the frames go to.
-    pub const fn get_ref(&self) -> &W {
-        &self.inner
-    }
-}
-
-#[async_trait]
-impl<W: AsyncWrite + Unpin + Send> TransportWriter for StreamFrameWriter<W> {
-    async fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
-        self.inner
-            .write_all(frame)
-            .await
-            .context("writing BEP frame")?;
-        self.inner.flush().await.context("flushing BEP frame")?;
-        Ok(())
-    }
-
-    async fn shutdown(&mut self) -> Result<()> {
-        self.inner
-            .shutdown()
-            .await
-            .context("shutting down the stream")
-    }
 }
 
 // ── Relay adapter ──

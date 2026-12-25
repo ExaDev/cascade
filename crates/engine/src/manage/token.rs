@@ -38,10 +38,9 @@
 //!
 //! The bearer binding remains a second, independent factor. [`CapabilityToken::verify`]
 //! requires the bearer field to equal the device id the transport authenticated
-//! by mutual TLS, and the management plane only ever calls verify on a
-//! TLS-verified session (relayed / post-hole-punch sessions, whose device id is
-//! merely asserted, are refused before reaching the dispatcher). A token is bound
-//! both to the node that signed it and to the device that may present it.
+//! by mutual TLS, which every session runs end to end, through a relay too.
+//! A token is bound both to the node that signed it and to the device that may
+//! present it.
 //!
 //! ## Bounded delegation
 //!

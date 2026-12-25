@@ -1,6 +1,8 @@
 # Upgrading
 
-Notes for upgrading a node whose state database an earlier version created. The node migrates its state database the first time a new binary opens it, in one transaction, and refuses to open a database whose schema version is newer than the binary knows (upgrade the binary instead of downgrading it).
+Notes for upgrading a node or a mesh of them.
+
+The sections named after a schema version are for a node whose state database an earlier version created. The node migrates its state database the first time a new binary opens it, in one transaction, and refuses to open a database whose schema version is newer than the binary knows (upgrade the binary instead of downgrading it).
 
 ## State database schema v12: owner authority
 
@@ -30,3 +32,12 @@ What an operator must check:
 - Browsers may now read the API's responses only from the origin of `bundle_url`, the API's own loopback origins and `[web].cors_origins`. A PWA served from another local port needs that origin in `cors_origins`.
 - `cascade auth device approve <code>` now shows the request's details and asks for confirmation; a script that runs it without a terminal must pass `--yes`.
 - The login routes take only JSON bodies and are rate-limited per address; a client that sent `POST /v1/auth/device` without `Content-Type: application/json` must add it.
+
+## Peer sessions: X25519MLKEM768 only
+
+A session between two devices, direct or through a relay, is TLS 1.3 with X25519MLKEM768 as its only key exchange. A node from before this change offers no such key exchange, so an old node and a new one cannot connect to each other in either direction.
+
+What an operator must do:
+
+- Upgrade every node of a mesh in one go. Until a node is upgraded, the others log that its handshake failed and keep trying it. Nothing is lost meanwhile: device ids, trust, grants and folders stay as they were, and the nodes catch up once both ends run the new version.
+- In front of a node that volunteers as a relay, let UDP in at the listener's port as well as TCP. Other devices learn their own address there, which is how two of them behind NATs get off the relay. Without it their sessions stay on the relay.

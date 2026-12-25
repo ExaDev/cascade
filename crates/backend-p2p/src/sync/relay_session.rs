@@ -7,10 +7,10 @@ use super::{
     Arc, AtomicU64, BepMessage, BlockHash, CapabilityDomain, ConnectionManager, Context, DeviceId,
     DiscoveredPeer, Folder, FramedHalfReader, FramedHalfWriter, FramedPeer, FramedSession, HashMap,
     IndexSession, IndexState, KEEPALIVE_INTERVAL, ManageCommand, ManageErrorKind, ManageResult,
-    ManageScope, Mutex, PROTOCOL_VERSION, Peer, PeerHandle, PunchedTransport, RelayTransport,
-    Result, SESSION_READ_DEADLINE, SessionReaderBoxed, SessionRoute, SessionWriterBoxed,
-    SocketAddr, SyncEngine, SyncPunchAgreement, Transport, debug, gather_local_candidates, info,
-    mpsc, oneshot, peer_relay, unix_timestamp_seconds,
+    ManageScope, Mutex, PROTOCOL_VERSION, Peer, PeerHandle, RelayTransport, Result,
+    SESSION_READ_DEADLINE, SessionReaderBoxed, SessionRoute, SessionWriterBoxed, SocketAddr,
+    SyncEngine, Transport, debug, gather_local_candidates, info, mpsc, oneshot, peer_relay,
+    unix_timestamp_seconds,
 };
 use crate::relay::{RelayClient, meeting_session_id};
 use crate::sealed::SealedTransport;
@@ -188,7 +188,7 @@ impl SyncEngine {
         };
         self.record_peer(relay_device, relay_address).await;
 
-        let framed = FramedPeer::from_connection(conn)?;
+        let framed = FramedPeer::new(conn);
         let (reader, mut writer) = framed.split();
         // Ask the volunteer to bridge us to the target before driving the
         // carry channel. The volunteer admits or rejects against its cap; a
@@ -414,7 +414,7 @@ impl SyncEngine {
             .with_context(|| format!("accepting inbound from {peer_addr}"))?;
         info!("inbound P2P connection accepted from device {device_id}");
         self.record_peer(&device_id, peer_addr).await;
-        let framed = FramedPeer::from_tls(tls);
+        let framed = FramedPeer::new(tls);
         // Inbound accept: the observed source address is the connecting
         // peer's genuine NAT-mapped source, so echo it back as a
         // peer-as-STUN observation.
@@ -436,13 +436,6 @@ impl SyncEngine {
     }
 
     /// Drive a peer session over the direct TLS [`FramedPeer`].
-    ///
-    /// Kept as the primary entry point for TLS-direct sessions because
-    /// `FramedPeer` predates the unified [`Transport`] abstraction and
-    /// every existing caller passes one. Internally this routes
-    /// through [`Self::run_session_loop`] so the post-punch UDP and
-    /// post-relay WebSocket paths share the same handshake +
-    /// read/write loop.
     ///
     /// `observed_peer_addr` is `Some` only on the accepting side, where
     /// the source address read off the live socket is the connecting
@@ -469,7 +462,7 @@ impl SyncEngine {
 
     /// Run a session with the peer `device_id` over `carrier`, which a relay forwards.
     ///
-    /// The relay is not believed about who is at the far end, nor given anything it could read: the session is sealed first ([`SealedTransport`]), which fails unless the far end proves that it is `device_id`. A volunteer also names devices this node never asked for, so one that is not trusted here is refused before anything is sent to it.
+    /// The relay is not believed about who is at the far end, nor given anything it could read: the session is sealed first ([`SealedTransport`]), which fails unless the far end proves that it is `device_id`. It then looks for a direct path, where the engine allows one. A volunteer also names devices this node never asked for, so one that is not trusted here is refused before anything is sent to it.
     ///
     /// Returns a boxed `Send` future because the session loop re-enters itself here (`run_session_loop` → `handle_message` → `spawn_relay_terminal` spawns another relayed session), which would make the concrete future type recursive.
     pub(crate) fn run_relayed_session<T>(
@@ -486,24 +479,15 @@ impl SyncEngine {
                 engine.is_trusted(&device_id).await,
                 "device {device_id} is not trusted"
             );
-            let sealed = SealedTransport::establish(carrier, &engine.identity, &device_id).await?;
-            engine
-                .run_transport_session(device_id, SessionRoute::Relayed, sealed)
-                .await
+            let direct_paths = engine.direct_paths().await;
+            let sealed =
+                SealedTransport::establish(carrier, &engine.identity, &device_id, direct_paths)
+                    .await?;
+            let route = SessionRoute::Relayed {
+                over_direct_path: sealed.direct(),
+            };
+            engine.run_transport_session(device_id, route, sealed).await
         })
-    }
-
-    /// Run a session with the peer `device_id` over the UDP flow to `remote` that a hole punch opened on `socket`, once both ends have proved themselves ([`PunchedTransport`]).
-    pub(crate) async fn run_punched_session(
-        &self,
-        device_id: String,
-        socket: tokio::net::UdpSocket,
-        remote: SocketAddr,
-    ) -> Result<()> {
-        let transport =
-            PunchedTransport::establish(socket, remote, &self.identity, &device_id).await?;
-        self.run_transport_session(device_id, SessionRoute::Direct, transport)
-            .await
     }
 
     /// Run a session over `transport`, whose far end has already proved that it is `device_id`.
@@ -596,8 +580,8 @@ impl SyncEngine {
             let current = peers
                 .get(&device_id)
                 .filter(|current| !current.outbound.is_closed());
-            match (route, current.map(|current| current.route)) {
-                (SessionRoute::Relayed, Some(SessionRoute::Direct)) => {
+            match (&route, current.map(|current| &current.route)) {
+                (SessionRoute::Relayed { .. }, Some(SessionRoute::Direct)) => {
                     info!(
                         target: "cascade::backend::p2p",
                         peer = %device_id,
@@ -605,7 +589,7 @@ impl SyncEngine {
                     );
                     return Ok(());
                 }
-                (SessionRoute::Direct, Some(SessionRoute::Relayed)) => {
+                (SessionRoute::Direct, Some(SessionRoute::Relayed { .. })) => {
                     if let Some(relayed) = current {
                         relayed
                             .outbound
@@ -804,8 +788,7 @@ impl SyncEngine {
         // Peer-as-STUN: tell the peer the source address we observed for
         // this connection so it can learn its own reflexive (NAT-mapped)
         // address with no STUN server. Only sent over the direct TCP
-        // path where the observed source is meaningful — post-punch and
-        // relay transports pass `None`.
+        // path where the observed source is meaningful — relay transports pass `None`.
         if let Some(observed) = observed_peer_addr {
             tx.send(BepMessage::ObservedAddress(observed)).ok();
         }
@@ -836,8 +819,8 @@ impl SyncEngine {
         }
 
         // Volunteer as a relay if policy and NAT allow. A peer that records
-        // this offer prefers us over an operated relay when its direct and
-        // hole-punch paths fail. Sent after Candidates so the peer has our
+        // this offer prefers us over an operated relay when it cannot dial a
+        // device. Sent after Candidates so the peer has our
         // reachable set first; gated on `should_volunteer_as_relay` so only
         // Open/FullCone nodes with a permissive policy advertise.
         if self.should_volunteer_as_relay().await {
@@ -991,7 +974,6 @@ impl SyncEngine {
         index_session: &Arc<IndexSession>,
     ) -> Result<()> {
         match msg {
-            BepMessage::Ping => Ok(()),
             BepMessage::ClusterConfig {
                 data_token,
                 index_states,
@@ -1164,31 +1146,8 @@ impl SyncEngine {
                 );
                 Ok(())
             }
-            BepMessage::SyncPunch {
-                nonce,
-                deadline_unix_ms,
-            } => {
-                // Record the peer's agreement so a subsequent
-                // `run_hole_punch` call reads back the negotiated
-                // nonce. Mutual agreement is implicit: each side
-                // records the other's frame; whichever side initiates
-                // the punch reads the matched nonce out of its own
-                // peer book.
-                let agreement = SyncPunchAgreement {
-                    nonce,
-                    deadline_unix_ms,
-                };
-                let mut book = self.peer_book.write().await;
-                book.start_punch_with(peer_device_id, agreement);
-                debug!(
-                    target: "cascade::backend::p2p",
-                    peer = %peer_device_id,
-                    nonce,
-                    deadline_unix_ms,
-                    "stored sync-punch agreement",
-                );
-                Ok(())
-            }
+            // `SyncPunch` is how the two ends of a session agreed on a hole punch before the session's own channel arranged one ([`crate::sealed`]). Nothing here sends it, and nothing depends on an answer.
+            BepMessage::Ping | BepMessage::SyncPunch { .. } => Ok(()),
             BepMessage::ObservedAddress(observed) => {
                 // Peer-as-STUN: the peer is telling us the source address
                 // it observed for our connection — our own reflexive

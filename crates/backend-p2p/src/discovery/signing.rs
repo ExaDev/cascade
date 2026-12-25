@@ -5,7 +5,7 @@
 //! announce server, the DHT, *and* the Cloudflare Worker that hosts the same
 //! contract share one signing home and one verify path. This module is the thin
 //! glue: it re-exports the shared types and adds the two
-//! conveniences that depend on this crate's own [`Clock`]: the clock-stamped expiry helpers and the
+//! conveniences that depend on wire-mesh's [`Clock`]: the clock-stamped expiry helpers and the
 //! verify-then-project step.
 
 use std::time::Duration;
@@ -14,8 +14,8 @@ pub use cascade_announce_wire::seed::{keypair_for_device, signing_key_for_seed};
 pub use cascade_announce_wire::signing::{SignedCandidates, VerifyError};
 pub use cascade_announce_wire::verifying_key_for_device;
 
-use crate::traversal::Clock;
 use cascade_announce_wire::candidate::Candidate;
+use wire_mesh_kernel::ports::Clock;
 
 /// Read the current wall clock as signed Unix milliseconds.
 ///
@@ -65,7 +65,6 @@ pub fn verify_to_candidates(
 mod tests {
     use super::*;
     use std::net::SocketAddr;
-    use std::time::Instant;
 
     use cascade_announce_wire::WireCandidate;
     use cascade_announce_wire::candidate::{Candidate, CandidateKind};
@@ -77,19 +76,12 @@ mod tests {
     /// A [`Clock`] whose wall clock returns a caller-chosen fixed value, so the
     /// clock-stamped expiry helpers can be exercised deterministically across
     /// the whole `u64` range — including the saturation edges the production
-    /// [`crate::traversal::SystemClock`] can never reach.
+    /// [`wire_mesh_kernel::adapters::SystemClock`] can never reach.
     struct FixedClock {
         unix_ms: u64,
     }
 
     impl Clock for FixedClock {
-        fn now(&self) -> Instant {
-            // The monotonic clock is unused by the expiry helpers; return a
-            // live instant so the contract is honoured without affecting the
-            // wall-clock paths under test.
-            Instant::now()
-        }
-
         fn now_unix_ms(&self) -> u64 {
             self.unix_ms
         }

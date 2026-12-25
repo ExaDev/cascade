@@ -1,39 +1,42 @@
 //! A session with a peer that is reached through a relay, sealed from end to end.
 //!
-//! A relay, whether an operated server or a volunteering peer, carries frames between two devices and can read, alter, drop or invent any of them. So neither what it carries nor whom it says it carries for is believed. The two ends run a [wire-mesh](https://github.com/ExaDev/wire-mesh) secure channel through it (`conformance/spec/secure-channel.md` there) and the session's bytes as one flow-controlled stream on that channel. The relay sees who the two devices are, how much they send and when, and nothing of what they send.
+//! A relay, whether an operated server or a volunteering peer, carries frames between two devices and can read, alter, drop or invent any of them. So neither what it carries nor whom it says it carries for is believed. The two ends run a [wire-mesh](https://github.com/ExaDev/wire-mesh) secure channel through it (`conformance/spec/secure-channel.md` there), mutual TLS 1.3 whose only key exchange is X25519MLKEM768, and the session's bytes as one flow-controlled stream on that channel. The relay sees who the two devices are, how much they send and when, and nothing of what they send.
 //!
-//! **Identity.** Cascade names a device by the hash of its certificate, wire-mesh by the hash of its public key. Each end therefore sends its certificate first. One that does not hash to the device id the session is meant for ends the attempt, and the channel is then made with the key in it. Only the holder of that key can sign the channel's handshake, so a session that opens has proved its peer's device id as mutual TLS would.
+//! **Identity.** Cascade names a device by the hash of its certificate, wire-mesh by the hash of its public key. Each end therefore sends its certificate first. One that does not hash to the device id the session is meant for ends the attempt, and the channel is then made with the key in it. Only the holder of that key can complete the channel's handshake, so a session that opens has proved its peer's device id as a direct connection does.
+//!
+//! **Direct paths.** When both give a [`HolePunchConfig`], the two ends also look for a way to each other past their NATs: each learns from STUN servers how its own address looks from outside, tells the other through the channel, and both probe at once. Once a probe has gone each way, the session's traffic moves to that path, sealed as before, and the relay carries it again only for a session made after the path ended. The session goes on if no path is found.
 //!
 //! **No fallback.** The pipe to the relay takes nothing but the channel's own frames and yields nothing else, so there is no form in which an unsealed frame could be sent or acted on.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::connection::tls_identity;
 use crate::framed::MAX_FRAME_BODY;
 use crate::transport::{Transport, TransportReader, TransportWriter};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use cascade_engine::p2p::identity::{DeviceIdentity, PeerCertificate};
 use futures_util::{Stream, stream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
-use wire_mesh_kernel::adapters::MonotonicClock;
-use wire_mesh_kernel::adapters::node_identity::{
-    derive_device_id_from_public_key, verify_with_identity_key,
-};
-use wire_mesh_kernel::domain::relay_channels::{RelayChannels, RelayOptions};
-use wire_mesh_kernel::domain::relay_client::RelayClient;
-use wire_mesh_kernel::ports::{Connection, CoreError, Identity};
+use wire_mesh_kernel::adapters::node_identity::derive_device_id_from_public_key;
+use wire_mesh_kernel::adapters::{MonotonicClock, SystemClock};
+use wire_mesh_kernel::ports::{Connection, CoreError};
 use wire_mesh_kernel::wire::Frame;
-use wire_mesh_kernel::wire::identity::{DeviceId as MeshId, IdentityKey};
+use wire_mesh_kernel::wire::identity::DeviceId as MeshId;
 use wire_mesh_kernel::wire::management::{
     ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
 };
 use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
 use wire_mesh_kernel::wire::transport::RelayDataFrame;
 use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_tokio::adapters::{ChannelTls, HolePunchConfig, HolePuncher, TlsIdentity};
+use wire_mesh_tokio::domain::direct_paths::DirectOptions;
+use wire_mesh_tokio::domain::relay_client::{HubLink, RelayClient, RelayOptions};
 use wire_mesh_tokio::domain::session::{
-    HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
+    HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session, SessionEvent,
+    SessionOptions,
 };
 use wire_mesh_tokio::domain::stream::{ByteStream, StreamEvent};
 
@@ -58,6 +61,13 @@ const CHANNEL: &str = "bep";
 /// A sealed session with a peer that has proved its device id.
 pub struct SealedTransport {
     held: Arc<Held>,
+    direct: watch::Receiver<bool>,
+}
+
+impl std::fmt::Debug for SealedTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedTransport").finish_non_exhaustive()
+    }
 }
 
 /// What the two halves keep alive. The stream is given up before the pipe is closed.
@@ -68,7 +78,7 @@ struct Held {
 }
 
 impl SealedTransport {
-    /// Seal `carrier` for a session with the device `expected_device_id`, which does the same at its far end.
+    /// Seal `carrier` for a session with the device `expected_device_id`, which does the same at its far end. The session looks for a direct path if both ends give `direct_paths`.
     ///
     /// # Errors
     ///
@@ -77,6 +87,7 @@ impl SealedTransport {
         carrier: T,
         identity: &DeviceIdentity,
         expected_device_id: &str,
+        direct_paths: Option<HolePunchConfig>,
     ) -> Result<Self> {
         let (mut reader, mut writer) = carrier.split();
         writer
@@ -91,10 +102,23 @@ impl SealedTransport {
         let peer = mesh_id_of(&certificate, expected_device_id)?;
         tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            Self::open(reader, writer, identity, expected_device_id, peer),
+            Self::open(
+                reader,
+                writer,
+                identity,
+                expected_device_id,
+                peer,
+                direct_paths,
+            ),
         )
         .await
         .with_context(|| format!("no handshake with {expected_device_id} through the relay"))?
+    }
+
+    /// Whether the session's traffic goes straight to the peer instead of through the relay. It becomes `true` when a direct path opens and `false` when that ends, and the sender is dropped with the session.
+    #[must_use]
+    pub fn direct(&self) -> watch::Receiver<bool> {
+        self.direct.clone()
     }
 
     async fn open<R, W>(
@@ -103,6 +127,7 @@ impl SealedTransport {
         identity: &DeviceIdentity,
         expected_device_id: &str,
         peer: MeshId,
+        direct_paths: Option<HolePunchConfig>,
     ) -> Result<Self>
     where
         R: TransportReader + 'static,
@@ -115,7 +140,7 @@ impl SealedTransport {
             writer: tokio::sync::Mutex::new(writer),
             closed: closed.clone(),
         };
-        let identity_port = Arc::new(DeviceKey::new(identity)?);
+        let options = session_options(tls_identity(identity)?, peer, direct_paths)?;
         // Both ends know which of them asks for the stream, so exactly one does.
         let asks = identity.device_id.as_str() < expected_device_id;
         let (opened, stream) = oneshot::channel();
@@ -131,19 +156,29 @@ impl SealedTransport {
                 }),
             )
         };
-        let (session, _events) =
-            Session::accept_relayed(Box::new(pipe), Vec::new(), registry, move |link| {
-                let hellos = RelayClient::hello_sender(Arc::clone(&link));
-                let channels = RelayChannels::new(
-                    identity_port,
-                    hellos,
-                    Arc::new(MonotonicClock::default()),
-                    RelayOptions::default(),
+        let (session, mut events) =
+            Session::accept_with(Box::new(pipe), Vec::new(), registry, options)
+                .await
+                .context("starting the secure channel")?;
+        let (now_direct, direct) = watch::channel(false);
+        let device_id = expected_device_id.to_owned();
+        // Ends with the session, whose end closes the events.
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                let is_direct = match event {
+                    SessionEvent::DirectPathOpened { .. } => true,
+                    SessionEvent::DirectPathClosed { .. } => false,
+                    _ => continue,
+                };
+                tracing::info!(
+                    target: "cascade::backend::p2p",
+                    peer = %device_id,
+                    is_direct,
+                    "the relayed session's path changed",
                 );
-                Arc::new(RelayClient::new(link, Arc::new(channels)))
-            })
-            .await
-            .context("starting the secure channel")?;
+                now_direct.send_replace(is_direct);
+            }
+        });
         let pipe = closed.clone().drop_guard();
         let stream = if asks {
             let (_, stream) = session
@@ -163,8 +198,36 @@ impl SealedTransport {
                 _session: session,
                 _pipe: pipe,
             }),
+            direct,
         })
     }
+}
+
+/// A session whose one peer is `peer`, reached as the device `identity` proves.
+fn session_options(
+    identity: TlsIdentity,
+    peer: MeshId,
+    direct_paths: Option<HolePunchConfig>,
+) -> Result<SessionOptions> {
+    let security = Arc::new(
+        ChannelTls::new(identity.clone()).context("preparing this device's end of the channel")?,
+    );
+    let options = SessionOptions::new().relayed(move |link: Arc<dyn HubLink>| {
+        RelayClient::new(
+            link,
+            security,
+            Arc::new(MonotonicClock::default()),
+            RelayOptions::default(),
+        )
+    });
+    let Some(config) = direct_paths else {
+        return Ok(options);
+    };
+    Ok(options.direct_paths(DirectOptions {
+        finder: Arc::new(HolePuncher::new(config, identity)),
+        may_connect: Arc::new(move |device| *device == peer),
+        clock: Arc::new(SystemClock),
+    }))
 }
 
 /// The wire-mesh id of the key in `certificate`, which must be that of the device `expected_device_id`.
@@ -237,58 +300,6 @@ impl ManageRequestHandler for OpenOnce {
             return refused("disconnected");
         }
         ManageOutcome::Ok(ManageOk { extra })
-    }
-}
-
-/// This device's identity key as wire-mesh uses it: a P-256 key that signs with SHA-256, as it does for capability tokens.
-struct DeviceKey {
-    identity: DeviceIdentity,
-    key: IdentityKey,
-    id: MeshId,
-}
-
-impl DeviceKey {
-    fn new(identity: &DeviceIdentity) -> Result<Self> {
-        let public_key = PeerCertificate::from_der(&identity.cert_der()?)?.public_key;
-        Ok(Self {
-            identity: identity.clone(),
-            id: derive_device_id_from_public_key(&public_key),
-            key: IdentityKey {
-                alg: IdentityKey::ALG_ES256,
-                public_key,
-            },
-        })
-    }
-}
-
-#[async_trait]
-impl Identity for DeviceKey {
-    fn device_id(&self) -> &MeshId {
-        &self.id
-    }
-
-    fn identity_key(&self) -> &IdentityKey {
-        &self.key
-    }
-
-    async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, CoreError> {
-        self.identity
-            .sign_capability(message)
-            .map(|signature| signature.to_vec())
-            .map_err(|error| CoreError::Crypto(error.to_string()))
-    }
-
-    async fn verify(
-        &self,
-        key: &IdentityKey,
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<bool, CoreError> {
-        verify_with_identity_key(key, message, signature)
-    }
-
-    fn derive_device_id(&self, public_key: &[u8]) -> MeshId {
-        derive_device_id_from_public_key(public_key)
     }
 }
 
@@ -380,6 +391,12 @@ pub struct SealedReader {
     buffer: Vec<u8>,
 }
 
+impl std::fmt::Debug for SealedReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedReader").finish_non_exhaustive()
+    }
+}
+
 impl SealedReader {
     /// The first frame of the buffer, once all of it is there.
     fn take_frame(&mut self) -> Result<Option<Vec<u8>>> {
@@ -420,6 +437,12 @@ impl TransportReader for SealedReader {
 /// Write half of [`SealedTransport`].
 pub struct SealedWriter {
     held: Arc<Held>,
+}
+
+impl std::fmt::Debug for SealedWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedWriter").finish_non_exhaustive()
+    }
 }
 
 #[async_trait]

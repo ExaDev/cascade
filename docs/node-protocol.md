@@ -48,10 +48,10 @@ verifiable.
 
 ## Transport and handshake
 
-Peer connections are mutually authenticated before the first frame: TLS on a direct connection, QUIC with the same certificates on a hole-punched one, and a wire-mesh secure channel through a relay, bound to the same certificates. Reachability is governed by a
+Peer connections are mutually authenticated before the first frame: TLS on a direct connection, and a wire-mesh secure channel through a relay, bound to the same certificates. Both are TLS 1.3 with X25519MLKEM768 as the only key exchange, which a peer has to offer. A relayed session may move to a UDP path punched between its two ends (`conformance/spec/secure-channel.md` in [wire-mesh](https://github.com/ExaDev/wire-mesh)). Reachability is governed by a
 single `DiscoveryReach` posture (`lan-only` / `private` / `public`); WAN peers
-traverse NAT via the opaque byte-pipe relay (HMAC-gated, payload-blind) and the
-rendezvous-by-presence path under the `public` posture. On connect, immediately
+traverse NAT via a volunteering peer or the opaque byte-pipe relay
+(HMAC-gated, payload-blind). On connect, immediately
 after TLS verification and *before* any other post-TLS frame, each peer sends a
 single **Handshake** frame (message type 17) carrying:
 
@@ -233,6 +233,8 @@ some) followed, when present, by the value.
 | 31   | `CapabilityResponse` | capabilities | yes   |
 | 32   | `SitesRequest`     | sites         | yes    |
 | 33   | `SitesResponse`    | sites         | yes    |
+
+`SyncPunch` is accepted and has no effect. A node that sends `RelayOffer` answers STUN binding requests (RFC 5389) on UDP at the port of each address it offers, unless its posture is `lan-only`.
 
 Transport frames (the handshake itself, keepalive, NAT-traversal, and relay
 frames) are domain-independent: every peer speaks them regardless of the

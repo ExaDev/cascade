@@ -1,43 +1,23 @@
-//! TLS-authenticated peer connections with device ID verification.
+//! Direct connections between peers, on which both ends prove their device id.
 //!
-//! Every peer connection is wrapped in TLS. Trusted device fingerprints
-//! are pinned at the rustls verifier layer, so the TLS handshake itself
-//! fails for any peer whose SHA-256 certificate fingerprint is not in
-//! the approved set. No data is exchanged until identity is confirmed.
+//! The transport is wire-mesh's: mutual TLS 1.3 over TCP whose only key exchange is X25519MLKEM768, so what a session carried cannot be read later by whoever recorded it and then has a quantum computer. Each end proves the key of the certificate it presents.
 //!
-//! As belt-and-braces, the cert that survives the handshake is also
-//! checked once more post-handshake. The handshake-time verifier is
-//! authoritative; the post-handshake check guards against a future
-//! misconfiguration where the wrong verifier is wired in.
+//! wire-mesh names a device by the hash of its public key and Cascade by the hash of its whole certificate, so the handshake alone does not settle which Cascade device the peer is. [`ConnectionManager`] compares the certificate the peer proved with the devices it may be, before it hands the stream to anyone. A connection it returns therefore always leads to a device that was expected, and nothing is sent to any other.
 //!
-//! Direct TCP+TLS only. A punched UDP flow runs QUIC with the same pinned certificates ([`crate::punched`]), and a relayed session is sealed by the `cascade-backend-p2p` sync engine, which also decides which of them to use.
+//! Direct connections only. A session through a relay is sealed by [`crate::sealed`].
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use tokio_rustls::rustls::{ClientConfig, ServerConfig};
-use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
+use wire_mesh_tokio::adapters::{AuthenticatedStream, TlsIdentity, TlsTransport};
 
 use crate::discovery::DiscoveredPeer;
-use cascade_engine::p2p::identity::DeviceIdentity;
+use cascade_engine::p2p::identity::{DeviceIdentity, derive_device_id};
 
-/// Ensure a process-level `CryptoProvider` is installed.
+/// Makes and accepts direct connections as one device.
 ///
-/// rustls picks one by itself only when a single provider is compiled in, and a program that also links wire-mesh has two. This must therefore come before anything that builds a TLS configuration without naming a provider. Only the first call installs one.
-pub(crate) fn ensure_crypto_provider() {
-    let _ = tokio_rustls::rustls::crypto::CryptoProvider::install_default(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    );
-}
-
-/// Manages TLS-authenticated direct connections to P2P peers.
-///
-/// Relay fallback lives one layer up in the backend's sync engine, which
-/// has the connectivity strategy and the shared secret needed for the
-/// HMAC handshake the relay server requires.
+/// Which peer to reach through a relay instead is decided one layer up, in the sync engine.
 #[derive(Debug)]
 pub struct ConnectionManager {
     /// Our device identity (certificate + key).
@@ -46,12 +26,14 @@ pub struct ConnectionManager {
     trusted_device_ids: Vec<String>,
 }
 
-/// A TLS-authenticated connection to a peer. Wraps either a client or
-/// server TLS stream — both carry the same encrypted data.
-#[derive(Debug)]
-pub enum PeerConnection {
-    /// Direct TLS connection.
-    Direct(Box<TlsStream<TcpStream>>),
+/// `identity` as wire-mesh takes one.
+///
+/// # Errors
+///
+/// The certificate or the key is not PEM of the kind [`DeviceIdentity::generate`] makes.
+pub(crate) fn tls_identity(identity: &DeviceIdentity) -> Result<TlsIdentity> {
+    TlsIdentity::from_pem(&identity.cert_pem, &identity.key_pem)
+        .context("reading this device's certificate and key")
 }
 
 impl ConnectionManager {
@@ -64,627 +46,217 @@ impl ConnectionManager {
         }
     }
 
-    /// Connect to a known peer over direct TCP+TLS.
+    /// Connect to `peer`, which must prove that it is the device named.
     ///
-    /// Returns only the connection. An outbound dial observes nothing
-    /// useful about the peer's reachability: the socket's `peer_addr()`
-    /// is simply the address we just dialled — the peer's own listening
-    /// address, which the peer already knows — not any `NAT`-mapped
-    /// reflexive source. Peer-as-`STUN` observations therefore flow only
-    /// from [`Self::accept`], where `peer_addr()` is the connecting
-    /// peer's genuine `NAT`-mapped source.
-    pub async fn connect(&self, peer: &DiscoveredPeer) -> Result<PeerConnection> {
-        let stream = self
-            .connect_direct(peer.address, &peer.device_id)
+    /// Returns only the connection. A dial observes nothing useful about the peer's reachability: the address is the one just dialled, which the peer knows. Peer-as-`STUN` observations therefore come only from [`Self::accept`].
+    ///
+    /// # Errors
+    ///
+    /// Nobody answers at the address, or whoever does is not the device `peer` names.
+    pub async fn connect(&self, peer: &DiscoveredPeer) -> Result<AuthenticatedStream> {
+        let DiscoveredPeer { device_id, address } = peer;
+        let stream = TlsTransport::new(tls_identity(&self.identity)?)
+            .connect_unpinned(*address)
             .await
-            .with_context(|| {
-                format!(
-                    "connecting directly to peer {} at {}",
-                    peer.device_id, peer.address
-                )
-            })?;
-        Ok(PeerConnection::Direct(Box::new(stream)))
+            .with_context(|| format!("connecting directly to peer {device_id} at {address}"))?;
+        let answered = derive_device_id(stream.peer_certificate());
+        anyhow::ensure!(
+            answered == *device_id,
+            "untrusted server device {answered} at {address}; expected {device_id}"
+        );
+        Ok(stream)
     }
 
-    /// Accept an incoming connection and verify the peer's device ID.
+    /// Accept an incoming connection from one of the trusted devices.
     ///
-    /// Returns the verified device ID, the source [`SocketAddr`] this
-    /// side observed for the peer, and the TLS stream on success. The
-    /// observed address is read from the live TCP socket so it reflects
-    /// the peer's `NAT`-mapped source rather than any address the peer
-    /// advertised — it is what powers the peer-as-`STUN` reflexive
-    /// learning on the far side once we echo it back.
+    /// Returns the device ID the peer proved, the source address this side saw it come from, and the connection. The address is that of the live socket, so behind a `NAT` it is the one the `NAT` mapped the peer to, which is what the peer can learn from it once it is echoed back.
     ///
-    /// The TLS handshake fails for any peer whose certificate fingerprint
-    /// is not in the trusted list; the post-handshake recheck below is a
-    /// belt-and-braces assertion that should be unreachable in practice.
+    /// # Errors
+    ///
+    /// The handshake did not finish in time, the peer presented no certificate, or it proved a device that is not trusted. The peer of a refused connection has completed its side of the handshake, and finds the connection closed.
     pub async fn accept(
         &self,
         stream: TcpStream,
-    ) -> Result<(String, SocketAddr, TlsStream<TcpStream>)> {
-        let acceptor = self.build_server_acceptor()?;
-        let tls_stream = acceptor
+    ) -> Result<(String, SocketAddr, AuthenticatedStream)> {
+        let observed_addr = stream
+            .peer_addr()
+            .context("reading observed peer address from accepted socket")?;
+        let stream = TlsTransport::new(tls_identity(&self.identity)?)
+            .authenticated_acceptor()
+            .context("building the TLS acceptor")?
             .accept(stream)
             .await
             .context("TLS handshake with incoming peer")?;
-
-        let (tcp, connection) = tls_stream.get_ref();
-        let observed_addr = tcp
-            .peer_addr()
-            .context("reading observed peer address from accepted socket")?;
-        let peer_cert = connection
-            .peer_certificates()
-            .context("peer did not present a certificate")?;
-        let cert = peer_cert
-            .first()
-            .context("peer certificate chain is empty")?;
-
-        let peer_device_id = cascade_engine::p2p::identity::derive_device_id(cert.as_ref());
-
-        // Belt-and-braces: the cert that survived the TLS handshake should
-        // match a trusted device, but verify once more in case a verifier
-        // was misconfigured. This branch is unreachable in normal operation.
-        if !self.trusted_device_ids.contains(&peer_device_id) {
-            anyhow::bail!(
-                "post-handshake mismatch: peer device ID {peer_device_id} is not in the trusted list (verifier misconfiguration?)"
-            );
-        }
-
-        Ok((peer_device_id, observed_addr, TlsStream::Server(tls_stream)))
+        let device_id = derive_device_id(stream.peer_certificate());
+        anyhow::ensure!(
+            self.trusted_device_ids.contains(&device_id),
+            "untrusted client device {device_id}"
+        );
+        Ok((device_id, observed_addr, stream))
     }
-
-    /// Initiate a direct TLS connection to an address. The `expected_device_id`
-    /// is pinned at the verifier layer so the handshake fails for any peer
-    /// whose certificate fingerprint does not match.
-    ///
-    /// Returns only the TLS stream. The connecting side observes no
-    /// reflexive address worth surfacing — see [`Self::connect`].
-    async fn connect_direct(
-        &self,
-        address: SocketAddr,
-        expected_device_id: &str,
-    ) -> Result<TlsStream<TcpStream>> {
-        let tcp = TcpStream::connect(address)
-            .await
-            .with_context(|| format!("TCP connect to {address}"))?;
-
-        let connector = self.build_client_connector(expected_device_id)?;
-        let server_name = ServerName::try_from("cascade-device")
-            .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
-
-        let tls_stream = connector
-            .connect(server_name, tcp)
-            .await
-            .context("TLS handshake with peer")?;
-
-        // Belt-and-braces: the cert that survived the TLS handshake should
-        // match the expected device, but verify once more in case a verifier
-        // was misconfigured. This branch is unreachable in normal operation.
-        let (_tcp, connection) = tls_stream.get_ref();
-        let peer_cert = connection
-            .peer_certificates()
-            .context("peer did not present a certificate")?;
-        let cert = peer_cert
-            .first()
-            .context("peer certificate chain is empty")?;
-        let peer_device_id = cascade_engine::p2p::identity::derive_device_id(cert.as_ref());
-
-        if peer_device_id != expected_device_id {
-            anyhow::bail!(
-                "post-handshake mismatch: peer presented device {peer_device_id}, expected {expected_device_id} (verifier misconfiguration?)"
-            );
-        }
-
-        Ok(TlsStream::Client(tls_stream))
-    }
-
-    /// A TLS client that presents our identity certificate and accepts only the expected device.
-    fn build_client_connector(&self, expected_device_id: &str) -> Result<TlsConnector> {
-        let config = pinned_client_config(&self.identity, expected_device_id)?;
-        Ok(TlsConnector::from(Arc::new(config)))
-    }
-
-    /// A TLS server that presents our identity certificate and accepts only trusted devices.
-    fn build_server_acceptor(&self) -> Result<TlsAcceptor> {
-        let config = pinned_server_config(&self.identity, self.trusted_device_ids.clone())?;
-        Ok(TlsAcceptor::from(Arc::new(config)))
-    }
-}
-
-/// The TLS client configuration that presents `identity`'s certificate and accepts only a server whose certificate is that of `expected_device_id`.
-pub(crate) fn pinned_client_config(
-    identity: &DeviceIdentity,
-    expected_device_id: &str,
-) -> Result<ClientConfig> {
-    ensure_crypto_provider();
-    let certs = load_certs(&identity.cert_pem)?;
-    let key = load_key(&identity.key_pem)?;
-    let verifier = TrustedServerCertVerifier {
-        expected_device_id: expected_device_id.to_string(),
-    };
-    ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_client_auth_cert(certs, key)
-        .map_err(|e| anyhow::anyhow!("building TLS client config: {e}"))
-}
-
-/// The TLS server configuration that presents `identity`'s certificate and accepts only clients whose certificate is that of one of `trusted_device_ids`.
-pub(crate) fn pinned_server_config(
-    identity: &DeviceIdentity,
-    trusted_device_ids: Vec<String>,
-) -> Result<ServerConfig> {
-    ensure_crypto_provider();
-    let certs = load_certs(&identity.cert_pem)?;
-    let key = load_key(&identity.key_pem)?;
-    let verifier = TrustedClientCertVerifier { trusted_device_ids };
-    ServerConfig::builder()
-        .with_client_cert_verifier(Arc::new(verifier))
-        .with_single_cert(certs, key)
-        .map_err(|e| anyhow::anyhow!("building TLS server config: {e}"))
-}
-
-/// Client cert verifier that pins a set of trusted device fingerprints.
-///
-/// The TLS handshake fails for any client whose certificate fingerprint
-/// (SHA-256, base32-encoded as a device ID) is not in `trusted_device_ids`.
-/// Signature verification is delegated through — the certificate identity
-/// is what we authenticate against, not a CA-signed chain.
-#[derive(Debug)]
-struct TrustedClientCertVerifier {
-    trusted_device_ids: Vec<String>,
-}
-
-impl tokio_rustls::rustls::server::danger::ClientCertVerifier for TrustedClientCertVerifier {
-    fn root_hint_subjects(&self) -> &[tokio_rustls::rustls::DistinguishedName] {
-        &[]
-    }
-
-    fn verify_client_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _now: tokio_rustls::rustls::pki_types::UnixTime,
-    ) -> std::result::Result<
-        tokio_rustls::rustls::server::danger::ClientCertVerified,
-        tokio_rustls::rustls::Error,
-    > {
-        let observed = cascade_engine::p2p::identity::derive_device_id(end_entity.as_ref());
-        if self.trusted_device_ids.iter().any(|id| id == &observed) {
-            Ok(tokio_rustls::rustls::server::danger::ClientCertVerified::assertion())
-        } else {
-            Err(tokio_rustls::rustls::Error::General(format!(
-                "untrusted client device {observed}"
-            )))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &tokio_rustls::rustls::DigitallySignedStruct,
-    ) -> std::result::Result<
-        tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
-        tokio_rustls::rustls::Error,
-    > {
-        let provider =
-            tokio_rustls::rustls::crypto::CryptoProvider::get_default().ok_or_else(|| {
-                tokio_rustls::rustls::Error::General("no rustls CryptoProvider installed".into())
-            })?;
-        tokio_rustls::rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &tokio_rustls::rustls::DigitallySignedStruct,
-    ) -> std::result::Result<
-        tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
-        tokio_rustls::rustls::Error,
-    > {
-        let provider =
-            tokio_rustls::rustls::crypto::CryptoProvider::get_default().ok_or_else(|| {
-                tokio_rustls::rustls::Error::General("no rustls CryptoProvider installed".into())
-            })?;
-        tokio_rustls::rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
-        vec![
-            tokio_rustls::rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            tokio_rustls::rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            tokio_rustls::rustls::SignatureScheme::ED25519,
-            tokio_rustls::rustls::SignatureScheme::RSA_PSS_SHA256,
-            tokio_rustls::rustls::SignatureScheme::RSA_PSS_SHA384,
-            tokio_rustls::rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            tokio_rustls::rustls::SignatureScheme::RSA_PKCS1_SHA384,
-        ]
-    }
-}
-
-/// Server cert verifier that pins the expected server device fingerprint.
-///
-/// Set at connect time because the client always knows which peer it is
-/// dialling. The TLS handshake fails if the server presents any cert
-/// whose fingerprint does not match `expected_device_id`.
-#[derive(Debug)]
-struct TrustedServerCertVerifier {
-    expected_device_id: String,
-}
-
-impl tokio_rustls::rustls::client::danger::ServerCertVerifier for TrustedServerCertVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: tokio_rustls::rustls::pki_types::UnixTime,
-    ) -> std::result::Result<
-        tokio_rustls::rustls::client::danger::ServerCertVerified,
-        tokio_rustls::rustls::Error,
-    > {
-        let observed = cascade_engine::p2p::identity::derive_device_id(end_entity.as_ref());
-        if observed == self.expected_device_id {
-            Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
-        } else {
-            Err(tokio_rustls::rustls::Error::General(format!(
-                "untrusted server device {observed}; expected {}",
-                self.expected_device_id
-            )))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &tokio_rustls::rustls::DigitallySignedStruct,
-    ) -> std::result::Result<
-        tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
-        tokio_rustls::rustls::Error,
-    > {
-        let provider =
-            tokio_rustls::rustls::crypto::CryptoProvider::get_default().ok_or_else(|| {
-                tokio_rustls::rustls::Error::General("no rustls CryptoProvider installed".into())
-            })?;
-        tokio_rustls::rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &tokio_rustls::rustls::DigitallySignedStruct,
-    ) -> std::result::Result<
-        tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
-        tokio_rustls::rustls::Error,
-    > {
-        let provider =
-            tokio_rustls::rustls::crypto::CryptoProvider::get_default().ok_or_else(|| {
-                tokio_rustls::rustls::Error::General("no rustls CryptoProvider installed".into())
-            })?;
-        tokio_rustls::rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
-        vec![
-            tokio_rustls::rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            tokio_rustls::rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            tokio_rustls::rustls::SignatureScheme::ED25519,
-            tokio_rustls::rustls::SignatureScheme::RSA_PSS_SHA256,
-            tokio_rustls::rustls::SignatureScheme::RSA_PSS_SHA384,
-            tokio_rustls::rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            tokio_rustls::rustls::SignatureScheme::RSA_PKCS1_SHA384,
-        ]
-    }
-}
-
-/// Load certificates from PEM text.
-fn load_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
-    let rustls_pem = pem
-        .lines()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let certs = rustls_pemfile::certs(&mut rustls_pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .context("parsing certificate PEM")?;
-    Ok(certs)
-}
-
-/// Load a private key from PEM text.
-fn load_key(pem: &str) -> Result<PrivateKeyDer<'static>> {
-    let rustls_pem = pem
-        .lines()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    // Try PKCS8 first (covers ECDSA and RSA keys).
-    if let Some(key) = rustls_pemfile::pkcs8_private_keys(&mut rustls_pem.as_bytes())
-        .next()
-        .transpose()
-        .context("parsing PKCS8 key")?
-    {
-        return Ok(key.into());
-    }
-
-    // Try EC.
-    let rustls_pem = pem
-        .lines()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if let Some(key) = rustls_pemfile::ec_private_keys(&mut rustls_pem.as_bytes())
-        .next()
-        .transpose()
-        .context("parsing EC key")?
-    {
-        return Ok(key.into());
-    }
-
-    // Try RSA.
-    let rustls_pem = pem
-        .lines()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if let Some(key) = rustls_pemfile::rsa_private_keys(&mut rustls_pem.as_bytes())
-        .next()
-        .transpose()
-        .context("parsing RSA key")?
-    {
-        return Ok(key.into());
-    }
-
-    Err(anyhow::anyhow!("no usable private key found in PEM"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cascade_engine::p2p::identity::DeviceIdentity;
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::pki_types::pem::PemObject;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsConnector;
+    use tokio_rustls::rustls;
 
-    #[allow(dead_code)]
-    fn addr(port: u16) -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 1], port))
+    /// Both ends of an attempt by `client` to reach, at an address where `server` listens, the device `expected`.
+    async fn attempt(
+        client: &ConnectionManager,
+        server: &ConnectionManager,
+        expected: &str,
+    ) -> (
+        Result<AuthenticatedStream>,
+        Result<(String, SocketAddr, AuthenticatedStream)>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = DiscoveredPeer {
+            device_id: expected.to_owned(),
+            address: listener.local_addr().unwrap(),
+        };
+        tokio::join!(client.connect(&peer), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            server.accept(stream).await
+        })
     }
 
-    #[test]
-    fn connection_manager_builds_client_connector() {
-        let identity = DeviceIdentity::generate().unwrap();
-        let device_id = identity.device_id.clone();
-        let manager = ConnectionManager::new(identity, vec![]);
-        let _connector = manager.build_client_connector(&device_id).unwrap();
+    fn device() -> DeviceIdentity {
+        DeviceIdentity::generate().unwrap()
     }
 
-    #[test]
-    fn connection_manager_builds_server_acceptor() {
-        let identity = DeviceIdentity::generate().unwrap();
-        let manager = ConnectionManager::new(identity, vec!["SOME-PEER".to_string()]);
-        let acceptor = manager.build_server_acceptor();
-        assert!(acceptor.is_ok());
+    #[tokio::test]
+    async fn two_devices_that_trust_each_other_connect_and_name_each_other() {
+        let (a, b) = (device(), device());
+        let client = ConnectionManager::new(a.clone(), vec![b.device_id.clone()]);
+        let server = ConnectionManager::new(b.clone(), vec![a.device_id.clone()]);
+        let (connected, accepted) = attempt(&client, &server, &b.device_id).await;
+        let mut connected = connected.unwrap();
+        let (device_id, observed, mut accepted) = accepted.unwrap();
+        assert_eq!(device_id, a.device_id);
+        assert!(observed.ip().is_loopback());
+
+        connected.write_all(b"hello").await.unwrap();
+        connected.flush().await.unwrap();
+        let mut received = [0; 5];
+        accepted.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"hello");
     }
 
     #[tokio::test]
     async fn accept_rejects_untrusted_device_id() {
-        let identity = DeviceIdentity::generate().unwrap();
-        let manager = ConnectionManager::new(identity, vec!["TRUSTED-PEER".to_string()]);
-
-        // Start a listener.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-
-        // Connect with a different identity.
-        let attacker_identity = DeviceIdentity::generate().unwrap();
-        let attacker_manager =
-            ConnectionManager::new(attacker_identity, vec!["ANYTHING".to_string()]);
-
-        let accept_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            manager.accept(stream).await
-        });
-
-        // The attacker connects with an untrusted cert. The expected
-        // server device the attacker pins doesn't matter here — the
-        // server will reject the attacker's client cert at handshake
-        // time before the client's own pin is ever checked.
-        let _ = attacker_manager
-            .connect_direct(address, "TRUSTED-PEER")
-            .await;
-
-        let result = accept_task.await.unwrap();
-        let error = result.expect_err("expected accept to reject the untrusted peer");
-        // The rejection now happens during the TLS handshake itself,
-        // not as a post-handshake fingerprint check. The accept call
-        // wraps the rustls error with this context message.
-        let rendered = format!("{error:#}");
-        assert!(
-            rendered.contains("TLS handshake with incoming peer"),
-            "expected handshake-time rejection, got: {rendered}"
-        );
+        let (attacker, victim) = (device(), device());
+        let server = ConnectionManager::new(victim.clone(), vec!["TRUSTED-PEER".to_owned()]);
+        let client = ConnectionManager::new(attacker.clone(), vec![victim.device_id.clone()]);
+        let (connected, accepted) = attempt(&client, &server, &victim.device_id).await;
+        let error = accepted
+            .expect_err("expected accept to reject the untrusted peer")
+            .to_string();
+        assert!(error.contains(&attacker.device_id), "{error}");
+        // The attacker learns nothing over the connection it believes it has.
+        let mut received = Vec::new();
+        let read = connected.unwrap().read_to_end(&mut received).await;
+        assert!(read.is_err() || received.is_empty());
     }
 
     #[tokio::test]
-    async fn connect_direct_rejects_untrusted_server() {
-        // The client pins an expected device ID that the server does
-        // not match. The TLS handshake must fail at the client's
-        // ServerCertVerifier — no application data flows.
-        let server_identity = DeviceIdentity::generate().unwrap();
-        let server_device_id = server_identity.device_id.clone();
-        let server_manager =
-            ConnectionManager::new(server_identity.clone(), vec![server_device_id.clone()]);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-
-        // The server side may or may not surface its own error first;
-        // we don't care here because we are testing the client.
-        let _accept_task = tokio::spawn(async move {
-            let acceptor = server_manager.build_server_acceptor()?;
-            let (stream, _) = listener.accept().await?;
-            let _ = acceptor.accept(stream).await;
-            Ok::<(), anyhow::Error>(())
-        });
-
-        let client_identity = DeviceIdentity::generate().unwrap();
-        let client_manager = ConnectionManager::new(client_identity, vec![server_device_id]);
-
-        let result = client_manager
-            .connect_direct(address, "SOME-OTHER-DEVICE-WE-DO-NOT-TRUST")
-            .await;
-
-        let error = result.expect_err("expected client to reject server with wrong device ID");
-        let rendered = format!("{error:#}");
-        assert!(
-            rendered.contains("TLS handshake with peer"),
-            "expected handshake-time rejection, got: {rendered}"
-        );
+    async fn connect_rejects_a_server_that_is_another_device() {
+        let (client, server, expected) = (device(), device(), device());
+        let trusted = vec![client.device_id.clone()];
+        let server_id = server.device_id.clone();
+        let (connected, _) = attempt(
+            &ConnectionManager::new(client, vec![expected.device_id.clone()]),
+            &ConnectionManager::new(server, trusted),
+            &expected.device_id,
+        )
+        .await;
+        let error = connected
+            .expect_err("expected client to reject server with wrong device ID")
+            .to_string();
+        assert!(error.contains(&server_id), "{error}");
     }
 
-    #[tokio::test]
-    async fn connect_uses_direct_tcp_when_peer_is_reachable() {
-        let identity = DeviceIdentity::generate().unwrap();
-        let device_id = identity.device_id.clone();
-        let manager = ConnectionManager::new(identity.clone(), vec![device_id.clone()]);
+    /// Takes whoever answers for the server, so that a test sees only what the server makes of its client.
+    #[derive(Debug)]
+    struct AnyServer;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-
-        let accept_task = tokio::spawn(async move {
-            let acceptor = manager.build_server_acceptor().unwrap();
-            let (stream, _) = listener.accept().await.unwrap();
-            acceptor.accept(stream).await.unwrap();
-        });
-
-        let peer = DiscoveredPeer {
-            device_id: device_id.clone(),
-            address,
-        };
-        let client_manager = ConnectionManager::new(identity, vec![device_id]);
-        let connection = client_manager.connect(&peer).await.unwrap();
-
-        match connection {
-            PeerConnection::Direct(_) => {}
+    impl rustls::client::danger::ServerCertVerifier for AnyServer {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
         }
-        accept_task.await.unwrap();
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::PeerIncompatible::Tls12NotOffered.into())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            vec![rustls::SignatureScheme::ECDSA_NISTP256_SHA256]
+        }
     }
 
-    /// Build a `DigitallySignedStruct` via the public Codec path —
-    /// rustls keeps its constructor `pub(crate)`, so we synthesise the
-    /// on-wire form and parse it back.
-    fn forged_dss(
-        scheme: tokio_rustls::rustls::SignatureScheme,
-        signature: &[u8],
-    ) -> tokio_rustls::rustls::DigitallySignedStruct {
-        use tokio_rustls::rustls::internal::msgs::codec::{Codec, Reader};
-
-        let mut encoded = Vec::new();
-        scheme.encode(&mut encoded);
-        // length-prefixed signature, big-endian u16.
-        let len = u16::try_from(signature.len()).unwrap();
-        encoded.extend_from_slice(&len.to_be_bytes());
-        encoded.extend_from_slice(signature);
-
-        let mut reader = Reader::init(&encoded);
-        tokio_rustls::rustls::DigitallySignedStruct::read(&mut reader).unwrap()
-    }
-
-    /// A corrupted `DigitallySignedStruct` must be rejected by the signature
-    /// verifier — the previous implementation accepted everything blindly.
-    ///
-    /// This exercises the verifier method directly rather than driving a
-    /// real handshake. Producing a forged-but-syntactically-valid signed
-    /// handshake transcript would require reimplementing pieces of the TLS
-    /// state machine; testing the verifier itself with garbage signature
-    /// bytes is sufficient to prove that the fix calls into the real
-    /// rustls crypto path (which rejects the bytes) rather than returning
-    /// an unconditional assertion.
-    #[test]
-    fn server_cert_verifier_rejects_forged_signature() {
-        use tokio_rustls::rustls::SignatureScheme;
-        use tokio_rustls::rustls::client::danger::ServerCertVerifier;
-
-        ensure_crypto_provider();
-
-        let identity = DeviceIdentity::generate().unwrap();
-        let certs = load_certs(&identity.cert_pem).unwrap();
-        let cert = certs.into_iter().next().unwrap();
-
-        let verifier = TrustedServerCertVerifier {
-            expected_device_id: identity.device_id.clone(),
-        };
-
-        // Garbage signature bytes that cannot have come from any real key.
-        let dss = forged_dss(SignatureScheme::ECDSA_NISTP256_SHA256, &[0u8; 64]);
-        let message = b"not the real handshake transcript";
-
-        let result12 = verifier.verify_tls12_signature(message, &cert, &dss);
-        assert!(
-            result12.is_err(),
-            "expected TLS1.2 signature verification to reject forged bytes"
-        );
-
-        let result13 = verifier.verify_tls13_signature(message, &cert, &dss);
-        assert!(
-            result13.is_err(),
-            "expected TLS1.3 signature verification to reject forged bytes"
-        );
-    }
-
-    /// Same as above for the server-side `ClientCertVerifier` — exercising
-    /// the client-cert signature path on the server.
-    #[test]
-    fn client_cert_verifier_rejects_forged_signature() {
-        use tokio_rustls::rustls::SignatureScheme;
-        use tokio_rustls::rustls::server::danger::ClientCertVerifier;
-
-        ensure_crypto_provider();
-
-        let identity = DeviceIdentity::generate().unwrap();
-        let certs = load_certs(&identity.cert_pem).unwrap();
-        let cert = certs.into_iter().next().unwrap();
-
-        let verifier = TrustedClientCertVerifier {
-            trusted_device_ids: vec![identity.device_id.clone()],
-        };
-
-        let dss = forged_dss(SignatureScheme::ECDSA_NISTP256_SHA256, &[0u8; 64]);
-        let message = b"not the real handshake transcript";
-
-        let result12 = verifier.verify_tls12_signature(message, &cert, &dss);
-        assert!(
-            result12.is_err(),
-            "expected TLS1.2 signature verification to reject forged bytes"
-        );
-
-        let result13 = verifier.verify_tls13_signature(message, &cert, &dss);
-        assert!(
-            result13.is_err(),
-            "expected TLS1.3 signature verification to reject forged bytes"
-        );
+    /// Everybody can know a device's certificate. The device id in it is worth something only because the peer has to sign the handshake with its key.
+    #[tokio::test]
+    async fn a_client_without_the_key_of_the_certificate_it_presents_is_refused() {
+        let (trusted, attacker) = (device(), device());
+        let server = ConnectionManager::new(device(), vec![trusted.device_id.clone()]);
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        for (key_of, accepted) in [(&trusted, true), (&attacker, false)] {
+            let key = PrivateKeyDer::from_pem_slice(key_of.key_pem.as_bytes()).unwrap();
+            // Unlike the usual constructor, this one lets the certificate and the key differ.
+            let certified = rustls::sign::CertifiedKey::new(
+                vec![trusted.cert_der().unwrap().into()],
+                provider.key_provider.load_private_key(key).unwrap(),
+            );
+            let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AnyServer))
+                .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+                    certified,
+                )));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (_client, result) = tokio::join!(
+                async {
+                    let stream = TcpStream::connect(address).await.unwrap();
+                    TlsConnector::from(Arc::new(config))
+                        .connect(address.ip().into(), stream)
+                        .await
+                },
+                async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    server.accept(stream).await
+                }
+            );
+            assert_eq!(result.is_ok(), accepted, "{result:?}");
+        }
     }
 }

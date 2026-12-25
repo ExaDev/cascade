@@ -64,8 +64,9 @@ impl DiscoveryReach {
 
     /// Whether NAT hole punching may run at this posture.
     ///
-    /// Hole punching coordinates a simultaneous UDP burst to traverse NATs.
-    /// Permitted from `Private` upward; `LanOnly` never punches.
+    /// Hole punching moves a relayed session to a UDP path between its two ends,
+    /// and has a volunteering device answer STUN requests.
+    /// Permitted from `Private` upward; `LanOnly` does neither.
     #[must_use]
     pub const fn permits_hole_punch(self) -> bool {
         matches!(self, Self::Private | Self::Public)
