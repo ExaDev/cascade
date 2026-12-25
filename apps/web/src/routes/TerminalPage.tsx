@@ -47,7 +47,7 @@ export function TerminalPage() {
   function teardown() {
     for (const cleanup of cleanupRef.current) cleanup();
     cleanupRef.current = [];
-    if (wsRef.current !== null && wsRef.current.readyState === WebSocket.OPEN) {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.close();
     }
     if (termRef.current !== null) {
@@ -169,7 +169,7 @@ export function TerminalPage() {
   }
 
   function handleDisconnect() {
-    if (wsRef.current !== null && wsRef.current.readyState === WebSocket.OPEN) {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(control({ type: 'signal', signal: TERMINATE }));
     }
     teardown();
