@@ -32,6 +32,7 @@
 pub mod bridge;
 pub mod items;
 pub mod native_macos;
+pub mod policy;
 
 use std::path::{Path, PathBuf};
 
