@@ -879,6 +879,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y nfs-common
       - name: Mount the server and use it
         run: cargo test -p cascade-presenter-nfs --test kernel_client -- --ignored --test-threads=1 --nocapture
+      - name: Mount volumes as the daemon does
+        run: cargo test -p cascade-presenter-nfs --test host_mount --config "target.'cfg(unix)'.runner='sudo'" -- --ignored --test-threads=1 --nocapture
 
   composite-scale:
     # The scaled form of the three-host composite scenario (100 files of
