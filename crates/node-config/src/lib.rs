@@ -2,6 +2,8 @@
 //!
 //! The command line, the daemon and the capabilities all read and change this file, so what it holds and how it is edited lives here once.
 
+#![forbid(unsafe_code)]
+
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
