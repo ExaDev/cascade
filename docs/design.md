@@ -1926,7 +1926,7 @@ Grants are kept as a local list with the connection's authenticated device ID as
 | `reqwest` | HTTP client (backends) | v1 |
 | `rustls` | TLS (P2P connections, HTTPS backends) | v1 |
 | `quinn` | QUIC over punched UDP flows | v9 |
-| `wire-mesh-core` | Secure channel and stream of relayed sessions | v9 |
+| `wire-mesh-kernel`, `wire-mesh-tokio` | Secure channel and stream of relayed sessions | v9 |
 | `fuser` | FUSE presenter (Linux) | v8 |
 | `windows` (Win32_Storage_ProjectedFileSystem) | Native ProjFS presenter (Windows) | v8 |
 | `stun-rs` | STUN NAT traversal | v9 |

@@ -77,12 +77,14 @@ herald-sqlite = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0
 herald-mcp = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
 herald-cli = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
 herald-conformance = { git = "https://github.com/ExaDev/herald", tag = "herald-cli-v0.1.6" }
+# fabric, at the revision wire-mesh pins: a second one would link the types that cross between them twice.
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "40e90da7d2a3db60086acb404dfcbee41755589e" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "40e90da7d2a3db60086acb404dfcbee41755589e" }
 # wire-mesh, every crate from one revision: a second one would link its types twice.
-wire-mesh-core = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "0fed3a62e3a60c105c5bf6788c7ace8fac193f0d" }
-wire-mesh-group = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "0fed3a62e3a60c105c5bf6788c7ace8fac193f0d" }
-wire-mesh-invite = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "0fed3a62e3a60c105c5bf6788c7ace8fac193f0d" }
-wire-mesh-tokio = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "0fed3a62e3a60c105c5bf6788c7ace8fac193f0d" }
-wire-mesh-wire = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "0fed3a62e3a60c105c5bf6788c7ace8fac193f0d" }
+wire-mesh-kernel = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "51a3110914f5151c8817a43c35e1130b86f7001c", features = ["cbor"] }
+wire-mesh-group = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "51a3110914f5151c8817a43c35e1130b86f7001c" }
+wire-mesh-invite = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "51a3110914f5151c8817a43c35e1130b86f7001c" }
+wire-mesh-tokio = { git = "https://github.com/ExaDev/wire-mesh.git", rev = "51a3110914f5151c8817a43c35e1130b86f7001c" }
 # Async
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
