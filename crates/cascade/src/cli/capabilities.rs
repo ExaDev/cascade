@@ -332,6 +332,15 @@ pub struct DaemonRegistry {
     service: Arc<herald::service::Service>,
     #[cfg(feature = "web")]
     served: Arc<cascade_capabilities::served::ServedByCaller>,
+    store: Arc<herald_sqlite::SqliteStore>,
+}
+
+/// The operation store is released with the registry. The engine's backends keep the service, and so the store, beyond a daemon's failed attempt to mount, and the next attempt has to open it again in the same process.
+impl Drop for DaemonRegistry {
+    fn drop(&mut self) {
+        use herald::runtime::OperationStore as _;
+        self.store.release();
+    }
 }
 
 impl DaemonRegistry {
@@ -406,7 +415,8 @@ pub async fn daemon_registry(
         OPERATION_CEILING,
     )
     .map_err(|error| anyhow!("the running limit is invalid: {error:?}"))?;
-    let (runtime, interrupted) = Runtime::open_limited(dispatcher, store, limit)
+    let claimed: Arc<dyn herald::runtime::OperationStore> = store.clone();
+    let (runtime, interrupted) = Runtime::open_limited(dispatcher, claimed, limit)
         .await
         .map_err(|error| anyhow!("the operation store cannot be opened: {error:?}"))?;
     if !interrupted.is_empty() {
@@ -420,6 +430,7 @@ pub async fn daemon_registry(
         service: Arc::new(Service::new(Arc::new(runtime), exposure)),
         #[cfg(feature = "web")]
         served,
+        store,
     })
 }
 
@@ -502,6 +513,23 @@ mod tests {
             dir.join("p2p-data").display()
         );
         std::fs::write(dir.join("shared.toml"), backend).unwrap();
+    }
+
+    /// A daemon that falls back to its next presenter opens the registry again in the same process, so dropping the first one and its engine must free the operation store.
+    #[tokio::test]
+    async fn dropping_a_served_registry_and_its_engine_frees_the_operation_store() {
+        let dir = TempDir::new().unwrap();
+        seed_p2p_owner(dir.path());
+        let ctx = CliContext::resolve(dir.path().to_str().unwrap()).unwrap();
+        for attempt in 1..=2 {
+            let engine = Arc::new(super::super::files::build_engine(&ctx).unwrap());
+            let served = serve_registry(&ctx, &engine).await;
+            assert!(
+                served.is_ok(),
+                "attempt {attempt}: {:#}",
+                served.err().unwrap()
+            );
+        }
     }
 
     #[tokio::test]
