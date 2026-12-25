@@ -183,6 +183,9 @@ async fn stun_binding_request(stun_server: &str) -> Result<(SocketAddr, SocketAd
         .await
         .with_context(|| format!("resolving STUN server {stun_server}"))?;
     let bind_address = match server {
+        // A server on loopback is reached from loopback, so no other interface is bound for it.
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        SocketAddr::V6(v6) if v6.ip().is_loopback() => SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
     };

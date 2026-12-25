@@ -636,6 +636,10 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
       - name: Run tests
         run: cargo test --workspace
+      - name: Check the peer tests bind loopback only
+        # A desktop firewall asks its user about every test binary that accepts connections from another host.
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: scripts/check-loopback-binds.sh -p cascade-backend-p2p
       - name: Run tests (web and mcp features)
         # The step above builds default features only; the daemon composition, the derived commands behind `--web` and the /mcp route live behind these.
         if: runner.os == 'Linux'
