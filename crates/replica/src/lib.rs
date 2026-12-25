@@ -12,6 +12,7 @@
 //! - [`runner`], [`config`] and [`status`]: running a configured replica and reporting on it.
 //!
 //! `docs/design.md` ("Replicas") describes the behaviour these implement.
+#![forbid(unsafe_code)]
 #![cfg_attr(
     test,
     allow(

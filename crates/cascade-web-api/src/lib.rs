@@ -25,6 +25,7 @@
 
 // The four restriction-group lints are denied workspace-wide for shipping code
 // but are idiomatic in tests, where a panic is the intended failure signal.
+#![forbid(unsafe_code)]
 #![cfg_attr(
     test,
     allow(
