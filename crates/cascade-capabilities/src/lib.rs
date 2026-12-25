@@ -26,6 +26,7 @@ mod schema;
 pub mod served;
 pub mod session;
 pub mod shares;
+pub mod store;
 pub mod tokens;
 pub mod watch;
 
@@ -306,6 +307,7 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
         .chain(membership::capabilities(node))
         .chain(replicas::capabilities(node))
         .chain(shares::capabilities(node))
+        .chain(store::capabilities(node))
         .chain(tokens::capabilities(node))
     {
         dispatcher.register(contract, handler)?;
@@ -322,7 +324,7 @@ pub fn registry(node: &Arc<Node>, ports: &Arc<Ports>) -> Result<Dispatcher, Disp
     Ok(dispatcher)
 }
 
-/// Capabilities that read or act on this host's own files and so are never offered to a network caller: planning or running an adoption reads a directory of the machine the daemon runs on, and a run sends it to an address the caller names, and a replica names one to keep in sync with the shared tree.
+/// Capabilities that read or act on this host's own files and so are never offered to a network caller: planning or running an adoption reads a directory of the machine the daemon runs on, and a run sends it to an address the caller names, and a replica names one to keep in sync with the shared tree. What this machine stores for peers and publishes is its operator's to say, for the same reason: it is this host's disk.
 const LOCAL_ONLY: &[&str] = &[
     "adopt.plan",
     "adopt.run",
@@ -333,6 +335,23 @@ const LOCAL_ONLY: &[&str] = &[
     "replica.remove",
     "replica.list",
     "replica.status",
+    "store.offer",
+    "store.withdraw",
+    "store.status",
+    "store.evict",
+    "store.publish",
+    "store.unpublish",
+];
+
+/// Capabilities that only another device uses, over its proven connection: it stores content here and reads it back, and what it may reach is what this node's operator offered it and what other owners shared with it. No person or agent calls them by hand.
+const PEER_ONLY: &[&str] = &[
+    "store.begin",
+    "store.put",
+    "store.read",
+    "store.held",
+    "store.share",
+    "store.unshare",
+    "store.remove",
 ];
 
 /// Capabilities that act on the engine a daemon is running, so there is nothing for them to act on from the command line or a local MCP server, which open the node's files without a daemon.
@@ -364,13 +383,17 @@ pub fn exposure(dispatcher: &Dispatcher, reach: Reach) -> Exposure {
         .filter(|contract| {
             let name = contract.id.name.as_str();
             match reach {
-                Reach::Local => !DAEMON_ONLY.contains(&name),
+                Reach::Local => !DAEMON_ONLY.contains(&name) && !PEER_ONLY.contains(&name),
                 Reach::Network => !LOCAL_ONLY.contains(&name),
             }
         })
         .fold(Exposure::none(), |exposure, contract| {
-            surfaces.iter().fold(exposure, |exposure, surface| {
-                exposure.allow(*surface, contract.id.clone())
-            })
+            let peer_only = PEER_ONLY.contains(&contract.id.name.as_str());
+            surfaces
+                .iter()
+                .filter(|surface| !peer_only || **surface == Surface::Peer)
+                .fold(exposure, |exposure, surface| {
+                    exposure.allow(*surface, contract.id.clone())
+                })
         })
 }

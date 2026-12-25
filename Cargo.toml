@@ -20,6 +20,7 @@ members = [
     "crates/presenter-vm-attach",
     "crates/leasefs",
     "crates/membership",
+    "crates/peer-store",
     "crates/cascade",
     "crates/private-fs",
     "crates/presenter-webdav",

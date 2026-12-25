@@ -132,6 +132,9 @@ pub enum Capability {
     /// inbound/accept direction. Folder-scoped; not dangerous.
     #[serde(rename = "data:write")]
     DataWrite,
+    /// Store content on this node and read what is stored there. It is never granted and no token carries it: whether a peer has it follows from what the node's owner offered it and what other owners shared with it. It is a capability so that the audit log names what was used.
+    #[serde(rename = "store:use")]
+    StoreUse,
 }
 
 impl Capability {
@@ -155,6 +158,7 @@ impl Capability {
             Self::ExecProc => "exec:proc",
             Self::DataRead => "data:read",
             Self::DataWrite => "data:write",
+            Self::StoreUse => "store:use",
         }
     }
 
@@ -175,6 +179,7 @@ impl Capability {
             "exec:proc" => Some(Self::ExecProc),
             "data:read" => Some(Self::DataRead),
             "data:write" => Some(Self::DataWrite),
+            "store:use" => Some(Self::StoreUse),
             _ => None,
         }
     }

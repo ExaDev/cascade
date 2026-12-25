@@ -211,6 +211,7 @@ crates/
   cascade-config/         .cascade parsing (4 formats), merge, directory walk
   expr/                   Conditional expression parser (PEG via pest) and evaluator
   membership/             Which linked peers are members of a wire-mesh group by current records, so a removal there ends their access here
+  peer-store/             Encrypted content stored with peers: named by hash, in several copies, within the space each machine offers
   p2p/                    BEP protocol, peer discovery (LAN, gossip, announce, Mainline DHT), block store
   cascade-announce-wire/  Announce-server wire contract: signed-candidate types, HMAC write auth, wasm-safe handler
   backend-gdrive/         Google Drive (Drive API v3, OAuth2 device code)

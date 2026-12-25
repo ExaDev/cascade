@@ -14,6 +14,7 @@ cascade-engine = { path = "../engine", features = ["schemars"] }
 cascade-exec = { version = "0.1.199", path = "../exec" }
 cascade-membership = { path = "../membership" }
 cascade-node-config = { path = "../node-config" }
+cascade-peer-store = { path = "../peer-store" }
 cascade-replica = { path = "../replica" }
 chrono = { workspace = true, features = ["serde"] }
 data-encoding.workspace = true
@@ -36,6 +37,7 @@ workspace = true
 [dev-dependencies]
 cascade-backend-p2p = { path = "../backend-p2p" }
 cascade-presenter-webdav = { path = "../presenter-webdav" }
+cascade-relay-server = { path = "../relay-server", default-features = false }
 flate2 = "1"
 herald-boundary = { workspace = true }
 herald-conformance = { workspace = true }
@@ -43,3 +45,5 @@ tar = "0.4"
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 toml.workspace = true
+wire-mesh-group.workspace = true
+wire-mesh-kernel.workspace = true

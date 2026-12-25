@@ -30,7 +30,7 @@ pub use links::PeerLink;
 
 /// How long opening the database waits for another connection's write transaction (the daemon's or another CLI command's) before failing with "database is locked". Migrating a large database inside that transaction is the longest such wait.
 #[cfg(feature = "native")]
-const OPEN_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
+pub const OPEN_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// How long to wait before retrying a switch to write-ahead-log mode that `SQLite` refused as busy.
 #[cfg(feature = "native")]
@@ -40,7 +40,7 @@ const WAL_SWITCH_RETRY: std::time::Duration = std::time::Duration::from_millis(1
 ///
 /// Switching a database from its rollback journal to write-ahead-log mode takes a shared lock and then an exclusive one. When two connections do that at once (the daemon and a CLI command opening a new database, or one an old binary left in rollback mode), `SQLite` detects the possible deadlock and refuses one of them with `SQLITE_BUSY` without calling the busy handler, and its documented response is to retry. Retries stop after [`OPEN_BUSY_TIMEOUT`], the busy handler's own limit.
 #[cfg(feature = "native")]
-fn enable_wal(conn: &Connection) -> Result<()> {
+pub fn enable_wal(conn: &Connection) -> Result<()> {
     let started = std::time::Instant::now();
     loop {
         match conn.execute_batch("PRAGMA journal_mode=WAL;") {

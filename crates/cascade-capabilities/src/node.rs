@@ -31,6 +31,7 @@ pub struct Node {
     engine: Option<EngineSource>,
     served: Arc<crate::served::ServedByCaller>,
     membership: Arc<Membership>,
+    store: cascade_peer_store::Service,
 }
 
 /// How a node learns its own identity: the device id that is the principal issuing what its owner confers, and the key that signs the tokens it issues. It is read from the node's identity files by whoever composes the node, since reading them needs the peer-to-peer backend's configuration.
@@ -155,10 +156,12 @@ impl Node {
     /// A node whose files are in `config_dir`: its state database `state.db`, the pid its daemon writes in `cascade.pid`, and its configuration.
     #[must_use]
     pub fn new(config_dir: PathBuf, alive: Liveness) -> Self {
+        let membership = Arc::new(Membership::new(&config_dir));
         Self {
             db_path: config_dir.join("state.db"),
             pid_path: config_dir.join("cascade.pid"),
-            membership: Arc::new(Membership::new(&config_dir)),
+            store: cascade_peer_store::Service::new(&config_dir.join("store"), membership.clone()),
+            membership,
             config_dir,
             alive,
             owner: None,
@@ -178,6 +181,11 @@ impl Node {
     #[must_use]
     pub fn membership(&self) -> Arc<Membership> {
         Arc::clone(&self.membership)
+    }
+
+    /// What the node stores for its peers and publishes, in `store` beside the state database.
+    pub(crate) const fn store(&self) -> &cascade_peer_store::Service {
+        &self.store
     }
 
     /// Whether the node was ever started or changed, so that it has a state database.

@@ -1860,6 +1860,7 @@ The principal is the existing [device identity](#device-identity) (the TLS-certi
 | `grant:admin` | delegate a subset of held grants (dangerous) |
 | `data:read` | serve our index and blocks to a peer for a folder (directional, not dangerous) |
 | `data:write` | accept and merge a peer's index and blocks for a folder (directional, not dangerous) |
+| `store:use` | store content with this node and read it (never granted: it follows from an offer or a share, see [`docs/peer-store.md`](peer-store.md)) |
 
 The two `data:*` capabilities are the data plane's directional sharing controls, carried by the same grant rows and token machinery as the management verbs but enforced in the BEP sync serve/accept path rather than the management command surface. Unlike the management verbs, they are evaluated *default-open*: a trusted peer with no data grant keeps full bidirectional sharing, and configuring a `data:read` or `data:write` grant only ever narrows that peer to one direction. A restricted peer (`cascade share restrict`) is evaluated *default-closed* instead: it has only what a live grant or token gives. A peer linked to a wire-mesh group (`cascade membership link`) is restricted too, and has nothing at all, on the management plane either, unless it is a member by records known to be current. The full model — the default-open ACL decision, the sync-path enforcement points, and the receive-only / write-only conflict semantics — is documented in [`docs/directional-data-sharing.md`](directional-data-sharing.md).
 

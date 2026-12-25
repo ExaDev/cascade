@@ -1367,6 +1367,197 @@ cascade share unrestrict [OPTIONS] [PEER]
 | `-y, --yes` | no | Confirm without being asked |
 | `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
 
+### `cascade store`
+
+Store encrypted content with peers, and store and publish content for them
+
+```
+cascade store <COMMAND>
+```
+
+#### `cascade store keep`
+
+Encrypt a file and store it with peers that offer this machine space. The key stays here: without this machine's record of it the copies cannot be read
+
+```
+cascade store keep [OPTIONS] --on <ON> <FILE>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<FILE>` | yes | The file to store |
+| `--on <ON>` | yes | Device ids of the peers to use, in order of preference |
+| `--copies <COPIES>` | no | How many peers are to have a copy Default: `2`. |
+| `--name <NAME>` | no | What to call it in this machine's record, the file's name when left out. Peers are not told |
+
+#### `cascade store kept`
+
+List the content this machine stores with its peers
+
+```
+cascade store kept
+```
+
+#### `cascade store repair`
+
+Make lost copies of a content again, from a copy that is left
+
+```
+cascade store repair [OPTIONS] <CONTENT>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<CONTENT>` | yes | The content's name, as `store keep` printed it |
+| `--on <ON>` | no | Device ids of more peers to use, after those that are to have a copy already |
+| `--copies <COPIES>` | no | Change how many peers are to have a copy |
+
+#### `cascade store share`
+
+Let a peer read a content, and write the reference it needs. The reference holds the key: give it to that peer over something private
+
+```
+cascade store share --with <WITH> --out <OUT> <CONTENT>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<CONTENT>` | yes | The content's name |
+| `--with <WITH>` | yes | The device id of the peer that is to read it |
+| `--out <OUT>` | yes | The file to write the reference to, private to you. It must not exist |
+
+#### `cascade store unshare`
+
+Stop a peer reading a content. It keeps the key and whatever it read
+
+```
+cascade store unshare --with <WITH> <CONTENT>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<CONTENT>` | yes | The content's name |
+| `--with <WITH>` | yes | The device id of the peer |
+
+#### `cascade store fetch`
+
+Read a content from whichever peer has it, checking every byte against its name
+
+```
+cascade store fetch [OPTIONS] --out <OUT> <CONTENT>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<CONTENT>` | yes | The content's name, or the file of a reference that was shared with you |
+| `--from <FROM>` | no | Device ids of peers to ask, before those the record or the reference names |
+| `--out <OUT>` | yes | The file to write. It must not exist |
+
+#### `cascade store forget`
+
+Remove every copy of a content and destroy its key
+
+```
+cascade store forget [OPTIONS] <CONTENT>
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<CONTENT>` | yes | The content's name |
+| `--anyway` | no | Destroy the key although a peer could not be asked to remove its copy, which nobody can read from then on |
+
+#### `cascade store evict`
+
+Remove one content that a peer stored here, to have the space back. Its owner is not asked, and may have no other copy.
+
+```
+cascade store evict [OPTIONS] [OWNER] [CONTENT]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<CONTENT>` | no | The content's name. |
+| `--frozen <FROZEN>` | no | Remove it although it is frozen. Its owner may be admitted again, and then finds it gone. |
+| `<OWNER>` | no | The device id of the peer that stored it. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `-y, --yes` | no | Confirm without being asked |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade store offer`
+
+Let a peer store content on this machine, up to a cap. It stores ciphertext and keeps the key, so this machine cannot read it, and sees only its size and when it is used. A peer has nothing until it is offered some.
+
+```
+cascade store offer [OPTIONS] [PEER] [CAP]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<CAP>` | no | The most its content may take here, such as `200GB` or `512MiB`. A plain number is bytes. It replaces what the peer was offered before, and removes nothing when that is less than it uses. |
+| `<PEER>` | no | The device id of the peer. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade store publish`
+
+Let every peer this machine trusts read a file, by the name this answers with, which is a hash that fixes every byte of it. It is not encrypted: publish what may be public, such as model weights. A restricted peer reads it too, and one that its group does not admit does not.
+
+```
+cascade store publish [OPTIONS] [PATH]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PATH>` | no | The file on this machine. A copy of it is kept, so it may change or go afterwards. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade store status`
+
+What this machine offers its peers, what each stores and whether that is frozen, and what this machine publishes.
+
+```
+cascade store status [OPTIONS]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+
+#### `cascade store unpublish`
+
+Stop publishing a content and remove this machine's copy of it. Peers that read it keep theirs.
+
+```
+cascade store unpublish [OPTIONS] [CONTENT]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<CONTENT>` | no | The content's name. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
+#### `cascade store withdraw`
+
+Let a peer store nothing more here. What it stored stays, and it can still read and remove it, until you evict it.
+
+```
+cascade store withdraw [OPTIONS] [PEER]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `<PEER>` | no | The device id of the peer. |
+| `--input-json <JSON>` | no | The whole input as JSON, instead of options |
+| `--json` | no | Print the result as JSON |
+| `--key <KEY>` | no | An idempotency key, so a retry does not repeat the operation |
+
 ### `cascade token`
 
 ```

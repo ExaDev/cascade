@@ -1,0 +1,30 @@
+[package]
+name = "cascade-peer-store"
+description = "Keeping content with peers: sealed before it leaves, named by the hash of what is stored, in several copies, within the space each machine's owner offers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm = "0.10.3"
+anyhow.workspace = true
+async-trait.workspace = true
+cascade-engine = { path = "../engine" }
+cascade-private-fs = { path = "../private-fs" }
+data-encoding.workspace = true
+futures-util = { version = "0.3.32", default-features = false, features = ["alloc"] }
+getrandom = "0.4.4"
+hkdf = "0.13.0"
+rusqlite.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync"] }
+tracing.workspace = true
+zeroize = "1.9.0"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
