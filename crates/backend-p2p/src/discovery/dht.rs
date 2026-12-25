@@ -78,8 +78,9 @@ pub use cascade_announce_wire::seed::{DHT_KEY_LEN, DhtKey, signing_key_for_seed}
 use super::Discovery;
 use super::announce::WireCandidate;
 use super::signing::{self, SignedCandidates};
-use crate::traversal::{Clock, SystemClock};
 use cascade_announce_wire::candidate::Candidate;
+use wire_mesh_kernel::adapters::SystemClock;
+use wire_mesh_kernel::ports::Clock;
 
 // `DhtKey`, `DHT_KEY_LEN`, the device-id → BEP44 seed derivation, and the
 // seed→keypair construction (`signing_key_for_seed`) are owned by the wasm-safe
@@ -669,8 +670,8 @@ mod tests {
 
     use tokio::sync::Mutex;
 
-    use crate::traversal::Clock;
     use cascade_announce_wire::candidate::CandidateKind;
+    use wire_mesh_kernel::ports::Clock;
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
@@ -683,10 +684,6 @@ mod tests {
     }
 
     impl Clock for FixedClock {
-        fn now(&self) -> std::time::Instant {
-            std::time::Instant::now()
-        }
-
         fn now_unix_ms(&self) -> u64 {
             self.unix_ms
         }

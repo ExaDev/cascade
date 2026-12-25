@@ -50,7 +50,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::connection::ConnectionManager;
 use crate::discovery::DiscoveredPeer;
@@ -63,12 +63,8 @@ use crate::protocol::{
     BepMessage, CapabilityDomain, FileInfo, Folder, GossipPeer, IndexState,
     MAX_RELAY_OFFER_ADDRESSES, PROTOCOL_VERSION, Version,
 };
-use crate::punched::PunchedTransport;
 use crate::transport::{RelayTransport, Transport, TransportReader, TransportWriter};
-use crate::traversal::{
-    CandidatePair, ConnectivityStrategy, NatType, PeerRelay, PunchConfig, RelayRoute,
-    SyncPunchAgreement, SystemClock, UdpPunchTransport, decide_connectivity, run_hole_punch,
-};
+use crate::traversal::{ConnectivityStrategy, NatType, PeerRelay, RelayRoute, decide_connectivity};
 use crate::wan::PeerBook;
 use anyhow::{Context, Result};
 use cascade_announce_wire::candidate::{Candidate, CandidateKind};
@@ -78,8 +74,9 @@ use cascade_engine::p2p::block::BlockHash;
 use cascade_engine::p2p::identity::DeviceIdentity;
 use cascade_engine::p2p::store::BlockStore;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
+use wire_mesh_tokio::adapters::{HolePunchConfig, StunResponder};
 
 use crate::index::{FolderIndex, IndexEntry};
 use crate::{RelayVolunteer, peer_relay};
@@ -88,8 +85,7 @@ use crate::{RelayVolunteer, peer_relay};
 ///
 /// `run_session_loop` is the single implementation behind both the
 /// direct-TLS path (via [`FramedPeer`]) and the unified
-/// [`FramedSession<T>`] path used after a successful hole punch or
-/// relay handshake. Each transport has a different concrete reader
+/// [`FramedSession<T>`] path used through a relay. Each transport has a different concrete reader
 /// type, so the enum collapses them into one runtime-dispatched
 /// surface — no monomorphisation explosion in the session loop, and
 /// no `dyn Trait` for the TLS hot path either.
@@ -134,13 +130,16 @@ impl FramedHalfWriter {
     }
 }
 
-/// How a session reaches its peer. Whichever way it goes, the session has proved the peer's device id before it starts: by mutual TLS on a direct connection or a punched flow, and by the secure channel of [`crate::sealed`] through a relay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a session reaches its peer. Whichever way it goes, the session has proved the peer's device id before it starts: by mutual TLS on a direct connection, and by the secure channel of [`crate::sealed`] through a relay.
+#[derive(Debug, Clone)]
 pub(crate) enum SessionRoute {
     /// Straight to the peer.
     Direct,
-    /// Through an operated relay or a volunteering peer.
-    Relayed,
+    /// Through an operated relay or a volunteering peer, whose help the session may have used to open a direct path.
+    Relayed {
+        /// Whether the session's traffic goes over such a path now ([`crate::sealed::SealedTransport::direct`]).
+        over_direct_path: watch::Receiver<bool>,
+    },
 }
 
 /// Object-safe trait the boxed reader half implements.
@@ -269,31 +268,6 @@ const MANAGE_REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
 /// self-imposed cap can never drift from the encoder's ceiling.
 const MAX_RELAY_OFFER_ADDRESSES_USIZE: usize = MAX_RELAY_OFFER_ADDRESSES as usize;
 
-/// Wall-clock window granted for a hole-punch attempt. Both peers must
-/// have signalled `SyncPunch` and emitted their first burst before the
-/// nonce expires. Five seconds matches the upper bound documented in
-/// `docs/nat-hole-punching.md`.
-const SYNC_PUNCH_WINDOW: Duration = Duration::from_secs(5);
-
-/// Source of fresh per-process `SyncPunch` nonces. The atomic ensures
-/// concurrent connection attempts get distinct nonces without
-/// coordination; the value is opaque to the wire so monotonicity is
-/// not required, only uniqueness within a session pair.
-static SYNC_PUNCH_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Allocate a fresh `SyncPunch` nonce.
-fn next_sync_punch_nonce() -> u64 {
-    SYNC_PUNCH_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Wall-clock milliseconds since the Unix epoch. Used to stamp
-/// `SyncPunchAgreement::deadline_unix_ms`.
-fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
 /// `local_preference` assigned to the single `ServerReflexive` candidate
 /// derived from the STUN external mapping. Set below the worst-case host
 /// `local_preference` so any host candidate outranks the reflexive one
@@ -305,11 +279,7 @@ const SERVER_REFLEXIVE_LOCAL_PREFERENCE: u16 = 0;
 /// Inputs are the per-interface host candidates (typically from
 /// [`enumerate_host_candidates`]), the STUN-derived external
 /// `SocketAddr` (when [`crate::nat::detect_nat_type_rfc5780`] has
-/// produced one), and any extra candidates the caller has on hand —
-/// `PeerReflexive` discovered during an earlier punch, or `Relayed`
-/// allocated against a TURN-style relay. Today the engine has no source
-/// for either, so the `extras` slice is empty in production, but the
-/// helper is designed to fold them in without restructuring.
+/// produced one), and any extra candidates the caller has on hand, such as those a peer observed ([`SyncEngine::observed_external_candidates`]).
 ///
 /// The output is deduplicated by `(address, kind)` and sorted by
 /// descending `priority` so the receiving peer's
@@ -356,9 +326,7 @@ fn aggregate_candidates(
 /// 2. The STUN-derived `ServerReflexive` candidate (when one is
 ///    available), giving peers on the public Internet a reachable
 ///    address through this host's `NAT`.
-/// 3. Any extras the caller supplies — `PeerReflexive` candidates
-///    discovered during a prior punch attempt or `Relayed` candidates
-///    allocated against a TURN-style relay. Empty today.
+/// 3. Any extras the caller supplies, such as the addresses peers observed.
 ///
 /// The bound `SocketAddr` is used only to seed the port — its IP is
 /// always the wildcard `0.0.0.0` or `::` when the listener binds to
@@ -632,20 +600,15 @@ pub struct SyncEngine {
     /// (active from [`crate::DiscoveryReach::Private`] upward).
     observed_external_candidates: Arc<RwLock<Vec<Candidate>>>,
     /// Known relay endpoints, in preference order. Fed verbatim into
-    /// [`decide_connectivity`]. Empty means the relay strategy is
-    /// unavailable — the traversal logic falls through to a best-effort
-    /// hole punch.
+    /// [`decide_connectivity`], unless there is no secret for them. Empty means no operated relay is used.
     relay_endpoints: Arc<Vec<SocketAddr>>,
     /// Pre-shared HMAC secret authenticating against the relay pool.
-    /// `None` means the relay path is provisioned but unusable
-    /// (`decide_connectivity` may still pick `Relay` but
-    /// `attempt_relay` skips the dial when no secret is set).
+    /// `None` means the pool is not used.
     relay_shared_secret: Option<[u8; 32]>,
     /// The peers this node is waiting for at an operated relay, or has a session with through one. Another attempt for the same peer would join the same meeting, and the relay would pair the two with each other.
     relay_meetings: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    /// Hole-punching opt-out. When `false`, a `ConnectivityStrategy::HolePunch`
-    /// is downgraded to direct-or-relay before any UDP burst is emitted.
-    enable_hole_punch: bool,
+    /// How a session through a relay may look for a direct path. `None` keeps it on the relay, and this node then answers no STUN requests either.
+    direct_paths: Option<HolePunchConfig>,
     /// Bound address of the BEP listener once `start_listener` has
     /// returned successfully. Used as the local host candidate
     /// advertised in `BepMessage::Candidates`. `None` until the
@@ -824,7 +787,7 @@ impl SyncEngine {
             relay_endpoints: Arc::new(Vec::new()),
             relay_shared_secret: None,
             relay_meetings: Arc::default(),
-            enable_hole_punch: true,
+            direct_paths: Some(HolePunchConfig::default()),
             local_listen_addr: Arc::new(RwLock::new(None)),
             relay_volunteer: RelayVolunteer::default(),
             peer_relays: Arc::new(RwLock::new(HashMap::new())),
@@ -1049,13 +1012,22 @@ impl SyncEngine {
         self
     }
 
-    /// Builder-style toggle for the `HolePunch` strategy. `false`
-    /// downgrades `ConnectivityStrategy::HolePunch` to direct-or-relay
-    /// before any UDP burst is emitted.
+    /// Builder-style setter for how a session through a relay may look for a direct path past the two `NAT`s. `None` keeps such sessions on the relay, so no UDP datagram is sent to the peer or to a STUN server.
     #[must_use]
-    pub const fn with_hole_punch_enabled(mut self, enabled: bool) -> Self {
-        self.enable_hole_punch = enabled;
+    pub fn with_direct_paths(mut self, direct_paths: Option<HolePunchConfig>) -> Self {
+        self.direct_paths = direct_paths;
         self
+    }
+
+    /// How a session through a relay may look for a direct path now: with the configured STUN servers and the volunteering peers, each of which answers STUN at the port it offers.
+    pub(crate) async fn direct_paths(&self) -> Option<HolePunchConfig> {
+        let mut direct_paths = self.direct_paths.clone()?;
+        let volunteers = self.peer_relays().await;
+        let offered = volunteers.iter().flat_map(|relay| &relay.addresses);
+        direct_paths
+            .stun_servers
+            .extend(offered.map(ToString::to_string));
+        Some(direct_paths)
     }
 
     /// Builder-style setter for the relay-volunteer policy. Threaded
@@ -1369,12 +1341,23 @@ impl SyncEngine {
         peers.contains_key(device_id)
     }
 
-    /// `true` if a session to `device_id` is active that goes through no relay.
+    /// `true` if a session to `device_id` is active that was made without a relay.
     pub async fn has_direct_peer(&self, device_id: &str) -> bool {
         let peers = self.peers.lock().await;
         peers
             .get(device_id)
-            .is_some_and(|handle| handle.route == SessionRoute::Direct)
+            .is_some_and(|handle| matches!(handle.route, SessionRoute::Direct))
+    }
+
+    /// `true` if what this node sends `device_id` now goes straight to it: over a session made without a relay, or over the direct path that one made through a relay has opened.
+    pub async fn reaches_directly(&self, device_id: &str) -> bool {
+        let peers = self.peers.lock().await;
+        peers
+            .get(device_id)
+            .is_some_and(|handle| match &handle.route {
+                SessionRoute::Direct => true,
+                SessionRoute::Relayed { over_direct_path } => *over_direct_path.borrow(),
+            })
     }
 
     /// `true` if `device_id` is in the trusted set.
@@ -1412,8 +1395,11 @@ impl SyncEngine {
         // Overwrites any prior value — only one listener runs per
         // engine in production.
         *self.local_listen_addr.write().await = Some(bound);
+        let stun = self.answer_stun(bound).await;
         let engine = self.clone();
         let handle = self.spawn_tracked(async move {
+            // Answers as long as the listener runs.
+            let _stun = stun;
             loop {
                 tokio::select! {
                     res = cancel.changed() => {
@@ -1483,6 +1469,25 @@ impl SyncEngine {
         Ok((bound, handle))
     }
 
+    /// Tell peers at the UDP port of the same number as the listener's what address their datagrams come from, so that two of them can find a direct path to each other without a STUN server. A node that never relays does not, since a peer learns of the port only from an offer to relay.
+    async fn answer_stun(&self, listening: SocketAddr) -> Option<StunResponder> {
+        if self.direct_paths.is_none() || self.relay_volunteer == RelayVolunteer::Off {
+            return None;
+        }
+        match StunResponder::bind(listening).await {
+            Ok(responder) => Some(responder),
+            Err(error) => {
+                warn!(
+                    target: "cascade::backend::p2p",
+                    %listening,
+                    %error,
+                    "peers cannot learn their address from this node",
+                );
+                None
+            }
+        }
+    }
+
     /// Outbound: connect to a known peer and start a session.
     ///
     /// The F3 readiness bit is intentionally **not** consulted on the
@@ -1512,7 +1517,7 @@ impl SyncEngine {
                 format!("connecting to peer {} at {}", peer.device_id, peer.address)
             })?;
         self.record_peer(&peer.device_id, peer.address).await;
-        let framed = FramedPeer::from_connection(conn)?;
+        let framed = FramedPeer::new(conn);
         let engine = self.clone();
         let device_id = peer.device_id.clone();
         // Outbound dial: pass no observed address. The connector's
@@ -1536,18 +1541,7 @@ impl SyncEngine {
     /// configured relay pool.
     ///
     /// `Direct` uses the same TCP+TLS path as [`Self::connect_to`].
-    /// `HolePunch` emits a `SyncPunch` frame, waits for the matching
-    /// agreement from the peer (or builds a fresh one if our own peer
-    /// book already carries one), then drives [`run_hole_punch`] over a
-    /// freshly bound UDP socket. `Relay` opens a relay connection via
-    /// [`crate::relay::RelayClient`]. Either way the session proves its peer before it starts.
-    ///
-    /// The engine's hole-punch flag (fed from the
-    /// [`crate::DiscoveryReach`] exposure posture — off at `LanOnly`)
-    /// downgrades a chosen `HolePunch` strategy to direct-or-relay before
-    /// any UDP burst is emitted, so a LAN-confined deployment takes that
-    /// path out of the equation without removing `decide_connectivity`
-    /// from the loop.
+    /// `Relay` meets the peer at a relay, where the two seal their session and then look for a direct path, unless this engine allows none. Either way the session proves its peer before it starts.
     pub async fn connect_to_with_strategy(&self, peer: Peer) -> Result<()> {
         let trusted = self.trusted.lock().await.clone();
         if !trusted.contains(&peer.device_id) {
@@ -1567,73 +1561,19 @@ impl SyncEngine {
             (remote, candidates)
         };
 
-        // Feed the full relay pool to `decide_connectivity`. The
-        // relay client now performs the HMAC handshake against the
-        // server (see `crate::relay::RelayClient::connect_with_secret`
-        // and `crates/relay-server/src/auth.rs`) so the Relay arm is
-        // viable for any peer whose direct + hole-punch paths fail.
-        // `attempt_relay` still no-ops when no shared secret is
-        // configured — the strategy can be picked but the dial fails
-        // loudly rather than silently.
         let peer_relays = self.peer_relays().await;
-        let mut strategy = decide_connectivity(
+        // Without the secret an operated relay lets nobody in, so it is no way to the peer.
+        let operated = self
+            .relay_shared_secret
+            .map_or(&[][..], |_| self.relay_endpoints());
+        let strategy = decide_connectivity(
             local_nat,
             remote_nat,
             &remote_candidates,
             &peer_relays,
-            &self.relay_endpoints,
+            operated,
+            peer.address,
         );
-
-        // Honour the opt-out: a chosen HolePunch is downgraded to the
-        // most reasonable fallback so the rest of the wiring runs as
-        // normal. Prefer relay when one is configured and we hold a
-        // shared secret — that matches the precedence the table uses
-        // for symmetric pairs. Otherwise fall through to Direct so we
-        // at least try the peer's reported address rather than giving
-        // up.
-        if !self.enable_hole_punch && matches!(strategy, ConnectivityStrategy::HolePunch { .. }) {
-            // Prefer a reachable peer relay, then an operated endpoint
-            // (only viable with a shared secret), then fall through to a
-            // direct dial of the peer's reported address. This mirrors
-            // the precedence `decide_connectivity` itself uses for the
-            // relay arm.
-            let peer_relay_route = peer_relays.iter().find_map(|relay| {
-                relay.addresses.first().map(|addr| RelayRoute::Peer {
-                    device_id: relay.device_id.clone(),
-                    address: *addr,
-                })
-            });
-            strategy = if let Some(route) = peer_relay_route {
-                debug!(
-                    target: "cascade::backend::p2p",
-                    peer = %peer.device_id,
-                    "hole-punch disabled — downgraded strategy to peer relay"
-                );
-                ConnectivityStrategy::Relay { route }
-            } else if let (Some(&first_relay), true) = (
-                self.relay_endpoints.first(),
-                self.relay_shared_secret.is_some(),
-            ) {
-                debug!(
-                    target: "cascade::backend::p2p",
-                    peer = %peer.device_id,
-                    relay = %first_relay,
-                    "hole-punch disabled — downgraded strategy to operated relay"
-                );
-                ConnectivityStrategy::Relay {
-                    route: RelayRoute::Operated {
-                        endpoint: first_relay,
-                    },
-                }
-            } else {
-                debug!(
-                    target: "cascade::backend::p2p",
-                    peer = %peer.device_id,
-                    "hole-punch disabled and no usable relay — downgraded strategy to direct"
-                );
-                ConnectivityStrategy::Direct { addr: peer.address }
-            };
-        }
 
         match strategy {
             ConnectivityStrategy::Direct { addr } => {
@@ -1649,9 +1589,6 @@ impl SyncEngine {
                 })
                 .await
             }
-            ConnectivityStrategy::HolePunch {
-                remote_candidates: chosen_remote,
-            } => self.attempt_hole_punch(&peer, &chosen_remote).await,
             ConnectivityStrategy::Relay { route } => match route {
                 RelayRoute::Operated { endpoint } => {
                     self.attempt_relay(&peer.device_id, endpoint).await;
@@ -1663,170 +1600,6 @@ impl SyncEngine {
                 } => self.attempt_peer_relay(&peer, &relay_device, address).await,
             },
         }
-    }
-
-    /// Negotiate a `SyncPunch` agreement with `peer` and drive
-    /// [`run_hole_punch`] over a freshly bound UDP socket.
-    ///
-    /// On success a session runs over the punched socket ([`Self::run_punched_session`]). A failed punch logs the
-    /// underlying `PunchError` and returns `Ok(())` so the caller can
-    /// move on to the next peer rather than tearing down its loop.
-    async fn attempt_hole_punch(&self, peer: &Peer, remote_candidates: &[Candidate]) -> Result<()> {
-        // Pick a remote candidate the punch state machine should
-        // target. Highest priority wins — the same selection
-        // `decide_connectivity` does for `Direct`. Empty means
-        // `decide_connectivity` fell through with no remote candidates
-        // and there's nothing punchable, which we surface as a debug
-        // log rather than an error.
-        let Some(remote_target) = remote_candidates.iter().max_by_key(|c| c.priority) else {
-            debug!(
-                target: "cascade::backend::p2p",
-                peer = %peer.device_id,
-                "hole-punch strategy chosen but no remote candidates known — skipping"
-            );
-            return Ok(());
-        };
-
-        // Build or read back the SyncPunch agreement. If we have
-        // already received one from the peer (they signalled first),
-        // honour their nonce so both sides probe with the same value.
-        // Otherwise issue a fresh agreement and broadcast it so the
-        // peer can match it on their side.
-        let agreement = self
-            .ensure_sync_punch_agreement(&peer.device_id)
-            .await
-            .with_context(|| format!("negotiating sync-punch with {}", peer.device_id))?;
-
-        // Bind a UDP socket for the punch attempt. Port `0` lets the
-        // OS pick an ephemeral port — the local-host candidate
-        // emitted via gather_local_candidates lives on the BEP TCP
-        // listener, but the UDP punch needs its own socket because
-        // host candidates and punch transports do not share their
-        // wire format.
-        let transport = UdpPunchTransport::bind("0.0.0.0:0".parse()?)
-            .await
-            .context("binding UDP socket for hole punch")?;
-        let local = transport
-            .local_addr()
-            .context("reading hole-punch socket local address")?;
-        let pair = CandidatePair {
-            local,
-            remote: remote_target.address,
-        };
-
-        info!(
-            target: "cascade::backend::p2p",
-            peer = %peer.device_id,
-            %local,
-            remote = %remote_target.address,
-            nonce = agreement.nonce,
-            "driving hole-punch attempt"
-        );
-        match run_hole_punch(
-            &transport,
-            &pair,
-            &agreement,
-            &PunchConfig::default(),
-            &SystemClock,
-        )
-        .await
-        {
-            Ok(flow) => {
-                info!(
-                    target: "cascade::backend::p2p",
-                    peer = %peer.device_id,
-                    local = %flow.local,
-                    remote = %flow.remote,
-                    established_at_unix_ms = flow.established_at_unix_ms,
-                    "hole-punch succeeded — upgrading to BEP transport"
-                );
-                self.record_peer(&peer.device_id, flow.remote).await;
-                let engine = self.clone();
-                let device_id = peer.device_id.clone();
-                self.spawn_tracked(async move {
-                    if let Err(e) = engine
-                        .run_punched_session(
-                            device_id.clone(),
-                            transport.into_socket(),
-                            flow.remote,
-                        )
-                        .await
-                    {
-                        debug!(
-                            target: "cascade::backend::p2p",
-                            peer = %device_id,
-                            error = %format!("{e:#}"),
-                            "post-punch BEP session ended",
-                        );
-                    }
-                });
-                Ok(())
-            }
-            Err(e) => {
-                debug!(
-                    target: "cascade::backend::p2p",
-                    peer = %peer.device_id,
-                    error = %e,
-                    "hole-punch attempt failed"
-                );
-                Ok(())
-            }
-        }
-    }
-
-    /// Ensure a `SyncPunch` agreement exists for `peer_device_id` and
-    /// broadcast it via `BepMessage::SyncPunch`.
-    ///
-    /// When the peer book already carries a fresh agreement (the peer
-    /// signalled first), reuse it. Otherwise allocate a new nonce,
-    /// stamp a `SYNC_PUNCH_WINDOW`-second deadline, persist it, and
-    /// send the frame so the peer can match it. Returns the agreement
-    /// the caller should feed to `run_hole_punch`.
-    async fn ensure_sync_punch_agreement(
-        &self,
-        peer_device_id: &str,
-    ) -> Result<SyncPunchAgreement> {
-        // Read-only check first to avoid taking the write lock when
-        // the agreement is already in place. The deadline guard
-        // mirrors `run_hole_punch`'s own check: an expired agreement
-        // cannot succeed, so we treat it as absent and replace it.
-        let now_ms = unix_now_ms();
-        if let Some(existing) = self
-            .peer_book
-            .read()
-            .await
-            .current_punch_agreement(peer_device_id)
-            && existing.deadline_unix_ms > now_ms
-        {
-            return Ok(existing);
-        }
-
-        // Allocate a fresh agreement and persist it. The deadline is
-        // SYNC_PUNCH_WINDOW from now — long enough for the round trip
-        // to the peer plus the punch state machine's bursts.
-        let agreement = SyncPunchAgreement {
-            nonce: next_sync_punch_nonce(),
-            deadline_unix_ms: now_ms
-                .saturating_add(u64::try_from(SYNC_PUNCH_WINDOW.as_millis()).unwrap_or(u64::MAX)),
-        };
-        {
-            let mut book = self.peer_book.write().await;
-            book.start_punch_with(peer_device_id, agreement);
-        }
-
-        // Broadcast on the existing peer session if one is up; the
-        // peer matches the nonce on their side. If no session is
-        // open the agreement still sits in our peer book so the next
-        // connection setup carries it.
-        let peers = self.peers.lock().await;
-        if let Some(handle) = peers.get(peer_device_id) {
-            let _ = handle.outbound.send(BepMessage::SyncPunch {
-                nonce: agreement.nonce,
-                deadline_unix_ms: agreement.deadline_unix_ms,
-            });
-        }
-
-        Ok(agreement)
     }
 
     /// Merge an incoming gossip snapshot into the local peer book.
@@ -2075,7 +1848,7 @@ impl SyncEngine {
     /// caller establishes it first via [`Self::connect_to`] /
     /// [`Self::connect_to_with_strategy`] over the connectivity ladder, so this
     /// method never opens a parallel transport of its own. The command rides the
-    /// existing TLS-direct (or post-punch / relay) session as a
+    /// existing TLS-direct (or relay) session as a
     /// [`BepMessage::ManageRequest`] frame, and the reply is the same
     /// [`BepMessage::ManageResponse`] the managed node's dispatcher produces.
     ///
@@ -2232,7 +2005,7 @@ use conflict_path::{
     unix_timestamp_seconds,
 };
 
-// Relay, hole-punch-relay, and session/message-loop methods of `SyncEngine`
+// Relay and session/message-loop methods of `SyncEngine`
 // live in a child module to keep this file under the source-length cap. They
 // remain part of the same `impl SyncEngine` surface.
 mod relay_session;

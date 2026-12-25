@@ -14,7 +14,7 @@
 //!   server-reflexive `XOR-MAPPED-ADDRESS` observed during `Test I`.
 //!
 //! Both interfaces produce the canonical [`crate::traversal::NatType`] —
-//! the same enum the hole-punching decision tree consumes.
+//! the same enum [`crate::traversal::decide_connectivity`] consumes.
 //!
 //! In addition to detection, the module exposes two candidate-gathering
 //! helpers used by `ICE`-style connectivity establishment:
@@ -299,8 +299,8 @@ async fn send_with_retries(
 
 /// `RFC 5780 §4` two-server `NAT` detection.
 ///
-/// Runs the standard probe sequence using `socket` for all four probes so
-/// the caller can reuse the same socket for hole-punching afterwards:
+/// Runs the standard probe sequence using `socket` for all four probes,
+/// since a `NAT`'s mapping belongs to the socket that made it:
 ///
 /// 1. **`Test I`** — Binding Request to `config.primary`. Establishes the
 ///    baseline `XOR-MAPPED-ADDRESS`.

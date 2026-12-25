@@ -56,8 +56,8 @@ async fn frames_larger_than_the_window_cross_both_ways_at_once_and_an_end_is_see
     let (carrier_b, leg_b) = leg();
     relay(leg_a, leg_b, |_, payload| payload);
     let (at_a, at_b) = tokio::join!(
-        SealedTransport::establish(carrier_a, &a, &b.device_id),
-        SealedTransport::establish(carrier_b, &b, &a.device_id),
+        SealedTransport::establish(carrier_a, &a, &b.device_id, None),
+        SealedTransport::establish(carrier_b, &b, &a.device_id, None),
     );
     let (mut read_a, mut write_a) = at_a.unwrap().split();
     let (mut read_b, mut write_b) = at_b.unwrap().split();
@@ -83,25 +83,37 @@ async fn frames_larger_than_the_window_cross_both_ways_at_once_and_an_end_is_see
     assert_eq!(read_b.recv_frame().await.unwrap(), None);
 }
 
-/// Everybody can know a device's certificate, since the relay sees it. Without its key it opens nothing, whichever end asks for the stream.
+/// Everybody can know a device's certificate, since the relay sees it. Showing it first gets another device no further, whichever end asks for the stream: the channel wants the key in it.
 #[tokio::test]
 async fn a_device_with_another_ones_certificate_is_refused() {
     let mut pair = [identity(), identity()];
     pair.sort_by(|a, b| a.device_id.cmp(&b.device_id));
     let [low, high] = pair;
     for (this, victim) in [(&low, &high), (&high, &low)] {
-        let impostor = DeviceIdentity {
-            key_pem: identity().key_pem,
-            ..victim.clone()
+        let impostor = async |certificate: &DeviceIdentity,
+                              own: &DeviceIdentity,
+                              carrier: PeerRelayTransport| {
+            let (mut reader, mut writer) = carrier.split();
+            writer.send_frame(&certificate.cert_der().unwrap()).await?;
+            let shown = reader.recv_frame().await?.unwrap();
+            let peer = mesh_id_of(&shown, &this.device_id)?;
+            SealedTransport::open(reader, writer, own, &this.device_id, peer, None).await
         };
-        let (carrier_a, leg_a) = leg();
-        let (carrier_b, leg_b) = leg();
-        relay(leg_a, leg_b, |_, payload| payload);
-        let (at_this, _) = tokio::join!(
-            SealedTransport::establish(carrier_a, this, &victim.device_id),
-            SealedTransport::establish(carrier_b, &impostor, &this.device_id),
-        );
-        assert!(at_this.is_err());
+        for (own, opens) in [(victim, true), (&identity(), false)] {
+            let (carrier_a, leg_a) = leg();
+            let (carrier_b, leg_b) = leg();
+            relay(leg_a, leg_b, |_, payload| payload);
+            // The impostor plays the victim's part, so that a channel is attempted.
+            let own = DeviceIdentity {
+                device_id: victim.device_id.clone(),
+                ..own.clone()
+            };
+            let (at_this, _) = tokio::join!(
+                SealedTransport::establish(carrier_a, this, &victim.device_id, None),
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, impostor(victim, &own, carrier_b)),
+            );
+            assert_eq!(at_this.is_ok(), opens);
+        }
     }
 }
 
@@ -113,8 +125,8 @@ async fn another_device_with_its_own_certificate_is_refused_by_name() {
     let (carrier_b, leg_b) = leg();
     relay(leg_a, leg_b, |_, payload| payload);
     let (at_this, _) = tokio::join!(
-        SealedTransport::establish(carrier_a, &this, &expected.device_id),
-        SealedTransport::establish(carrier_b, &other, &this.device_id),
+        SealedTransport::establish(carrier_a, &this, &expected.device_id, None),
+        SealedTransport::establish(carrier_b, &other, &this.device_id, None),
     );
     let error = at_this.err().unwrap().to_string();
     assert!(error.contains(&other.device_id), "{error}");
@@ -132,7 +144,7 @@ async fn an_unsealed_session_is_refused() {
     leg.to_end
         .send(crate::protocol::encode_message(&opening).unwrap())
         .unwrap();
-    let refused = SealedTransport::establish(carrier, &this, &expected.device_id).await;
+    let refused = SealedTransport::establish(carrier, &this, &expected.device_id, None).await;
     assert!(refused.is_err());
 }
 
@@ -153,8 +165,8 @@ async fn a_frame_the_relay_altered_is_never_returned() {
         payload
     });
     let (at_a, at_b) = tokio::join!(
-        SealedTransport::establish(carrier_a, &a, &b.device_id),
-        SealedTransport::establish(carrier_b, &b, &a.device_id),
+        SealedTransport::establish(carrier_a, &a, &b.device_id, None),
+        SealedTransport::establish(carrier_b, &b, &a.device_id, None),
     );
     let (_read_a, mut write_a) = at_a.unwrap().split();
     let (mut read_b, _write_b) = at_b.unwrap().split();

@@ -52,9 +52,8 @@ mod lan_listen;
 pub mod nat;
 pub mod peer_relay;
 pub mod protocol;
-pub mod punched;
 pub mod relay;
-mod sealed;
+pub mod sealed;
 pub mod sync;
 pub mod transport;
 pub mod traversal;
@@ -80,6 +79,7 @@ use cascade_engine::p2p::identity::DeviceIdentity;
 use cascade_engine::p2p::store::BlockStore;
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
 use futures_util::StreamExt;
+use wire_mesh_tokio::adapters::HolePunchConfig;
 
 /// How many rows [`P2pBackend`]'s change feed reads each time it takes the index lock.
 const CHANGES_PAGE: usize = 1000;
@@ -282,14 +282,10 @@ pub struct P2pBackendConfig {
     pub dht: DhtConfig,
     /// Known relay endpoints, in preference order. Fed into
     /// [`crate::traversal::decide_connectivity`] as the relay pool when the
-    /// strategy table calls for relayed transport. Empty disables the
-    /// relay strategy — pairs that would otherwise relay fall through
-    /// to a best-effort hole punch.
+    /// strategy table calls for relayed transport. With none, a peer is reached through a volunteering peer or by dialling it.
     pub relay_endpoints: Vec<std::net::SocketAddr>,
     /// Shared secret authenticating this device against the relay
-    /// pool. `None` means the relay path is provisioned but unusable;
-    /// `decide_connectivity` may still pick `Relay` but the relay
-    /// strategy will skip the dial without a secret.
+    /// pool. `None` means the pool is not used.
     /// The 32-byte width matches the cascade relay's HMAC key length.
     pub relay_shared_secret: Option<[u8; 32]>,
     /// Whether this node volunteers as a peer relay. When not
@@ -492,10 +488,12 @@ impl P2pBackend {
             Vec::new()
         })
         .with_relay_shared_secret(cfg.relay_shared_secret)
-        // Hole punch self-activates only from `Private` upward; at
-        // `LanOnly` a chosen `HolePunch` strategy is downgraded before any
-        // UDP burst leaves the segment.
-        .with_hole_punch_enabled(cfg.exposure.permits_hole_punch())
+        // Direct paths are looked for only from `Private` upward; at
+        // `LanOnly` no UDP datagram leaves the segment.
+        .with_direct_paths(cfg.exposure.permits_hole_punch().then(|| HolePunchConfig {
+            stun_servers: cfg.stun_servers.clone(),
+            ..HolePunchConfig::default()
+        }))
         .with_relay_volunteer(if cfg.exposure.permits_peer_relay() {
             cfg.relay_volunteer
         } else {
@@ -583,7 +581,7 @@ impl P2pBackend {
             // connection attempt consults `decide_connectivity`. Local
             // NAT type stays `Unknown` until the task completes — that's
             // the conservative reading: the table routes Unknown
-            // through Relay (with a punch fallback) until the real
+            // through a relay if there is one until the real
             // classification arrives.
             if !cfg_stun_servers.is_empty() {
                 let nat_sync = sync_for_listener.clone();
@@ -1587,11 +1585,9 @@ async fn dial(sync: &SyncEngine, peer: &ConfiguredPeer) -> Result<()> {
 /// When two or more STUN servers are configured, runs the RFC 5780
 /// two-server detection on a freshly bound UDP socket — that path
 /// distinguishes the full taxonomy (`Open` / `FullCone` /
-/// `RestrictedCone` / `PortRestrictedCone` / `Symmetric`) the
-/// connectivity strategy table depends on. With a single server,
+/// `RestrictedCone` / `PortRestrictedCone` / `Symmetric`). With a single server,
 /// falls back to the single-server detection that only distinguishes
-/// `Open` from `Symmetric` — better than nothing, but the table will
-/// route most cases through `Relay` or best-effort punch. With no
+/// `Open` from `Symmetric`. With no
 /// servers, leaves the engine at `NatType::Unknown`.
 ///
 /// Failures log at `warn` and leave the local NAT type unchanged

@@ -937,10 +937,10 @@ jobs:
               -- --test-threads=1 --nocapture
       - name: Run serverless connectivity-rung tests (peer-as-STUN + peer relay)
         # Proves the fully serverless rungs of the connectivity ladder with no
-        # operated servers of any kind: (a) a cone-NAT pair connects via
-        # peer-as-STUN observed-address learning plus hole punch, and (b) a
-        # symmetric-NAT pair bridges through a third open peer acting as a peer
-        # relay. Both assert a block transfer completes over the expected rung.
+        # operated servers of any kind. Two peers behind NATs meet through a
+        # third that volunteers as a relay and answers STUN: (a) behind cone
+        # NATs their session moves to a punched path, and (b) behind symmetric
+        # NATs it stays on the volunteer. A block crosses either way.
         run: |
           sudo -E env "PATH=$PATH" "HOME=$HOME" "RUSTC_WRAPPER=" \
             cargo test -p cascade-backend-p2p \

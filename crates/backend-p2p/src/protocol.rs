@@ -414,25 +414,14 @@ pub enum BepMessage {
         /// must NOT trust the wire order.
         candidates: Vec<Candidate>,
     },
-    /// Synchronisation message exchanged by both peers immediately
-    /// before a hole-punch probe burst. Both ends issue the same
-    /// `nonce` and `deadline_unix_ms`; the second peer to receive the
-    /// frame echoes its partner's values, then both schedule their
-    /// probe bursts for `deadline_unix_ms`.
-    ///
-    /// This is the "sync" step of libp2p `DCUtR` (§3.2 of the `DCUtR`
-    /// spec): the round-trip lets each peer estimate `RTT/2` and time
-    /// its probes so they arrive at the remote `NAT` at approximately
-    /// the same instant.
+    /// When to probe for a hole through both `NAT`s, as two devices once
+    /// agreed over a session. A relayed session arranges its own direct path
+    /// ([`crate::sealed`]), so this is decoded, because its number and encoding
+    /// are part of the protocol, and has no effect.
     SyncPunch {
-        /// Random `64`-bit value chosen by the sender. The remote
-        /// echoes it back unchanged so each side can correlate
-        /// concurrent punch attempts on the same connection.
+        /// Random value the sender chose, which correlates an attempt.
         nonce: u64,
-        /// Wall-clock target for the probe burst, in milliseconds
-        /// since the Unix epoch. Senders pick a deadline far enough
-        /// in the future to cover `RTT/2`; receivers ignore the frame
-        /// if the deadline has already passed.
+        /// When to probe, in milliseconds since the Unix epoch.
         deadline_unix_ms: u64,
     },
     /// Tell the peer the source `SocketAddr` this side observed for the

@@ -85,8 +85,9 @@ mod client {
     };
     use crate::discovery::Discovery;
     use crate::discovery::signing::{self, SignedCandidates};
-    use crate::traversal::{Clock, SystemClock};
     use cascade_announce_wire::candidate::Candidate;
+    use wire_mesh_kernel::adapters::SystemClock;
+    use wire_mesh_kernel::ports::Clock;
 
     /// Wall-clock ceiling on a single announce or lookup round-trip.
     ///
@@ -340,8 +341,8 @@ mod client {
         use super::AnnounceDiscovery;
         use crate::discovery::Discovery;
         use crate::discovery::signing::SignedCandidates;
-        use crate::traversal::Clock;
         use cascade_announce_wire::candidate::{Candidate, CandidateKind};
+        use wire_mesh_kernel::ports::Clock;
 
         fn addr(port: u16) -> SocketAddr {
             SocketAddr::from(([127, 0, 0, 1], port))
@@ -365,10 +366,6 @@ mod client {
         }
 
         impl Clock for FixedClock {
-            fn now(&self) -> std::time::Instant {
-                std::time::Instant::now()
-            }
-
             fn now_unix_ms(&self) -> u64 {
                 self.unix_ms
             }

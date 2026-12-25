@@ -99,6 +99,15 @@ pub enum RelayAuthError {
     SendFailed(#[source] anyhow::Error),
 }
 
+/// Ensure a process-level `CryptoProvider` is installed.
+///
+/// rustls picks one by itself only when a single provider is compiled in, and wire-mesh brings a second. This must therefore come before anything that builds a TLS configuration without naming a provider. Only the first call installs one.
+fn ensure_crypto_provider() {
+    let _ = tokio_rustls::rustls::crypto::CryptoProvider::install_default(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    );
+}
+
 /// Relay client — connects through a relay server when direct connection fails.
 #[derive(Debug, Clone, Copy)]
 pub struct RelayClient;
@@ -156,7 +165,7 @@ impl RelayClient {
         let join_url = relay_join_url(relay_url, session_id);
 
         // For a `wss://` relay, whose TLS configuration the WebSocket client builds.
-        crate::connection::ensure_crypto_provider();
+        ensure_crypto_provider();
         let outcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let (mut socket, _) = connect_async(&join_url).await.map_err(|err| {
                 RelayAuthError::Connect(

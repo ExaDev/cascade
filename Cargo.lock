@@ -720,10 +720,8 @@ dependencies = [
  "hmac",
  "if-addrs",
  "mainline",
- "quinn",
  "reqwest",
  "rusqlite",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -6720,7 +6718,7 @@ dependencies = [
 [[package]]
 name = "wire-mesh-domains"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh.git?rev=51a3110914f5151c8817a43c35e1130b86f7001c#51a3110914f5151c8817a43c35e1130b86f7001c"
+source = "git+https://github.com/ExaDev/wire-mesh.git?rev=843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68#843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68"
 dependencies = [
  "thiserror 2.0.18",
 ]
@@ -6728,7 +6726,7 @@ dependencies = [
 [[package]]
 name = "wire-mesh-group"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh.git?rev=51a3110914f5151c8817a43c35e1130b86f7001c#51a3110914f5151c8817a43c35e1130b86f7001c"
+source = "git+https://github.com/ExaDev/wire-mesh.git?rev=843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68#843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68"
 dependencies = [
  "async-trait",
  "sha2 0.11.3",
@@ -6741,7 +6739,7 @@ dependencies = [
 [[package]]
 name = "wire-mesh-invite"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh.git?rev=51a3110914f5151c8817a43c35e1130b86f7001c#51a3110914f5151c8817a43c35e1130b86f7001c"
+source = "git+https://github.com/ExaDev/wire-mesh.git?rev=843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68#843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6759,7 +6757,7 @@ dependencies = [
 [[package]]
 name = "wire-mesh-kernel"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh.git?rev=51a3110914f5151c8817a43c35e1130b86f7001c#51a3110914f5151c8817a43c35e1130b86f7001c"
+source = "git+https://github.com/ExaDev/wire-mesh.git?rev=843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68#843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -6783,7 +6781,7 @@ dependencies = [
 [[package]]
 name = "wire-mesh-relay"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh.git?rev=51a3110914f5151c8817a43c35e1130b86f7001c#51a3110914f5151c8817a43c35e1130b86f7001c"
+source = "git+https://github.com/ExaDev/wire-mesh.git?rev=843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68#843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68"
 dependencies = [
  "async-trait",
  "clap",
@@ -6800,7 +6798,7 @@ dependencies = [
 [[package]]
 name = "wire-mesh-tokio"
 version = "0.1.0"
-source = "git+https://github.com/ExaDev/wire-mesh.git?rev=51a3110914f5151c8817a43c35e1130b86f7001c#51a3110914f5151c8817a43c35e1130b86f7001c"
+source = "git+https://github.com/ExaDev/wire-mesh.git?rev=843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68#843ee85d94fde74e7bfc1a6d36eff3d5e7f77d68"
 dependencies = [
  "async-trait",
  "blake3",

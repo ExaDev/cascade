@@ -2,16 +2,8 @@
 //!
 //! Two layers live in this module:
 //!
-//! - [`FramedPeer`] wraps a direct TLS stream and yields a split
-//!   read/write pair. It is the original entry point, predates the
-//!   unified [`crate::transport::Transport`] abstraction, and is
-//!   still used by the sync engine for the direct TCP+TLS path.
-//! - [`FramedSession`] wraps any [`crate::transport::Transport`] —
-//!   relay, punched UDP, or TLS — and yields a single send/recv
-//!   surface speaking [`BepMessage`]. The post-punch and post-relay
-//!   paths produce a `Transport` and drive a [`FramedSession`] over
-//!   it; no second framing layer is needed because the trait already
-//!   carries one BEP frame per call.
+//! - [`FramedPeer`] frames a direct connection and splits it into a reader and a writer.
+//! - [`FramedSession`] does the same over any [`crate::transport::Transport`], which is how a session through a relay runs. A transport already carries one BEP frame per call, so this layer only encodes and decodes.
 //!
 //! Both layers agree on the same wire format: each frame is
 //! `[4-byte big-endian length][body]` as produced by
@@ -21,10 +13,8 @@
 use anyhow::{Context, Result};
 use cascade_engine::p2p::block::MAX_BLOCK_SIZE;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsStream;
+use wire_mesh_tokio::adapters::AuthenticatedStream;
 
-use crate::connection::PeerConnection;
 use crate::protocol::{BepMessage, decode_message, encode_message};
 use crate::transport::{Transport, TransportReader, TransportWriter};
 
@@ -41,19 +31,13 @@ const _: () = assert!(MAX_BLOCK_SIZE as usize * 2 <= MAX_FRAME_BODY);
 /// Framed peer wrapping a direct TLS connection.
 #[derive(Debug)]
 pub struct FramedPeer {
-    stream: TlsStream<TcpStream>,
+    stream: AuthenticatedStream,
 }
 
 impl FramedPeer {
-    /// Wrap a [`PeerConnection`] for BEP framing.
-    pub fn from_connection(conn: PeerConnection) -> Result<Self> {
-        let PeerConnection::Direct(stream) = conn;
-        Ok(Self { stream: *stream })
-    }
-
-    /// Wrap a raw TLS stream (used by the listener after acceptance).
+    /// Frame a connection that [`crate::connection::ConnectionManager`] made or accepted.
     #[must_use]
-    pub const fn from_tls(stream: TlsStream<TcpStream>) -> Self {
+    pub const fn new(stream: AuthenticatedStream) -> Self {
         Self { stream }
     }
 
@@ -68,7 +52,7 @@ impl FramedPeer {
 /// Read half of a framed peer connection.
 #[derive(Debug)]
 pub struct FramedReader {
-    inner: ReadHalf<TlsStream<TcpStream>>,
+    inner: ReadHalf<AuthenticatedStream>,
 }
 
 impl FramedReader {
@@ -105,11 +89,7 @@ impl FramedReader {
 /// frame, so the wrapper is a thin encode/decode layer with no
 /// buffering of its own.
 ///
-/// Use this when the underlying connectivity is something other than
-/// the direct TLS path — punched UDP or relay-tunnelled WebSocket —
-/// or when you want a single session API across all three. The TLS
-/// path can still use the original [`FramedPeer`] without change;
-/// both speak the same wire format.
+/// Use this for whatever is not a direct connection, such as a session through a relay.
 pub struct FramedSession<T: Transport> {
     transport: T,
 }
@@ -196,7 +176,7 @@ impl<W: TransportWriter> SessionWriter<W> {
 /// Write half of a framed peer connection.
 #[derive(Debug)]
 pub struct FramedWriter {
-    inner: WriteHalf<TlsStream<TcpStream>>,
+    inner: WriteHalf<AuthenticatedStream>,
 }
 
 impl FramedWriter {
@@ -243,7 +223,7 @@ mod tests {
             let manager = ConnectionManager::new(server_identity, server_trusted);
             let (stream, _) = listener.accept().await.unwrap();
             let (_device, _observed, tls) = manager.accept(stream).await.unwrap();
-            FramedPeer::from_tls(tls)
+            FramedPeer::new(tls)
         });
 
         let client_manager = ConnectionManager::new(identity, vec![device_id.clone()]);
@@ -251,7 +231,7 @@ mod tests {
             .connect(&DiscoveredPeer { device_id, address })
             .await
             .unwrap();
-        let client = FramedPeer::from_connection(client_conn).unwrap();
+        let client = FramedPeer::new(client_conn);
         let server = server.await.unwrap();
         (client, server)
     }
