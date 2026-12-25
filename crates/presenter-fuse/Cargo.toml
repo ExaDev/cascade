@@ -31,5 +31,11 @@ proptest = "1"
 [target.'cfg(unix)'.dev-dependencies]
 cascade-leasefs = { path = "../leasefs" }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# These sign the grants of the reference bridge, whose types come from its own releases of both.
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+fabric-adopt = { git = "https://github.com/ExaDev/fabric.git", rev = "40e90da7d2a3db60086acb404dfcbee41755589e" }
+minicbor = { version = "=2.3.1", default-features = false, features = ["alloc"] }
+
 [lints]
 workspace = true
