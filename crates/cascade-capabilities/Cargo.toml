@@ -11,7 +11,7 @@ async-trait.workspace = true
 cascade-backend-local = { path = "../backend-local" }
 cascade-config = { path = "../cascade-config" }
 cascade-engine = { path = "../engine", features = ["schemars"] }
-cascade-exec = { version = "0.1.198", path = "../exec" }
+cascade-exec = { version = "0.1.199", path = "../exec" }
 cascade-membership = { path = "../membership" }
 cascade-node-config = { path = "../node-config" }
 cascade-replica = { path = "../replica" }

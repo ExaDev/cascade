@@ -7,6 +7,102 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.199](https://github.com/ExaDev/cascade/compare/cascade-backend-composite-v0.1.198...cascade-backend-composite-v0.1.199) - 2026-12-25
+
+### Added
+
+- infer replication zones from LAN discovery
+- require copies in more than one zone with min_zones
+- *(capabilities)* folder.replication.watch, folder.changes and sync.progress subscriptions
+- *(backend-composite)* report the authority's content digest
+- *(engine)* add a conditional delete to the backend trait
+- *(placement)* keep zones, settled files and last figures under weighted placement
+- *(p2p)* exchange storage budgets between peers and weigh placement by them
+- *(engine)* commit a plain write against the version its client was served
+- *(backend-composite)* name paths by native id
+- *(backend-composite)* place files on several backends by policy
+
+### Fixed
+
+- *(composite)* bound the list of under-replicated files
+- *(backend-composite)* pass the data authority on to the children
+- *(cascade)* keep an entry called root apart from the backend's root
+- *(backend-composite)* handle a moved entry when collecting the files to place
+- *(presenter-webdav)* store a PUT body without holding it in memory
+- *(backend-composite)* ask each child for a directory by its own id
+- *(composite)* refuse a stale fenced commit before the authority takes it
+- *(composite)* write durability copies under the commit's fence
+- *(backend-composite)* count only verified copies and pass over stalled targets
+- *(composite)* report the other children's changes when a store child cannot answer
+- *(composite)* place every file when one of them fails
+- *(composite)* write a file under a directory at its full path
+- *(backend-composite)* join an upload's directory and name with a slash
+- *(backend-composite)* report absent paths as not found and close every child
+
+### Other
+
+- move the peer transport into cascade-backend-p2p
+- check that every crate forbids unsafe code and holds only Rust
+- release v0.1.198 [skip ci]
+- release v0.1.197 [skip ci]
+- release v0.1.196 [skip ci]
+- release v0.1.195 [skip ci]
+- release v0.1.194 [skip ci]
+- release v0.1.193 [skip ci]
+- release v0.1.192 [skip ci]
+- release v0.1.191 [skip ci]
+- release v0.1.190 [skip ci]
+- release v0.1.189 [skip ci]
+- *(backend-composite)* merge child change feeds in linear time
+- release v0.1.188 [skip ci]
+- release v0.1.187 [skip ci]
+- *(backend-composite)* do not let a placement pass stall the requests beside it
+- release v0.1.186 [skip ci]
+- keep a request's cost from growing with the size of the store
+- release v0.1.185 [skip ci]
+- release v0.1.184 [skip ci]
+- release v0.1.183 [skip ci]
+- release v0.1.182 [skip ci]
+- release v0.1.181 [skip ci]
+- release v0.1.180 [skip ci]
+- release v0.1.179 [skip ci]
+- release v0.1.178 [skip ci]
+- release v0.1.177 [skip ci]
+- release v0.1.176 [skip ci]
+- release v0.1.175 [skip ci]
+- release v0.1.174 [skip ci]
+- release v0.1.173 [skip ci]
+- release v0.1.172 [skip ci]
+- release v0.1.171 [skip ci]
+- release v0.1.170 [skip ci]
+- release v0.1.169 [skip ci]
+- release v0.1.168 [skip ci]
+- release v0.1.167 [skip ci]
+- release v0.1.166 [skip ci]
+- release v0.1.165 [skip ci]
+- *(placement)* format the budget test holder
+- *(placement)* keep a node figure across one unreadable disk pass
+- release v0.1.164 [skip ci]
+- release v0.1.163 [skip ci]
+- *(composite)* cover how measured budgets become placement weights
+- *(p2p)* cover the budget frames, the weight banding and the exchange
+- *(engine)* placement copies follow each target's budget
+- release v0.1.162 [skip ci]
+- format the volume-class and stale-writer tests
+- pin the disabled volume class and same-node stale-writer refusal
+- release v0.1.161 [skip ci]
+- release v0.1.160 [skip ci]
+- release v0.1.159 [skip ci]
+- release v0.1.158 [skip ci]
+- release v0.1.157 [skip ci]
+- release v0.1.156 [skip ci]
+- release v0.1.155 [skip ci]
+- release v0.1.154 [skip ci]
+- run the scaled composite scenario once, in a release build
+- *(backend-composite)* format and satisfy clippy on the close and not-found paths
+- *(backend-composite)* a malformed policy tree fails the resolve
+- *(backend-composite)* a replica arriving in a later poll is not reported
+
 ## [0.1.198](https://github.com/ExaDev/cascade/compare/cascade-backend-composite-v0.1.197...cascade-backend-composite-v0.1.198) - 2026-12-25
 
 ### Added

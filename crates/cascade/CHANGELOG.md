@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.199](https://github.com/ExaDev/cascade/compare/cascade-v0.1.198...cascade-v0.1.199) - 2026-12-25
+
+### Fixed
+
+- *(cli)* mount over NFSv4 only and fail when that fails
+- *(presenter-nfs)* wait until a stopped server has closed its address
+
+### Other
+
+- move the peer transport into cascade-backend-p2p
+- check that every crate forbids unsafe code and holds only Rust
+
 ## [0.1.198](https://github.com/ExaDev/cascade/compare/cascade-v0.1.197...cascade-v0.1.198) - 2026-12-25
 
 ### Other
