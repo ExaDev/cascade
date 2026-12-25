@@ -52,10 +52,31 @@ fn stale(error: VolumeError) -> Failure {
     }
 }
 
+/// What the server does with a WRITE that the client lets it keep in memory until a COMMIT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnstableWrites {
+    /// Leaves the data to the COMMIT, which is right for a client that heeds the answer to it.
+    AwaitCommit,
+    /// Makes the data durable before the answer, which tells the client that no COMMIT is needed.
+    MakeDurable,
+}
+
+impl UnstableWrites {
+    /// The choice for the client of the operating system that this runs on.
+    ///
+    /// On macOS `fsync(2)` succeeds when the server refuses the COMMIT, and also when the verifier of the COMMIT says that the server has lost the data, and the client does not send the data again in either case. It fails only when a WRITE was refused, so a WRITE must not succeed before its data is durable.
+    pub const HOST: Self = if cfg!(target_os = "macos") {
+        Self::MakeDurable
+    } else {
+        Self::AwaitCommit
+    };
+}
+
 /// An `NFSv4.0` server for one volume.
 #[derive(Debug)]
 pub struct Nfs4Server {
     volume: Arc<dyn Volume>,
+    unstable_writes: UnstableWrites,
     owner: Ownership,
     /// Tells a client that the server restarted and lost its unstable writes.
     write_verifier: [u8; 8],
@@ -144,9 +165,10 @@ struct OpenRequest<'a> {
 impl Nfs4Server {
     /// `instance` differs between runs of the server, so that a client can tell that its handles and state are gone.
     #[must_use]
-    pub fn new(volume: Arc<dyn Volume>, instance: u64) -> Self {
+    pub fn new(volume: Arc<dyn Volume>, unstable_writes: UnstableWrites, instance: u64) -> Self {
         Self {
             volume,
+            unstable_writes,
             owner: Ownership::of_server(),
             write_verifier: instance.to_be_bytes(),
             files: Mutex::new(FileTable::new(instance)),
@@ -660,9 +682,9 @@ impl Nfs4Server {
         self.check_writable()?;
         lock(&self.state).check_io(state, file, Io::Write, Instant::now())?;
         self.file_attributes(file)?;
-        let stability = self.at_path(file, |path| {
-            self.volume.write(path, offset, data, stable != UNSTABLE4)
-        })?;
+        let durable = stable != UNSTABLE4 || self.unstable_writes == UnstableWrites::MakeDurable;
+        let stability =
+            self.at_path(file, |path| self.volume.write(path, offset, data, durable))?;
         self.changed(file);
         let mut out = Vec::new();
         put_u32(&mut out, count);

@@ -13,11 +13,12 @@
     clippy::string_slice
 )]
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::Duration;
 
@@ -341,11 +342,12 @@ fn advisory_locks_hold_between_clients() {
     });
 }
 
-/// A directory that records its commits and can refuse them.
+/// A directory that knows which files have data that a crash may lose, and can refuse to make data durable.
 #[derive(Debug)]
 struct CommitLog {
     directory: DirectoryVolume,
-    commits: Mutex<Vec<String>>,
+    writes: AtomicUsize,
+    unstable: Mutex<BTreeSet<String>>,
     refuse: AtomicBool,
 }
 
@@ -375,14 +377,19 @@ impl Volume for CommitLog {
         if durable && self.refuse.load(Ordering::SeqCst) {
             return Err(VolumeError::Io);
         }
-        self.directory.write(path, offset, data, durable)
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let stability = self.directory.write(path, offset, data, durable)?;
+        if stability == Stability::Unstable {
+            self.unstable.lock().unwrap().insert(path.to_owned());
+        }
+        Ok(stability)
     }
     fn commit(&self, path: &str) -> VolumeResult<()> {
         if self.refuse.load(Ordering::SeqCst) {
             return Err(VolumeError::Io);
         }
         self.directory.commit(path)?;
-        self.commits.lock().unwrap().push(path.to_owned());
+        self.unstable.lock().unwrap().remove(path);
         Ok(())
     }
     fn create_file(&self, path: &str) -> VolumeResult<()> {
@@ -402,14 +409,15 @@ impl Volume for CommitLog {
     }
 }
 
-/// `fsync(2)` returns after the volume has committed the file, and fails when the volume cannot.
+/// `fsync(2)` returns when the volume has made the file durable, and fails when the volume cannot.
 #[test]
 #[ignore = "mounts a file system"]
-fn fsync_commits_the_file_or_fails() {
+fn fsync_makes_the_file_durable_or_fails() {
     let backing = tempfile::tempdir().unwrap();
     let volume = Arc::new(CommitLog {
         directory: DirectoryVolume::new(backing.path(), true),
-        commits: Mutex::new(Vec::new()),
+        writes: AtomicUsize::new(0),
+        unstable: Mutex::new(BTreeSet::new()),
         refuse: AtomicBool::new(false),
     });
     let path = backing.path().to_owned();
@@ -420,9 +428,9 @@ fn fsync_commits_the_file_or_fails() {
         let content = pattern(8 * 1024 * 1024);
         let mut file = File::create_new(mounts[0].join("file")).unwrap();
         file.write_all(&content).unwrap();
-        volume.commits.lock().unwrap().clear();
         fsync(&file).unwrap();
-        assert!(volume.commits.lock().unwrap().contains(&"/file".to_owned()));
+        assert!(volume.writes.load(Ordering::SeqCst) > 0);
+        assert_eq!(*volume.unstable.lock().unwrap(), BTreeSet::new());
         assert_eq!(fs::read(path.join("file")).unwrap(), content);
 
         volume.refuse.store(true, Ordering::SeqCst);

@@ -15,7 +15,7 @@ use super::mount;
 use super::procedures;
 use super::rpc::{BadCall, Call, Refusal, read_record, record};
 use super::v4::attr::MAX_IO;
-use super::v4::compound::Nfs4Server;
+use super::v4::compound::{Nfs4Server, UnstableWrites};
 use super::v4::proto::{NFS_V4, NFSPROC4_COMPOUND, NFSPROC4_NULL};
 use super::volume::Volume;
 use super::xdr::{MOUNT_PROGRAM, MOUNT_V3, NFS_PROGRAM, NFS_V3};
@@ -103,7 +103,7 @@ impl NfsServer {
         let volume = EngineVolume::new(Arc::clone(&ctx), cache_mode.writes_permitted());
         let service = Service {
             v3: Some((ctx, cache_mode)),
-            v4: Nfs4Server::new(Arc::new(volume), instance()),
+            v4: Nfs4Server::new(Arc::new(volume), UnstableWrites::HOST, instance()),
         };
         Self::serve(config.bind_addr, service).await
     }
@@ -119,7 +119,7 @@ impl NfsServer {
     ) -> anyhow::Result<Self> {
         let service = Service {
             v3: None,
-            v4: Nfs4Server::new(volume, instance()),
+            v4: Nfs4Server::new(volume, UnstableWrites::HOST, instance()),
         };
         Self::serve(bind_addr, service).await
     }
