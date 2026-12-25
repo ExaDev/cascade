@@ -16,6 +16,7 @@
 
 pub mod distributed;
 pub mod durability;
+mod manifest;
 pub mod mesh_replication;
 mod swap;
 mod trees;
@@ -35,6 +36,7 @@ use fabric_schema::tree::{CAS_CHUNK_BYTES, TreeDiff};
 use fabric_traits::{
     CasLeaseStore, ExtentCommitResult, FabricError, FabricResult, ReconcileReport,
 };
+use manifest::ExtentRef;
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use swap::SwapPages;
@@ -47,26 +49,6 @@ const CHUNK_EXTENSION: &str = "blk";
 
 /// Makes the name of every temporary file of this process unique.
 static TEMPORARY_FILES: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
-#[cbor(map)]
-struct ExtentRef {
-    #[n(1)]
-    offset: u64,
-    #[n(2)]
-    chunk_digest: Digest32,
-    #[n(3)]
-    len: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
-#[cbor(map)]
-struct VolumeManifest {
-    #[n(1)]
-    total_len: u64,
-    #[n(2)]
-    extents: Vec<ExtentRef>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 #[cbor(map)]
@@ -288,37 +270,6 @@ impl LocalCasLeaseStore {
             .join(format!("{}.{CHUNK_EXTENSION}", encode_hex(&digest.0)))
     }
 
-    fn manifest_path(&self, root: Digest32) -> PathBuf {
-        self.root_dir
-            .join("manifests")
-            .join(format!("{}.cbor", encode_hex(&root.0)))
-    }
-
-    fn store_manifest(&self, manifest: &VolumeManifest) -> FabricResult<Digest32> {
-        let bytes = minicbor::to_vec(manifest)
-            .map_err(|e| FabricError::Transport(format!("encode manifest: {e}")))?;
-        let digest = Digest32(*blake3::hash(&bytes).as_bytes());
-        if !self.manifest_path(digest).exists() {
-            let name = format!("{}.cbor", encode_hex(&digest.0));
-            write_file_durable(&self.root_dir.join("manifests"), &name, &bytes)?;
-        }
-        Ok(digest)
-    }
-
-    fn load_manifest(&self, root: Digest32) -> FabricResult<VolumeManifest> {
-        let path = self.manifest_path(root);
-        if !path.exists() {
-            return Ok(VolumeManifest {
-                total_len: 0,
-                extents: Vec::new(),
-            });
-        }
-        let bytes =
-            fs::read(&path).map_err(|e| FabricError::NotFound(format!("read manifest: {e}")))?;
-        minicbor::decode(&bytes)
-            .map_err(|e| FabricError::Transport(format!("decode manifest: {e}")))
-    }
-
     /// Count distinct `4 KB` chunks stored on disk for deduplication metrics.
     pub fn stored_chunk_count(&self) -> FabricResult<usize> {
         let mut count = 0usize;
@@ -424,10 +375,10 @@ impl CasLeaseStore for LocalCasLeaseStore {
         let out_len =
             usize::try_from(len).map_err(|_| FabricError::InvalidState("len overflow".into()))?;
         let mut out = vec![0u8; out_len];
-        let manifest = self.load_manifest(cas_root)?;
+        let extents = self.volume(cas_root)?.extents;
         let req_end = offset.saturating_add(len);
 
-        for ext in &manifest.extents {
+        for ext in &extents {
             let ext_end = ext.offset.saturating_add(u64::from(ext.len));
             if ext.offset >= req_end || ext_end <= offset {
                 continue;
@@ -477,22 +428,21 @@ impl CasLeaseStore for LocalCasLeaseStore {
             let applied_fence = lease.fencing_token.next_seq()?;
             state.last_fences.insert(lease.lease_id, applied_fence);
 
-            let mut manifest = self.load_manifest(state.latest_root)?;
+            let mut written = Vec::new();
             for (write_off, payload) in writes {
                 let mut chunk_off = *write_off;
                 for slice in payload.chunks(CAS_CHUNK_SIZE) {
                     let digest = self.write_chunk(slice)?;
                     let len_u32 = u32::try_from(slice.len()).unwrap_or(u32::MAX);
-                    manifest.extents.push(ExtentRef {
+                    written.push(ExtentRef {
                         offset: chunk_off,
                         chunk_digest: digest,
                         len: len_u32,
                     });
                     chunk_off = chunk_off.saturating_add(u64::from(len_u32));
-                    manifest.total_len = manifest.total_len.max(chunk_off);
                 }
             }
-            state.latest_root = self.store_manifest(&manifest)?;
+            state.latest_root = self.commit_layer(state.latest_root, written)?;
             state.next_fsync_epoch()?;
 
             Ok(ExtentCommitResult {
@@ -523,8 +473,7 @@ impl CasLeaseStore for LocalCasLeaseStore {
     }
 
     async fn snapshot_cow(&self, source_root: Digest32) -> FabricResult<Digest32> {
-        let manifest = self.load_manifest(source_root)?;
-        self.store_manifest(&manifest)
+        self.copy_volume(source_root)
     }
 
     async fn reconcile_merkle(
@@ -537,8 +486,8 @@ impl CasLeaseStore for LocalCasLeaseStore {
         if self.has_tree(base_root)? || self.has_tree(overlay_root)? {
             return self.reconcile_trees(base_root, overlay_root, include_globs, exclude_globs);
         }
-        let mut base = self.load_manifest(base_root)?;
-        let overlay = self.load_manifest(overlay_root)?;
+        let mut base = self.volume(base_root)?;
+        let overlay = self.volume(overlay_root)?;
         let mut merged_files = 0u64;
         for ext in overlay.extents {
             let tag = encode_hex(&ext.chunk_digest.0);
