@@ -858,6 +858,28 @@ jobs:
           path: ${{ runner.temp }}/sccache
           key: sccache-test-${{ matrix.target }}-${{ github.sha }}
 
+  nfs-kernel-client:
+    # Mounts the NFS server with the client of each operating system: the unit tests speak the protocol to themselves, so only a client from someone else shows a mistake that the tests share. GitHub hosts no older macOS than 15.
+    name: NFSv4 mount (${{ matrix.os }})
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          shared-key: nfs-kernel-client-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install the NFS client (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y nfs-common
+      - name: Mount the server and use it
+        run: cargo test -p cascade-presenter-nfs --test kernel_client -- --ignored --test-threads=1 --nocapture
+
   composite-scale:
     # The scaled form of the three-host composite scenario (100 files of
     # 16 MiB through three stores, every file hashed on every node) moves
