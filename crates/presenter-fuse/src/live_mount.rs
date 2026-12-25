@@ -177,6 +177,9 @@ struct CasFuseInner {
     recall: IoUringRecallController,
     dax: SplitDaxManager,
     negotiated_passthrough: bool,
+    next_fh: u64,
+    /// The inode of each open handle that can write, by handle number.
+    writable_handles: BTreeMap<u64, u64>,
 }
 
 /// Thread-safe CAS backing store and recall coordinator driving [`LiveCasFuseMount`].
@@ -200,8 +203,36 @@ impl CasFuseState {
                 recall,
                 dax: SplitDaxManager::new(),
                 negotiated_passthrough: false,
+                next_fh: 1,
+                writable_handles: BTreeMap::new(),
             }),
         })
+    }
+
+    /// Record a handle that `OPEN` or `CREATE` gave on `ino` and return its number, which no other handle has had. `writable` is whether it can change the content or the size of the file.
+    pub fn open_handle(&self, ino: u64, writable: bool) -> u64 {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fh = guard.next_fh;
+        guard.next_fh = guard.next_fh.saturating_add(1);
+        if writable {
+            guard.writable_handles.insert(fh, ino);
+            guard.recall.writers_mut(ino).open_wr_handles += 1;
+        }
+        fh
+    }
+
+    /// End the handle `fh` on its `RELEASE`, which the kernel sends once the last descriptor and the last mapping of it have gone.
+    pub fn release_handle(&self, fh: u64) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ino) = guard.writable_handles.remove(&fh) {
+            guard.recall.writers_mut(ino).open_wr_handles -= 1;
+        }
     }
 
     /// Insert or replace a root-level CAS object and return its `(inode, blake3_digest)`.
@@ -302,12 +333,14 @@ impl CasFuseState {
     }
 
     /// Execute `IoUringRecallController::quiesce_and_recall` and record POSIX lock routes.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns [`IoUringRecallError::UnparkedExiting`] while an exiting task is not parked.
     pub fn trigger_recall(
         &self,
         tasks: &[ProcessDescriptor],
         open_fds: &[OpenFdDescriptor],
-    ) -> RecallQuiesceReport {
+    ) -> Result<RecallQuiesceReport, IoUringRecallError> {
         let mut guard = self
             .inner
             .lock()
@@ -460,6 +493,11 @@ mod linux {
         pub(super) enable_passthrough: bool,
     }
 
+    /// Whether `open(2)` flags let the handle change the content or the size of the file.
+    const fn opens_for_writing(flags: i32) -> bool {
+        flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0
+    }
+
     fn current_uid_gid() -> (u32, u32) {
         std::fs::metadata("/proc/self").map_or((0, 0), |meta| (meta.uid(), meta.gid()))
     }
@@ -607,19 +645,18 @@ mod linux {
             reply.ok();
         }
 
-        fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
             let ino_u64 = u64::from(ino);
-            if ino_u64 == ROOT_INODE {
-                reply.opened(FileHandle(ino_u64), FopenFlags::empty());
-                return;
-            }
-            let guard = self
+            let known = self
                 .state
                 .inner
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.files.contains_key(&ino_u64) {
-                reply.opened(FileHandle(ino_u64), FopenFlags::empty());
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .files
+                .contains_key(&ino_u64);
+            if known {
+                let fh = self.state.open_handle(ino_u64, opens_for_writing(flags.0));
+                reply.opened(FileHandle(fh), FopenFlags::empty());
             } else {
                 reply.error(Errno::ENOENT);
             }
@@ -632,7 +669,7 @@ mod linux {
             name: &OsStr,
             mode: u32,
             _umask: u32,
-            _flags: i32,
+            flags: i32,
             reply: ReplyCreate,
         ) {
             if self.read_only {
@@ -675,11 +712,13 @@ mod linux {
                 return;
             };
             let attr = file_attr(entry);
+            drop(guard);
+            let fh = self.state.open_handle(ino, opens_for_writing(flags));
             reply.created(
                 &NO_CACHE_TTL,
                 &attr,
                 Generation(0),
-                FileHandle(ino),
+                FileHandle(fh),
                 FopenFlags::empty(),
             );
         }
@@ -832,12 +871,13 @@ mod linux {
             &self,
             _req: &Request,
             _ino: INodeNo,
-            _fh: FileHandle,
+            fh: FileHandle,
             _flags: OpenFlags,
             _lock_owner: Option<LockOwner>,
             _flush: bool,
             reply: ReplyEmpty,
         ) {
+            self.state.release_handle(u64::from(fh));
             reply.ok();
         }
 
@@ -855,5 +895,63 @@ mod linux {
         fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
             reply.statfs(1024, 1024, 1024, 1024, 1024, 4096, 255, 4096);
         }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::opens_for_writing;
+
+        #[test]
+        fn write_access_and_truncation_open_for_writing() {
+            assert!(!opens_for_writing(libc::O_RDONLY | libc::O_CREAT));
+            assert!(opens_for_writing(libc::O_WRONLY));
+            assert!(opens_for_writing(libc::O_RDWR));
+            assert!(opens_for_writing(libc::O_RDONLY | libc::O_TRUNC));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The route a recall gives a running task that reads `ino`.
+    fn route_of_running_reader(state: &CasFuseState, ino: u64) -> FdPinRoute {
+        let reader = ProcessDescriptor {
+            pid: 11,
+            state: TaskFreezeState::SafeParkedExempt,
+        };
+        let fd = OpenFdDescriptor {
+            fd: 3,
+            owner_pid: 11,
+            inode: ino,
+            posix_lock: None,
+        };
+        state.trigger_recall(&[reader], &[fd]).unwrap().fd_routes[0].1
+    }
+
+    #[test]
+    fn a_handle_that_can_write_counts_until_its_release() {
+        let state = CasFuseState::new(true).unwrap();
+        let (ino, _) = state.put_file("shared.bin", vec![1; 16]);
+
+        let reader = state.open_handle(ino, false);
+        assert_eq!(
+            route_of_running_reader(&state, ino),
+            FdPinRoute::UnfrozenPinProxy
+        );
+        let (first, second) = (state.open_handle(ino, true), state.open_handle(ino, true));
+        state.release_handle(first);
+        state.release_handle(reader);
+        assert_eq!(
+            route_of_running_reader(&state, ino),
+            FdPinRoute::PerOpPin,
+            "one writer is left"
+        );
+        state.release_handle(second);
+        assert_eq!(
+            route_of_running_reader(&state, ino),
+            FdPinRoute::UnfrozenPinProxy
+        );
     }
 }

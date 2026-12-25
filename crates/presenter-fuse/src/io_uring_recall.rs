@@ -11,10 +11,9 @@
 //! - Enforces `CONFIG_FUSE_IO_URING` capability presence (fail-closed if disabled)
 //! - Drains `bg_queue` completely prior to FIFO `fg_queue` operations during recall
 //! - `diff i_size` + `cachestat` clean-page check triggering `folio_zero_segment` tail zeroing
-//! - Freeze-first `P_*` safe-parked exemptions, `SETLKW` `-EINTR`, per-op vs unfrozen
-//!   pin-proxy routing, and `INC_EPOCH` + POSIX `SETLK` re-assertion on unfreeze
+//! - Freeze-first `P_*` safe-parked exemptions, refused while a `PF_EXITING` task is unparked, `SETLKW` `-EINTR`, per-op vs unfrozen pin-proxy routing by the writers of the inode, and `INC_EPOCH` + POSIX `SETLK` re-assertion on unfreeze
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 
@@ -27,6 +26,8 @@ pub enum IoUringRecallError {
     QueueCapacityExceeded,
     /// Blocking lock call (`SETLKW`) interrupted by recall (`-EINTR`).
     InterruptedEintr(u32),
+    /// The task with this PID is `PF_EXITING` and not parked, so the safe-parked closure does not hold.
+    UnparkedExiting(u32),
 }
 
 impl fmt::Display for IoUringRecallError {
@@ -36,6 +37,9 @@ impl fmt::Display for IoUringRecallError {
             Self::QueueCapacityExceeded => write!(f, "FUSE io_uring ring queue capacity exceeded"),
             Self::InterruptedEintr(pid) => {
                 write!(f, "SETLKW caller pid={pid} interrupted with -EINTR")
+            }
+            Self::UnparkedExiting(pid) => {
+                write!(f, "exiting task pid={pid} is not parked")
             }
         }
     }
@@ -81,9 +85,14 @@ pub struct QueuedFuseOp {
 pub enum TaskFreezeState {
     RunnableUser,
     KernelThread,
-    Exiting,
+    /// `PF_EXITING`. Until it parks, its exit path can still take locks and write back pages, so nothing may be treated as quiesced around it.
+    Exiting {
+        parked: bool,
+    },
     SafeParkedExempt,
-    BlockedSetlkw { file_inode: u64 },
+    BlockedSetlkw {
+        file_inode: u64,
+    },
 }
 
 /// Tracked task descriptor inside the container/microVM during recall.
@@ -109,6 +118,25 @@ pub struct OpenFdDescriptor {
     pub posix_lock: Option<(u64, u64)>,
 }
 
+/// What can still change the pages or the size of an inode without going through the daemon.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InodeWriters {
+    /// Handles opened with `O_WRONLY`, `O_RDWR` or `O_TRUNC`, each counted until its `RELEASE`. A `FLUSH` ends none.
+    pub open_wr_handles: u64,
+    /// Writable shared mappings of the inode.
+    pub i_mmap_writable: u64,
+    /// `SETATTR(FATTR_SIZE)` requests received and not yet answered.
+    pub setattr_size_in_flight: u64,
+}
+
+impl InodeWriters {
+    /// Whether reads through the pin proxy are safe while tasks run.
+    #[must_use]
+    pub const fn allow_unfrozen_proxy(&self) -> bool {
+        self.open_wr_handles == 0 && self.i_mmap_writable == 0 && self.setattr_size_in_flight == 0
+    }
+}
+
 /// Outcome of freeze-first `P_*` classification + epoch/lock transitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecallQuiesceReport {
@@ -127,6 +155,7 @@ pub struct IoUringRecallController {
     bg_queue: VecDeque<QueuedFuseOp>,
     fg_queue: VecDeque<QueuedFuseOp>,
     pending_setlk_reassert: Vec<(u32, u64, u64, u64)>,
+    writers: BTreeMap<u64, InodeWriters>,
 }
 
 impl IoUringRecallController {
@@ -144,6 +173,7 @@ impl IoUringRecallController {
             bg_queue: VecDeque::new(),
             fg_queue: VecDeque::new(),
             pending_setlk_reassert: Vec::new(),
+            writers: BTreeMap::new(),
         })
     }
 
@@ -151,6 +181,11 @@ impl IoUringRecallController {
     #[must_use]
     pub const fn recall_epoch(&self) -> u64 {
         self.recall_epoch
+    }
+
+    /// The writers of `inode`, for whoever sees them come and go to keep up to date. An inode never recorded here has none.
+    pub fn writers_mut(&mut self, inode: u64) -> &mut InodeWriters {
+        self.writers.entry(inode).or_default()
     }
 
     /// Enqueue an operation onto either `bg_queue` or `fg_queue`.
@@ -203,11 +238,23 @@ impl IoUringRecallController {
 
     /// Drain `bg_queue` strictly before `fg_queue`, classify `P_*` tasks, interrupt `SETLKW`
     /// with `-EINTR`, assign `PerOpPin` vs `UnfrozenPinProxy`, and advance `INC_EPOCH`.
+    ///
+    /// A descriptor gets `UnfrozenPinProxy` only when its owner keeps running and its inode has no [`InodeWriters`], whichever task they belong to.
+    ///
+    /// # Errors
+    /// Returns [`IoUringRecallError::UnparkedExiting`] while an exiting task is not parked. The recall has then not started: the queues, the recorded locks and the epoch are as they were, and the call can be repeated once the task has parked or gone.
     pub fn quiesce_and_recall(
         &mut self,
         tasks: &[ProcessDescriptor],
         open_fds: &[OpenFdDescriptor],
-    ) -> RecallQuiesceReport {
+    ) -> Result<RecallQuiesceReport, IoUringRecallError> {
+        if let Some(task) = tasks
+            .iter()
+            .find(|t| t.state == TaskFreezeState::Exiting { parked: false })
+        {
+            return Err(IoUringRecallError::UnparkedExiting(task.pid));
+        }
+
         let mut drained_ops_order =
             Vec::with_capacity(self.bg_queue.len().saturating_add(self.fg_queue.len()));
         while let Some(op) = self.bg_queue.pop_front() {
@@ -224,7 +271,7 @@ impl IoUringRecallController {
         for t in tasks {
             match t.state {
                 TaskFreezeState::KernelThread
-                | TaskFreezeState::Exiting
+                | TaskFreezeState::Exiting { .. }
                 | TaskFreezeState::SafeParkedExempt => {
                     safe_parked_pids.push(t.pid);
                 }
@@ -241,10 +288,14 @@ impl IoUringRecallController {
         let mut fd_routes = Vec::with_capacity(open_fds.len());
         for fd_desc in open_fds {
             let is_frozen = frozen_pids.contains(&fd_desc.owner_pid);
-            let route = if is_frozen {
-                FdPinRoute::PerOpPin
-            } else {
+            let no_writers = self
+                .writers
+                .get(&fd_desc.inode)
+                .is_none_or(InodeWriters::allow_unfrozen_proxy);
+            let route = if !is_frozen && no_writers {
                 FdPinRoute::UnfrozenPinProxy
+            } else {
+                FdPinRoute::PerOpPin
             };
             fd_routes.push((fd_desc.fd, route));
             if let Some((start, len)) = fd_desc.posix_lock {
@@ -256,13 +307,13 @@ impl IoUringRecallController {
         // INC_EPOCH on quiesce boundary before re-mounting / resuming.
         self.recall_epoch = self.recall_epoch.saturating_add(1);
 
-        RecallQuiesceReport {
+        Ok(RecallQuiesceReport {
             recall_epoch: self.recall_epoch,
             drained_ops_order,
             safe_parked_pids,
             eintr_interrupted_pids,
             fd_routes,
-        }
+        })
     }
 
     /// Re-assert POSIX `SETLK` byte-range locks recorded before recall upon unfreeze.
@@ -351,7 +402,7 @@ mod tests {
             },
         ];
 
-        let report = ctrl.quiesce_and_recall(&tasks, &open_fds);
+        let report = ctrl.quiesce_and_recall(&tasks, &open_fds).unwrap();
         assert_eq!(report.recall_epoch, 2);
         assert_eq!(report.drained_ops_order, vec![1, 2, 101, 102]);
         assert_eq!(report.safe_parked_pids, vec![11, 12, 13]);
@@ -370,5 +421,97 @@ mod tests {
         assert_eq!(zeroed, 4096 - 128);
         assert!(page[..128].iter().all(|&b| b == 0xAB));
         assert!(page[128..].iter().all(|&b| b == 0));
+    }
+
+    const PROXIED_INODE: u64 = 77;
+
+    const fn task(pid: u32, state: TaskFreezeState) -> ProcessDescriptor {
+        ProcessDescriptor { pid, state }
+    }
+
+    const fn locked_fd(fd: u64, owner_pid: u32, inode: u64) -> OpenFdDescriptor {
+        OpenFdDescriptor {
+            fd,
+            owner_pid,
+            inode,
+            posix_lock: Some((0, 1)),
+        }
+    }
+
+    #[test]
+    fn an_unparked_exiting_task_refuses_the_safe_parked_closure() {
+        let mut ctrl = IoUringRecallController::new(FuseIoUringConfig::default()).unwrap();
+        ctrl.enqueue(QueuedFuseOp {
+            op_id: 1,
+            inode: PROXIED_INODE,
+            lane: FuseQueueLane::Background,
+        })
+        .unwrap();
+        let fds = [locked_fd(3, 11, PROXIED_INODE)];
+        let with_exiting = |parked| {
+            [
+                task(11, TaskFreezeState::SafeParkedExempt),
+                task(12, TaskFreezeState::Exiting { parked }),
+            ]
+        };
+
+        assert_eq!(
+            ctrl.quiesce_and_recall(&with_exiting(false), &fds),
+            Err(IoUringRecallError::UnparkedExiting(12))
+        );
+        assert_eq!(ctrl.recall_epoch(), 1, "a refused recall starts no epoch");
+        assert_eq!(ctrl.reassert_posix_locks_on_unfreeze(), vec![]);
+
+        let report = ctrl.quiesce_and_recall(&with_exiting(true), &fds).unwrap();
+        assert_eq!(report.safe_parked_pids, vec![11, 12]);
+        assert_eq!(
+            report.drained_ops_order,
+            vec![1],
+            "a refused recall drains nothing"
+        );
+        assert_eq!(report.recall_epoch, 2);
+    }
+
+    #[test]
+    fn a_writer_of_the_inode_refuses_the_unfrozen_pin_proxy() {
+        // Descriptor 3 is on the inode under test and belongs to a task that keeps running. What writes the inode is another handle.
+        let route = |writers: InodeWriters| {
+            let mut ctrl = IoUringRecallController::new(FuseIoUringConfig::default()).unwrap();
+            *ctrl.writers_mut(PROXIED_INODE) = writers;
+            let report = ctrl
+                .quiesce_and_recall(
+                    &[task(11, TaskFreezeState::SafeParkedExempt)],
+                    &[
+                        locked_fd(3, 11, PROXIED_INODE),
+                        locked_fd(4, 11, PROXIED_INODE + 1),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(
+                report.fd_routes[1],
+                (4, FdPinRoute::UnfrozenPinProxy),
+                "writers count for their own inode only"
+            );
+            report.fd_routes[0].1
+        };
+        let none = InodeWriters::default();
+
+        assert_eq!(route(none), FdPinRoute::UnfrozenPinProxy);
+        for writers in [
+            InodeWriters {
+                open_wr_handles: 1,
+                ..none
+            },
+            InodeWriters {
+                i_mmap_writable: 1,
+                ..none
+            },
+            InodeWriters {
+                setattr_size_in_flight: 1,
+                ..none
+            },
+        ] {
+            assert_eq!(route(writers), FdPinRoute::PerOpPin, "{writers:?}");
+        }
     }
 }

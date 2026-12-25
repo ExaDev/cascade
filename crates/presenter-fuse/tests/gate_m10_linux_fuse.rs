@@ -86,7 +86,7 @@ fn m10_linux_fuse_caps_split_dax_and_recall_contract() {
         inode: ino,
         posix_lock: Some((0, 4096)),
     }];
-    let report = state.trigger_recall(&tasks, &fds);
+    let report = state.trigger_recall(&tasks, &fds).unwrap();
     assert_eq!(report.drained_ops_order, vec![100, 200]);
     assert_eq!(report.eintr_interrupted_pids, vec![12]);
     assert_eq!(report.recall_epoch, 2);
@@ -150,7 +150,7 @@ fn live_linux_dev_fuse_mount_read_write_and_recall() {
     );
 
     let (tasks, fds) = state.default_writer_recall(std::process::id(), seed_ino);
-    let recall = state.trigger_recall(&tasks, &fds);
+    let recall = state.trigger_recall(&tasks, &fds).unwrap();
     assert_eq!(recall.recall_epoch, 2);
 
     mount.unmount().unwrap();
