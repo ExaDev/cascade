@@ -15,23 +15,23 @@
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
-    "preact": "^10.25.4",
-    "wouter-preact": "^3.0.3"
+    "preact": "^10.29.8",
+    "wouter-preact": "^3.13.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@preact/preset-vite": "^2.9.1",
-    "@testing-library/dom": "^10.4.1",
-    "@testing-library/preact": "^3.2.4",
-    "@types/node": "^25.9.3",
-    "eslint": "^10.5.0",
+    "@preact/preset-vite": "^2.10.6",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/preact": "^3.2.6",
+    "@types/node": "^25.9.13",
+    "eslint": "^10.17.0",
     "jiti": "^2.7.0",
     "jsdom": "^29.1.1",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.60.1",
-    "vite": "^8.0.16",
+    "typescript-eslint": "^8.76.0",
+    "vite": "^8.4.4",
     "vite-plugin-pwa": "^1.3.0",
-    "vitest": "^4.1.9",
-    "workbox-build": "^7.3.0"
+    "vitest": "^4.1.12",
+    "workbox-build": "^7.4.1"
   }
 }
