@@ -30,6 +30,12 @@ impl std::fmt::Debug for NfsContext {
     }
 }
 
+/// The form in which [`VfsTree`] takes a server-absolute path: without the leading separator, which would hide the prefix of a mounted backend.
+#[must_use]
+pub fn tree_path(path: &str) -> &str {
+    path.trim_start_matches('/')
+}
+
 impl NfsContext {
     /// # Panics
     ///
@@ -112,7 +118,7 @@ impl NfsContext {
             .vfs
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        vfs.read_dir(std::path::Path::new(path)).await
+        vfs.read_dir(std::path::Path::new(tree_path(path))).await
     }
 
     /// Rename a VFS path, routing through [`VfsTree::rename`] (which handles
@@ -132,8 +138,11 @@ impl NfsContext {
             .vfs
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        vfs.rename(std::path::Path::new(src), std::path::Path::new(dst))
-            .await
+        vfs.rename(
+            std::path::Path::new(tree_path(src)),
+            std::path::Path::new(tree_path(dst)),
+        )
+        .await
     }
 
     /// Get file metadata at a VFS path.
@@ -147,7 +156,7 @@ impl NfsContext {
                 .vfs
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (backend, relative) = vfs.resolve(std::path::Path::new(path));
+            let (backend, relative) = vfs.resolve(std::path::Path::new(tree_path(path)));
             let result = (Arc::clone(backend), relative);
             drop(vfs);
             result

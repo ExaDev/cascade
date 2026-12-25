@@ -1,25 +1,30 @@
-//! ``NFSv3`` server — TCP listener on loopback with RPC dispatch.
-//!
-//! Listens for NFS and Mount protocol RPC messages, dispatches to the
-//! appropriate handler, and returns XDR-encoded replies.
+//! The TCP listener and the dispatch of each RPC to its program and version.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::task::JoinSet;
 
 use super::context::NfsContext;
+use super::engine_volume::EngineVolume;
 use super::mount;
 use super::procedures;
-use super::v4::compound;
-use super::v4::state::StateManager;
-use super::v4::xdr as v4_xdr;
-use super::xdr::{
-    MOUNT_PROGRAM, MOUNT_V3, NFS_PROGRAM, NFS_V3, RPC_ACCEPT_SUCCESS, RPC_AUTH_NONE, RPC_MSG_CALL,
-    RPC_MSG_REPLY, RPC_REPLY_ACCEPTED, RPC_REPLY_DENIED, decode_u32, encode_u32,
-};
-use std::sync::Arc;
+use super::rpc::{BadCall, Call, Refusal, read_record, record};
+use super::v4::attr::MAX_IO;
+use super::v4::compound::Nfs4Server;
+use super::v4::proto::{NFS_V4, NFSPROC4_COMPOUND, NFSPROC4_NULL};
+use super::volume::Volume;
+use super::xdr::{MOUNT_PROGRAM, MOUNT_V3, NFS_PROGRAM, NFS_V3};
+
+/// The longest message: a WRITE of the most data, with room for the other operations and arguments of its COMPOUND.
+const MAX_MESSAGE: usize = MAX_IO as usize + 64 * 1024;
+
+/// How many calls of one connection run at once. A client's lease renewal must not wait for a slow read or write.
+const CONCURRENT_CALLS: usize = 16;
 
 /// The VFS cache mode for an NFS export.
 ///
@@ -72,14 +77,11 @@ impl Default for NfsServerConfig {
     }
 }
 
-/// Running NFS server handle.
+/// A running server, which stops when this is dropped.
 pub struct NfsServer {
-    /// The actual address the server bound to (useful when port is 0).
+    /// The address that the server is bound to, with the port that the system chose if the configuration left it open.
     pub local_addr: SocketAddr,
-    shutdown: tokio::sync::oneshot::Sender<()>,
-    /// `NFSv4` state manager (kept alive for the server's lifetime).
-    #[allow(dead_code)] // Held for lifetime, not directly accessed
-    state_mgr: Arc<StateManager>,
+    shutdown: oneshot::Sender<()>,
 }
 
 impl std::fmt::Debug for NfsServer {
@@ -91,367 +93,195 @@ impl std::fmt::Debug for NfsServer {
 }
 
 impl NfsServer {
-    /// Start the NFS server. Returns a handle with the bound address.
+    /// Serves the engine's tree over `NFSv3` and `NFSv4.0`.
     ///
     /// # Errors
     ///
     /// Returns an error if the TCP listener cannot bind.
     pub async fn start(config: NfsServerConfig, ctx: Arc<NfsContext>) -> anyhow::Result<Self> {
-        let listener = TcpListener::bind(config.bind_addr).await?;
-        let local_addr = listener.local_addr()?;
         let cache_mode = config.cache_mode;
-
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-
-        let state_mgr = Arc::new(StateManager::new());
-        let state_mgr_clone = Arc::clone(&state_mgr);
-
-        tokio::spawn(async move {
-            if let Err(e) =
-                run_server(listener, shutdown_rx, ctx, state_mgr_clone, cache_mode).await
-            {
-                tracing::error!(error = %e, "NFS server error");
-            }
-        });
-
-        tracing::info!(addr = %local_addr, ?cache_mode, "NFS server started (v3 + v4)");
-
-        Ok(Self {
-            local_addr,
-            shutdown: shutdown_tx,
-            state_mgr,
-        })
+        let volume = EngineVolume::new(Arc::clone(&ctx), cache_mode.writes_permitted());
+        let service = Service {
+            v3: Some((ctx, cache_mode)),
+            v4: Nfs4Server::new(Arc::new(volume), instance()),
+        };
+        Self::serve(config.bind_addr, service).await
     }
 
-    /// Stop the NFS server.
+    /// Serves `volume` over `NFSv4.0` only.
     ///
     /// # Errors
     ///
-    /// This function currently always succeeds but returns `Result` for API
-    /// consistency with other presenter stop methods.
+    /// Returns an error if the TCP listener cannot bind.
+    pub async fn start_volume(
+        bind_addr: SocketAddr,
+        volume: Arc<dyn Volume>,
+    ) -> anyhow::Result<Self> {
+        let service = Service {
+            v3: None,
+            v4: Nfs4Server::new(volume, instance()),
+        };
+        Self::serve(bind_addr, service).await
+    }
+
+    async fn serve(bind_addr: SocketAddr, service: Service) -> anyhow::Result<Self> {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let (shutdown, stopped) = oneshot::channel();
+        tokio::spawn(run_server(listener, stopped, Arc::new(service)));
+        tracing::info!(addr = %local_addr, "NFS server started");
+        Ok(Self {
+            local_addr,
+            shutdown,
+        })
+    }
+
+    /// Stops the server and closes its connections. Unmount its volumes first: a client waits for a server that is gone.
+    ///
+    /// # Errors
+    ///
+    /// Never fails; the result has the form of the other presenters' stop methods.
     pub fn stop(self) -> anyhow::Result<()> {
+        // The receiver is gone only when the server has already stopped.
         let _ = self.shutdown.send(());
         tracing::info!("NFS server stopped");
         Ok(())
     }
 }
 
-/// Main server loop — accept connections and handle RPC calls.
+/// A number that differs between runs of the server.
+fn instance() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(std::process::id())
+}
+
+#[derive(Debug)]
+struct Service {
+    v3: Option<(Arc<NfsContext>, NfsCacheMode)>,
+    v4: Nfs4Server,
+}
+
 async fn run_server(
     listener: TcpListener,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
-    ctx: Arc<NfsContext>,
-    state_mgr: Arc<StateManager>,
-    cache_mode: NfsCacheMode,
-) -> anyhow::Result<()> {
+    mut stopped: oneshot::Receiver<()>,
+    service: Arc<Service>,
+) {
+    // Dropping the set when the server stops ends the connections.
+    let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            result = listener.accept() => {
-                let (stream, addr) = result?;
-                let ctx = ctx.clone();
-                let state_mgr = state_mgr.clone();
-                tracing::debug!(peer = %addr, "NFS connection accepted");
-                tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, &ctx, &state_mgr, cache_mode).await {
-                        tracing::warn!(peer = %addr, error = %e, "connection error");
+            accepted = listener.accept() => match accepted {
+                Ok((stream, peer)) => {
+                    let service = Arc::clone(&service);
+                    connections.spawn(async move {
+                        if let Err(error) = handle_connection(stream, service).await {
+                            tracing::warn!(%peer, %error, "NFS connection failed");
+                        }
+                    });
+                }
+                Err(error) => {
+                    tracing::error!(%error, "NFS server cannot accept connections");
+                    return;
+                }
+            },
+            Some(_) = connections.join_next() => {}
+            _ = &mut stopped => return,
+        }
+    }
+}
+
+/// Answers the calls of a client, each as soon as its result is known: a reply names its call, so the order does not matter.
+async fn handle_connection(stream: TcpStream, service: Arc<Service>) -> anyhow::Result<()> {
+    stream.set_nodelay(true)?;
+    let (mut incoming, mut outgoing) = stream.into_split();
+    let (replies, mut ready) = mpsc::channel::<Option<Vec<u8>>>(CONCURRENT_CALLS);
+    let running = Arc::new(Semaphore::new(CONCURRENT_CALLS));
+
+    let read = async move {
+        while let Some(message) = read_record(&mut incoming, MAX_MESSAGE).await? {
+            let slot = Arc::clone(&running).acquire_owned().await?;
+            let (service, replies) = (Arc::clone(&service), replies.clone());
+            tokio::spawn(async move {
+                // The handlers block on the engine's futures, which only a thread outside the async pool may do.
+                let reply = tokio::task::spawn_blocking(move || service.answer(&message)).await;
+                match reply {
+                    Ok(reply) => {
+                        // The send fails only when the connection is gone, and its client with it.
+                        let _ = replies.send(reply).await;
                     }
-                });
+                    Err(error) => tracing::error!(%error, "NFS call failed"),
+                }
+                drop(slot);
+            });
+        }
+        anyhow::Ok(())
+    };
+    let write = async move {
+        while let Some(reply) = ready.recv().await {
+            // The peer of a message that is no call does not speak this protocol, and would wait for ever for a reply.
+            let reply = reply.ok_or_else(|| anyhow::anyhow!("malformed RPC message"))?;
+            outgoing.write_all(&record(&reply)).await?;
+        }
+        anyhow::Ok(())
+    };
+    // The writer ends when the reader has, and every call that the reader started has its reply.
+    tokio::try_join!(read, write)?;
+    Ok(())
+}
+
+impl Service {
+    /// The reply to an RPC message, or `None` for one that is no call.
+    fn answer(&self, message: &[u8]) -> Option<Vec<u8>> {
+        match Call::decode(message) {
+            Ok(call) => Some(call.reply(self.result(&call))),
+            Err(BadCall::Reply(reply)) => Some(reply),
+            Err(BadCall::Malformed) => None,
+        }
+    }
+
+    fn result(&self, call: &Call<'_>) -> Result<Vec<u8>, Refusal> {
+        let arguments = call.arguments;
+        match (call.program, call.version, &self.v3) {
+            (NFS_PROGRAM, NFS_V4, _) => match call.procedure {
+                NFSPROC4_NULL => Ok(Vec::new()),
+                NFSPROC4_COMPOUND => self
+                    .v4
+                    .compound(arguments, call.user)
+                    .map_err(|_| Refusal::GarbageArguments),
+                _ => Err(Refusal::ProcedureUnavailable),
+            },
+            (NFS_PROGRAM, NFS_V3, Some((context, cache_mode))) => Ok(procedures::handle_nfs_call(
+                call.procedure,
+                arguments,
+                context,
+                *cache_mode,
+            )),
+            (MOUNT_PROGRAM, MOUNT_V3, Some((context, _))) => {
+                Ok(mount::handle_mount_call(call.procedure, arguments, context))
             }
-            _ = &mut shutdown => {
-                tracing::info!("NFS server shutting down");
-                return Ok(());
-            }
+            (NFS_PROGRAM, _, v3) => Err(Refusal::VersionMismatch {
+                low: if v3.is_some() { NFS_V3 } else { NFS_V4 },
+                high: NFS_V4,
+            }),
+            (MOUNT_PROGRAM, _, Some(_)) => Err(Refusal::VersionMismatch {
+                low: MOUNT_V3,
+                high: MOUNT_V3,
+            }),
+            _ => Err(Refusal::ProgramUnavailable),
         }
     }
-}
-
-/// Handle a single NFS TCP connection.
-/// NFS over TCP uses a simple framing: 4-byte big-endian length prefix
-/// followed by the RPC message (which includes the RPC call header and
-/// then the NFS/Mount procedure arguments).
-async fn handle_connection(
-    mut stream: tokio::net::TcpStream,
-    ctx: &Arc<NfsContext>,
-    state_mgr: &Arc<StateManager>,
-    cache_mode: NfsCacheMode,
-) -> anyhow::Result<()> {
-    loop {
-        // Read length-prefixed RPC message.
-        let mut len_buf = [0u8; 4];
-        match stream.read_exact(&mut len_buf).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                // Client closed connection — normal.
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-        }
-
-        let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
-        if len > 1_048_576 {
-            anyhow::bail!("RPC message too large: {len} bytes");
-        }
-
-        let mut msg_buf = vec![0u8; len];
-        stream.read_exact(&mut msg_buf).await?;
-
-        // Parse and dispatch. The procedure handlers are synchronous and bridge
-        // into the async engine via `Handle::block_on` (both the read and write
-        // paths). `dispatch_rpc` runs here inside a `tokio::spawn`ed task on the
-        // multi-thread runtime, so calling `block_on` directly would panic
-        // ("Cannot block the current thread from within a runtime"). Wrapping the
-        // dispatch in `block_in_place` moves this worker thread out of the async
-        // pool for the duration of the call, making the nested `block_on` legal —
-        // the same guard the handler tests apply.
-        let reply =
-            tokio::task::block_in_place(|| dispatch_rpc(&msg_buf, ctx, state_mgr, cache_mode));
-
-        // Send length-prefixed reply.
-        let reply_len = u32::try_from(reply.len()).unwrap_or(u32::MAX);
-        stream.write_all(&reply_len.to_be_bytes()).await?;
-        stream.write_all(&reply).await?;
-        stream.flush().await?;
-    }
-}
-
-/// Dispatch an RPC call to the correct handler (`NFSv3`, `NFSv4`, or Mount).
-/// The input is the RPC call body (after the length prefix).
-/// Returns the complete RPC reply body (without length prefix).
-fn dispatch_rpc(
-    msg: &[u8],
-    ctx: &Arc<NfsContext>,
-    state_mgr: &Arc<StateManager>,
-    cache_mode: NfsCacheMode,
-) -> Vec<u8> {
-    // Parse RPC call header:
-    //   xid (u32) + call body (msg_type=0 + rpc_version + program + version + procedure + auth)
-    let Ok((xid, rest)) = decode_u32(msg) else {
-        return make_rpc_error(0, RPC_REPLY_DENIED);
-    };
-
-    // msg_type must be CALL (0).
-    let Ok((msg_type, rest)) = decode_u32(rest) else {
-        return make_rpc_error(xid, RPC_REPLY_DENIED);
-    };
-    if msg_type != RPC_MSG_CALL {
-        return make_rpc_error(xid, RPC_REPLY_DENIED);
-    }
-
-    // RPC version must be 2.
-    let Ok((rpc_version, rest)) = decode_u32(rest) else {
-        return make_rpc_error(xid, RPC_REPLY_DENIED);
-    };
-    if rpc_version != 2 {
-        return make_rpc_error(xid, RPC_REPLY_DENIED);
-    }
-
-    // Program and version.
-    let Ok((program, rest)) = decode_u32(rest) else {
-        return make_rpc_error(xid, RPC_REPLY_DENIED);
-    };
-    let Ok((version, rest)) = decode_u32(rest) else {
-        return make_rpc_error(xid, RPC_REPLY_DENIED);
-    };
-
-    // Procedure.
-    let Ok((procedure, rest)) = decode_u32(rest) else {
-        return make_rpc_error(xid, RPC_REPLY_DENIED);
-    };
-
-    // Skip auth (opaque_auth: flavor + body).
-    let Some((_, args_offset)) = skip_auth(rest) else {
-        return make_rpc_error(xid, RPC_REPLY_DENIED);
-    };
-
-    // args_offset is relative to `rest` (which starts after the procedure field).
-    // Convert to absolute offset within `msg`.
-    let abs_offset = msg.len() - rest.len() + args_offset;
-    let args = msg.get(abs_offset..).unwrap_or(&[]);
-
-    // Dispatch based on program and version.
-    let result = match (program, version) {
-        (NFS_PROGRAM, ver) if ver == NFS_V3 => {
-            procedures::handle_nfs_call(procedure, args, ctx, cache_mode)
-        }
-        (prog, ver) if prog == v4_xdr::NFS4_PROGRAM && ver == v4_xdr::NFS_V4 => {
-            handle_nfs4_call(procedure, args, ctx, state_mgr, cache_mode)
-        }
-        (MOUNT_PROGRAM, ver) if ver == MOUNT_V3 => mount::handle_mount_call(procedure, args, ctx),
-        _ => return make_rpc_error(xid, RPC_REPLY_DENIED),
-    };
-
-    // Build successful RPC reply.
-    let mut reply = Vec::new();
-    encode_u32(&mut reply, xid);
-    encode_u32(&mut reply, RPC_MSG_REPLY);
-    encode_u32(&mut reply, RPC_REPLY_ACCEPTED);
-    // verifier auth (AUTH_NONE).
-    encode_u32(&mut reply, RPC_AUTH_NONE);
-    encode_u32(&mut reply, 0); // empty auth body
-    encode_u32(&mut reply, RPC_ACCEPT_SUCCESS);
-    reply.extend_from_slice(&result);
-    reply
-}
-
-/// Handle an `NFSv4` procedure call.
-/// `NFSv4` has only two procedures: NULL (0) and COMPOUND (1).
-fn handle_nfs4_call(
-    proc: u32,
-    args: &[u8],
-    ctx: &Arc<NfsContext>,
-    state_mgr: &Arc<StateManager>,
-    cache_mode: NfsCacheMode,
-) -> Vec<u8> {
-    match proc {
-        v4_xdr::NFSPROC4_NULL => vec![],
-        v4_xdr::NFSPROC4_COMPOUND => compound::handle_compound(args, ctx, state_mgr, cache_mode),
-        _ => {
-            let mut r = Vec::new();
-            v4_xdr::encode_u32(&mut r, v4_xdr::NFS4ERR_INVAL);
-            r
-        }
-    }
-}
-
-/// Build an RPC error reply.
-fn make_rpc_error(xid: u32, reject_stat: u32) -> Vec<u8> {
-    let mut reply = Vec::new();
-    encode_u32(&mut reply, xid);
-    encode_u32(&mut reply, RPC_MSG_REPLY);
-    encode_u32(&mut reply, reject_stat);
-    // For rejected replies: RPC_MISMATCH or AUTH_ERROR.
-    // We use the minimal rejection.
-    encode_u32(&mut reply, 0); // mismatch low
-    encode_u32(&mut reply, 2); // mismatch high (supported version)
-    reply
-}
-
-/// Skip the RPC `opaque_auth` (flavor + length + body).
-/// Returns the rest of the message after auth and the absolute offset where args begin.
-fn skip_auth(data: &[u8]) -> Option<(&[u8], usize)> {
-    let (_flavor, rest) = decode_u32(data).ok()?;
-    let (body_len, rest) = decode_u32(rest).ok()?;
-    let body_len = usize::try_from(body_len).ok()?;
-    if rest.len() < body_len {
-        return None;
-    }
-    // Pad to 4-byte boundary.
-    let pad = (4 - (body_len % 4)) % 4;
-    let padded = body_len + pad;
-    let after_auth_rest = rest.get(padded.min(rest.len())..).unwrap_or(&[]);
-    let offset = data.len() - after_auth_rest.len();
-    Some((after_auth_rest, offset))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::context::NfsContext;
-    use super::super::xdr::{NFS3PROC_NULL, RPC_REPLY_ACCEPTED};
-    use super::{
-        NFS_PROGRAM, NFS_V3, NfsCacheMode, NfsServer, NfsServerConfig, RPC_ACCEPT_SUCCESS,
-        RPC_AUTH_NONE, RPC_MSG_CALL, RPC_MSG_REPLY, decode_u32, dispatch_rpc, encode_u32,
+    use super::super::xdr::{
+        RPC_ACCEPT_SUCCESS, RPC_AUTH_NONE, RPC_MSG_CALL, RPC_MSG_REPLY, decode_u32, encode_u32,
     };
+    use super::*;
     use cascade_engine::backend::NullBackend;
     use cascade_engine::vfs::VfsTree;
-    use std::sync::{Arc, RwLock};
-
-    #[test]
-    fn dispatch_null_procedure() {
-        let mut call = Vec::new();
-        encode_u32(&mut call, 1); // xid
-        encode_u32(&mut call, RPC_MSG_CALL);
-        encode_u32(&mut call, 2); // rpc version
-        encode_u32(&mut call, NFS_PROGRAM);
-        encode_u32(&mut call, NFS_V3);
-        encode_u32(&mut call, NFS3PROC_NULL);
-        // AUTH_NONE
-        encode_u32(&mut call, RPC_AUTH_NONE);
-        encode_u32(&mut call, 0);
-
-        let state_mgr = Arc::new(super::super::v4::state::StateManager::new());
-        let reply = dispatch_rpc(&call, &test_ctx(), &state_mgr, NfsCacheMode::Minimal);
-        let (xid, rest) = decode_u32(&reply).unwrap();
-        assert_eq!(xid, 1);
-        let (msg_type, rest) = decode_u32(rest).unwrap();
-        assert_eq!(msg_type, RPC_MSG_REPLY);
-        let (_accept_stat, _) = decode_u32(rest).unwrap();
-        // Skip verifier auth, then accept_stat.
-        // After msg_type we have: reply_stat + verifier_auth(flavor+len) + accept_stat
-        let (_, rest) = decode_u32(rest).unwrap(); // reply_stat
-        let (_, rest) = decode_u32(rest).unwrap(); // verifier flavor
-        let (_, rest) = decode_u32(rest).unwrap(); // verifier len
-        let (accept, _) = decode_u32(rest).unwrap();
-        assert_eq!(accept, RPC_ACCEPT_SUCCESS);
-    }
-
-    #[test]
-    fn dispatch_nfs4_null_procedure() {
-        use super::super::v4::xdr as v4_xdr;
-
-        let mut call = Vec::new();
-        encode_u32(&mut call, 42); // xid
-        encode_u32(&mut call, RPC_MSG_CALL);
-        encode_u32(&mut call, 2); // rpc version
-        encode_u32(&mut call, v4_xdr::NFS4_PROGRAM);
-        encode_u32(&mut call, v4_xdr::NFS_V4);
-        encode_u32(&mut call, v4_xdr::NFSPROC4_NULL);
-        // AUTH_NONE
-        encode_u32(&mut call, RPC_AUTH_NONE);
-        encode_u32(&mut call, 0);
-
-        let state_mgr = Arc::new(super::super::v4::state::StateManager::new());
-        let reply = dispatch_rpc(&call, &test_ctx(), &state_mgr, NfsCacheMode::Minimal);
-        let (xid, rest) = decode_u32(&reply).unwrap();
-        assert_eq!(xid, 42);
-        let (msg_type, _) = decode_u32(rest).unwrap();
-        assert_eq!(msg_type, RPC_MSG_REPLY);
-    }
-
-    #[test]
-    fn dispatch_nfs4_compound() {
-        use super::super::v4::xdr as v4_xdr;
-
-        // Build a COMPOUND with PUTROOTFH + GETFH.
-        let mut compound_args = Vec::new();
-        v4_xdr::encode_string(&mut compound_args, ""); // tag
-        v4_xdr::encode_u32(&mut compound_args, 0); // minorversion
-        v4_xdr::encode_u32(&mut compound_args, 2); // num ops
-        v4_xdr::encode_u32(&mut compound_args, v4_xdr::OP_PUTROOTFH);
-        v4_xdr::encode_u32(&mut compound_args, v4_xdr::OP_GETFH);
-
-        let mut call = Vec::new();
-        encode_u32(&mut call, 100); // xid
-        encode_u32(&mut call, RPC_MSG_CALL);
-        encode_u32(&mut call, 2); // rpc version
-        encode_u32(&mut call, v4_xdr::NFS4_PROGRAM);
-        encode_u32(&mut call, v4_xdr::NFS_V4);
-        encode_u32(&mut call, v4_xdr::NFSPROC4_COMPOUND);
-        // AUTH_NONE
-        encode_u32(&mut call, RPC_AUTH_NONE);
-        encode_u32(&mut call, 0);
-        call.extend_from_slice(&compound_args);
-
-        let state_mgr = Arc::new(super::super::v4::state::StateManager::new());
-        let reply = dispatch_rpc(&call, &test_ctx(), &state_mgr, NfsCacheMode::Minimal);
-
-        // Verify RPC reply header.
-        let (xid, rest) = decode_u32(&reply).unwrap();
-        assert_eq!(xid, 100);
-        let (msg_type, rest) = decode_u32(rest).unwrap();
-        assert_eq!(msg_type, RPC_MSG_REPLY);
-        // reply_stat
-        let (reply_stat, rest) = decode_u32(rest).unwrap();
-        assert_eq!(reply_stat, RPC_REPLY_ACCEPTED);
-        // verifier
-        let (_, rest) = decode_u32(rest).unwrap(); // flavor
-        let (_, rest) = decode_u32(rest).unwrap(); // len
-        let (accept, rest) = decode_u32(rest).unwrap();
-        assert_eq!(accept, RPC_ACCEPT_SUCCESS);
-
-        // Parse COMPOUND reply: status.
-        let (compound_status, _) = v4_xdr::decode_u32(rest).unwrap();
-        assert_eq!(compound_status, v4_xdr::NFS4_OK);
-    }
+    use std::sync::RwLock;
 
     #[tokio::test]
     async fn server_starts_and_stops() {
@@ -465,14 +295,13 @@ mod tests {
     /// Drive a real WRITE through the spawned server connection task, over TCP,
     /// rather than via `tokio::task::block_in_place` as the handler unit tests
     /// do. This locks in that the production dispatch path (`handle_connection` →
-    /// `dispatch_rpc` → `block_on`) does not panic ("Cannot block the current
+    /// `Service::answer` → `block_on`) does not panic ("Cannot block the current
     /// thread from within a runtime") the first time a client issues a write.
     #[tokio::test(flavor = "multi_thread")]
     async fn write_over_real_server_path_succeeds() {
         use super::super::xdr::{
             NFS3_OK, NFS3_UNSTABLE, NFS3PROC_WRITE, NfsFh3, encode_fh, encode_opaque, encode_u64,
         };
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         // Writable context backed by a real LocalBackend over a tempdir.
         let dir = tempfile::tempdir().unwrap();
@@ -513,7 +342,9 @@ mod tests {
         encode_u32(&mut call, NFS_V3);
         encode_u32(&mut call, NFS3PROC_WRITE);
         encode_u32(&mut call, RPC_AUTH_NONE);
-        encode_u32(&mut call, 0); // empty auth body
+        encode_u32(&mut call, 0); // empty credential
+        encode_u32(&mut call, RPC_AUTH_NONE);
+        encode_u32(&mut call, 0); // empty verifier
         // WRITE3args: file_fh + offset + count + stable + data.
         encode_fh(&mut call, &file_fh);
         encode_u64(&mut call, 0); // offset
@@ -521,19 +352,13 @@ mod tests {
         encode_u32(&mut call, NFS3_UNSTABLE); // stable
         encode_opaque(&mut call, payload);
 
-        // Length-prefixed frame.
-        let frame_len = u32::try_from(call.len()).unwrap();
-        stream.write_all(&frame_len.to_be_bytes()).await.unwrap();
-        stream.write_all(&call).await.unwrap();
-        stream.flush().await.unwrap();
+        stream.write_all(&record(&call)).await.unwrap();
 
-        // Read the length-prefixed reply — a panic in the task would instead
-        // close the connection and yield an EOF here.
-        let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf).await.unwrap();
-        let reply_len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap();
-        let mut reply = vec![0u8; reply_len];
-        stream.read_exact(&mut reply).await.unwrap();
+        // A panic in the call would leave it without a reply.
+        let reply = read_record(&mut stream, MAX_MESSAGE)
+            .await
+            .unwrap()
+            .unwrap();
 
         // RPC reply header: xid + msg_type + reply_stat + verifier(flavor+len) +
         // accept_stat, then the NFS WRITE3res status.

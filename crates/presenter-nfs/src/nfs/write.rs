@@ -19,7 +19,7 @@ use cascade_engine::commit::{Commit, CommitError, Precondition};
 use cascade_engine::content::Content;
 use cascade_engine::types::FileId;
 
-use super::context::NfsContext;
+use super::context::{NfsContext, tree_path};
 
 /// A write rejected before it reached a backend, or a categorised backend error.
 ///
@@ -49,7 +49,7 @@ impl WriteError {
     /// mapping a scope-policy refusal ([`CommitError`]) to
     /// [`Self::Forbidden`], inspecting the error chain for a disk-full `io::Error`, and finally
     /// falling back to a generic I/O failure.
-    fn from_backend(err: &anyhow::Error) -> Self {
+    pub(crate) fn from_backend(err: &anyhow::Error) -> Self {
         // A write the scope policy refused (a lease this node does not hold,
         // a rejected conflict, a volume scope) is a permission refusal to an
         // NFS client: NFS has no lock or precondition status for a WRITE.
@@ -134,20 +134,13 @@ fn join_child(parent: &str, name: &str) -> String {
 /// backend, cloning the `Arc` so the `VfsTree` read lock is released before any
 /// await — the same pattern the read path uses.
 ///
-/// The resolved path is made backend-relative by stripping any leading
-/// separator. A leading `/` would otherwise cause `Path::join` inside a
-/// path-based backend (e.g. the local backend's `upload`/`create_dir`) to
-/// discard the configured root and escape the export — the very traversal the
-/// write path must prevent. Stripping it here keeps every write contained.
-fn resolve(ctx: &NfsContext, path: &str) -> (Arc<dyn Backend>, std::path::PathBuf) {
+/// [`tree_path`] removes the leading separator, which would otherwise hide the prefix of a mounted backend, and make `Path::join` in a path-based backend discard the configured root and escape the export.
+pub(crate) fn resolve(ctx: &NfsContext, path: &str) -> (Arc<dyn Backend>, std::path::PathBuf) {
     let vfs = ctx
         .vfs()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (backend, relative) = vfs.resolve(Path::new(path));
-    let relative = relative
-        .strip_prefix("/")
-        .map_or_else(|_| relative.clone(), Path::to_path_buf);
+    let (backend, relative) = vfs.resolve(Path::new(tree_path(path)));
     (Arc::clone(backend), relative)
 }
 
@@ -187,22 +180,52 @@ pub fn write_file(
     data: &[u8],
 ) -> Result<u64, WriteError> {
     validate_vfs_path(path)?;
+    splice(ctx, path, offset, data, false)
+}
+
+/// As [`write_file`], but refuses with [`WriteError::NotFound`] to create the file.
+///
+/// # Errors
+///
+/// As [`write_file`].
+pub fn write_existing_file(
+    ctx: &NfsContext,
+    path: &str,
+    offset: u64,
+    data: &[u8],
+) -> Result<u64, WriteError> {
+    validate_vfs_path(path)?;
+    splice(ctx, path, offset, data, true)
+}
+
+fn splice(
+    ctx: &NfsContext,
+    path: &str,
+    offset: u64,
+    data: &[u8],
+    must_exist: bool,
+) -> Result<u64, WriteError> {
     let (backend, relative) = resolve(ctx, path);
     let off = usize::try_from(offset).map_err(|_| WriteError::Invalid)?;
 
-    block_on(rewrite(backend.as_ref(), &relative, false, |mut buf| {
-        if buf.len() < off {
-            buf.resize(off, 0);
-        }
-        let end = off.saturating_add(data.len());
-        if buf.len() < end {
-            buf.resize(end, 0);
-        }
-        buf.get_mut(off..end)
-            .ok_or(WriteError::Io)?
-            .copy_from_slice(data);
-        Ok(buf)
-    }))
+    block_on(rewrite(
+        backend.as_ref(),
+        &relative,
+        must_exist,
+        |mut buf| {
+            if buf.len() < off {
+                buf.resize(off, 0);
+            }
+            let end = off.saturating_add(data.len());
+            if buf.len() < end {
+                buf.resize(end, 0);
+            }
+            buf.get_mut(off..end)
+                .ok_or(WriteError::Io)?
+                .copy_from_slice(data);
+            Ok(buf)
+        },
+    ))
 }
 
 /// How many times a read-patch-store is retried when the file is committed

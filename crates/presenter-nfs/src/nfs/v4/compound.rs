@@ -1,1363 +1,1006 @@
-//! `NFSv4` COMPOUND procedure handler.
-//!
-//! Implements the COMPOUND procedure which chains multiple `NFSv4`
-//! operations into a single request. This is the core of `NFSv4` —
-//! unlike `NFSv3`'s individual procedures, `NFSv4` uses COMPOUND for
-//! everything.
+//! The COMPOUND procedure: a list of operations that the server runs in order until one fails.
 
-use super::state::StateManager;
-use super::xdr::{
-    self, ACCESS4_DELETE, ACCESS4_EXECUTE, ACCESS4_LOOKUP, ACCESS4_MODIFY, ACCESS4_READ,
-    FATTR4_FILEID, FATTR4_MODE, FATTR4_SIZE, FATTR4_TYPE, FILE_SYNC4, Fattr4, NF4DIR, NFS4_OK,
-    NFS4ERR_ACCES, NFS4ERR_BADHANDLE, NFS4ERR_EXIST, NFS4ERR_INVAL, NFS4ERR_IO, NFS4ERR_NOSPC,
-    NFS4ERR_NOTEMPTY, NFS4ERR_ROFS, NFS4ERR_STALE, NfsFh4, OP_ACCESS, OP_CLOSE, OP_COMMIT,
-    OP_CREATE, OP_GETATTR, OP_GETFH, OP_LINK, OP_LOCK, OP_LOCKT, OP_LOCKU, OP_LOOKUP, OP_LOOKUPP,
-    OP_OPEN, OP_PUTFH, OP_PUTROOTFH, OP_READ, OP_READDIR, OP_READLINK, OP_REMOVE, OP_RENAME,
-    OP_RESTOREFH, OP_SAVEFH, OP_SETATTR, OP_WRITE,
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use super::attr::{
+    FileView, MAX_IO, MAX_NAME, Ownership, Requested, needs_space, put_fattr, put_fattr_error,
+    read_fattr,
 };
-use crate::nfs::context::NfsContext;
-use crate::nfs::server::NfsCacheMode;
-use crate::nfs::write::{self, WriteError};
-use std::sync::Arc;
+use super::codec::{BadXdr, Reader, put_bitmap, put_bool, put_opaque, put_u32, put_u64};
+use super::handles::{FileId, FileTable, ROOT};
+#[allow(clippy::wildcard_imports)] // The module is the protocol's table of numbers.
+use super::proto::*;
+use super::state::{
+    Failure, Io, LockRequest, Outcome, Owner, Range, Replay, StateId, StateTable, Turn, valid_share,
+};
+use crate::nfs::volume::{
+    Attributes, Space, Stability, Volume, VolumeError, child_path, parent_path,
+};
 
-/// Map a [`WriteError`] to the appropriate `NFS4ERR_*` status code.
-const fn write_error_status(err: WriteError) -> u32 {
-    match err {
-        WriteError::Traversal | WriteError::Forbidden => NFS4ERR_ACCES,
-        WriteError::NotFound => NFS4ERR_STALE,
-        WriteError::Conflict => NFS4ERR_EXIST,
-        WriteError::Invalid => NFS4ERR_INVAL,
-        WriteError::NoSpace => NFS4ERR_NOSPC,
-        WriteError::Io => NFS4ERR_IO,
+impl From<BadXdr> for Failure {
+    fn from(BadXdr: BadXdr) -> Self {
+        NFS4ERR_BADXDR.into()
     }
 }
 
-/// Handle an `NFSv4` COMPOUND request.
-///
-/// The COMPOUND args are: tag (`utf8str_cs`) + minorversion + `argarray<nl_item>`.
-/// Each `nl_item` is: (opnum, `op_args`).
-///
-/// Returns the COMPOUND reply: status + tag + `data<nl_item>`.
-pub fn handle_compound(
-    args: &[u8],
-    ctx: &Arc<NfsContext>,
-    state_mgr: &Arc<StateManager>,
-    cache_mode: NfsCacheMode,
-) -> Vec<u8> {
-    let writes_permitted = cache_mode.writes_permitted();
-    let mut reply = Vec::new();
-
-    // Decode tag.
-    let Ok((tag_str, cursor)) = xdr::decode_string(args) else {
-        xdr::encode_u32(&mut reply, NFS4ERR_INVAL);
-        xdr::encode_u32(&mut reply, 0);
-        return reply;
-    };
-    let _ = tag_str;
-
-    // Decode minorversion.
-    let Ok((minor_version, cursor)) = xdr::decode_u32(cursor) else {
-        xdr::encode_u32(&mut reply, NFS4ERR_INVAL);
-        xdr::encode_u32(&mut reply, 0);
-        return reply;
-    };
-    let _ = minor_version;
-
-    // Decode number of operations.
-    let Ok((num_ops, mut cursor)) = xdr::decode_u32(cursor) else {
-        xdr::encode_u32(&mut reply, NFS4ERR_INVAL);
-        xdr::encode_u32(&mut reply, 0);
-        return reply;
-    };
-
-    // Current file handle state for this compound.
-    let mut current_fh: Option<NfsFh4> = None;
-    let mut saved_fh: Option<NfsFh4> = None;
-
-    // Reply header: status (placeholder), tag.
-    let status_offset = reply.len();
-    xdr::encode_u32(&mut reply, NFS4_OK);
-    xdr::encode_string(&mut reply, "");
-    xdr::encode_u32(&mut reply, num_ops);
-
-    let mut overall_status = NFS4_OK;
-
-    for _ in 0..num_ops {
-        let Ok((opnum, rest)) = xdr::decode_u32(cursor) else {
-            overall_status = NFS4ERR_INVAL;
-            break;
-        };
-        cursor = rest;
-
-        let op_reply = match opnum {
-            OP_PUTROOTFH => {
-                current_fh = Some(NfsFh4::root());
-                op_status_reply(NFS4_OK)
-            }
-            OP_PUTFH => {
-                let Ok((fh, rest)) = xdr::decode_fh4(cursor) else {
-                    overall_status = NFS4ERR_INVAL;
-                    break;
-                };
-                cursor = rest;
-                fh.to_path().map_or_else(
-                    || op_status_reply(NFS4ERR_BADHANDLE),
-                    |path| {
-                        let key = NfsContext::path_to_key(&path);
-                        if ctx.lookup_path(key).is_some() || path == "/" {
-                            current_fh = Some(fh);
-                        } else {
-                            ctx.register_path(&path);
-                            current_fh = Some(NfsFh4::from_path(&path));
-                        }
-                        op_status_reply(NFS4_OK)
-                    },
-                )
-            }
-            OP_GETFH => current_fh.as_ref().map_or_else(
-                || op_status_reply(NFS4ERR_BADHANDLE),
-                |fh| {
-                    let mut r = op_status_reply(NFS4_OK);
-                    xdr::encode_fh4(&mut r, fh);
-                    r
-                },
-            ),
-            OP_LOOKUP => {
-                let Ok((name_str, rest)) = xdr::decode_string(cursor) else {
-                    overall_status = NFS4ERR_INVAL;
-                    break;
-                };
-                cursor = rest;
-                match &current_fh {
-                    Some(dir_fh) => {
-                        let dir_path = dir_fh.to_path().unwrap_or_default();
-                        let child_path = if dir_path == "/" {
-                            format!("/{name_str}")
-                        } else {
-                            format!("{dir_path}/{name_str}")
-                        };
-                        ctx.register_path(&child_path);
-                        current_fh = Some(NfsFh4::from_path(&child_path));
-                        op_status_reply(NFS4_OK)
-                    }
-                    None => op_status_reply(NFS4ERR_BADHANDLE),
-                }
-            }
-            OP_LOOKUPP => match &current_fh {
-                Some(fh) => {
-                    let path = fh.to_path().unwrap_or_default();
-                    let parent = parent_path(&path);
-                    if parent != path {
-                        ctx.register_path(&parent);
-                        current_fh = Some(NfsFh4::from_path(&parent));
-                    }
-                    op_status_reply(NFS4_OK)
-                }
-                None => op_status_reply(NFS4ERR_BADHANDLE),
-            },
-            OP_GETATTR => {
-                let Ok((bitmap, rest)) = xdr::decode_attr_bitmap(cursor) else {
-                    overall_status = NFS4ERR_INVAL;
-                    break;
-                };
-                cursor = rest;
-                current_fh.as_ref().map_or_else(
-                    || op_status_reply(NFS4ERR_BADHANDLE),
-                    |fh| {
-                        let path = fh.to_path().unwrap_or_default();
-                        let is_dir = path.ends_with('/') || path == "/" || path.is_empty();
-                        let size = if is_dir {
-                            0
-                        } else {
-                            file_size_sync(ctx, &path)
-                        };
-                        let attr = xdr::make_fattr4_with_size(&path, is_dir, size);
-                        let mut r = op_status_reply(NFS4_OK);
-                        xdr::encode_fattr4(&mut r, &bitmap, &attr);
-                        r
-                    },
-                )
-            }
-            OP_ACCESS => {
-                let Ok((_requested, rest)) = xdr::decode_u32(cursor) else {
-                    overall_status = NFS4ERR_INVAL;
-                    break;
-                };
-                cursor = rest;
-                current_fh.as_ref().map_or_else(
-                    || op_status_reply(NFS4ERR_BADHANDLE),
-                    |fh| {
-                        let path = fh.to_path().unwrap_or_default();
-                        let is_dir = path == "/" || path.ends_with('/');
-                        let supported = if is_dir {
-                            ACCESS4_READ | ACCESS4_LOOKUP | ACCESS4_DELETE
-                        } else {
-                            ACCESS4_READ | ACCESS4_MODIFY | ACCESS4_EXECUTE
-                        };
-                        let mut r = op_status_reply(NFS4_OK);
-                        xdr::encode_u32(&mut r, supported);
-                        xdr::encode_u32(&mut r, supported);
-                        r
-                    },
-                )
-            }
-            OP_READDIR => handle_readdir(&mut cursor, ctx, current_fh.as_ref()),
-            OP_READ => handle_read(&mut cursor, ctx, current_fh.as_ref()),
-            OP_WRITE => handle_write(&mut cursor, ctx, current_fh.as_ref(), writes_permitted),
-            OP_OPEN => handle_open(&mut cursor, ctx, state_mgr, current_fh.as_ref()),
-            OP_CLOSE => handle_close(&mut cursor, state_mgr),
-            OP_CREATE => handle_create(&mut cursor, ctx, current_fh.as_ref(), writes_permitted),
-            OP_REMOVE => handle_remove(&mut cursor, ctx, current_fh.as_ref(), writes_permitted),
-            OP_RENAME => handle_rename(
-                &mut cursor,
-                ctx,
-                current_fh.as_ref(),
-                saved_fh.as_ref(),
-                writes_permitted,
-            ),
-            OP_SAVEFH => {
-                saved_fh.clone_from(&current_fh);
-                op_status_reply(NFS4_OK)
-            }
-            OP_RESTOREFH => {
-                current_fh.clone_from(&saved_fh);
-                op_status_reply(NFS4_OK)
-            }
-            OP_COMMIT => op_status_reply(NFS4_OK),
-            OP_SETATTR => handle_setattr(&mut cursor, ctx, current_fh.as_ref(), writes_permitted),
-            OP_READLINK | OP_LOCK | OP_LOCKT | OP_LOCKU => op_status_reply(NFS4ERR_INVAL),
-            OP_LINK => op_status_reply(if writes_permitted {
-                NFS4ERR_INVAL
-            } else {
-                NFS4ERR_ROFS
-            }),
-            _ => {
-                overall_status = NFS4ERR_INVAL;
-                break;
-            }
-        };
-
-        reply.extend_from_slice(&op_reply);
-
-        // Check the op status (first 4 bytes of op_reply).
-        let op_status: [u8; 4] = op_reply
-            .get(0..4)
-            .map_or([0, 0, 0, 0], |s| s.try_into().unwrap_or([0u8; 4]));
-        let op_status = u32::from_be_bytes(op_status);
-
-        if op_status != NFS4_OK {
-            overall_status = op_status;
-            break;
+impl From<VolumeError> for Failure {
+    fn from(error: VolumeError) -> Self {
+        match error {
+            VolumeError::NotFound => NFS4ERR_NOENT,
+            VolumeError::Exists => NFS4ERR_EXIST,
+            VolumeError::NotDirectory => NFS4ERR_NOTDIR,
+            VolumeError::IsDirectory => NFS4ERR_ISDIR,
+            VolumeError::NotEmpty => NFS4ERR_NOTEMPTY,
+            VolumeError::Invalid => NFS4ERR_INVAL,
+            VolumeError::Forbidden => NFS4ERR_ACCESS,
+            VolumeError::ReadOnly => NFS4ERR_ROFS,
+            VolumeError::NoSpace => NFS4ERR_NOSPC,
+            VolumeError::Io => NFS4ERR_IO,
         }
+        .into()
     }
-
-    // Patch the overall status in the reply.
-    let status_bytes = overall_status.to_be_bytes();
-    if let Some(slot) = reply.get_mut(status_offset..status_offset + 4) {
-        slot.copy_from_slice(&status_bytes);
-    }
-
-    reply
 }
 
-/// Handle READDIR operation.
-fn handle_readdir(cursor: &mut &[u8], ctx: &NfsContext, current_fh: Option<&NfsFh4>) -> Vec<u8> {
-    let Ok((cookie, rest)) = xdr::decode_u64(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((_verifier, rest)) = xdr::decode_u64(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((_dircount, rest)) = xdr::decode_u32(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((_maxcount, rest)) = xdr::decode_u32(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((_bitmap, rest)) = xdr::decode_attr_bitmap(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    current_fh.map_or_else(
-        || op_status_reply(NFS4ERR_BADHANDLE),
-        |fh| {
-            let dir_path = fh.to_path().unwrap_or_default();
-            let Ok(entries) = ctx.list_dir_sync(&dir_path) else {
-                return op_status_reply(NFS4ERR_IO);
-            };
-
-            let mut reply = op_status_reply(NFS4_OK);
-            xdr::encode_u64(&mut reply, 0); // cookieverf
-
-            for (i, entry) in entries.iter().enumerate() {
-                let entry_cookie = u64::try_from(i).unwrap_or(u64::MAX) + 3;
-                if entry_cookie <= cookie {
-                    continue;
-                }
-
-                let child_path = if dir_path == "/" {
-                    format!("/{}", entry.name)
-                } else {
-                    format!("{}/{}", dir_path, entry.name)
-                };
-                ctx.register_path(&child_path);
-
-                xdr::encode_bool(&mut reply, true); // value follows
-                xdr::encode_string(&mut reply, &entry.name);
-                xdr::encode_u64(&mut reply, entry_cookie);
-
-                let entry_attr = make_attributes(&child_path, entry.is_dir);
-                let attr_bitmap = vec![FATTR4_TYPE, FATTR4_SIZE, FATTR4_FILEID, FATTR4_MODE];
-                xdr::encode_fattr4(&mut reply, &attr_bitmap, &entry_attr);
-            }
-
-            xdr::encode_bool(&mut reply, false); // no more entries
-            xdr::encode_bool(&mut reply, true); // EOF
-
-            reply
-        },
-    )
-}
-
-/// Handle READ operation.
-fn handle_read(cursor: &mut &[u8], ctx: &NfsContext, current_fh: Option<&NfsFh4>) -> Vec<u8> {
-    let Ok((_stateid, rest)) = xdr::decode_stateid(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((offset, rest)) = xdr::decode_u64(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((count, rest)) = xdr::decode_u32(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    current_fh.map_or_else(
-        || op_status_reply(NFS4ERR_BADHANDLE),
-        |fh| {
-            let path = fh.to_path().unwrap_or_default();
-            let Ok(data) = fetch_file_data_sync(ctx, &path, offset, count) else {
-                return op_status_reply(NFS4ERR_IO);
-            };
-
-            let eof = data.is_empty();
-            let mut reply = op_status_reply(NFS4_OK);
-            xdr::encode_bool(&mut reply, eof);
-            xdr::encode_opaque(&mut reply, &data);
-            reply
-        },
-    )
-}
-
-/// Handle WRITE operation (RFC 7530 §16.36).
-///
-/// Args: `stateid` + `offset (uint64)` + `stable (uint32)` + `data (opaque<>)`.
-/// On a read-only export it returns `NFS4ERR_ROFS`; otherwise it writes through
-/// the shared engine path and replies `count` + `committed` + `writeverf`.
-fn handle_write(
-    cursor: &mut &[u8],
-    ctx: &NfsContext,
-    current_fh: Option<&NfsFh4>,
-    writes_permitted: bool,
-) -> Vec<u8> {
-    let Ok((_stateid, rest)) = xdr::decode_stateid(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    let Ok((offset, rest)) = xdr::decode_u64(rest) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    let Ok((_stable, rest)) = xdr::decode_u32(rest) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    let Ok((data, rest)) = xdr::decode_opaque(rest) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    if !writes_permitted {
-        return op_status_reply(NFS4ERR_ROFS);
-    }
-
-    current_fh.map_or_else(
-        || op_status_reply(NFS4ERR_BADHANDLE),
-        |fh| {
-            let path = fh.to_path().unwrap_or_default();
-            match write::write_file(ctx, &path, offset, data) {
-                Ok(_new_size) => {
-                    let written = u32::try_from(data.len()).unwrap_or(u32::MAX);
-                    let mut r = op_status_reply(NFS4_OK);
-                    xdr::encode_u32(&mut r, written); // count
-                    xdr::encode_u32(&mut r, FILE_SYNC4); // committed
-                    xdr::encode_u64(&mut r, 0); // writeverf
-                    r
-                }
-                Err(e) => op_status_reply(write_error_status(e)),
-            }
-        },
-    )
-}
-
-/// Handle OPEN operation (minimal — creates state but no real file I/O).
-fn handle_open(
-    cursor: &mut &[u8],
-    ctx: &NfsContext,
-    state_mgr: &Arc<StateManager>,
-    current_fh: Option<&NfsFh4>,
-) -> Vec<u8> {
-    let Ok((_seqid, rest)) = xdr::decode_u32(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((share_access, rest)) = xdr::decode_u32(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((_share_deny, rest)) = xdr::decode_u32(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((_clientid, rest)) = xdr::decode_u64(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((_owner, rest)) = xdr::decode_opaque(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((create_mode, rest)) = xdr::decode_u32(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    if create_mode == 0 || create_mode == 1 {
-        if let Ok((_, rest)) = xdr::decode_attr_bitmap(cursor) {
-            *cursor = rest;
-        }
-    } else if let Ok((_, rest)) = xdr::decode_u64(cursor) {
-        // EXCLUSIVE: createverf (uint64).
-        *cursor = rest;
-    }
-
-    let Ok((claim_type, rest)) = xdr::decode_u32(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let file_name = if claim_type == 0 {
-        let Ok((name, rest)) = xdr::decode_string(cursor) else {
-            return op_status_reply(NFS4ERR_INVAL);
-        };
-        *cursor = rest;
-        name
+/// [`VolumeError::NotFound`] for a file that a handle names means that the handle is stale.
+fn stale(error: VolumeError) -> Failure {
+    if error == VolumeError::NotFound {
+        NFS4ERR_STALE.into()
     } else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-
-    current_fh.map_or_else(
-        || op_status_reply(NFS4ERR_BADHANDLE),
-        |dir_fh| {
-            let dir_path = dir_fh.to_path().unwrap_or_default();
-            let file_path = if dir_path == "/" {
-                format!("/{file_name}")
-            } else {
-                format!("{dir_path}/{file_name}")
-            };
-
-            ctx.register_path(&file_path);
-
-            let sid = state_mgr.create_open(&file_path, share_access);
-            let _file_attr = make_attributes(&file_path, false);
-
-            let mut reply = op_status_reply(NFS4_OK);
-            xdr::encode_stateid(&mut reply, &sid);
-            // cinfo (change_info): atomic, before, after.
-            xdr::encode_bool(&mut reply, true);
-            xdr::encode_u64(&mut reply, 0);
-            xdr::encode_u64(&mut reply, 1);
-            // delegation: NONE.
-            xdr::encode_u32(&mut reply, 0);
-            // attrset: empty bitmap.
-            xdr::encode_attr_bitmap(&mut reply, &[]);
-            reply
-        },
-    )
-}
-
-/// Handle CLOSE operation.
-fn handle_close(cursor: &mut &[u8], state_mgr: &Arc<StateManager>) -> Vec<u8> {
-    let Ok((_seqid, rest)) = xdr::decode_u32(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((sid, rest)) = xdr::decode_stateid(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    state_mgr.close_open(&sid);
-    let mut reply = op_status_reply(NFS4_OK);
-    xdr::encode_stateid(&mut reply, &sid);
-    reply
-}
-
-/// Handle CREATE operation (RFC 7530 §16.4).
-///
-/// `NFSv4` CREATE makes non-regular objects (directories, symlinks, …); regular
-/// files are created via OPEN. Cascade supports directory creation here.
-///
-/// Args: `objtype (createtype4)` + `objname` + `createattrs (fattr4)`. For a
-/// directory the object type carries no extra union arm. On success the reply
-/// is `cinfo (change_info4)` + `attrset (bitmap4)`; the new directory becomes
-/// the current file handle.
-fn handle_create(
-    cursor: &mut &[u8],
-    ctx: &NfsContext,
-    current_fh: Option<&NfsFh4>,
-    writes_permitted: bool,
-) -> Vec<u8> {
-    let Ok((obj_type, rest)) = xdr::decode_u32(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((name, rest)) = xdr::decode_string(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    if let Ok((_, rest)) = xdr::decode_attr_bitmap(cursor) {
-        *cursor = rest;
-    }
-
-    if !writes_permitted {
-        return op_status_reply(NFS4ERR_ROFS);
-    }
-
-    // Only NF4DIR is supported; other object types (symlink, device, …) are not
-    // modelled by the backends.
-    if obj_type != NF4DIR {
-        return op_status_reply(NFS4ERR_INVAL);
-    }
-
-    current_fh.map_or_else(
-        || op_status_reply(NFS4ERR_BADHANDLE),
-        |dir_fh| {
-            let parent_path = dir_fh.to_path().unwrap_or_default();
-            match write::make_dir(ctx, &parent_path, &name) {
-                Ok(_child_path) => {
-                    let mut r = op_status_reply(NFS4_OK);
-                    // cinfo (change_info4): atomic, before, after.
-                    xdr::encode_bool(&mut r, true);
-                    xdr::encode_u64(&mut r, 0);
-                    xdr::encode_u64(&mut r, 1);
-                    // attrset: empty bitmap.
-                    xdr::encode_attr_bitmap(&mut r, &[]);
-                    r
-                }
-                Err(e) => op_status_reply(write_error_status(e)),
-            }
-        },
-    )
-}
-
-/// Handle REMOVE operation (RFC 7530 §16.25).
-///
-/// Args: `target (component4)`. The target is removed from the directory named
-/// by the current file handle. On success the reply is `cinfo (change_info4)`.
-fn handle_remove(
-    cursor: &mut &[u8],
-    ctx: &NfsContext,
-    current_fh: Option<&NfsFh4>,
-    writes_permitted: bool,
-) -> Vec<u8> {
-    let Ok((name, rest)) = xdr::decode_string(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    if !writes_permitted {
-        return op_status_reply(NFS4ERR_ROFS);
-    }
-
-    current_fh.map_or_else(
-        || op_status_reply(NFS4ERR_BADHANDLE),
-        |dir_fh| {
-            let parent_path = dir_fh.to_path().unwrap_or_default();
-            match write::remove_any(ctx, &parent_path, &name) {
-                Ok(child_path) => {
-                    ctx.remove_path(NfsContext::path_to_key(&child_path));
-                    let mut r = op_status_reply(NFS4_OK);
-                    // cinfo (change_info4): atomic, before, after.
-                    xdr::encode_bool(&mut r, true);
-                    xdr::encode_u64(&mut r, 0);
-                    xdr::encode_u64(&mut r, 1);
-                    r
-                }
-                Err(e) => {
-                    let status = match e {
-                        WriteError::Conflict => NFS4ERR_NOTEMPTY,
-                        other => write_error_status(other),
-                    };
-                    op_status_reply(status)
-                }
-            }
-        },
-    )
-}
-
-/// Handle RENAME operation (RFC 7530 §16.26).
-///
-/// Args: `oldname (component4)` + `newname (component4)`. The source directory
-/// is the saved file handle; the destination directory is the current file
-/// handle. On success the reply is `source_cinfo` + `target_cinfo`.
-fn handle_rename(
-    cursor: &mut &[u8],
-    ctx: &NfsContext,
-    current_fh: Option<&NfsFh4>,
-    saved_fh: Option<&NfsFh4>,
-    writes_permitted: bool,
-) -> Vec<u8> {
-    let Ok((oldname, rest)) = xdr::decode_string(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((newname, rest)) = xdr::decode_string(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    if !writes_permitted {
-        return op_status_reply(NFS4ERR_ROFS);
-    }
-
-    let (Some(src_fh), Some(dst_fh)) = (saved_fh, current_fh) else {
-        return op_status_reply(NFS4ERR_BADHANDLE);
-    };
-    let from_parent = src_fh.to_path().unwrap_or_default();
-    let to_parent = dst_fh.to_path().unwrap_or_default();
-
-    match write::rename_entry(ctx, &from_parent, &oldname, &to_parent, &newname) {
-        Ok((src_path, _dst_path)) => {
-            ctx.remove_path(NfsContext::path_to_key(&src_path));
-            let mut r = op_status_reply(NFS4_OK);
-            // source_cinfo.
-            xdr::encode_bool(&mut r, true);
-            xdr::encode_u64(&mut r, 0);
-            xdr::encode_u64(&mut r, 1);
-            // target_cinfo.
-            xdr::encode_bool(&mut r, true);
-            xdr::encode_u64(&mut r, 0);
-            xdr::encode_u64(&mut r, 1);
-            r
-        }
-        Err(e) => op_status_reply(write_error_status(e)),
+        error.into()
     }
 }
 
-/// Handle SETATTR operation (RFC 7530 §16.32).
-///
-/// Args: `stateid` + `obj_attributes (fattr4)`. The only mutation Cascade
-/// honours is a `size` change (truncate / extend); other attribute changes are
-/// accepted as no-ops. On success the reply is `attrsset (bitmap4)`.
-fn handle_setattr(
-    cursor: &mut &[u8],
-    ctx: &NfsContext,
-    current_fh: Option<&NfsFh4>,
-    writes_permitted: bool,
-) -> Vec<u8> {
-    let Ok((_stateid, rest)) = xdr::decode_stateid(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = rest;
-
-    let Ok((bitmap, rest)) = xdr::decode_attr_bitmap(cursor) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-
-    // The attribute values follow the bitmap directly, in ascending
-    // attribute-number order — matching this codebase's `encode_fattr4`, which
-    // does not wrap the values in an `opaque<>`. Consume the whole values blob
-    // (not just the size) so the next operation in the COMPOUND stays framed
-    // even when the client sets multiple attributes (e.g. size + mtime).
-    let Ok((new_size, after_values)) = xdr::decode_setattr_values(&bitmap, rest) else {
-        return op_status_reply(NFS4ERR_INVAL);
-    };
-    *cursor = after_values;
-
-    if !writes_permitted {
-        return op_status_reply(NFS4ERR_ROFS);
-    }
-
-    current_fh.map_or_else(
-        || op_status_reply(NFS4ERR_BADHANDLE),
-        |fh| {
-            let path = fh.to_path().unwrap_or_default();
-            new_size.map_or_else(
-                || {
-                    let mut r = op_status_reply(NFS4_OK);
-                    xdr::encode_attr_bitmap(&mut r, &[]);
-                    r
-                },
-                |size| match write::truncate_file(ctx, &path, size) {
-                    Ok(()) => {
-                        let mut r = op_status_reply(NFS4_OK);
-                        xdr::encode_attr_bitmap(&mut r, &[FATTR4_SIZE]);
-                        r
-                    }
-                    Err(e) => op_status_reply(write_error_status(e)),
-                },
-            )
-        },
-    )
+/// An `NFSv4.0` server for one volume.
+#[derive(Debug)]
+pub struct Nfs4Server {
+    volume: Arc<dyn Volume>,
+    owner: Ownership,
+    /// Tells a client that the server restarted and lost its unstable writes.
+    write_verifier: [u8; 8],
+    files: Mutex<FileTable>,
+    /// Locked before `files` by an operation that needs both.
+    state: Mutex<StateTable>,
 }
 
-/// Build attributes for a path.
-fn make_attributes(path: &str, is_dir: bool) -> Fattr4 {
-    super::xdr::make_fattr4(path, is_dir)
+/// The filehandles of one COMPOUND.
+#[derive(Debug, Default)]
+struct Session {
+    current: Option<FileId>,
+    saved: Option<FileId>,
+    principal: Option<u32>,
 }
 
-/// Build a minimal operation status reply.
-fn op_status_reply(status: u32) -> Vec<u8> {
-    let mut r = Vec::with_capacity(4);
-    xdr::encode_u32(&mut r, status);
-    r
-}
-
-/// Compute the parent path of a VFS path.
-#[allow(clippy::string_slice)] // VFS paths are ASCII-safe; rfind('/') returns byte boundaries
-fn parent_path(path: &str) -> String {
-    if path == "/" || path.is_empty() {
-        return "/".to_string();
-    }
-    let trimmed = path.trim_end_matches('/');
-    match trimmed.rfind('/') {
-        Some(0) | None => "/".to_string(),
-        Some(idx) => trimmed[..idx].to_string(),
+impl Session {
+    fn current(&self) -> Result<FileId, u32> {
+        self.current.ok_or(NFS4ERR_NOFILEHANDLE)
     }
 }
 
-/// Fetch the current size of a file via the backend, returning 0 when the file
-/// is absent or its size is unknown.
-fn file_size_sync(ctx: &NfsContext, path: &str) -> u64 {
-    ctx.metadata_sync(path)
-        .ok()
-        .and_then(|entry| entry.size)
-        .unwrap_or(0)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic in one operation leaves the tables usable: no operation holds a lock over a partial change.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Synchronously fetch file data from the VFS backend.
-fn fetch_file_data_sync(
-    ctx: &NfsContext,
-    path: &str,
-    offset: u64,
-    max_count: u32,
-) -> anyhow::Result<Vec<u8>> {
-    let rt = tokio::runtime::Handle::current();
-    rt.block_on(async {
-        let (backend, relative) = {
-            let vfs = ctx
-                .vfs()
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (backend, relative) = vfs.resolve(std::path::Path::new(path));
-            let result = (Arc::clone(backend), relative);
-            drop(vfs);
-            result
-        };
-        let entry = backend.metadata(&relative).await?;
-        let buf = backend.download(&entry).await?;
+fn name<'a>(args: &mut Reader<'a>) -> Outcome<&'a str> {
+    let name = std::str::from_utf8(args.opaque()?).map_err(|_| Failure::from(NFS4ERR_INVAL))?;
+    match name {
+        "" => Err(NFS4ERR_INVAL.into()),
+        "." | ".." => Err(NFS4ERR_BADNAME.into()),
+        _ if name.contains(['/', '\0']) => Err(NFS4ERR_BADNAME.into()),
+        _ if name.len() > MAX_NAME => Err(NFS4ERR_NAMETOOLONG.into()),
+        _ => Ok(name),
+    }
+}
 
-        let off = usize::try_from(offset).unwrap_or(usize::MAX);
-        if off >= buf.len() {
-            return Ok(Vec::new());
-        }
-        let remaining = buf
-            .get(off..)
-            .ok_or_else(|| anyhow::anyhow!("offset out of bounds"))?;
-        let max = usize::try_from(max_count).unwrap_or(usize::MAX);
-        let end = max.min(remaining.len());
-        Ok(remaining
-            .get(..end)
-            .ok_or_else(|| anyhow::anyhow!("slice out of bounds"))?
-            .to_vec())
+fn owner(args: &mut Reader<'_>) -> Result<Owner, BadXdr> {
+    Ok(Owner {
+        client: args.u64()?,
+        name: args.opaque()?.to_vec(),
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::nfs::context::NfsContext;
-    use cascade_engine::backend::NullBackend;
-    use cascade_engine::vfs::VfsTree;
-    use std::sync::RwLock;
-
-    fn test_ctx() -> (Arc<NfsContext>, Arc<StateManager>) {
-        let vfs = Arc::new(RwLock::new(VfsTree::new(Arc::new(NullBackend::new(
-            "test",
-        )))));
-        let ctx = Arc::new(NfsContext::new(vfs));
-        ctx.register_path("/");
-        let state_mgr = Arc::new(StateManager::new());
-        (ctx, state_mgr)
-    }
-
-    fn build_compound(ops: &[(u32, &[u8])]) -> Vec<u8> {
-        let mut buf = Vec::new();
-        xdr::encode_string(&mut buf, ""); // tag
-        xdr::encode_u32(&mut buf, 0); // minorversion
-        xdr::encode_u32(&mut buf, u32::try_from(ops.len()).unwrap_or(0));
-        for &(opnum, args) in ops {
-            xdr::encode_u32(&mut buf, opnum);
-            buf.extend_from_slice(args);
-        }
-        buf
-    }
-
-    #[test]
-    fn compound_putrootfh_getfh() {
-        let (ctx, state_mgr) = test_ctx();
-        let args = build_compound(&[(OP_PUTROOTFH, &[]), (OP_GETFH, &[])]);
-        let reply = handle_compound(&args, &ctx, &state_mgr, NfsCacheMode::Minimal);
-        let (status, _) = xdr::decode_u32(&reply).unwrap();
-        assert_eq!(status, NFS4_OK);
-    }
-
-    #[test]
-    fn compound_putrootfh_getattr() {
-        let (ctx, state_mgr) = test_ctx();
-        let mut bitmap_args = Vec::new();
-        xdr::encode_attr_bitmap(&mut bitmap_args, &[FATTR4_TYPE, FATTR4_SIZE]);
-
-        let args = build_compound(&[(OP_PUTROOTFH, &[]), (OP_GETATTR, &bitmap_args)]);
-        let reply = handle_compound(&args, &ctx, &state_mgr, NfsCacheMode::Minimal);
-        let (status, _) = xdr::decode_u32(&reply).unwrap();
-        assert_eq!(status, NFS4_OK);
-    }
-
-    #[test]
-    fn compound_lookup() {
-        let (ctx, state_mgr) = test_ctx();
-        let mut lookup_args = Vec::new();
-        xdr::encode_string(&mut lookup_args, "Documents");
-
-        let args = build_compound(&[
-            (OP_PUTROOTFH, &[]),
-            (OP_LOOKUP, &lookup_args),
-            (OP_GETFH, &[]),
-        ]);
-        let reply = handle_compound(&args, &ctx, &state_mgr, NfsCacheMode::Minimal);
-        let (status, _) = xdr::decode_u32(&reply).unwrap();
-        assert_eq!(status, NFS4_OK);
-    }
-
-    #[test]
-    fn compound_getfh_without_putfh_fails() {
-        let (ctx, state_mgr) = test_ctx();
-        let args = build_compound(&[(OP_GETFH, &[])]);
-        let reply = handle_compound(&args, &ctx, &state_mgr, NfsCacheMode::Minimal);
-        let (status, _) = xdr::decode_u32(&reply).unwrap();
-        assert_eq!(status, NFS4ERR_BADHANDLE);
-    }
-
-    #[test]
-    fn compound_access() {
-        let (ctx, state_mgr) = test_ctx();
-        let mut access_args = Vec::new();
-        xdr::encode_u32(&mut access_args, ACCESS4_READ | ACCESS4_LOOKUP);
-
-        let args = build_compound(&[(OP_PUTROOTFH, &[]), (OP_ACCESS, &access_args)]);
-        let reply = handle_compound(&args, &ctx, &state_mgr, NfsCacheMode::Minimal);
-        let (status, _) = xdr::decode_u32(&reply).unwrap();
-        assert_eq!(status, NFS4_OK);
-    }
-
-    #[test]
-    fn compound_savefh_restorefh() {
-        let (ctx, state_mgr) = test_ctx();
-        let mut lookup_args = Vec::new();
-        xdr::encode_string(&mut lookup_args, "Documents");
-
-        let args = build_compound(&[
-            (OP_PUTROOTFH, &[]),
-            (OP_SAVEFH, &[]),
-            (OP_LOOKUP, &lookup_args),
-            (OP_RESTOREFH, &[]),
-            (OP_GETFH, &[]),
-        ]);
-        let reply = handle_compound(&args, &ctx, &state_mgr, NfsCacheMode::Minimal);
-        let (status, _) = xdr::decode_u32(&reply).unwrap();
-        assert_eq!(status, NFS4_OK);
-    }
-
-    fn write_compound_args() -> Vec<u8> {
-        let mut write_args = Vec::new();
-        xdr::encode_stateid(&mut write_args, &super::super::xdr::StateId::zero());
-        xdr::encode_u64(&mut write_args, 0);
-        xdr::encode_u32(&mut write_args, 0);
-        xdr::encode_opaque(&mut write_args, b"test");
-        build_compound(&[(OP_PUTROOTFH, &[]), (OP_WRITE, &write_args)])
-    }
-
-    #[test]
-    fn write_on_read_only_export_returns_rofs() {
-        let (ctx, state_mgr) = test_ctx();
-        let args = write_compound_args();
-        let reply = handle_compound(&args, &ctx, &state_mgr, NfsCacheMode::Off);
-        let (status, _) = xdr::decode_u32(&reply).unwrap();
-        assert_eq!(status, NFS4ERR_ROFS);
-    }
-
-    #[test]
-    fn compound_close() {
-        let (ctx, state_mgr) = test_ctx();
-        let sid = state_mgr.create_open("/test.txt", 1);
-
-        let mut close_args = Vec::new();
-        xdr::encode_u32(&mut close_args, 0); // seqid
-        xdr::encode_stateid(&mut close_args, &sid);
-
-        let args = build_compound(&[(OP_PUTROOTFH, &[]), (OP_CLOSE, &close_args)]);
-        let reply = handle_compound(&args, &ctx, &state_mgr, NfsCacheMode::Minimal);
-        let (status, _) = xdr::decode_u32(&reply).unwrap();
-        assert_eq!(status, NFS4_OK);
-
-        assert!(state_mgr.lookup_open(&sid).is_none());
-    }
-
-    #[test]
-    fn compound_lookupp() {
-        let (ctx, state_mgr) = test_ctx();
-        let mut lookup_args = Vec::new();
-        xdr::encode_string(&mut lookup_args, "Documents");
-
-        let args = build_compound(&[
-            (OP_PUTROOTFH, &[]),
-            (OP_LOOKUP, &lookup_args),
-            (OP_LOOKUPP, &[]),
-            (OP_GETFH, &[]),
-        ]);
-        let reply = handle_compound(&args, &ctx, &state_mgr, NfsCacheMode::Minimal);
-        let (status, _) = xdr::decode_u32(&reply).unwrap();
-        assert_eq!(status, NFS4_OK);
-    }
-
-    #[test]
-    fn parent_path_calculation() {
-        assert_eq!(parent_path("/"), "/");
-        assert_eq!(parent_path("/Documents"), "/");
-        assert_eq!(parent_path("/Documents/Reports"), "/Documents");
-        assert_eq!(parent_path("/a/b/c"), "/a/b");
+fn lock_type(args: &mut Reader<'_>) -> Outcome<bool> {
+    match args.u32()? {
+        // A lock that waits is one that the client asks for again: the server never blocks.
+        READ_LT | READW_LT => Ok(false),
+        WRITE_LT | WRITEW_LT => Ok(true),
+        _ => Err(NFS4ERR_BADXDR.into()),
     }
 }
 
-/// `NFSv4` write-path integration tests backed by a real `LocalBackend`.
-#[cfg(test)]
-mod write_tests {
-    use super::*;
-    use crate::nfs::context::NfsContext;
-    use crate::nfs::v4::state::StateManager;
-    use cascade_engine::vfs::VfsTree;
-    use std::sync::RwLock;
-    use tempfile::TempDir;
+/// The position of a name in a directory listing. It depends only on the name, so a listing goes on correctly after entries come and go. RFC 7530 reserves 0, 1 and 2, and clients keep a position in a signed 64-bit integer.
+fn cookie(name: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    hasher.finish() >> 2 | 1 << 62
+}
 
-    fn writable_ctx() -> (Arc<NfsContext>, Arc<StateManager>, TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = toml::Value::Table({
-            let mut t = toml::map::Map::new();
-            t.insert(
-                "root_path".to_string(),
-                toml::Value::String(dir.path().to_string_lossy().into_owned()),
-            );
-            t.insert("id".to_string(), toml::Value::String("local".to_string()));
-            t
-        });
-        let backend: Arc<dyn cascade_engine::backend::Backend> =
-            cascade_backend_local::create_backend(&config)
-                .expect("create local backend")
-                .into();
-        let vfs = Arc::new(RwLock::new(VfsTree::new(backend)));
-        let ctx = Arc::new(NfsContext::new(vfs));
-        ctx.register_path("/");
-        (ctx, Arc::new(StateManager::new()), dir)
-    }
+/// The `change_info4` of a directory. It is never atomic: something else may change the volume at the same time.
+fn put_change(out: &mut Vec<u8>, before: u64, after: u64) {
+    put_bool(out, false);
+    put_u64(out, before);
+    put_u64(out, after);
+}
 
-    fn build_compound(ops: &[(u32, &[u8])]) -> Vec<u8> {
-        let mut buf = Vec::new();
-        xdr::encode_string(&mut buf, "");
-        xdr::encode_u32(&mut buf, 0);
-        xdr::encode_u32(&mut buf, u32::try_from(ops.len()).unwrap_or(0));
-        for &(opnum, args) in ops {
-            xdr::encode_u32(&mut buf, opnum);
-            buf.extend_from_slice(args);
+/// How an OPEN creates a file.
+enum Create {
+    No,
+    Unchecked(Requested),
+    Guarded(Requested),
+    Exclusive([u8; 8]),
+}
+
+struct OpenRequest<'a> {
+    owner: Owner,
+    access: u32,
+    deny: u32,
+    create: Create,
+    directory: FileId,
+    name: &'a str,
+}
+
+impl Nfs4Server {
+    /// `instance` differs between runs of the server, so that a client can tell that its handles and state are gone.
+    #[must_use]
+    pub fn new(volume: Arc<dyn Volume>, instance: u64) -> Self {
+        Self {
+            volume,
+            owner: Ownership::of_server(),
+            write_verifier: instance.to_be_bytes(),
+            files: Mutex::new(FileTable::new(instance)),
+            state: Mutex::new(StateTable::new(
+                u32::try_from(instance >> 32).unwrap_or(u32::MAX),
+            )),
         }
-        buf
     }
 
-    fn run(
-        ctx: &Arc<NfsContext>,
-        state_mgr: &Arc<StateManager>,
-        ops: &[(u32, &[u8])],
-        mode: NfsCacheMode,
-    ) -> Vec<u8> {
-        let args = build_compound(ops);
-        tokio::task::block_in_place(|| handle_compound(&args, ctx, state_mgr, mode))
+    /// Runs a COMPOUND and returns its result. `principal` is the user of the RPC, if it names one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the arguments up to the first operation cannot be decoded.
+    pub fn compound(&self, args: &[u8], principal: Option<u32>) -> Result<Vec<u8>, BadXdr> {
+        let mut args = Reader::new(args);
+        let tag = args.opaque()?;
+        let minor_version = args.u32()?;
+        let operations = args.u32()?;
+        let mut session = Session {
+            principal,
+            ..Session::default()
+        };
+        let mut status = NFS4_OK;
+        let mut done: u32 = 0;
+        let mut results = Vec::new();
+        if minor_version == 0 {
+            while done < operations && status == NFS4_OK {
+                let Ok(operation) = args.u32() else {
+                    status = NFS4ERR_BADXDR;
+                    break;
+                };
+                let result = self.operation(operation, &mut args, &mut session);
+                let known = (OP_ACCESS..=OP_RELEASE_LOCKOWNER).contains(&operation);
+                put_u32(&mut results, if known { operation } else { OP_ILLEGAL });
+                let body = match result {
+                    Ok(body) => body,
+                    Err(failure) => {
+                        status = failure.status;
+                        // SETATTR says which attributes it set, even when it fails.
+                        if operation == OP_SETATTR && failure.body.is_empty() {
+                            vec![0; 4]
+                        } else {
+                            failure.body
+                        }
+                    }
+                };
+                put_u32(&mut results, status);
+                results.extend_from_slice(&body);
+                done += 1;
+            }
+        } else {
+            status = NFS4ERR_MINOR_VERS_MISMATCH;
+        }
+        let mut reply = Vec::new();
+        put_u32(&mut reply, status);
+        put_opaque(&mut reply, tag);
+        put_u32(&mut reply, done);
+        reply.extend_from_slice(&results);
+        Ok(reply)
     }
 
-    fn lookup_op(name: &str) -> Vec<u8> {
-        let mut a = Vec::new();
-        xdr::encode_string(&mut a, name);
-        a
+    fn operation(
+        &self,
+        operation: u32,
+        args: &mut Reader<'_>,
+        session: &mut Session,
+    ) -> Outcome<Vec<u8>> {
+        match operation {
+            OP_ACCESS => self.access(args, session),
+            OP_CLOSE => self.close(args, session),
+            OP_COMMIT => self.commit(args, session),
+            OP_CREATE => self.create(args, session),
+            OP_GETATTR => self.getattr(args, session),
+            OP_GETFH => {
+                let mut out = Vec::new();
+                put_opaque(&mut out, &lock(&self.files).handle(session.current()?));
+                Ok(out)
+            }
+            OP_LOCK => self.lock(args, session),
+            OP_LOCKT => self.lockt(args, session),
+            OP_LOCKU => self.locku(args, session),
+            OP_LOOKUP => {
+                let name = name(args)?;
+                let directory = session.current()?;
+                session.current = Some(self.lookup(directory, name)?);
+                Ok(Vec::new())
+            }
+            OP_LOOKUPP => self.lookup_parent(session),
+            OP_NVERIFY => {
+                if self.same_attributes(args, session)? {
+                    Err(NFS4ERR_SAME.into())
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            OP_VERIFY => {
+                if self.same_attributes(args, session)? {
+                    Ok(Vec::new())
+                } else {
+                    Err(NFS4ERR_NOT_SAME.into())
+                }
+            }
+            OP_OPEN => self.open(args, session),
+            OP_OPEN_CONFIRM => self.open_confirm(args, session),
+            OP_OPEN_DOWNGRADE => self.open_downgrade(args, session),
+            OP_PUTFH => {
+                session.current = Some(lock(&self.files).resolve(args.opaque()?)?);
+                Ok(Vec::new())
+            }
+            OP_PUTPUBFH | OP_PUTROOTFH => {
+                session.current = Some(ROOT);
+                Ok(Vec::new())
+            }
+            OP_READ => self.read(args, session),
+            OP_READDIR => self.readdir(args, session),
+            // The volume has no symbolic links.
+            OP_READLINK => Err(NFS4ERR_INVAL.into()),
+            OP_REMOVE => self.remove(args, session),
+            OP_RENAME => self.rename(args, session),
+            OP_RENEW => {
+                lock(&self.state).renew(args.u64()?, Instant::now())?;
+                Ok(Vec::new())
+            }
+            OP_RESTOREFH => {
+                session.current = Some(session.saved.ok_or(NFS4ERR_RESTOREFH)?);
+                Ok(Vec::new())
+            }
+            OP_SAVEFH => {
+                session.saved = Some(session.current()?);
+                Ok(Vec::new())
+            }
+            OP_SECINFO => {
+                let name = name(args)?;
+                self.lookup(session.current()?, name)?;
+                let mut out = Vec::new();
+                put_u32(&mut out, 1);
+                put_u32(&mut out, AUTH_SYS);
+                Ok(out)
+            }
+            OP_SETATTR => self.setattr(args, session),
+            OP_SETCLIENTID => self.set_client_id(args, session),
+            OP_SETCLIENTID_CONFIRM => {
+                let (id, confirm) = (args.u64()?, args.fixed()?);
+                lock(&self.state).confirm_client_id(
+                    id,
+                    confirm,
+                    session.principal,
+                    Instant::now(),
+                )?;
+                Ok(Vec::new())
+            }
+            OP_WRITE => self.write(args, session),
+            OP_RELEASE_LOCKOWNER => {
+                let owner = owner(args)?;
+                lock(&self.state).release_lock_owner(&owner, Instant::now())?;
+                Ok(Vec::new())
+            }
+            OP_DELEGPURGE | OP_DELEGRETURN | OP_LINK | OP_OPENATTR => Err(NFS4ERR_NOTSUPP.into()),
+            _ => Err(NFS4ERR_OP_ILLEGAL.into()),
+        }
     }
 
-    fn write_op(offset: u64, data: &[u8]) -> Vec<u8> {
-        let mut a = Vec::new();
-        xdr::encode_stateid(&mut a, &super::super::xdr::StateId::zero());
-        xdr::encode_u64(&mut a, offset);
-        xdr::encode_u32(&mut a, 0); // UNSTABLE4
-        xdr::encode_opaque(&mut a, data);
-        a
+    // Files
+
+    fn path(&self, file: FileId) -> Result<String, u32> {
+        lock(&self.files)
+            .path(file)
+            .map(ToOwned::to_owned)
+            .ok_or(NFS4ERR_STALE)
     }
 
-    /// Resolve the file size via a PUTROOTFH/LOOKUP/GETATTR compound.
-    fn getattr_size(ctx: &Arc<NfsContext>, state_mgr: &Arc<StateManager>, name: &str) -> u64 {
-        let mut bitmap = Vec::new();
-        xdr::encode_attr_bitmap(&mut bitmap, &[super::super::xdr::FATTR4_SIZE]);
-        let lookup = lookup_op(name);
-        let reply = run(
-            ctx,
-            state_mgr,
-            &[
-                (OP_PUTROOTFH, &[]),
-                (OP_LOOKUP, &lookup),
-                (OP_GETATTR, &bitmap),
-            ],
-            NfsCacheMode::Minimal,
-        );
-        // Walk the compound reply to the GETATTR op result. Layout: overall
-        // status + tag(string) + numops, then per-op: opnum-less status blocks
-        // appended by `op_status_reply`. Each op reply here begins with its
-        // status; the GETATTR op reply is status + fattr4 (bitmap + size).
-        let (overall, rest) = xdr::decode_u32(&reply).unwrap();
-        assert_eq!(overall, NFS4_OK);
-        let (_tag, rest) = xdr::decode_string(rest).unwrap();
-        let (_numops, rest) = xdr::decode_u32(rest).unwrap();
-        // PUTROOTFH op: status only.
-        let (s0, rest) = xdr::decode_u32(rest).unwrap();
-        assert_eq!(s0, NFS4_OK);
-        // LOOKUP op: status only.
-        let (s1, rest) = xdr::decode_u32(rest).unwrap();
-        assert_eq!(s1, NFS4_OK);
-        // GETATTR op: status + bitmap + size value.
-        let (s2, rest) = xdr::decode_u32(rest).unwrap();
-        assert_eq!(s2, NFS4_OK);
-        let (_returned_bitmap, rest) = xdr::decode_attr_bitmap(rest).unwrap();
-        let (size, _) = xdr::decode_u64(rest).unwrap();
-        size
+    /// Runs `action` on the path of a file, again if a rename moves the file meanwhile.
+    fn at_path<T>(
+        &self,
+        file: FileId,
+        action: impl Fn(&str) -> Result<T, VolumeError>,
+    ) -> Outcome<T> {
+        loop {
+            let path = self.path(file)?;
+            match action(&path) {
+                Err(VolumeError::NotFound) if self.path(file)? != path => {}
+                result => return result.map_err(stale),
+            }
+        }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn write_then_getattr_reflects_size() {
-        let (ctx, state_mgr, _dir) = writable_ctx();
-        let lookup = lookup_op("v4.txt");
-        let write = write_op(0, b"abcdef");
-        let reply = run(
-            &ctx,
-            &state_mgr,
-            &[
-                (OP_PUTROOTFH, &[]),
-                (OP_LOOKUP, &lookup),
-                (OP_WRITE, &write),
-            ],
-            NfsCacheMode::Minimal,
-        );
-        assert_eq!(xdr::decode_u32(&reply).unwrap().0, NFS4_OK);
-
-        assert_eq!(getattr_size(&ctx, &state_mgr, "v4.txt"), 6);
+    /// The attributes of a file, whose change attribute also counts the changes made through this server: two of them may leave the volume with the same times and sizes.
+    fn attributes(&self, file: FileId) -> Outcome<Attributes> {
+        let generation = lock(&self.files).generation(file);
+        let mut attributes = self.at_path(file, |path| self.volume.attributes(path))?;
+        attributes.change = combine(attributes.change, generation);
+        Ok(attributes)
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn create_makes_directory() {
-        let (ctx, state_mgr, _dir) = writable_ctx();
-        // CREATE objtype=NF4DIR, name, empty createattrs.
-        let mut create = Vec::new();
-        xdr::encode_u32(&mut create, NF4DIR);
-        xdr::encode_string(&mut create, "v4dir");
-        xdr::encode_attr_bitmap(&mut create, &[]);
-
-        let reply = run(
-            &ctx,
-            &state_mgr,
-            &[(OP_PUTROOTFH, &[]), (OP_CREATE, &create)],
-            NfsCacheMode::Minimal,
-        );
-        assert_eq!(xdr::decode_u32(&reply).unwrap().0, NFS4_OK);
-
-        // The directory must now resolve via LOOKUP.
-        let lookup = lookup_op("v4dir");
-        let reply = run(
-            &ctx,
-            &state_mgr,
-            &[(OP_PUTROOTFH, &[]), (OP_LOOKUP, &lookup)],
-            NfsCacheMode::Minimal,
-        );
-        assert_eq!(xdr::decode_u32(&reply).unwrap().0, NFS4_OK);
+    fn directory_attributes(&self, file: FileId) -> Outcome<Attributes> {
+        let attributes = self.attributes(file)?;
+        if attributes.is_dir {
+            Ok(attributes)
+        } else {
+            Err(NFS4ERR_NOTDIR.into())
+        }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn setattr_truncate_changes_size() {
-        let (ctx, state_mgr, _dir) = writable_ctx();
-        let lookup = lookup_op("trunc.txt");
-        let write = write_op(0, b"0123456789");
-        run(
-            &ctx,
-            &state_mgr,
-            &[
-                (OP_PUTROOTFH, &[]),
-                (OP_LOOKUP, &lookup),
-                (OP_WRITE, &write),
-            ],
-            NfsCacheMode::Minimal,
-        );
-        assert_eq!(getattr_size(&ctx, &state_mgr, "trunc.txt"), 10);
-
-        // SETATTR size=3: stateid + bitmap([SIZE]) + size value.
-        let mut setattr = Vec::new();
-        xdr::encode_stateid(&mut setattr, &super::super::xdr::StateId::zero());
-        xdr::encode_attr_bitmap(&mut setattr, &[super::super::xdr::FATTR4_SIZE]);
-        xdr::encode_u64(&mut setattr, 3);
-
-        let lookup = lookup_op("trunc.txt");
-        let reply = run(
-            &ctx,
-            &state_mgr,
-            &[
-                (OP_PUTROOTFH, &[]),
-                (OP_LOOKUP, &lookup),
-                (OP_SETATTR, &setattr),
-            ],
-            NfsCacheMode::Minimal,
-        );
-        assert_eq!(xdr::decode_u32(&reply).unwrap().0, NFS4_OK);
-
-        assert_eq!(getattr_size(&ctx, &state_mgr, "trunc.txt"), 3);
+    fn file_attributes(&self, file: FileId) -> Outcome<Attributes> {
+        let attributes = self.attributes(file)?;
+        if attributes.is_dir {
+            Err(NFS4ERR_ISDIR.into())
+        } else {
+            Ok(attributes)
+        }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn multi_attr_setattr_keeps_following_op_framed() {
-        let (ctx, state_mgr, _dir) = writable_ctx();
-        let lookup = lookup_op("multi.txt");
-        let write = write_op(0, b"0123456789");
-        run(
-            &ctx,
-            &state_mgr,
-            &[
-                (OP_PUTROOTFH, &[]),
-                (OP_LOOKUP, &lookup),
-                (OP_WRITE, &write),
-            ],
-            NfsCacheMode::Minimal,
-        );
-        assert_eq!(getattr_size(&ctx, &state_mgr, "multi.txt"), 10);
-
-        // SETATTR setting size (4) AND time_modify (53): stateid + bitmap + size
-        // value (u64) + nfstime4 (u64 secs + u32 nsecs), in ascending id order.
-        let mut setattr = Vec::new();
-        xdr::encode_stateid(&mut setattr, &super::super::xdr::StateId::zero());
-        xdr::encode_attr_bitmap(
-            &mut setattr,
-            &[
-                super::super::xdr::FATTR4_SIZE,
-                super::super::xdr::FATTR4_TIME_MODIFY,
-            ],
-        );
-        xdr::encode_u64(&mut setattr, 4); // size
-        xdr::encode_u64(&mut setattr, 1_700_000_000); // mtime seconds
-        xdr::encode_u32(&mut setattr, 0); // mtime nseconds
-
-        // A GETATTR follows in the same compound; if SETATTR mis-frames the
-        // trailing time bytes the GETATTR would parse garbage and the op (or the
-        // whole compound) would fail.
-        let lookup = lookup_op("multi.txt");
-        let mut bitmap = Vec::new();
-        xdr::encode_attr_bitmap(&mut bitmap, &[super::super::xdr::FATTR4_SIZE]);
-        let reply = run(
-            &ctx,
-            &state_mgr,
-            &[
-                (OP_PUTROOTFH, &[]),
-                (OP_LOOKUP, &lookup),
-                (OP_SETATTR, &setattr),
-                (OP_GETATTR, &bitmap),
-            ],
-            NfsCacheMode::Minimal,
-        );
-
-        // Whole compound succeeded and the truncate took effect.
-        let (overall, rest) = xdr::decode_u32(&reply).unwrap();
-        assert_eq!(overall, NFS4_OK);
-        let (_tag, rest) = xdr::decode_string(rest).unwrap();
-        let (_numops, rest) = xdr::decode_u32(rest).unwrap();
-        let (s0, rest) = xdr::decode_u32(rest).unwrap(); // PUTROOTFH
-        assert_eq!(s0, NFS4_OK);
-        let (s1, rest) = xdr::decode_u32(rest).unwrap(); // LOOKUP
-        assert_eq!(s1, NFS4_OK);
-        let (s2, rest) = xdr::decode_u32(rest).unwrap(); // SETATTR
-        assert_eq!(s2, NFS4_OK);
-        let (_attrset, rest) = xdr::decode_attr_bitmap(rest).unwrap();
-        // GETATTR op: status + bitmap + size value.
-        let (s3, rest) = xdr::decode_u32(rest).unwrap();
-        assert_eq!(s3, NFS4_OK);
-        let (_returned_bitmap, rest) = xdr::decode_attr_bitmap(rest).unwrap();
-        let (size, _) = xdr::decode_u64(rest).unwrap();
-        assert_eq!(size, 4);
+    fn changed(&self, file: FileId) {
+        lock(&self.files).changed(file);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn remove_on_non_empty_directory_returns_notempty() {
-        let (ctx, state_mgr, dir) = writable_ctx();
-
-        // CREATE a directory, then write a file inside it.
-        let mut create = Vec::new();
-        xdr::encode_u32(&mut create, NF4DIR);
-        xdr::encode_string(&mut create, "box");
-        xdr::encode_attr_bitmap(&mut create, &[]);
-        run(
-            &ctx,
-            &state_mgr,
-            &[(OP_PUTROOTFH, &[]), (OP_CREATE, &create)],
-            NfsCacheMode::Minimal,
-        );
-
-        // PUTROOTFH, LOOKUP box, LOOKUP child.txt, WRITE — writing a file inside
-        // the directory so it is genuinely non-empty.
-        let lookup_box = lookup_op("box");
-        let lookup_child = lookup_op("child.txt");
-        let write = write_op(0, b"keep");
-        run(
-            &ctx,
-            &state_mgr,
-            &[
-                (OP_PUTROOTFH, &[]),
-                (OP_LOOKUP, &lookup_box),
-                (OP_LOOKUP, &lookup_child),
-                (OP_WRITE, &write),
-            ],
-            NfsCacheMode::Minimal,
-        );
-
-        // REMOVE box (current fh = root) must fail NOTEMPTY, not wipe it.
-        let remove = lookup_op("box");
-        let reply = run(
-            &ctx,
-            &state_mgr,
-            &[(OP_PUTROOTFH, &[]), (OP_REMOVE, &remove)],
-            NfsCacheMode::Minimal,
-        );
-        assert_eq!(xdr::decode_u32(&reply).unwrap().0, NFS4ERR_NOTEMPTY);
-
-        // The directory and its child survive.
-        assert!(dir.path().join("box").is_dir());
+    fn check_writable(&self) -> Result<(), u32> {
+        if self.volume.writable() {
+            Ok(())
+        } else {
+            Err(NFS4ERR_ROFS)
+        }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn remove_deletes_file() {
-        let (ctx, state_mgr, _dir) = writable_ctx();
-        let lookup = lookup_op("gone.txt");
-        let write = write_op(0, b"x");
-        run(
-            &ctx,
-            &state_mgr,
-            &[
-                (OP_PUTROOTFH, &[]),
-                (OP_LOOKUP, &lookup),
-                (OP_WRITE, &write),
-            ],
-            NfsCacheMode::Minimal,
-        );
-
-        // REMOVE operates on the directory in the current fh (root).
-        let remove = lookup_op("gone.txt");
-        let reply = run(
-            &ctx,
-            &state_mgr,
-            &[(OP_PUTROOTFH, &[]), (OP_REMOVE, &remove)],
-            NfsCacheMode::Minimal,
-        );
-        assert_eq!(xdr::decode_u32(&reply).unwrap().0, NFS4_OK);
+    fn lookup(&self, directory: FileId, name: &str) -> Outcome<FileId> {
+        self.directory_attributes(directory)?;
+        let path = child_path(&self.path(directory)?, name);
+        // A file that has a handle is still looked for: something else may have removed it.
+        self.volume.attributes(&path)?;
+        Ok(lock(&self.files).id(&path))
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn rename_moves_via_savefh() {
-        let (ctx, state_mgr, _dir) = writable_ctx();
-        let lookup = lookup_op("src.txt");
-        let write = write_op(0, b"data");
-        run(
-            &ctx,
-            &state_mgr,
-            &[
-                (OP_PUTROOTFH, &[]),
-                (OP_LOOKUP, &lookup),
-                (OP_WRITE, &write),
-            ],
-            NfsCacheMode::Minimal,
-        );
-
-        // RENAME: SAVEFH (root as source dir), PUTROOTFH (root as dest dir),
-        // RENAME oldname/newname.
-        let mut rename = Vec::new();
-        xdr::encode_string(&mut rename, "src.txt");
-        xdr::encode_string(&mut rename, "dst.txt");
-        let reply = run(
-            &ctx,
-            &state_mgr,
-            &[
-                (OP_PUTROOTFH, &[]),
-                (OP_SAVEFH, &[]),
-                (OP_PUTROOTFH, &[]),
-                (OP_RENAME, &rename),
-            ],
-            NfsCacheMode::Minimal,
-        );
-        assert_eq!(xdr::decode_u32(&reply).unwrap().0, NFS4_OK);
-
-        assert_eq!(getattr_size(&ctx, &state_mgr, "dst.txt"), 4);
+    fn lookup_parent(&self, session: &mut Session) -> Outcome<Vec<u8>> {
+        let directory = session.current()?;
+        self.directory_attributes(directory)?;
+        let mut files = lock(&self.files);
+        let path = files.path(directory).ok_or(NFS4ERR_STALE)?;
+        let parent = parent_path(path).ok_or(NFS4ERR_NOENT)?.to_owned();
+        session.current = Some(files.id(&parent));
+        Ok(Vec::new())
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn write_on_read_only_export_returns_rofs() {
-        let (ctx, state_mgr, _dir) = writable_ctx();
-        let lookup = lookup_op("ro.txt");
-        let write = write_op(0, b"nope");
-        let reply = run(
-            &ctx,
-            &state_mgr,
-            &[
-                (OP_PUTROOTFH, &[]),
-                (OP_LOOKUP, &lookup),
-                (OP_WRITE, &write),
-            ],
-            NfsCacheMode::Off,
-        );
-        assert_eq!(xdr::decode_u32(&reply).unwrap().0, NFS4ERR_ROFS);
+    // Attributes
+
+    fn access(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let requested = args.u32()?;
+        let attributes = self.attributes(session.current()?)?;
+        let known = ACCESS4_READ
+            | ACCESS4_LOOKUP
+            | ACCESS4_MODIFY
+            | ACCESS4_EXTEND
+            | ACCESS4_DELETE
+            | ACCESS4_EXECUTE;
+        let mut allowed = ACCESS4_READ;
+        if attributes.is_dir {
+            allowed |= ACCESS4_LOOKUP;
+        }
+        if attributes.executable {
+            allowed |= ACCESS4_EXECUTE;
+        }
+        if self.volume.writable() {
+            allowed |= ACCESS4_MODIFY | ACCESS4_EXTEND | ACCESS4_DELETE;
+        }
+        let mut out = Vec::new();
+        put_u32(&mut out, requested & known);
+        put_u32(&mut out, requested & allowed);
+        Ok(out)
     }
+
+    fn put_attributes(&self, out: &mut Vec<u8>, requested: &[u32], file: FileId) -> Outcome<()> {
+        let attributes = self.attributes(file)?;
+        let space = if needs_space(requested) {
+            self.volume.space()?
+        } else {
+            Space { total: 0, free: 0 }
+        };
+        let handle = lock(&self.files).handle(file);
+        put_fattr(
+            out,
+            requested,
+            &FileView {
+                id: file,
+                handle: &handle,
+                attributes,
+                writable: self.volume.writable(),
+                space,
+                owner: &self.owner,
+            },
+        );
+        Ok(())
+    }
+
+    fn getattr(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let requested = args.bitmap()?;
+        let mut out = Vec::new();
+        self.put_attributes(&mut out, &requested, session.current()?)?;
+        Ok(out)
+    }
+
+    fn same_attributes(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<bool> {
+        let attributes = args.bitmap()?;
+        let values = args.opaque()?;
+        let mut given = Vec::new();
+        put_bitmap(&mut given, &attributes);
+        put_opaque(&mut given, values);
+        let mut actual = Vec::new();
+        self.put_attributes(&mut actual, &attributes, session.current()?)?;
+        if Reader::new(&actual).bitmap()? != attributes {
+            return Err(NFS4ERR_ATTRNOTSUPP.into());
+        }
+        Ok(given == actual)
+    }
+
+    fn setattr(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let state = StateId::decode(args)?;
+        let requested = read_fattr(args, &self.owner)??;
+        let file = session.current()?;
+        self.check_writable()?;
+        if requested.change.size.is_some() {
+            self.file_attributes(file)?;
+            lock(&self.state).check_io(state, file, Io::Write, Instant::now())?;
+        }
+        self.at_path(file, |path| {
+            self.volume.set_attributes(path, &requested.change)
+        })?;
+        self.changed(file);
+        let mut out = Vec::new();
+        put_bitmap(&mut out, &requested.attributes);
+        Ok(out)
+    }
+
+    // Directories
+
+    fn readdir(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let from = args.u64()?;
+        let _cookie_verifier: [u8; 8] = args.fixed()?;
+        let _directory_bytes = args.u32()?;
+        let maximum = usize::try_from(args.u32()?.min(MAX_IO)).unwrap_or(usize::MAX);
+        let requested = args.bitmap()?;
+        if matches!(from, 1 | 2) {
+            return Err(NFS4ERR_BAD_COOKIE.into());
+        }
+        let directory = session.current()?;
+        self.directory_attributes(directory)?;
+        let path = self.path(directory)?;
+        let mut entries: Vec<(u64, String)> = self
+            .volume
+            .list(&path)
+            .map_err(stale)?
+            .into_iter()
+            .map(|name| (cookie(&name), name))
+            .filter(|(cookie, _)| *cookie > from)
+            .collect();
+        entries.sort_unstable();
+
+        // A cookie depends only on a name, so a listing needs no verifier.
+        let mut out = vec![0; 8];
+        // The status and the two booleans that end the listing.
+        let room = maximum.saturating_sub(12);
+        let mut complete = true;
+        let mut listed = false;
+        for (cookie, name) in entries {
+            let mut entry = Vec::new();
+            put_bool(&mut entry, true);
+            put_u64(&mut entry, cookie);
+            put_opaque(&mut entry, name.as_bytes());
+            let file = lock(&self.files).id(&child_path(&path, &name));
+            match self.put_attributes(&mut entry, &requested, file) {
+                Ok(()) => {}
+                // The entry was removed after the listing was read.
+                Err(failure) if failure.status == NFS4ERR_STALE => continue,
+                Err(failure) if requested.contains(&FATTR4_RDATTR_ERROR) => {
+                    put_fattr_error(&mut entry, failure.status);
+                }
+                Err(failure) => return Err(failure),
+            }
+            if out.len() + entry.len() > room {
+                complete = false;
+                break;
+            }
+            out.extend_from_slice(&entry);
+            listed = true;
+        }
+        if !complete && !listed {
+            return Err(NFS4ERR_TOOSMALL.into());
+        }
+        put_bool(&mut out, false);
+        put_bool(&mut out, complete);
+        Ok(out)
+    }
+
+    fn create(&self, args: &mut Reader<'_>, session: &mut Session) -> Outcome<Vec<u8>> {
+        match args.u32()? {
+            NF4DIR => {}
+            // The volume has no links, devices, sockets or pipes, and OPEN creates regular files.
+            _ => return Err(NFS4ERR_BADTYPE.into()),
+        }
+        let name = name(args)?;
+        let requested = read_fattr(args, &self.owner)??;
+        self.check_writable()?;
+        let directory = session.current()?;
+        let before = self.directory_attributes(directory)?.change;
+        let created = {
+            let mut files = lock(&self.files);
+            let path = child_path(files.path(directory).ok_or(NFS4ERR_STALE)?, name);
+            self.volume.create_dir(&path)?;
+            files.changed(directory);
+            files.id(&path)
+        };
+        let after = self.attributes(directory)?.change;
+        session.current = Some(created);
+        let mut out = Vec::new();
+        put_change(&mut out, before, after);
+        put_bitmap(&mut out, &requested.attributes);
+        Ok(out)
+    }
+
+    fn remove(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let name = name(args)?;
+        self.check_writable()?;
+        let directory = session.current()?;
+        let before = self.directory_attributes(directory)?.change;
+        {
+            let mut state = lock(&self.state);
+            let mut files = lock(&self.files);
+            let path = child_path(files.path(directory).ok_or(NFS4ERR_STALE)?, name);
+            self.volume.remove(&path)?;
+            files.changed(directory);
+            state.files_removed(&files.removed(&path));
+        }
+        let mut out = Vec::new();
+        put_change(&mut out, before, self.attributes(directory)?.change);
+        Ok(out)
+    }
+
+    fn rename(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let old_name = name(args)?;
+        let new_name = name(args)?;
+        self.check_writable()?;
+        let source = session.saved.ok_or(NFS4ERR_NOFILEHANDLE)?;
+        let target = session.current()?;
+        let source_before = self.directory_attributes(source)?.change;
+        let target_before = self.directory_attributes(target)?.change;
+        {
+            let mut state = lock(&self.state);
+            let mut files = lock(&self.files);
+            let from = child_path(files.path(source).ok_or(NFS4ERR_STALE)?, old_name);
+            let to = child_path(files.path(target).ok_or(NFS4ERR_STALE)?, new_name);
+            if to.starts_with(&format!("{from}/")) {
+                return Err(NFS4ERR_INVAL.into());
+            }
+            let moved = self.volume.attributes(&from)?;
+            if from != to {
+                match self.volume.attributes(&to) {
+                    Err(VolumeError::NotFound) => {}
+                    Err(error) => return Err(error.into()),
+                    Ok(replaced) if replaced.is_dir != moved.is_dir => {
+                        return Err(NFS4ERR_EXIST.into());
+                    }
+                    Ok(replaced) if replaced.is_dir && !self.volume.list(&to)?.is_empty() => {
+                        return Err(NFS4ERR_NOTEMPTY.into());
+                    }
+                    Ok(_) => {}
+                }
+                self.volume.rename(&from, &to)?;
+                state.files_removed(&files.renamed(&from, &to));
+                files.changed(source);
+                files.changed(target);
+            }
+        }
+        let mut out = Vec::new();
+        put_change(&mut out, source_before, self.attributes(source)?.change);
+        put_change(&mut out, target_before, self.attributes(target)?.change);
+        Ok(out)
+    }
+
+    // Data
+
+    fn read(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let state = StateId::decode(args)?;
+        let offset = args.u64()?;
+        let count = args.u32()?.min(MAX_IO);
+        let file = session.current()?;
+        lock(&self.state).check_io(state, file, Io::Read, Instant::now())?;
+        let size = self.file_attributes(file)?.size;
+        let data = self.at_path(file, |path| self.volume.read(path, offset, count))?;
+        let end = offset.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+        let mut out = Vec::new();
+        put_bool(&mut out, end >= size);
+        put_opaque(&mut out, &data);
+        Ok(out)
+    }
+
+    fn write(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let state = StateId::decode(args)?;
+        let offset = args.u64()?;
+        let stable = args.u32()?;
+        let data = args.opaque()?;
+        if stable > FILE_SYNC4 {
+            return Err(NFS4ERR_BADXDR.into());
+        }
+        let count = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        if count > MAX_IO {
+            return Err(NFS4ERR_INVAL.into());
+        }
+        if offset.saturating_add(u64::from(count)) > i64::MAX.unsigned_abs() {
+            return Err(NFS4ERR_FBIG.into());
+        }
+        let file = session.current()?;
+        self.check_writable()?;
+        lock(&self.state).check_io(state, file, Io::Write, Instant::now())?;
+        self.file_attributes(file)?;
+        let stability = self.at_path(file, |path| {
+            self.volume.write(path, offset, data, stable != UNSTABLE4)
+        })?;
+        self.changed(file);
+        let mut out = Vec::new();
+        put_u32(&mut out, count);
+        put_u32(
+            &mut out,
+            match stability {
+                Stability::Durable => FILE_SYNC4,
+                Stability::Unstable => UNSTABLE4,
+            },
+        );
+        out.extend_from_slice(&self.write_verifier);
+        Ok(out)
+    }
+
+    /// COMMIT covers the whole file, which includes the range that the client names.
+    fn commit(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let offset = args.u64()?;
+        let count = args.u32()?;
+        if offset.checked_add(u64::from(count)).is_none() {
+            return Err(NFS4ERR_INVAL.into());
+        }
+        let file = session.current()?;
+        self.file_attributes(file)?;
+        self.at_path(file, |path| self.volume.commit(path))?;
+        Ok(self.write_verifier.to_vec())
+    }
+
+    // Clients, opens and locks
+
+    fn set_client_id(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let verifier = args.fixed()?;
+        let name = args.opaque()?;
+        // The callback program, network and address: this server grants no delegation, so it never calls back.
+        args.u32()?;
+        args.opaque()?;
+        args.opaque()?;
+        args.u32()?;
+        let (id, confirm) =
+            lock(&self.state).set_client_id(name, verifier, session.principal, Instant::now())?;
+        let mut out = Vec::new();
+        put_u64(&mut out, id);
+        out.extend_from_slice(&confirm);
+        Ok(out)
+    }
+
+    fn open(&self, args: &mut Reader<'_>, session: &mut Session) -> Outcome<Vec<u8>> {
+        let now = Instant::now();
+        let seqid = args.u32()?;
+        let access = args.u32()?;
+        let deny = args.u32()?;
+        let owner = owner(args)?;
+        let create = match args.u32()? {
+            OPEN4_NOCREATE => Ok(Create::No),
+            OPEN4_CREATE => match args.u32()? {
+                UNCHECKED4 => read_fattr(args, &self.owner)?.map(Create::Unchecked),
+                GUARDED4 => read_fattr(args, &self.owner)?.map(Create::Guarded),
+                EXCLUSIVE4 => Ok(Create::Exclusive(args.fixed()?)),
+                _ => return Err(NFS4ERR_BADXDR.into()),
+            },
+            _ => return Err(NFS4ERR_BADXDR.into()),
+        };
+        let claim = args.u32()?;
+        // A reclaim names no file but the current one, so it has no name to decode.
+        let name = if claim == CLAIM_NULL {
+            name(args)
+        } else {
+            Ok("")
+        };
+        let directory = session.current()?;
+
+        let mut state = lock(&self.state);
+        if let Turn::Repeat(replay) = state.open_turn(&owner, seqid, now)? {
+            session.current = replay.current.or(session.current);
+            return replay.outcome;
+        }
+        let outcome = (|| {
+            match claim {
+                CLAIM_NULL => {}
+                // The handles of an earlier run are stale, so no client has anything to reclaim.
+                CLAIM_PREVIOUS => return Err(NFS4ERR_NO_GRACE.into()),
+                _ => return Err(NFS4ERR_NOTSUPP.into()),
+            }
+            if !valid_share(access, deny) {
+                return Err(NFS4ERR_INVAL.into());
+            }
+            self.open_file(
+                &mut state,
+                OpenRequest {
+                    owner: owner.clone(),
+                    access,
+                    deny,
+                    create: create?,
+                    directory,
+                    name: name?,
+                },
+            )
+        })();
+        let outcome = outcome.map(|(file, body)| {
+            session.current = Some(file);
+            body
+        });
+        let replay = Replay {
+            outcome: outcome.clone(),
+            current: session.current,
+        };
+        state.open_done(&owner, seqid, replay, now);
+        outcome
+    }
+
+    fn open_file(
+        &self,
+        state: &mut StateTable,
+        request: OpenRequest<'_>,
+    ) -> Outcome<(FileId, Vec<u8>)> {
+        if !matches!(request.create, Create::No) || request.access & OPEN4_SHARE_ACCESS_WRITE != 0 {
+            self.check_writable()?;
+        }
+        let before = self.directory_attributes(request.directory)?.change;
+        let (file, set) = self.open_or_create(state, &request)?;
+        let (id, confirm) = state.open(&request.owner, file, request.access, request.deny)?;
+        let after = self.attributes(request.directory)?.change;
+        let mut out = Vec::new();
+        id.encode(&mut out);
+        put_change(&mut out, before, after);
+        let confirm = if confirm { OPEN4_RESULT_CONFIRM } else { 0 };
+        put_u32(&mut out, confirm | OPEN4_RESULT_LOCKTYPE_POSIX);
+        put_bitmap(&mut out, &set);
+        put_u32(&mut out, OPEN_DELEGATE_NONE);
+        Ok((file, out))
+    }
+
+    /// The file to open and the attributes that the request set on it.
+    fn open_or_create(
+        &self,
+        state: &StateTable,
+        request: &OpenRequest<'_>,
+    ) -> Outcome<(FileId, Vec<u32>)> {
+        let mut files = lock(&self.files);
+        let directory = files.path(request.directory).ok_or(NFS4ERR_STALE)?;
+        let path = child_path(directory, request.name);
+        let found = match self.volume.attributes(&path) {
+            Ok(attributes) => Some(attributes),
+            Err(VolumeError::NotFound) if !matches!(request.create, Create::No) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let Some(attributes) = found else {
+            self.volume.create_file(&path)?;
+            files.changed(request.directory);
+            let file = files.id(&path);
+            return match &request.create {
+                Create::Unchecked(requested) | Create::Guarded(requested) => {
+                    self.volume.set_attributes(&path, &requested.change)?;
+                    Ok((file, requested.attributes.clone()))
+                }
+                Create::Exclusive(verifier) => {
+                    files.created_exclusively(file, *verifier);
+                    Ok((file, Vec::new()))
+                }
+                Create::No => Ok((file, Vec::new())),
+            };
+        };
+        let file = files.id(&path);
+        match &request.create {
+            Create::Guarded(_) => return Err(NFS4ERR_EXIST.into()),
+            // The client repeats a request whose reply it lost.
+            Create::Exclusive(verifier) if files.create_verifier(file) != Some(*verifier) => {
+                return Err(NFS4ERR_EXIST.into());
+            }
+            _ => {}
+        }
+        if attributes.is_dir {
+            return Err(NFS4ERR_ISDIR.into());
+        }
+        state.check_share(&request.owner, file, request.access, request.deny)?;
+        // Of the attributes of a file that exists, UNCHECKED sets only a size of zero (RFC 7530, section 16.16.5).
+        if let Create::Unchecked(requested) = &request.create
+            && requested.change.size == Some(0)
+        {
+            self.volume.set_attributes(
+                &path,
+                &crate::nfs::volume::AttributeChange {
+                    size: Some(0),
+                    ..Default::default()
+                },
+            )?;
+            files.changed(file);
+            return Ok((file, vec![FATTR4_SIZE]));
+        }
+        Ok((file, Vec::new()))
+    }
+
+    /// Runs a request that changes the open `id`, in the order that the owner's sequence number gives.
+    fn on_open(
+        &self,
+        id: StateId,
+        seqid: u32,
+        session: &Session,
+        action: impl FnOnce(&mut StateTable, FileId) -> Outcome<Vec<u8>>,
+    ) -> Outcome<Vec<u8>> {
+        let file = session.current()?;
+        let now = Instant::now();
+        let mut state = lock(&self.state);
+        let (owner, turn) = state.open_state_turn(id, seqid, now)?;
+        if let Turn::Repeat(replay) = turn {
+            return replay.outcome;
+        }
+        let outcome = action(&mut state, file);
+        let replay = Replay {
+            outcome: outcome.clone(),
+            current: session.current,
+        };
+        state.open_done(&owner, seqid, replay, now);
+        outcome
+    }
+
+    fn open_confirm(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let id = StateId::decode(args)?;
+        let seqid = args.u32()?;
+        self.on_open(id, seqid, session, |state, file| {
+            Ok(encoded(state.confirm_open(id, file)?))
+        })
+    }
+
+    fn open_downgrade(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let id = StateId::decode(args)?;
+        let seqid = args.u32()?;
+        let (access, deny) = (args.u32()?, args.u32()?);
+        self.on_open(id, seqid, session, |state, file| {
+            Ok(encoded(state.downgrade(id, file, access, deny)?))
+        })
+    }
+
+    fn close(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let seqid = args.u32()?;
+        let id = StateId::decode(args)?;
+        self.on_open(id, seqid, session, |state, file| {
+            Ok(encoded(state.close(id, file)?))
+        })
+    }
+
+    fn lock(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let write = lock_type(args)?;
+        let reclaim = args.bool()?;
+        let (offset, length) = (args.u64()?, args.u64()?);
+        let request = |file| -> Outcome<LockRequest> {
+            if reclaim {
+                return Err(NFS4ERR_NO_GRACE.into());
+            }
+            Ok(LockRequest {
+                file,
+                range: Range::new(offset, length)?,
+                write,
+            })
+        };
+        if args.bool()? {
+            let open_seqid = args.u32()?;
+            let open_id = StateId::decode(args)?;
+            let lock_seqid = args.u32()?;
+            let owner = owner(args)?;
+            return self.on_open(open_id, open_seqid, session, |state, file| {
+                let now = Instant::now();
+                Ok(encoded(state.lock_new(
+                    open_id,
+                    &owner,
+                    lock_seqid,
+                    request(file)?,
+                    now,
+                )?))
+            });
+        }
+        let id = StateId::decode(args)?;
+        let seqid = args.u32()?;
+        self.on_lock(id, seqid, session, |state, file| {
+            Ok(encoded(state.lock_more(id, request(file)?)?))
+        })
+    }
+
+    fn locku(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        lock_type(args)?;
+        let seqid = args.u32()?;
+        let id = StateId::decode(args)?;
+        let (offset, length) = (args.u64()?, args.u64()?);
+        self.on_lock(id, seqid, session, |state, file| {
+            Ok(encoded(state.unlock(
+                id,
+                file,
+                Range::new(offset, length)?,
+            )?))
+        })
+    }
+
+    fn on_lock(
+        &self,
+        id: StateId,
+        seqid: u32,
+        session: &Session,
+        action: impl FnOnce(&mut StateTable, FileId) -> Outcome<Vec<u8>>,
+    ) -> Outcome<Vec<u8>> {
+        let file = session.current()?;
+        let now = Instant::now();
+        let mut state = lock(&self.state);
+        let (owner, turn) = state.lock_state_turn(id, seqid, now)?;
+        if let Turn::Repeat(replay) = turn {
+            return replay.outcome;
+        }
+        let outcome = action(&mut state, file);
+        let replay = Replay {
+            outcome: outcome.clone(),
+            current: session.current,
+        };
+        state.lock_done(&owner, seqid, replay, now);
+        outcome
+    }
+
+    fn lockt(&self, args: &mut Reader<'_>, session: &Session) -> Outcome<Vec<u8>> {
+        let write = lock_type(args)?;
+        let range = Range::new(args.u64()?, args.u64()?);
+        let owner = owner(args)?;
+        let file = session.current()?;
+        self.file_attributes(file)?;
+        let request = LockRequest {
+            file,
+            range: range?,
+            write,
+        };
+        lock(&self.state).test_lock(&owner, request, Instant::now())?;
+        Ok(Vec::new())
+    }
+}
+
+fn encoded(id: StateId) -> Vec<u8> {
+    let mut out = Vec::new();
+    id.encode(&mut out);
+    out
+}
+
+fn combine(change: u64, generation: u64) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (change, generation).hash(&mut hasher);
+    hasher.finish()
 }

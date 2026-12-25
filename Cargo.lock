@@ -1037,6 +1037,7 @@ dependencies = [
  "cascade-engine",
  "dirs",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
