@@ -136,6 +136,22 @@ impl NfsContext {
         vfs.read_dir(std::path::Path::new(tree_path(path))).await
     }
 
+    /// The names of the entries that [`Self::list_dir`] lists.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the VFS tree cannot read the directory.
+    ///
+    /// The guard is held across the `.await` and the future is not `Send`, as in [`Self::list_dir`].
+    #[allow(clippy::await_holding_lock, clippy::future_not_send)]
+    pub async fn list_names(&self, path: &str) -> anyhow::Result<Vec<String>> {
+        let vfs = self
+            .vfs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        vfs.read_names(std::path::Path::new(tree_path(path))).await
+    }
+
     /// Rename a VFS path, routing through [`VfsTree::rename`] (which handles
     /// same-backend moves and cross-backend download/upload/delete).
     ///

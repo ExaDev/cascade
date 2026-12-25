@@ -171,6 +171,23 @@ impl VfsTree {
         Ok(merge_listing(children, &mount_names))
     }
 
+    /// The names of the entries that [`Self::read_dir`] lists.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the backend cannot list the directory.
+    pub async fn read_names(&self, path: &Path) -> anyhow::Result<Vec<String>> {
+        let (backend, backend_path, mount_names) = self.resolve_listing(path)?;
+        let native_id = resolve_listing_native_id(backend.as_ref(), &backend_path).await?;
+        let mut names = backend.list_names(&native_id).await?;
+        for mount in mount_names {
+            if !names.contains(&mount) {
+                names.push(mount);
+            }
+        }
+        Ok(names)
+    }
+
     /// Move a file, handling cross-backend transfers.
     /// Phase 1 is read-only, so this always fails for cloud backends.
     pub async fn rename(&self, src: &Path, dst: &Path) -> anyhow::Result<()> {
@@ -959,6 +976,7 @@ mod tests {
             .find(|e| e.name == "Work")
             .expect("Work entry");
         assert!(work.is_dir, "injected mount point must be a directory");
+        assert_eq!(tree.read_names(Path::new("")).await.unwrap(), ["Work"]);
     }
 
     #[tokio::test]
@@ -972,6 +990,7 @@ mod tests {
         let entries = tree.read_dir(Path::new("")).await.expect("read_dir");
         let work_count = entries.iter().filter(|e| e.name == "Work").count();
         assert_eq!(work_count, 1);
+        assert_eq!(tree.read_names(Path::new("")).await.unwrap(), ["Work"]);
     }
 
     #[tokio::test]

@@ -166,11 +166,9 @@ impl Volume for EngineVolume {
     }
 
     fn list(&self, path: &str) -> VolumeResult<Vec<String>> {
-        let entries = self
-            .context
-            .list_dir_sync(path)
-            .map_err(|e| volume_error(&e))?;
-        Ok(entries.into_iter().map(|entry| entry.name).collect())
+        Handle::current()
+            .block_on(self.context.list_names(path))
+            .map_err(|e| volume_error(&e))
     }
 
     fn read(&self, path: &str, offset: u64, len: u32) -> VolumeResult<Vec<u8>> {
