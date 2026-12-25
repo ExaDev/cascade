@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::codec::{Reader, put_bitmap, put_bool, put_opaque, put_u32, put_u64};
-use super::compound::Nfs4Server;
+use super::compound::{Nfs4Server, UnstableWrites};
 #[allow(clippy::wildcard_imports)] // The module is the protocol's table of numbers.
 use super::proto::*;
 use super::state::{LEASE, Owner, Replay, StateId, StateTable, Turn};
@@ -98,6 +98,9 @@ impl Volume for MemoryVolume {
         data: &[u8],
         durable: bool,
     ) -> VolumeResult<Stability> {
+        if durable && self.commits_fail.load(Ordering::SeqCst) {
+            return Err(VolumeError::Io);
+        }
         self.file(path, |content| {
             let start = usize::try_from(offset).unwrap();
             let end = start + data.len();
@@ -215,8 +218,12 @@ impl Harness {
     }
 
     fn over(volume: MemoryVolume) -> Self {
+        Self::with(volume, UnstableWrites::AwaitCommit)
+    }
+
+    fn with(volume: MemoryVolume, unstable_writes: UnstableWrites) -> Self {
         let volume = Arc::new(volume);
-        let server = Nfs4Server::new(volume.clone(), 0x0102_0304_0506_0708);
+        let server = Nfs4Server::new(volume.clone(), unstable_writes, 0x0102_0304_0506_0708);
         let mut harness = Self {
             volume,
             server,
@@ -907,6 +914,25 @@ fn share_reservations_bind_other_owners_and_io_without_an_open() {
 
 // Writes
 
+/// The macOS client ignores the answer to a COMMIT, so the server for it must not acknowledge data that can still be lost.
+#[test]
+fn a_server_that_makes_unstable_writes_durable_refuses_them_when_it_cannot() {
+    let harness = Harness::with(MemoryVolume::default(), UnstableWrites::MakeDurable);
+    let mut client = harness.client(b"a");
+    let opened = harness.open(&mut client, "file");
+    let written = harness.write(&opened, 0, UNSTABLE4, b"data").unwrap();
+    assert_eq!(
+        written[..8],
+        args(|out| {
+            put_u32(out, 4);
+            put_u32(out, FILE_SYNC4);
+        })
+    );
+    harness.volume.commits_fail.store(true, Ordering::SeqCst);
+    let refused = harness.write(&opened, 0, UNSTABLE4, b"lost");
+    assert_eq!(refused.unwrap_err().0, NFS4ERR_IO);
+}
+
 #[test]
 fn a_commit_covers_unstable_writes_and_repeats_their_verifier() {
     let harness = Harness::new();
@@ -925,7 +951,7 @@ fn a_commit_covers_unstable_writes_and_repeats_their_verifier() {
     assert_eq!(*harness.volume.commits.lock().unwrap(), ["/file"]);
 
     // Another server has another verifier, by which a client knows to write again.
-    let restarted = Nfs4Server::new(harness.volume.clone(), 9);
+    let restarted = Nfs4Server::new(harness.volume.clone(), UnstableWrites::AwaitCommit, 9);
     let reply = restarted
         .compound(
             &compound(
