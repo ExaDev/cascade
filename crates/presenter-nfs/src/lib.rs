@@ -13,6 +13,7 @@
 //! Implements the engine's `VfsPresenter` trait, serving files via `NFSv3`
 //! to the OS NFS client.
 
+pub mod host_adoption;
 pub mod nfs;
 
 use std::path::{Path, PathBuf};
