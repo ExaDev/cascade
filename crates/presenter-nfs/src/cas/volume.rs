@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use fabric_schema::lease::{Digest32, LeaseRecord};
@@ -29,7 +29,7 @@ const HEAD: &str = "head";
 
 /// A directory that holds the files as they are, and the store that holds them as they were at the last commit.
 ///
-/// A commit writes the chunks that changed, then the root of the volume with [`CasLeaseStore::commit_extents_fenced`], so it is durable only while the lease holds, and in the way that the store makes a commit durable (`F_FULLFSYNC` on APFS). A commit that fails leaves its changes for the next one.
+/// A commit writes the chunks that changed, then the root of the volume with [`CasLeaseStore::commit_extents_fenced`], so it is durable only while the lease holds, and in the way that the store makes a commit durable (`F_FULLFSYNC` on APFS). A commit that fails leaves its changes for the next one. Durable writes that arrive during a commit share the next.
 ///
 /// The methods of [`Volume`] run futures on the runtime of [`Self::open`], so call them on a thread that may block.
 #[derive(Debug)]
@@ -37,7 +37,21 @@ pub struct CasVolume {
     files: DirectoryVolume,
     head: PathBuf,
     runtime: Handle,
+    /// Locked only to add a write or to take all, so that writes can queue while a commit holds `state`.
+    queue: Mutex<Vec<QueuedWrite>>,
     state: Mutex<State>,
+}
+
+/// A durable write that no commit has taken yet.
+///
+/// A client sends the parts of a file at once and waits for all of them. Those that arrive during a commit wait here and share the next one, as each commit costs several flushes of the drive.
+#[derive(Debug)]
+struct QueuedWrite {
+    path: String,
+    offset: u64,
+    data: Vec<u8>,
+    /// Set by whoever takes the write, once the commit that has it succeeded or failed.
+    outcome: Arc<OnceLock<VolumeResult<()>>>,
 }
 
 struct State {
@@ -347,8 +361,13 @@ impl CasVolume {
             files,
             head,
             runtime: Handle::current(),
+            queue: Mutex::default(),
             state: Mutex::new(state),
         })
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Vec<QueuedWrite>> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -388,6 +407,77 @@ impl CasVolume {
             state.commit(&self.head).await?;
             state.store.ingest_tree(&self.files.host_path("/")).await
         })
+    }
+
+    /// Writes and does not commit.
+    fn write_file(
+        &self,
+        state: &mut State,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> VolumeResult<()> {
+        let file = state.root.file(path)?;
+        self.files.write(path, offset, data, false)?;
+        file.mark(offset, data.len() as u64);
+        Ok(())
+    }
+
+    /// Commits the write together with those that others queued before this one's turn came.
+    fn write_durably(&self, path: &str, offset: u64, data: &[u8]) -> VolumeResult<()> {
+        let outcome = Arc::new(OnceLock::new());
+        self.queue().push(QueuedWrite {
+            path: path.to_owned(),
+            offset,
+            data: data.to_vec(),
+            outcome: Arc::clone(&outcome),
+        });
+        let mut state = self.state();
+        if outcome.get().is_none() {
+            self.commit_queue(&mut state);
+        }
+        drop(state);
+        // Whoever took the write leaves it without an outcome only by a panic.
+        outcome.get().copied().unwrap_or(Err(VolumeError::Io))
+    }
+
+    fn commit_queue(&self, state: &mut State) {
+        let queue = std::mem::take(&mut *self.queue());
+        let written: Vec<VolumeResult<()>> = queue
+            .iter()
+            .map(|write| self.write_file(state, &write.path, write.offset, &write.data))
+            .collect();
+        let paths: BTreeSet<&str> = queue
+            .iter()
+            .zip(&written)
+            .filter(|(_, written)| written.is_ok())
+            .map(|(write, _)| write.path.as_str())
+            .collect();
+        let committed = if paths.is_empty() {
+            Ok(())
+        } else {
+            self.commit_files(state, paths)
+        };
+        for (write, written) in queue.iter().zip(written) {
+            // The write came from the queue, which only one takes, so nothing has set it.
+            let _ = write.outcome.set(written.and(committed));
+        }
+    }
+
+    /// Stores the files at `paths` and makes the volume durable with them.
+    fn commit_files<'a>(
+        &self,
+        state: &mut State,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> VolumeResult<()> {
+        self.runtime
+            .block_on(async {
+                for path in paths {
+                    state.store_file(&self.files, path).await?;
+                }
+                state.commit(&self.head).await
+            })
+            .map_err(|e| commit_error(&e))
     }
 
     /// Runs `change` on the files and on what the next commit stores, and commits it.
@@ -467,28 +557,17 @@ impl Volume for CasVolume {
         data: &[u8],
         durable: bool,
     ) -> VolumeResult<Stability> {
-        {
-            let mut state = self.state();
-            let file = state.root.file(path)?;
-            self.files.write(path, offset, data, false)?;
-            file.mark(offset, data.len() as u64);
-        }
         if durable {
-            self.commit(path)?;
+            self.write_durably(path, offset, data)?;
             Ok(Stability::Durable)
         } else {
+            self.write_file(&mut self.state(), path, offset, data)?;
             Ok(Stability::Unstable)
         }
     }
 
     fn commit(&self, path: &str) -> VolumeResult<()> {
-        let mut state = self.state();
-        self.runtime
-            .block_on(async {
-                state.store_file(&self.files, path).await?;
-                state.commit(&self.head).await
-            })
-            .map_err(|e| commit_error(&e))
+        self.commit_files(&mut self.state(), [path])
     }
 
     fn create_file(&self, path: &str) -> VolumeResult<()> {
@@ -559,5 +638,112 @@ impl Volume for CasVolume {
                 .insert(to_name.to_owned(), moved);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{Fixture, held, lease};
+
+    const WRITERS: usize = 8;
+
+    /// Holds the volume as a commit does until all of `WRITERS` durable writes to two files wait for it, then runs `before_release`, and returns the results of the writes.
+    fn write_during_a_commit(
+        volume: &CasVolume,
+        before_release: impl FnOnce(&mut State),
+    ) -> Vec<VolumeResult<Stability>> {
+        let mut results = vec![Err(VolumeError::Io); WRITERS];
+        std::thread::scope(|scope| {
+            let mut state = volume.state();
+            for (writer, result) in results.iter_mut().enumerate() {
+                scope.spawn(move || {
+                    let path = ["/even", "/odd"][writer % 2];
+                    let offset = (writer * CHUNK_BYTES as usize) as u64;
+                    *result = volume.write(path, offset, &[1; CHUNK_BYTES as usize], true);
+                });
+            }
+            while volume.queue().len() < WRITERS {
+                std::thread::yield_now();
+            }
+            before_release(&mut state);
+        });
+        results
+    }
+
+    fn open(fixture: &Fixture) -> CasVolume {
+        let base = fixture.snapshot(&[("even", b""), ("odd", b"")]);
+        let path = fixture.directory.path().join("volume");
+        let store = fixture.store.clone();
+        fixture
+            .runtime
+            .block_on(CasVolume::open(
+                store,
+                base,
+                fixture.renewed(held(1)),
+                &path,
+            ))
+            .unwrap()
+    }
+
+    /// The root of the last commit, from which a volume that opens again starts.
+    fn committed(volume: &CasVolume) -> Vec<u8> {
+        fs::read(&volume.head).unwrap()
+    }
+
+    #[test]
+    fn writes_that_arrive_during_a_commit_share_the_next_one() {
+        let fixture = Fixture::new();
+        let volume = open(&fixture);
+        let before = fixture.epoch();
+        let results = write_during_a_commit(&volume, |_| ());
+        assert_eq!(results, [Ok(Stability::Durable); WRITERS]);
+        assert_eq!(fixture.epoch(), before + 1);
+        for path in ["/even", "/odd"] {
+            let chunks = volume.state().root.file(path).unwrap().chunks.clone();
+            let stored = fixture
+                .runtime
+                .block_on(load_chunks(fixture.store.as_ref(), &chunks));
+            assert_eq!(stored.unwrap(), volume.read(path, 0, u32::MAX).unwrap());
+        }
+    }
+
+    /// The commit fails after the files are stored, so that they look unchanged to the next one.
+    #[test]
+    fn writes_that_share_a_failed_commit_all_fail_and_the_next_commit_has_them() {
+        let fixture = Fixture::new();
+        let volume = open(&fixture);
+        let before = committed(&volume);
+        let results = write_during_a_commit(&volume, |state| {
+            state.lease = LeaseRecord {
+                fencing_token: state.lease.fencing_token,
+                ..lease(1, 0)
+            };
+        });
+        assert_eq!(results, [Err(VolumeError::Io); WRITERS]);
+        assert_eq!(committed(&volume), before);
+        volume.renew(held(1)).unwrap();
+        volume.commit("/even").unwrap();
+        assert_ne!(committed(&volume), before);
+        let end = volume.attributes("/odd").unwrap().size;
+        drop(volume);
+        let volume = open(&fixture);
+        assert_eq!(volume.attributes("/odd").unwrap().size, end);
+        assert!(end > 0);
+    }
+
+    #[test]
+    fn a_write_to_a_file_that_is_gone_does_not_fail_the_others() {
+        let fixture = Fixture::new();
+        let volume = open(&fixture);
+        let results = write_during_a_commit(&volume, |state| {
+            state.root.entries.remove("odd");
+        });
+        let (gone, written): (Vec<_>, Vec<_>) = results
+            .into_iter()
+            .enumerate()
+            .partition(|(writer, _)| writer % 2 == 1);
+        assert!(gone.iter().all(|(_, r)| *r == Err(VolumeError::NotFound)));
+        assert!(written.iter().all(|(_, r)| *r == Ok(Stability::Durable)));
     }
 }

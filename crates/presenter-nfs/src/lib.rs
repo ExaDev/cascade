@@ -12,6 +12,14 @@
 //!
 //! [`NfsPresenter`] serves the engine's tree, as the engine's `VfsPresenter`. `cas::presenter::NfsStatePresenter` serves snapshots of a fabric store, as a fabric `StatePresenter`.
 
+// The helpers of the integration tests name the crate as those tests do.
+#[cfg(all(test, unix))]
+extern crate self as cascade_presenter_nfs;
+#[cfg(all(test, unix))]
+#[path = "../tests/common/mod.rs"]
+#[allow(dead_code)] // The integration tests use the rest.
+mod common;
+
 #[cfg(unix)]
 pub mod cas;
 pub mod host_adoption;
