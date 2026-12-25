@@ -174,23 +174,32 @@ fn is_permission_error_rejects_other_errors() {
     assert!(!is_permission_error("mount_nfs: No such file or directory"));
 }
 
+/// The privileged mount is the one that failed, so it cannot be of another NFS version.
 #[cfg(target_os = "macos")]
 #[test]
-fn osascript_mount_command_constructs_correctly() {
-    let dir = TempDir::new().unwrap();
-    let mount_point = dir.path().join("Cloud");
-    let cmd = osascript_mount_command(&mount_point, 12345);
+fn the_privileged_mount_has_the_arguments_of_the_plain_one() {
+    let mount = nfs_mount_command(Path::new("/tmp/My Cloud"), 12345);
+    let command = osascript_command(&mount);
 
-    assert_eq!(cmd.get_program(), "osascript");
-    let args: Vec<String> = cmd
-        .get_args()
-        .map(std::ffi::OsStr::to_string_lossy)
-        .map(std::borrow::Cow::into_owned)
-        .collect();
-    assert_eq!(args[0], "-e");
-    assert!(args[1].contains("with administrator privileges"));
-    assert!(args[1].contains("port=12345"));
-    assert!(args[1].contains(mount_point.to_str().unwrap()));
+    assert_eq!(command.get_program(), "osascript");
+    let args: Vec<_> = command.get_args().collect();
+    assert_eq!(args[..3], ["-e", RUN_AS_ADMINISTRATOR, mount.program]);
+    assert_eq!(args[3..], mount.arguments);
+}
+
+/// A path with characters that mean something to a shell reaches the command as it is.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_privileged_command_quotes_its_arguments() {
+    let unprivileged = RUN_AS_ADMINISTRATOR.replace(" with administrator privileges", "");
+    let output = std::process::Command::new("osascript")
+        .args(["-e", &unprivileged, "/bin/echo", "My Cloud's $HOME; `id`"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "My Cloud's $HOME; `id`"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -229,76 +238,30 @@ fn webdav_mount_command_constructs_correctly() {
     assert_eq!(args[1], mount_point.to_str().unwrap());
 }
 
-// --- Linux NFS mount command construction ---
-
-/// Verify the Linux `mount -t nfs` command is built with the right
-/// options for the cascade NFS server (v3 over TCP, port pinned to
-/// the server's bound port for both NFS and mountd traffic).
-#[cfg(target_os = "linux")]
-#[test]
-fn linux_nfs_mount_command_constructs_correctly() {
-    let dir = TempDir::new().unwrap();
-    let mount_point = dir.path().join("Cloud");
-    let cmd = linux_nfs_mount_command(&mount_point, 52431);
-
-    assert_eq!(cmd.get_program(), "mount");
-    let args: Vec<String> = cmd
-        .get_args()
-        .map(std::ffi::OsStr::to_string_lossy)
-        .map(std::borrow::Cow::into_owned)
-        .collect();
-    assert_eq!(args[0], "-t");
-    assert_eq!(args[1], "nfs");
-    assert_eq!(args[2], "-o");
-    let options = &args[3];
-    assert!(options.contains("port=52431"));
-    assert!(options.contains("mountport=52431"));
-    assert!(options.contains("proto=tcp"));
-    assert!(options.contains("vers=3"));
-    assert_eq!(args[4], "127.0.0.1:/");
-    assert_eq!(args[5], mount_point.to_str().unwrap());
-}
+// --- Linux NFS mount failures ---
 
 #[cfg(target_os = "linux")]
 #[test]
 fn is_linux_permission_error_detects_root_messages() {
+    assert!(is_linux_permission_error("mount: only root can do that"));
+    assert!(is_linux_permission_error("mount: permission denied"));
     assert!(is_linux_permission_error(
-        "mount: only root can do that",
-        Some(1)
+        "mount: you must be root to use mount"
     ));
-    assert!(is_linux_permission_error(
-        "mount: permission denied",
-        Some(1)
-    ));
-    assert!(is_linux_permission_error(
-        "mount: you must be root to use mount",
-        Some(1)
-    ));
-    assert!(is_linux_permission_error(
-        "mount: operation not permitted",
-        Some(1)
-    ));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn is_linux_permission_error_detects_exit_32() {
-    // util-linux exit code 32 = mount failure; commonly permission.
-    assert!(is_linux_permission_error("", Some(32)));
+    assert!(is_linux_permission_error("mount: operation not permitted"));
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn is_linux_permission_error_rejects_other_failures() {
     assert!(!is_linux_permission_error(
-        "mount: no such file or directory",
-        Some(1)
+        "mount: no such file or directory"
     ));
+    assert!(!is_linux_permission_error("mount: connection refused"));
+    // The answer of a server without the version that was asked for.
     assert!(!is_linux_permission_error(
-        "mount: connection refused",
-        Some(1)
+        "mount.nfs4: Protocol not supported"
     ));
-    assert!(!is_linux_permission_error("", None));
 }
 
 // --- Fallback ordering ---
