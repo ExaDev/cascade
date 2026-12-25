@@ -151,10 +151,15 @@ cascade/
 │   │       ├── lib.rs
 │   │       ├── nfs/
 │   │       │   ├── mod.rs
-│   │       │   ├── server.rs     # NFSv3 server (RFC 1813)
+│   │       │   ├── server.rs     # RPC server for NFSv3 (RFC 1813) and NFSv4.0 (RFC 7530)
+│   │       │   ├── volume.rs     # What a server exports
+│   │       │   ├── v4/           # NFSv4.0 operations, clients, opens and locks
 │   │       │   ├── mount.rs      # Mount protocol (RFC 1814)
-│   │       │   ├── xdr.rs        # XDR codec
-│   │       │   └── procedures.rs # NFS procedure handlers
+│   │       │   ├── xdr.rs        # XDR codec of NFSv3
+│   │       │   └── procedures.rs # NFSv3 procedure handlers
+│   │       ├── cas/              # Volumes of a fabric store
+│   │       ├── host_adoption.rs  # Which volumes the host may mount
+│   │       ├── host_mount.rs     # The mount command of the OS
 │   │       └── fuse/
 │   │           └── presenter.rs  # fuser-based FUSE presenter (Linux)
 │   ├── presenter-fileprovider/   # macOS File Provider bridge (Rust side)
@@ -592,34 +597,30 @@ fn create_presenter(engine: EngineHandle) -> Box<dyn VfsPresenter> {
 
 ### NFS presenter
 
-The NFS presenter spins up an NFSv3 server on loopback and mounts it using the OS's native NFS client. Works on all platforms without kernel extensions.
+The NFS presenter runs a server on loopback and mounts it with the NFS client of the OS. It needs no kernel extension.
 
-NFSv3 server implementation covers these procedures:
+The mount is always NFSv4.0 (`host_mount`), because NFSv3 has no locks of its own and would look the same to a program that relies on them. There is no fallback to another version: a client or a server without NFSv4 makes the mount fail, and `cascade start` with it. The server answers NFSv3 (RFC 1813) as well, for a client that someone mounts by hand.
 
-**Required for anything to work:**
-- `GETATTR` — return file/directory metadata
-- `LOOKUP` — resolve a name in a directory
-- `READDIR` / `READDIR3` — list directory contents
-- `READ` — read file data
-- `FSSTAT` — return filesystem statistics
+What the server exports is a `Volume` (`nfs/volume.rs`), a synchronous interface with paths, attributes and positional reads and writes:
 
-**For writes:**
-- `CREATE` — create a file
-- `WRITE` — write data to a file
-- `REMOVE` — delete a file
-- `RENAME` — rename/move a file
-- `MKDIR` — create a directory
-- `RMDIR` — remove a directory
-- `SETATTR` — set file attributes (modification time, etc.)
-- `COMMIT` — flush cached writes
+| Volume | Files | `fsync(2)` returns when |
+|--------|-------|-------------------------|
+| `EngineVolume` | the engine's VFS tree | the backend has the file |
+| `DirectoryVolume` | a directory of the host | the drive has the file (`F_FULLFSYNC` on APFS) |
+| `CasVolume` | a fabric `CasLeaseStore` | the store has committed the file under the volume's lease |
 
-The mount protocol (RFC 1814) has three procedures: `MOUNT`, `DUMP`, `UNMOUNT`.
+The NFSv4.0 server (`nfs/v4/`, RFC 7530) keeps this state for its clients:
 
-All NFS data structures use XDR encoding (defined in RFC 1813). The XDR codec handles:
-- `uint32`, `uint64`, `int32`, `int64`
-- `bool`, `opaque<>`, `string<>`
-- Fixed and variable-length arrays
-- File handles (`nfs_fh3` — opaque 64-byte handles, internally the ItemId)
+- **Client IDs and leases.** `SETCLIENTID` and `SETCLIENTID_CONFIRM` make a client known, `RENEW` and every use of its state extend its lease. The opens and locks of a client that lets the lease lapse are released.
+- **Opens.** `OPEN` with share reservations, `OPEN_CONFIRM` for a new owner, `OPEN_DOWNGRADE` and `CLOSE`.
+- **Byte-range locks.** `LOCK`, `LOCKT`, `LOCKU` and `RELEASE_LOCKOWNER`. `fcntl` and `flock` locks therefore hold between all the mounts of one server.
+- **Commits.** `COMMIT` commits the file before it answers with the write verifier, which changes when the server restarts, so that a client sends again what it had not committed. The client of macOS does neither: `fsync(2)` succeeds there when `COMMIT` is refused or its verifier has changed, and fails only when a `WRITE` is refused. On macOS the server therefore makes every `WRITE` durable before it answers (`UnstableWrites::HOST`).
+
+State does not outlive the server: a client that reclaims a lock after a restart is refused.
+
+**Which volumes the host may mount.** A client of NFSv4.0 looks for the changes of others when a program opens or locks a file. That is close-to-open consistency with advisory locks, and nothing more, on every version of macOS and Linux. `SharedAccess::check_host_adoption` refuses a volume whose programs need another host's writes to appear in a file that is already open, or in a `MAP_SHARED` mapping that several hosts write to. Such a workload runs in a guest.
+
+**Volumes of a fabric store.** `NfsStatePresenter` is a fabric `StatePresenter`. The caller first admits a snapshot with its terms: how the programs share it, the lease to write under, and where to mount it. A writable volume goes on from its last commit after a crash, and `quiesce_mount` unmounts it and commits what is left.
 
 **VFS cache modes for NFS:**
 
