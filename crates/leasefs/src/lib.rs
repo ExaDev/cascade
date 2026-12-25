@@ -16,26 +16,30 @@
 pub mod distributed;
 pub mod durability;
 pub mod mesh_replication;
+mod swap;
+mod trees;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use fabric_schema::clock::{BootTime, LeaseTimingPolicy};
 use fabric_schema::lease::{Digest32, FencingToken, LeaseRecord};
 use fabric_schema::runtime::ArtifactRoot;
+use fabric_schema::tree::{CAS_CHUNK_BYTES, TreeDiff};
 use fabric_traits::{
     CasLeaseStore, ExtentCommitResult, FabricError, FabricResult, ReconcileReport,
 };
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
+use swap::SwapPages;
 
 /// Content-addressed chunk granularity (`4 KiB`).
-pub const CAS_CHUNK_SIZE: usize = 4096;
+pub const CAS_CHUNK_SIZE: usize = CAS_CHUNK_BYTES;
 
 /// Extension of the files that hold a chunk.
 const CHUNK_EXTENSION: &str = "blk";
@@ -74,6 +78,19 @@ struct PersistedFenceState {
     pinned: BTreeMap<[u8; 32], BootTime>,
     #[n(4)]
     latest_root: Digest32,
+    /// Absent from a file that was written before the store had one.
+    #[cbor(n(5), default)]
+    fsync_epoch: u64,
+}
+
+impl PersistedFenceState {
+    fn next_fsync_epoch(&mut self) -> FabricResult<u64> {
+        self.fsync_epoch = self
+            .fsync_epoch
+            .checked_add(1)
+            .ok_or_else(|| FabricError::InvalidState("fsync epoch overflow".into()))?;
+        Ok(self.fsync_epoch)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
@@ -93,13 +110,14 @@ pub struct LocalCasLeaseStore {
     root_dir: PathBuf,
     policy: LeaseTimingPolicy,
     state: Mutex<PersistedFenceState>,
+    swap: Mutex<SwapPages>,
 }
 
 impl LocalCasLeaseStore {
     /// Open or initialize a `LocalCasLeaseStore` under `root_dir`, bumping `persisted_gen` across restart boundaries.
     pub fn open(root_dir: impl AsRef<Path>, policy: LeaseTimingPolicy) -> FabricResult<Self> {
         let root_dir = root_dir.as_ref().to_path_buf();
-        for sub in ["chunks", "manifests", "wal"] {
+        for sub in ["chunks", "manifests", "trees", "wal"] {
             fs::create_dir_all(root_dir.join(sub))
                 .map_err(|e| FabricError::Transport(format!("mkdir {sub}: {e}")))?;
         }
@@ -118,6 +136,7 @@ impl LocalCasLeaseStore {
                 last_fences: BTreeMap::new(),
                 pinned: BTreeMap::new(),
                 latest_root: Digest32([0u8; 32]),
+                fsync_epoch: 0,
             }
         };
 
@@ -125,6 +144,7 @@ impl LocalCasLeaseStore {
             root_dir,
             policy,
             state: Mutex::new(state),
+            swap: Mutex::default(),
         };
         store.update_state(|_| Ok(()))?;
         Ok(store)
@@ -162,6 +182,12 @@ impl LocalCasLeaseStore {
         write_file_durable(&self.root_dir.join("wal"), "fence.cbor", &bytes)?;
         *guard = next;
         Ok(out)
+    }
+
+    fn swap(&self) -> FabricResult<MutexGuard<'_, SwapPages>> {
+        self.swap
+            .lock()
+            .map_err(|_| FabricError::Transport("lock poisoned".into()))
     }
 
     fn write_chunk(&self, data: &[u8]) -> FabricResult<Digest32> {
@@ -466,6 +492,7 @@ impl CasLeaseStore for LocalCasLeaseStore {
                 }
             }
             state.latest_root = self.store_manifest(&manifest)?;
+            state.next_fsync_epoch()?;
 
             Ok(ExtentCommitResult {
                 applied_fence,
@@ -506,6 +533,9 @@ impl CasLeaseStore for LocalCasLeaseStore {
         include_globs: &[String],
         exclude_globs: &[String],
     ) -> FabricResult<ReconcileReport> {
+        if self.has_tree(base_root)? || self.has_tree(overlay_root)? {
+            return self.reconcile_trees(base_root, overlay_root, include_globs, exclude_globs);
+        }
         let mut base = self.load_manifest(base_root)?;
         let overlay = self.load_manifest(overlay_root)?;
         let mut merged_files = 0u64;
@@ -532,6 +562,77 @@ impl CasLeaseStore for LocalCasLeaseStore {
             state.pinned.insert(digest.0, deadline);
             Ok(digest)
         })
+    }
+
+    async fn put_chunk(&self, data: &[u8]) -> FabricResult<Digest32> {
+        if data.len() > CAS_CHUNK_BYTES {
+            return Err(FabricError::InvalidState(format!(
+                "a chunk of {} bytes exceeds {CAS_CHUNK_BYTES}",
+                data.len()
+            )));
+        }
+        self.write_chunk(data)
+    }
+
+    async fn get_chunk(&self, digest: Digest32) -> FabricResult<Vec<u8>> {
+        self.get_chunk_verified(digest)
+    }
+
+    async fn has_chunk(&self, digest: Digest32) -> FabricResult<bool> {
+        self.chunk_path(digest)
+            .try_exists()
+            .map_err(|e| FabricError::Transport(format!("look for chunk: {e}")))
+    }
+
+    async fn ingest_tree(&self, source: &Path) -> FabricResult<Digest32> {
+        self.ingest_directory(source)
+    }
+
+    async fn materialise_tree(&self, root: Digest32, target: &Path) -> FabricResult<()> {
+        self.materialise(root, target)
+    }
+
+    async fn diff_trees(&self, base: Digest32, next: Digest32) -> FabricResult<TreeDiff> {
+        Ok(self.load_tree(base)?.diff(&self.load_tree(next)?))
+    }
+
+    async fn latest_fsync_epoch(&self) -> FabricResult<u64> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| FabricError::Transport("lock poisoned".into()))?;
+        Ok(state.fsync_epoch)
+    }
+
+    async fn advance_fsync_epoch(&self) -> FabricResult<u64> {
+        self.update_state(PersistedFenceState::next_fsync_epoch)
+    }
+
+    async fn write_swap_extent(
+        &self,
+        swap_id: [u8; 16],
+        offset: u64,
+        data: &[u8],
+    ) -> FabricResult<()> {
+        self.swap()?.write(swap_id, offset, data)
+    }
+
+    async fn read_swap_extent(
+        &self,
+        swap_id: [u8; 16],
+        offset: u64,
+        len: u64,
+    ) -> FabricResult<Vec<u8>> {
+        self.swap()?.read(swap_id, offset, len)
+    }
+
+    async fn discard_swap_extent(
+        &self,
+        swap_id: [u8; 16],
+        offset: u64,
+        len: u64,
+    ) -> FabricResult<()> {
+        self.swap()?.discard(swap_id, offset, len)
     }
 }
 
@@ -669,6 +770,41 @@ mod tests {
                 "the commit of writer {writer} is lost"
             );
         }
+    }
+
+    /// What [`PersistedFenceState`] was before it had an fsync epoch.
+    #[derive(Encode)]
+    #[cbor(map)]
+    struct FenceStateWithoutEpoch {
+        #[n(1)]
+        persisted_gen: u64,
+        #[n(2)]
+        last_fences: BTreeMap<[u8; 16], FencingToken>,
+        #[n(3)]
+        pinned: BTreeMap<[u8; 32], BootTime>,
+        #[n(4)]
+        latest_root: Digest32,
+    }
+
+    #[test]
+    fn a_store_from_before_the_fsync_epoch_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = FenceStateWithoutEpoch {
+            persisted_gen: 7,
+            last_fences: BTreeMap::from([([9; 16], FencingToken::new(3, 4))]),
+            pinned: BTreeMap::new(),
+            latest_root: Digest32([8; 32]),
+        };
+        fs::create_dir(dir.path().join("wal")).unwrap();
+        let fence = dir.path().join("wal/fence.cbor");
+        fs::write(fence, minicbor::to_vec(&before).unwrap()).unwrap();
+
+        let store = LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
+        let state = store.state.lock().unwrap();
+        assert_eq!(state.persisted_gen, 8);
+        assert_eq!(state.last_fences, before.last_fences);
+        assert_eq!(state.latest_root, before.latest_root);
+        assert_eq!(state.fsync_epoch, 0);
     }
 
     #[tokio::test]

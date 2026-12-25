@@ -22,8 +22,8 @@ dirs.workspace = true
 futures-util = { version = "0.3.32", default-features = false, features = ["alloc"] }
 tokio-tungstenite = { version = "0.29.0", default-features = false }
 tokio-util = { version = "0.7", features = ["rt"] }
-wire-mesh-core.workspace = true
-wire-mesh-wire.workspace = true
+wire-mesh-kernel.workspace = true
+wire-mesh-tokio.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

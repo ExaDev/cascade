@@ -11,11 +11,11 @@ use cascade_engine::manage::{DeviceId, PeerMembership as _};
 use cascade_membership::{Import, Membership, MembershipError};
 use cascade_p2p::identity::DeviceIdentity;
 use pool::{ManualClock, Pool, WINDOW};
-use wire_mesh_core::adapters::NodeIdentity;
-use wire_mesh_core::domain::device_id_from_hex;
-use wire_mesh_core::domain::mint::mint_revocation_entry;
-use wire_mesh_core::ports::{Clock as _, Identity as _};
 use wire_mesh_invite::{device_certificate_id, issue_device_certificate};
+use wire_mesh_kernel::adapters::NodeIdentity;
+use wire_mesh_kernel::domain::device_id_from_hex;
+use wire_mesh_kernel::domain::mint::mint_revocation_entry;
+use wire_mesh_kernel::ports::{Clock as _, Identity as _};
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -153,7 +153,7 @@ async fn a_device_certificate_makes_the_peer_its_members_until_it_ends_or_is_rev
         .unwrap()
         .key_id;
     let device = device_id_from_hex(&key_id).unwrap();
-    let member = wire_mesh_core::domain::device_id_to_hex(person.device_id());
+    let member = wire_mesh_kernel::domain::device_id_to_hex(person.device_id());
     fixture.pool.admit(&member).await;
     fixture.import(&node, fixture.pool.records().await).await;
     fixture.import(&node, fixture.pool.statement().await).await;

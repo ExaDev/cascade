@@ -17,25 +17,25 @@ use cascade_p2p::transport::{Transport, TransportReader, TransportWriter};
 use futures_util::{Stream, stream};
 use tokio::sync::oneshot;
 use tokio_util::sync::{CancellationToken, DropGuard};
-use wire_mesh_core::adapters::MonotonicClock;
-use wire_mesh_core::adapters::node_identity::{
+use wire_mesh_kernel::adapters::MonotonicClock;
+use wire_mesh_kernel::adapters::node_identity::{
     derive_device_id_from_public_key, verify_with_identity_key,
 };
-use wire_mesh_core::domain::relay_channels::{RelayChannels, RelayOptions};
-use wire_mesh_core::domain::relay_client::RelayClient;
-use wire_mesh_core::domain::session::{
-    HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
-};
-use wire_mesh_core::domain::stream::{ByteStream, StreamEvent};
-use wire_mesh_core::ports::{Connection, CoreError, Identity};
-use wire_mesh_wire::Frame;
-use wire_mesh_wire::identity::{DeviceId as MeshId, IdentityKey};
-use wire_mesh_wire::management::{
+use wire_mesh_kernel::domain::relay_channels::{RelayChannels, RelayOptions};
+use wire_mesh_kernel::domain::relay_client::RelayClient;
+use wire_mesh_kernel::ports::{Connection, CoreError, Identity};
+use wire_mesh_kernel::wire::Frame;
+use wire_mesh_kernel::wire::identity::{DeviceId as MeshId, IdentityKey};
+use wire_mesh_kernel::wire::management::{
     ManageCommand, ManageError, ManageOk, ManageOutcome, ManageParams,
 };
-use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
-use wire_mesh_wire::transport::RelayDataFrame;
-use wire_mesh_wire::value::{CanonicalMap, CborValue};
+use wire_mesh_kernel::wire::tokens::{CapabilityScope, CapabilityVerb};
+use wire_mesh_kernel::wire::transport::RelayDataFrame;
+use wire_mesh_kernel::wire::value::{CanonicalMap, CborValue};
+use wire_mesh_tokio::domain::session::{
+    HandlerRegistry, IncomingManageRequest, ManageRequestHandler, Session,
+};
+use wire_mesh_tokio::domain::stream::{ByteStream, StreamEvent};
 
 /// How long to wait at the relay for the peer to come. A relay may give up on it sooner.
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(90);
