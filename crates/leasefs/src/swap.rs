@@ -38,8 +38,15 @@ impl SwapPages {
 
     pub fn discard(&mut self, device: [u8; 16], offset: u64, len: u64) -> FabricResult<()> {
         let pages = swap_pages(offset, len)?;
-        self.0
-            .retain(|(owner, page), _| *owner != device || !pages.contains(page));
+        // Only the pages of the range are visited, since a caller discards small ranges of a large device.
+        let held: Vec<_> = self
+            .0
+            .range((device, pages.start)..(device, pages.end))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in held {
+            self.0.remove(&key);
+        }
         Ok(())
     }
 }
