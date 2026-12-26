@@ -596,9 +596,15 @@ fn matches_filter(path_or_id: &str, includes: &[String], excludes: &[String]) ->
     includes.iter().any(|g| glob_match(g, path_or_id))
 }
 
+/// Match a whole path. `*` and `**` match every path, `dir/**` matches `dir` and all below it, and a `*` at either end stands for any text, `/` included.
 fn glob_match(pattern: &str, candidate: &str) -> bool {
-    if pattern == "*" {
+    if pattern == "*" || pattern == "**" {
         return true;
+    }
+    if let Some(dir) = pattern.strip_suffix("/**") {
+        return candidate
+            .strip_prefix(dir)
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'));
     }
     if let Some(prefix) = pattern.strip_suffix('*') {
         return candidate.starts_with(prefix);
