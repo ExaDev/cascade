@@ -9,6 +9,8 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use cascade_engine::digest::{DigestHasher, DigestKind};
+
 use super::super::progress::{Progress, ProgressInterval};
 use super::*;
 
@@ -190,14 +192,37 @@ async fn credentials_and_regenerable_directories_are_never_stored() {
 }
 
 #[tokio::test]
-async fn a_variant_path_holding_other_bytes_fails_that_file_and_not_the_rest() {
-    let remote = Memory::holding(&[("two.txt", b"theirs"), (".hosts/alpha/two.txt", b"stale")]);
-    let dir = source(&[("two.txt", b"mine"), ("ok.txt", b"ok")]);
-    let report = adopt(&remote, "alpha", &dir, true).await;
-    assert_eq!(report.added, 1);
-    assert_eq!(report.failed.len(), 1);
-    assert_eq!(report.failed[0].0, "two.txt");
-    assert!(report.failed[0].1.contains(".hosts/alpha/two.txt"));
+async fn a_file_that_changes_between_runs_is_stored_beside_its_earlier_variants() {
+    // Names with an extension, without one, and with only a leading dot.
+    for (rel, tagged) in [
+        ("d/two.txt", "d/two.adopt-{}.txt"),
+        ("index", "index.adopt-{}"),
+        (".env.d/.keep", ".env.d/.keep.adopt-{}"),
+    ] {
+        let remote = Memory::holding(&[(rel, b"theirs")]);
+        for data in [b"first".as_slice(), b"second", b"third"] {
+            let report = adopt(&remote, "alpha", &source(&[(rel, data)]), true).await;
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+            assert_eq!(report.variants, 1);
+        }
+        let stored = remote.files.lock().unwrap().clone();
+        assert_eq!(stored[rel], b"theirs");
+        assert_eq!(stored[&format!(".hosts/alpha/{rel}")], b"first");
+        for data in [b"second".as_slice(), b"third"] {
+            let mut hasher = DigestHasher::new(DigestKind::Sha256);
+            hasher.update(data);
+            let digest = hasher.finish().to_string();
+            let hex = digest.rsplit(':').next().unwrap();
+            let path = format!(".hosts/alpha/{}", tagged.replace("{}", &hex[..16]));
+            assert_eq!(stored.get(&path).map(Vec::as_slice), Some(data), "{path}: {:?}", stored.keys());
+        }
+        // Each content is found where it was stored, so nothing more is written.
+        for data in [b"first".as_slice(), b"third"] {
+            let again = adopt(&remote, "alpha", &source(&[(rel, data)]), true).await;
+            assert_eq!((again.identical, again.variants), (1, 0), "{:?}", again.failed);
+        }
+        assert_eq!(remote.writes(), 3);
+    }
 }
 
 #[tokio::test]
