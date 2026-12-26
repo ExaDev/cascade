@@ -80,9 +80,6 @@ pub struct RunOutput {
     pub unreachable: Option<String>,
 }
 
-/// How many failures the text of an adoption names.
-const FAILURES_SHOWN: usize = 20;
-
 impl RunOutput {
     fn new(root: &std::path::Path, dry_run: bool, report: RunReport) -> Self {
         Self {
@@ -105,7 +102,7 @@ impl RunOutput {
         }
     }
 
-    /// The totals as text for a terminal, naming up to twenty failures.
+    /// The totals as text for a terminal, followed by a line for each failure: a run takes too long to repeat for the ones left out.
     #[must_use]
     pub fn text(&self) -> String {
         let verb = if self.dry_run { "would be" } else { "were" };
@@ -141,7 +138,6 @@ impl RunOutput {
         lines.extend(
             self.failed
                 .iter()
-                .take(FAILURES_SHOWN)
                 .map(|failed| format!("  {}: {}", failed.path, failed.reason)),
         );
         lines.join("\n")
@@ -231,7 +227,7 @@ async fn run(input: &Value, cancellation: &Cancellation) -> Result<RunOutput, sc
 }
 
 /// What the contract says `adopt.run` does.
-const DESCRIPTION: &str = "Copy a directory's files into a shared tree over WebDAV without replacing anything already there. A file whose path holds the same bytes is skipped; one whose path holds other bytes is stored under .hosts/<origin>/<path>. Running it again changes nothing, so a stopped run is finished by running it again. A path that is taken is compared by the content digest the server sends, so no stored content is downloaded; only a server that sends no digest has the content read back. Progress (files and bytes done, each outcome, the rate) is reported every 1000 files or 10 seconds.";
+const DESCRIPTION: &str = "Copy a directory's files into a shared tree over WebDAV without replacing anything already there. A file whose path holds the same bytes is skipped; one whose path holds other bytes is stored under .hosts/<origin>/<path>, or beside an earlier content there under <name>.adopt-<digest>.<extension>. Running it again changes nothing, so a stopped run is finished by running it again. A path that is taken is compared by the content digest the server sends, so no stored content is downloaded; only a server that sends no digest has the content read back. Progress (files and bytes done, each outcome, the rate) is reported every 1000 files or 10 seconds.";
 
 /// The `adopt.run` contract and its handler.
 #[must_use]
@@ -299,7 +295,11 @@ mod tests {
             .collect();
         let listed = many.text();
         for failed in &many.failed {
-            assert!(listed.contains(&format!("  {}: boom", failed.path)), "{}", failed.path);
+            assert!(
+                listed.contains(&format!("  {}: boom", failed.path)),
+                "{}",
+                failed.path
+            );
         }
         let dry = output(true).text();
         assert!(dry.contains("dry run"), "{dry}");

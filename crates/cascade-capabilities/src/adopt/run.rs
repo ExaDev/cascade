@@ -1,21 +1,42 @@
 //! The adoption itself: copy a directory's files into a shared tree without ever overwriting what is already there.
 //!
-//! Every file is offered to the shared tree at its own relative path with a create-only write. When the path is taken by the same bytes nothing is written; when it is taken by different bytes the file goes to `.hosts/<origin>/<relative path>` instead, so every host's original bytes stay readable and no host's adoption can replace another's. Running the same adoption again changes nothing.
+//! Every file is offered to the shared tree at its own relative path with a create-only write. When the path is taken by the same bytes nothing is written; when it is taken by different bytes the file goes to `.hosts/<origin>/<relative path>` instead, and when an earlier content of the same file is there, beside it under a name that carries the content's digest. So every host's bytes stay readable and no adoption can replace anything. Running the same adoption again changes nothing.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use cascade_backend_local::manifest::{WalkEvent, walk_visit};
 use cascade_backend_local::preset::Preset;
+use cascade_engine::digest::{ContentDigest, DigestHasher, DigestKind};
 use herald::Cancellation;
+use tokio::io::AsyncReadExt;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
 use super::progress::{Progress, ProgressInterval, ProgressTracker};
+
+/// How many bytes of a local file are read at a time to compute its digest.
+const DIGEST_CHUNK: usize = 1 << 20;
+
+/// The digest of a local file in form `kind`, read once in chunks.
+pub(super) async fn digest_file(path: &Path, kind: DigestKind) -> Result<ContentDigest> {
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    let mut hasher = DigestHasher::new(kind);
+    let mut chunk = vec![0_u8; DIGEST_CHUNK];
+    loop {
+        let read = file.read(&mut chunk).await?;
+        let Some(data) = chunk.get(..read).filter(|data| !data.is_empty()) else {
+            return Ok(hasher.finish());
+        };
+        hasher.update(data);
+    }
+}
 
 /// What the shared tree holds at a path compared with a local file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +140,9 @@ impl fmt::Debug for ProgressReports<'_> {
 /// The top-level directory that holds every origin's variants; a source file under it cannot be adopted, since its path would collide with a variant.
 const RESERVED_PREFIX: &str = ".hosts/";
 
+/// How many digits of a content's digest name a later variant.
+const VARIANT_TAG: usize = 16;
+
 /// How many times a path refused as taken, yet not listed, is probed again before the file is reported as failed.
 const STORE_ATTEMPTS: u32 = 6;
 
@@ -177,6 +201,28 @@ pub fn variant_path(origin: &str, rel: &str) -> String {
     format!("{RESERVED_PREFIX}{origin}/{rel}")
 }
 
+/// The variant path of a content that differs from what the origin's [`variant_path`] already holds: the same path with the start of the content's digest before the last extension. It is named after the content, so every run stores a given content in one place and no content replaces another.
+fn later_variant_path(origin: &str, rel: &str, content: &ContentDigest) -> String {
+    let variant = variant_path(origin, rel);
+    let digest = content.to_string();
+    let hex: String = digest
+        .rsplit(':')
+        .next()
+        .unwrap_or(&digest)
+        .chars()
+        .take(VARIANT_TAG)
+        .collect();
+    // A dot that starts a name starts no extension.
+    let name = variant.rfind('/').map_or(0, |slash| slash + 1);
+    let split = variant
+        .char_indices()
+        .rev()
+        .find(|&(at, c)| c == '.' && at > name)
+        .map_or(variant.len(), |(at, _)| at);
+    let (stem, extension) = variant.split_at(split);
+    format!("{stem}.adopt-{hex}{extension}")
+}
+
 /// Check an origin name is one path segment of letters, digits, `.`, `_` and `-`, so a variant path cannot leave `.hosts`.
 ///
 /// # Errors
@@ -202,7 +248,7 @@ pub fn check_origin(origin: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error when the remote fails, when the variant path holds different bytes already, or when another adopter keeps taking the path first.
+/// Returns an error when the remote fails, when the file cannot be read, when the variant path named after its content holds different bytes, or when another adopter keeps taking a path first.
 pub async fn adopt_file(
     remote: &dyn Remote,
     origin: &str,
@@ -243,15 +289,35 @@ async fn adopt_variant(
     size: u64,
     write: bool,
 ) -> Result<Outcome> {
-    let variant = variant_path(origin, rel);
-    match remote.probe(&variant, source, size).await? {
-        Probe::Same => Ok(Outcome::Identical),
-        Probe::Different => bail!("{variant} already holds different bytes"),
+    let first = variant_path(origin, rel);
+    if let Some(outcome) = store_variant(remote, &first, source, size, write).await? {
+        return Ok(outcome);
+    }
+    // An earlier content of this file holds the origin's first variant path.
+    let content = digest_file(source, DigestKind::Sha256).await?;
+    let later = later_variant_path(origin, rel, &content);
+    match store_variant(remote, &later, source, size, write).await? {
+        Some(outcome) => Ok(outcome),
+        None => bail!("{later} already holds different bytes"),
+    }
+}
+
+/// Store a file at the variant path `variant`, or `None` when that path holds other bytes.
+async fn store_variant(
+    remote: &dyn Remote,
+    variant: &str,
+    source: &Path,
+    size: u64,
+    write: bool,
+) -> Result<Option<Outcome>> {
+    match remote.probe(variant, source, size).await? {
+        Probe::Same => Ok(Some(Outcome::Identical)),
+        Probe::Different => Ok(None),
         Probe::Absent => {
-            if write && remote.put_new(&variant, source, size).await? == Put::Exists {
+            if write && remote.put_new(variant, source, size).await? == Put::Exists {
                 bail!("{variant} was taken while it was being stored");
             }
-            Ok(Outcome::Variant)
+            Ok(Some(Outcome::Variant))
         }
     }
 }
