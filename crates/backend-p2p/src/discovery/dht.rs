@@ -1195,4 +1195,24 @@ mod live_tests {
             "the republished value must supersede the earlier one on resolve",
         );
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "binds local UDP sockets and bootstraps a DHT swarm"]
+    async fn a_peer_found_in_the_dht_is_dialled_over_a_live_testnet() {
+        use crate::tests::{ListeningPeer, assert_dials_discovered, open_with, seeking};
+
+        let testnet = Testnet::builder(10).build().unwrap();
+        let bootstrap_nodes = bootstrap_addrs(&testnet);
+        let peer = ListeningPeer::start().await;
+        DhtDiscovery::new(MainlineDht::open_local(&bootstrap_nodes).unwrap())
+            .announce(peer.device_id(), &[peer.candidate()])
+            .await;
+
+        let (_dir, seeker) = open_with(crate::P2pBackendConfig {
+            dht: crate::DhtConfig { bootstrap_nodes },
+            ..seeking(crate::DiscoveryReach::Public)
+        });
+
+        assert_dials_discovered(&seeker, &peer).await;
+    }
 }

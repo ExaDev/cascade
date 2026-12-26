@@ -42,7 +42,7 @@ tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"
 tempfile = "3"
 cascade-config = { path = "../cascade-config" }
 cascade-membership = { path = "../membership" }
-cascade-relay-server = { path = "../relay-server", default-features = false }
+cascade-relay-server = { path = "../relay-server", default-features = false, features = ["announce"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 wire-mesh-group.workspace = true
 tracing-subscriber.workspace = true
