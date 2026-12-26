@@ -56,18 +56,25 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::resolve_owner_identity;
-    use cascade_engine::{EngineConfig, NativeEngine};
-    use std::path::PathBuf;
+    use cascade_engine::{EngineConfig, NativeEngine, backend::MountedBackend};
+    use std::{path::PathBuf, sync::Arc};
 
     /// A node that serves its HTTP API with no P2P backend verifies tokens against the identity its `[p2p]` layer runs as, so the command line must sign with that one.
     #[tokio::test]
     async fn the_owner_of_a_node_without_a_p2p_backend_is_the_device_the_daemon_runs_as() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("config.toml"), "[p2p]\nenabled = true\n").unwrap();
+        // The engine starts only with something mounted.
+        let files = toml::from_str(&format!("root_path = '{}'", dir.path().display())).unwrap();
+        let mounted = MountedBackend::new(
+            Some("files".into()),
+            "local",
+            Arc::from(cascade_backend_local::create_backend(&files).unwrap()),
+        );
         let engine = NativeEngine::new(EngineConfig {
             db_path: dir.path().join("state.db"),
             mount_point: PathBuf::from("/"),
-            backends: Vec::new(),
+            backends: vec![mounted],
             cache_dir: None,
             enable_p2p: true,
             p2p_data_dir: None,
