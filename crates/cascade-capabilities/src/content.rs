@@ -225,12 +225,11 @@ impl ContentHandler for Write {
                     .if_none_match
                     .as_deref()
                     .is_some_and(|list| tags(list).contains(&"*"));
-            let expects = match replaces {
-                Some(version) => Some(WritesIf::ReplaceIfVersion(ContentVersion::new(
-                    version.to_owned(),
-                ))),
-                None => creates.then_some(WritesIf::CreateIfAbsent),
-            };
+            let expects = replaces
+                .map(|version| {
+                    WritesIf::ReplaceIfVersion(ContentVersion::new(version.to_owned()))
+                })
+                .or_else(|| creates.then_some(WritesIf::CreateIfAbsent));
             if let Some(expected) = expects {
                 let committed = backend
                     .commit(&Commit {
