@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Queues again the jobs of attempt $ATTEMPT of run $RUN_ID of $REPO that no runner took.
 #
-# With $TAG set, the run is the $TRY-th that builds the assets of that release, and this starts the next one, which builds only what the release still lacks. It does so even if other jobs failed too, since the release stays unpublished until it is complete.
+# With $TAG set, the run is the $TRY-th that builds the assets of that release, and this starts the next one, which builds only what the release still lacks. It does so even if other jobs failed too, since the release stays unpublished until it is complete. A release that is published and no longer the newest is left alone.
 #
 # Otherwise the run is of CI, and its failed jobs are run again, but only when nothing else failed in it, since it could not pass. A run of a pull request must also be the newest of its branch.
 set -euo pipefail
@@ -27,6 +27,13 @@ if [ "$unplaced" -eq 0 ]; then
 fi
 
 if [ -n "${TAG:-}" ]; then
+  # A release is published once it holds every file. All that may still be left then is installing it through Homebrew, Scoop and the like, which install the newest release, so for an older one those jobs could only fail.
+  latest=$(gh api "repos/$REPO/releases/latest" --jq .tag_name)
+  published=$(gh api "repos/$REPO/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')
+  if [ "$TAG" != "$latest" ] && grep -qxF "$TAG" <<<"$published"; then
+    echo "$TAG is published and $latest is newer; leaving this run alone."
+    exit 0
+  fi
   if [ "${TRY:?}" -ge "$MAX_ATTEMPTS" ]; then
     echo "::error::The asset builds of $TAG still had unplaced jobs after $TRY runs."
     exit 1
