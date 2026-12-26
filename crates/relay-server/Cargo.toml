@@ -22,7 +22,7 @@ sha2.workspace = true
 hex.workspace = true
 http = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"], optional = true }
-cascade-announce-wire = { version = "0.1.56", path = "../cascade-announce-wire" }
+cascade-announce-wire = { path = "../cascade-announce-wire" }
 serde_json = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]

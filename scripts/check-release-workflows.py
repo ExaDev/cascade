@@ -9,6 +9,7 @@ GitHub keeps one running and one waiting run for each concurrency group, and a n
 - An uploading workflow ends with a job that queues again those that no runner took. It waits for every other job, however they ended. A `workflow_run` trigger cannot do this, since GitHub starts none for a run that another workflow dispatched.
 - The job that publishes a release waits for every job that uploads to it.
 - Each asset that `release-assets.py` expects is built by the job whose condition names it, which uploads it with its checksum.
+- A crate depends on another crate of this repository by path alone. release-plz does not raise the version that a dependency asks for if the crate has `release = false`, so a release with a breaking change would find that no crate matches it.
 
 Needs PyYAML. Run from anywhere: `python3 scripts/check-release-workflows.py [repository]`. Exits 1 and lists every violation, and fails with an error if there is nothing to check.
 """
@@ -54,6 +55,15 @@ def triggers(workflow: dict[Any, Any]) -> Any:
     return workflow[True]
 
 
+def versioned_paths(manifest: dict[str, Any]) -> list[str]:
+    """The dependencies in `manifest` that name both a path and a version."""
+    owners = [manifest, *manifest.get("target", {}).values()]
+    if "workspace" in manifest:
+        owners.append(manifest["workspace"])
+    tables = [owner.get(kind, {}) for owner in owners for kind in ("dependencies", "dev-dependencies", "build-dependencies")]
+    return [name for table in tables for name, wanted in table.items() if isinstance(wanted, dict) and {"path", "version"} <= wanted.keys()]
+
+
 def violations(repository: Path) -> list[str]:
     paths = sorted((repository / ".github" / "workflows").glob("*.yml"))
     workflows = {path.name: yaml.safe_load(path.read_text(encoding="utf-8")) for path in paths}
@@ -93,6 +103,13 @@ def violations(repository: Path) -> list[str]:
         if settings.get("git_release_enable", True) and not settings.get("git_release_draft", False):
             found.append(f"release-plz.toml: publishes a release of {package['name']} before its files are attached")
 
+    crates = sorted(repository.glob("crates/*/Cargo.toml"))
+    if not crates:
+        sys.exit("error: there is no crates/*/Cargo.toml")
+    for path in (repository / "Cargo.toml", *crates):
+        for name in versioned_paths(tomllib.loads(path.read_text(encoding="utf-8"))):
+            found.append(f"{path.relative_to(repository)}: asks for a version of {name}, which is a crate of this repository")
+
     built: list[str] = []
     for name, workflow in uploading.items():
         for publisher in workflow["jobs"].values():
@@ -122,7 +139,7 @@ def main() -> None:
         print(violation)
     if found:
         sys.exit(1)
-    print("Every release is a draft until its files are attached, and no push can replace the run that attaches them.")
+    print("Every release is a draft until its files are attached, no push can replace the run that attaches them, and no crate holds back the version of another.")
 
 
 if __name__ == "__main__":
