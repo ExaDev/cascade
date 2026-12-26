@@ -278,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn the_text_names_each_outcome_and_the_first_failures() {
+    fn the_text_names_each_outcome_and_every_failure() {
         let text = output(false).text();
         assert!(text.contains("adoption finished"), "{text}");
         assert!(text.contains("3 files were added"), "{text}");
@@ -290,6 +290,17 @@ mod tests {
         );
         assert!(text.contains("Failed: 1"), "{text}");
         assert!(text.contains("  a/b: boom"), "{text}");
+        let mut many = output(false);
+        many.failed = (0..1000)
+            .map(|at| Failed {
+                path: format!("f{at}"),
+                reason: "boom".to_owned(),
+            })
+            .collect();
+        let listed = many.text();
+        for failed in &many.failed {
+            assert!(listed.contains(&format!("  {}: boom", failed.path)), "{}", failed.path);
+        }
         let dry = output(true).text();
         assert!(dry.contains("dry run"), "{dry}");
         assert!(dry.contains("would be added"), "{dry}");
