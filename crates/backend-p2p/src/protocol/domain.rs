@@ -41,6 +41,10 @@ pub enum CapabilityDomain {
     /// devices this node hears on its local link, so placement can tell
     /// machines on one link from machines apart.
     Sites,
+    /// Block map exchange: `BlockMapRequest` / `BlockMapResponse`, which tell
+    /// a peer which blocks of a file this node has, so a file spread over
+    /// several holders by block range can be verified and read.
+    BlockMaps,
 }
 
 /// Wire discriminant for [`CapabilityDomain::Content`]. FROZEN.
@@ -61,6 +65,8 @@ const CAP_DOMAIN_BUDGET: u32 = 6;
 const CAP_DOMAIN_CAPABILITIES: u32 = 7;
 /// Wire discriminant for [`CapabilityDomain::Sites`]. FROZEN.
 const CAP_DOMAIN_SITES: u32 = 8;
+/// Wire discriminant for [`CapabilityDomain::BlockMaps`]. FROZEN.
+const CAP_DOMAIN_BLOCK_MAPS: u32 = 9;
 
 impl CapabilityDomain {
     /// The stable wire/storage identifier for this domain.
@@ -76,6 +82,7 @@ impl CapabilityDomain {
             Self::Budget => "budget",
             Self::Capabilities => "capabilities",
             Self::Sites => "sites",
+            Self::BlockMaps => "block_maps",
         }
     }
 
@@ -93,6 +100,7 @@ impl CapabilityDomain {
             "budget" => Some(Self::Budget),
             "capabilities" => Some(Self::Capabilities),
             "sites" => Some(Self::Sites),
+            "block_maps" => Some(Self::BlockMaps),
             _ => None,
         }
     }
@@ -110,6 +118,7 @@ impl CapabilityDomain {
             Self::Budget => CAP_DOMAIN_BUDGET,
             Self::Capabilities => CAP_DOMAIN_CAPABILITIES,
             Self::Sites => CAP_DOMAIN_SITES,
+            Self::BlockMaps => CAP_DOMAIN_BLOCK_MAPS,
         }
     }
 
@@ -128,6 +137,7 @@ impl CapabilityDomain {
             CAP_DOMAIN_BUDGET => Some(Self::Budget),
             CAP_DOMAIN_CAPABILITIES => Some(Self::Capabilities),
             CAP_DOMAIN_SITES => Some(Self::Sites),
+            CAP_DOMAIN_BLOCK_MAPS => Some(Self::BlockMaps),
             _ => None,
         }
     }
@@ -135,7 +145,7 @@ impl CapabilityDomain {
     /// Every domain this protocol version knows, in their frozen discriminant
     /// order. The canonical ordering for a negotiated set, so two implementations
     /// that intersect the same inputs produce the same ordered result.
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Content,
         Self::Management,
         Self::Exec,
@@ -145,6 +155,7 @@ impl CapabilityDomain {
         Self::Budget,
         Self::Capabilities,
         Self::Sites,
+        Self::BlockMaps,
     ];
 }
 

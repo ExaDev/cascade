@@ -133,9 +133,11 @@ pub struct Holdings {
     pub holders: Vec<HolderBlocks>,
     /// How many holders that are not caches have every block.
     pub complete_holders: usize,
-    /// The complete copies the replication policy requires, when one applies.
+    /// The fewest copies any block has on holders that are not caches. It is more than `complete_holders` when the file is spread over several holders by block range.
+    pub fewest_copies: usize,
+    /// The copies of every block the replication policy requires, when one applies.
     pub required_copies: Option<u32>,
-    /// Fewer holders are complete than the policy requires.
+    /// Some block has fewer copies than the policy requires.
     pub degraded: bool,
 }
 
@@ -354,6 +356,7 @@ async fn folder_holdings(node: Arc<Node>, value: Value) -> Result<Value, Failure
         .map_err(|_| refused("not_found", format!("no entry at {path}")))?;
     out(&Holdings {
         complete_holders: holdings.complete_holders(),
+        fewest_copies: holdings.fewest_copies(),
         degraded: holdings.degraded(),
         path: holdings.path,
         holders: holdings.holders,
@@ -422,7 +425,7 @@ pub fn capabilities(node: &Arc<Node>) -> Vec<(Contract, Arc<dyn herald::Handler>
             &Declaration {
                 name: "folder.replication",
                 title: "A folder's verified replication",
-                description: "The verified copy counts of the folder's last placement pass: files meeting the minimum, how many are under-replicated, the first of those by path with their verified and pending holders, and the targets placement passed over. It fails when the folder's backend places no copies or has not yet run a pass.",
+                description: "The verified copy counts of the folder's last placement pass: files meeting the minimum, how many are placed by block range because too few targets have room for them whole, how many are under-replicated, the first of those by path with their verified and pending holders, and the targets placement passed over. It fails when the folder's backend places no copies or has not yet run a pass.",
                 needed: "status:read",
             },
             folder_replication,

@@ -549,6 +549,7 @@ impl SyncEngine {
         }
         if self.advertise_holdings() {
             local_domains.push(CapabilityDomain::Holdings);
+            local_domains.push(CapabilityDomain::BlockMaps);
         }
         local_domains.push(CapabilityDomain::Fences);
         local_domains.push(CapabilityDomain::Budget);
@@ -1488,6 +1489,31 @@ impl SyncEngine {
                     peer = %peer_device_id,
                     "dropping sites frame: the sites domain was not negotiated",
                 );
+                Ok(())
+            }
+            BepMessage::BlockMapRequest { .. } | BepMessage::BlockMapResponse { .. }
+                if !self.advertise_holdings()
+                    || !peer_domains.contains(&CapabilityDomain::BlockMaps) =>
+            {
+                debug!(
+                    target: "cascade::backend::p2p",
+                    peer = %peer_device_id,
+                    "dropping block map frame: the block_maps domain was not negotiated",
+                );
+                Ok(())
+            }
+            BepMessage::BlockMapRequest {
+                request_id,
+                folder,
+                files,
+            } => {
+                self.answer_block_maps(peer_device_id, request_id, &folder, &files, outbound)
+                    .await;
+                Ok(())
+            }
+            BepMessage::BlockMapResponse { request_id, maps } => {
+                self.deliver_block_maps(peer_device_id, request_id, maps)
+                    .await;
                 Ok(())
             }
             BepMessage::SitesRequest { request_id, folder } => {

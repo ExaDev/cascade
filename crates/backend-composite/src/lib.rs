@@ -34,7 +34,9 @@
 //! - **Placement** ([`CompositeBackend::reconcile`]) runs the same
 //!   [`cascade_engine::replication::place`] on every node: a node whose own
 //!   machine target is named fetches every block it lacks (this is how merged
-//!   rows are prefetched, by policy and not for every row), the first live
+//!   rows are prefetched, by policy and not for every row), or its ranges of
+//!   the blocks when too few targets have room for the whole file
+//!   ([`cascade_engine::replication::place_ranges`]), the first live
 //!   named machine holding the file copies it to each named store child that
 //!   lacks it, and a cache target evicts what it read once it is over its
 //!   capacity, never a file whose other verified copies are below
@@ -48,6 +50,7 @@
 //!   reported from the authority alone, so a replica arriving on a store child
 //!   does not report the file again.
 
+mod assign;
 mod cursor;
 mod placement;
 mod policy;
@@ -69,7 +72,7 @@ use cascade_engine::backend::{
 use cascade_engine::commit::{Commit, CommitError, Committed, ContentVersion, Fence, Precondition};
 use cascade_engine::content::Content;
 use cascade_engine::digest::ContentDigest;
-use cascade_engine::holdings::{PathHoldings, ReplicationStatus};
+use cascade_engine::holdings::{HolderRole, PathHoldings, ReplicationStatus};
 use cascade_engine::manage::DataAuthority;
 use cascade_engine::replication::{ReplicationError, Target, read_order};
 use cascade_engine::types::{Change, Cursor, FileEntry, FileId, ItemId, Quota};
@@ -182,9 +185,9 @@ struct Inner {
     reads: AtomicU64,
     /// What placement has verified of other machines' copies, across passes.
     ledger: std::sync::Mutex<verify::Ledger>,
-    /// The last weight placement used for each store target, so a machine
+    /// The last weight and room placement used for each store target, so a machine
     /// that fails to answer one pass keeps its last measured figure.
-    budgets: std::sync::Mutex<HashMap<String, u64>>,
+    budgets: std::sync::Mutex<HashMap<String, assign::Figure>>,
     /// What each machine last said it hears on its local link, by device id.
     /// A machine that does not answer keeps its last report, so it keeps its
     /// inferred zone.
@@ -292,6 +295,19 @@ impl CompositeBackend {
             replication_observers: cascade_engine::observers::Observers::default(),
         };
         inner.authority()?;
+        // The mesh child keeps blocks as the target this node is: a store
+        // stays within its capacity and keeps its room for its share.
+        if let (Some(holder), Some(own)) = (
+            inner.mesh().and_then(|m| m.backend.block_holder()),
+            inner.own_target(),
+        ) {
+            holder.hold_as(match own.role {
+                TargetRole::Store => HolderRole::Store {
+                    capacity: own.capacity,
+                },
+                TargetRole::Cache => HolderRole::Cache,
+            });
+        }
         Ok(Self {
             inner: Arc::new(inner),
             placement: std::sync::Mutex::new(None),

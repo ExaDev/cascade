@@ -67,3 +67,8 @@ pub(super) const MSG_CAPABILITY_RESPONSE: u32 = 31;
 pub(super) const MSG_SITES_REQUEST: u32 = 32;
 /// Sites domain: the answer to a sites request.
 pub(super) const MSG_SITES_RESPONSE: u32 = 33;
+/// Block maps domain: ask a peer which blocks of named files it has. FROZEN at
+/// 34.
+pub(super) const MSG_BLOCK_MAP_REQUEST: u32 = 34;
+/// Answer a [`MSG_BLOCK_MAP_REQUEST`]. FROZEN at 35.
+pub(super) const MSG_BLOCK_MAP_RESPONSE: u32 = 35;

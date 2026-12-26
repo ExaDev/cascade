@@ -3,7 +3,8 @@
 //!
 //! A machine target counts as a copy of a file only once it has said, through
 //! the holdings exchange, that it holds every block of the version this node
-//! holds. A named target that never gets there (a full disk, a fetch that
+//! holds, and as a copy of some of its blocks once it has said which it holds.
+//! A named target that never gets there (a full disk, a fetch that
 //! keeps failing, a pass that never reaches the file, a peer too old to
 //! answer) would leave the file short for ever, so each pass also watches
 //! every queried target's progress:
@@ -25,7 +26,9 @@
 
 use std::collections::HashMap;
 
-use cascade_engine::holdings::{HolderBlocks, PeerHoldings, PeerQueryError, StalledTarget};
+use cascade_engine::holdings::{
+    HolderBlocks, IndexSet, PeerHoldings, PeerQueryError, StalledTarget,
+};
 
 /// Consecutive passes in which a target owing unverified copies moved no
 /// block (or failed the same file) before placement promotes the next target.
@@ -65,6 +68,8 @@ pub struct Ledger {
     path_errors: HashMap<(String, String), u32>,
     /// The last answer per path and target, named after the target.
     copies: HashMap<String, Vec<HolderBlocks>>,
+    /// Which blocks each target that has part of a file has, per path.
+    maps: HashMap<String, Vec<(String, IndexSet)>>,
 }
 
 impl Ledger {
@@ -92,10 +97,8 @@ impl Ledger {
                 .is_some_and(|n| *n >= IDLE_PASSES_BEFORE_PROMOTION)
     }
 
-    /// Take `target`'s answer about `asked`: record each path's holdings and
-    /// update its progress. `owes` is whether any asked path is unverified.
-    pub fn observe(&mut self, target: &str, asked: &[String], answer: PeerHoldings) {
-        let mut owes = false;
+    /// Take what `target` answered about `asked`: each path's holdings.
+    pub fn record(&mut self, target: &str, asked: &[String], answer: &PeerHoldings) {
         for path in asked {
             let held = answer
                 .holdings
@@ -107,23 +110,33 @@ impl Ledger {
                 Some(h) => {
                     let mut h = h.clone();
                     target.clone_into(&mut h.holder);
-                    owes |= h.state != cascade_engine::holdings::HoldState::Complete;
                     if h.error.is_some() {
                         *self.path_errors.entry(key).or_default() += 1;
                     } else {
                         self.path_errors.remove(&key);
                     }
                     self.set_copy(path, h);
+                    let map = answer
+                        .maps
+                        .iter()
+                        .find(|(answered, _)| answered == path)
+                        .map(|(_, map)| map.clone());
+                    self.set_map(path, target, map);
                 }
                 None if answer.failure.is_none() => {
                     // The peer has no row for the path yet.
-                    owes = true;
                     self.path_errors.remove(&key);
                     self.drop_copy(path, target);
                 }
-                None => owes = true,
+                None => {}
             }
         }
+    }
+
+    /// Take `target`'s progress since it was last asked. `owes` is whether it
+    /// lacks blocks that placement names it for, so a target that has all of
+    /// its share of a split file owes nothing.
+    pub fn note_progress(&mut self, target: &str, owes: bool, answer: &PeerHoldings) {
         let pass = self.pass;
         let watch = self.watches.entry(target.to_owned()).or_default();
         let (idle, cause) = match (&answer.failure, answer.progress) {
@@ -181,11 +194,25 @@ impl Ledger {
         for held in self.copies.values_mut() {
             held.retain(|h| h.holder != target);
         }
+        for maps in self.maps.values_mut() {
+            maps.retain(|(name, _)| name != target);
+        }
     }
 
     /// The last answers about `path`, one per target.
     pub fn copies(&self, path: &str) -> &[HolderBlocks] {
         self.copies.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// Which blocks of `path` each target that has part of it has.
+    pub fn maps(&self, path: &str) -> &[(String, IndexSet)] {
+        self.maps.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether any target is passed over for anything.
+    pub fn any_stalled(&self) -> bool {
+        let over = |passes: &u32| *passes >= IDLE_PASSES_BEFORE_PROMOTION;
+        self.watches.values().any(|w| over(&w.idle)) || self.path_errors.values().any(over)
     }
 
     /// Why `target` is behind, if it is.
@@ -211,6 +238,7 @@ impl Ledger {
     /// Drop every path no longer live.
     pub fn retain_paths(&mut self, live: impl Fn(&str) -> bool) {
         self.copies.retain(|path, _| live(path));
+        self.maps.retain(|path, _| live(path));
         self.path_errors.retain(|(_, path), _| live(path));
     }
 
@@ -223,6 +251,22 @@ impl Ledger {
     fn drop_copy(&mut self, path: &str, target: &str) {
         if let Some(copies) = self.copies.get_mut(path) {
             copies.retain(|h| h.holder != target);
+        }
+        self.set_map(path, target, None);
+    }
+
+    fn set_map(&mut self, path: &str, target: &str, map: Option<IndexSet>) {
+        if let Some(maps) = self.maps.get_mut(path) {
+            maps.retain(|(name, _)| name != target);
+            if maps.is_empty() {
+                self.maps.remove(path);
+            }
+        }
+        if let Some(map) = map {
+            self.maps
+                .entry(path.to_owned())
+                .or_default()
+                .push((target.to_owned(), map));
         }
     }
 }

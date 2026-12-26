@@ -241,6 +241,41 @@ impl Node {
             .all(|chunk| store.has_block(&BlockHash(chunk.try_into().unwrap())))
     }
 
+    /// The indexes of `path`'s blocks this node holds itself, read from its
+    /// index and block store files; empty when it has no row for the path.
+    pub fn held_blocks(&self, path: &str) -> Vec<usize> {
+        let entry = FolderIndex::open(&self.dir.path().join("index.db"))
+            .unwrap()
+            .get(path)
+            .unwrap();
+        let store = self.block_store();
+        entry
+            .iter()
+            .flat_map(|entry| entry.block_hashes.chunks_exact(32))
+            .enumerate()
+            .filter(|(_, chunk)| store.has_block(&BlockHash((*chunk).try_into().unwrap())))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// How many conflict copies this node has still to write.
+    pub fn pending_copies(&self) -> usize {
+        FolderIndex::open(&self.dir.path().join("index.db"))
+            .unwrap()
+            .pending_copies()
+            .unwrap()
+            .len()
+    }
+
+    /// Bytes of blocks on this node's disk.
+    pub fn stored_bytes(&self) -> u64 {
+        self.block_store().stored_bytes().unwrap()
+    }
+
+    fn block_store(&self) -> BlockStore {
+        BlockStore::new(&self.dir.path().join("blocks")).unwrap()
+    }
+
     /// The version vector stored for `path`, read from the index file.
     pub fn version(&self, path: &str) -> Option<Vec<(u64, u64)>> {
         FolderIndex::open(&self.dir.path().join("index.db"))

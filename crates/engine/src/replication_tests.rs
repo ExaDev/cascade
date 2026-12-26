@@ -16,7 +16,7 @@ fn targets(directives: &str) -> Vec<Target> {
 fn all_live(_: &Target) -> TargetState {
     TargetState {
         live: true,
-        used_bytes: 0,
+        room_bytes: None,
         budget_bytes: None,
     }
 }
@@ -24,7 +24,7 @@ fn all_live(_: &Target) -> TargetState {
 fn live_except(down: &'static [&'static str]) -> impl Fn(&Target) -> TargetState {
     move |t| TargetState {
         live: !down.contains(&t.name.as_str()),
-        used_bytes: 0,
+        room_bytes: None,
         budget_bytes: None,
     }
 }
@@ -229,7 +229,10 @@ fn a_full_target_is_passed_over() {
     let sized = targets(":target name=small capacity=10B\n:target name=big\n");
     let one = policy("min_copies=1 must_hold=").unwrap();
     for i in 0..30 {
-        let placement = place(&format!("f{i}"), 11, &one, &sized, all_live);
+        let placement = place(&format!("f{i}"), 11, &one, &sized, |t| TargetState {
+            room_bytes: t.capacity,
+            ..all_live(t)
+        });
         assert_eq!(placement.holders, vec!["big".to_owned()]);
     }
 }
@@ -257,7 +260,7 @@ fn rendezvous_weights_are_stable() {
 fn budgets(figures: &'static [(&'static str, u64)]) -> impl Fn(&Target) -> TargetState {
     move |t| TargetState {
         live: true,
-        used_bytes: 0,
+        room_bytes: None,
         budget_bytes: figures
             .iter()
             .find(|(name, _)| *name == t.name)

@@ -5,9 +5,10 @@
 //! is a child module with full private access to `SyncEngine`.
 //!
 //! The winner of a conflict is written at once; only the loser's copy waits,
-//! so no copy row is ever advertised without its content held here. Waiting
-//! copies are kept in the index, so the worker picks them up again after a
-//! restart.
+//! so no copy row is ever advertised without its content held here. A losing
+//! version there is no room for here is not fetched: its copy is written once
+//! the connected peers hold every block of it between them. Waiting copies are
+//! kept in the index, so the worker picks them up again after a restart.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -92,15 +93,20 @@ impl SyncEngine {
                 if pending.next_attempt > now || budget == 0 {
                     continue;
                 }
+                if self.ensure_room(self.missing_bytes(loser)).is_err() {
+                    if self.held_between_peers(loser).await {
+                        self.write_pending_copy(loser)?;
+                        progressed = true;
+                    } else {
+                        self.back_off(loser, pending.attempts, now)?;
+                    }
+                    continue;
+                }
                 let fetched = self.fetch_missing_blocks(loser, &mut budget).await;
                 progressed |= fetched > 0;
                 if !self.holds_blocks(loser) {
                     if fetched == 0 {
-                        let wait = backoff(pending.attempts);
-                        self.index.back_off_pending_copy(
-                            loser,
-                            now.saturating_add(i64::try_from(wait.as_secs()).unwrap_or(i64::MAX)),
-                        )?;
+                        self.back_off(loser, pending.attempts, now)?;
                     }
                     continue;
                 }
@@ -109,6 +115,22 @@ impl SyncEngine {
             progressed = true;
         }
         Ok(progressed)
+    }
+
+    /// Put `loser` off after an attempt that got nowhere.
+    fn back_off(&self, loser: &IndexEntry, attempts: u64, now: i64) -> Result<()> {
+        let wait = i64::try_from(backoff(attempts).as_secs()).unwrap_or(i64::MAX);
+        self.index
+            .back_off_pending_copy(loser, now.saturating_add(wait))
+    }
+
+    /// Bytes of `entry`'s blocks this node lacks, each counted at the full
+    /// block size and in all at most the file's size.
+    fn missing_bytes(&self, entry: &IndexEntry) -> u64 {
+        let held = self.own_block_map(entry);
+        (held.len() - held.count())
+            .saturating_mul(u64::from(entry.effective_block_size()))
+            .min(entry.size)
     }
 
     /// Write the conflict copy of `loser`, whose blocks are held, unless one

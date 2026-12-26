@@ -62,13 +62,13 @@ single **Handshake** frame (message type 17) carrying:
 
 The usable capability set for the connection is the **intersection** of what the
 local node advertises and what the peer advertised, taken in the frozen domain
-discriminant order `content < management < exec < oplog < holdings < fences < budget < capabilities`, so the negotiated set
+discriminant order `content < management < exec < oplog < holdings < fences < budget < capabilities < sites < block_maps`, so the negotiated set
 is independent of the order either side listed its domains. A peer must not send
 frames for a capability domain that is not in the negotiated set (one the other
 did not advertise), and must reject (or quarantine) frames it does not understand
 rather than guess. A node advertises `exec` only when it has an exec provider
 wired in, and `oplog` only when the oplog subsystem is built; the present
-implementation advertises `content`, `management`, `holdings`, and `exec` when an
+implementation advertises `content`, `management`, `holdings`, `block_maps`, and `exec` when an
 exec provider is wired in, and `capabilities` when the node serves a capability registry.
 
 A peer that sends `ClusterConfig` (the content domain's opening frame) without a
@@ -94,6 +94,7 @@ design.
 | `budget`        | `BudgetRequest` / `BudgetResponse` stored and free bytes        | 6        | frozen (v1)                  |
 | `capabilities`  | `CapabilityRequest` / `CapabilityResponse` Herald frames        | 7        | frozen (v1)                  |
 | `sites`         | `SitesRequest` / `SitesResponse` devices heard on the local link | 8        | frozen (v1)                                              |
+| `block_maps`    | `BlockMapRequest` / `BlockMapResponse` which blocks a node has  | 9        | frozen (v1)                  |
 
 The `oplog` envelope is frozen; the *entry payload* it carries is opaque, so a
 node may advertise `oplog` only once it has agreed the entry schema with its
@@ -157,6 +158,7 @@ capability-agnostic delegation path as every other token. See
   node holds, and passes over a peer whose counter stops moving. Answers are
   read-gated like block requests: a peer that may not read the folder gets the
   same answer as for a path with no live row. (Implemented.)
+- **`block_maps`: block map exchange.** `BlockMapRequest` asks a peer which blocks it has of each named file version, a version being named by the SHA-256 of its block hashes; `BlockMapResponse` answers with a bit per block. A file larger than its holders is spread over them by block range, and a replication policy counts a holder for the blocks it says it has. Answers are read-gated as `holdings` answers are. (Implemented.)
 - **`fences` — fence high-water marks.** `FenceAdvance` tells a peer the
   highest fencing token the sender has recorded for each named fence scope;
   the peer raises its own marks to match (a mark only rises) and answers with
@@ -233,6 +235,8 @@ some) followed, when present, by the value.
 | 31   | `CapabilityResponse` | capabilities | yes   |
 | 32   | `SitesRequest`     | sites         | yes    |
 | 33   | `SitesResponse`    | sites         | yes    |
+| 34   | `BlockMapRequest`  | block_maps    | yes    |
+| 35   | `BlockMapResponse` | block_maps    | yes    |
 
 `SyncPunch` is accepted and has no effect. A node that sends `RelayOffer` answers STUN binding requests (RFC 5389) on UDP at the port of each address it offers, unless its posture is `lan-only`.
 
@@ -306,7 +310,7 @@ sent the whole index.
 
 Body: `u32 protocol_version`, `u32 domain_count`, then `domain_count` × `u32`
 domain discriminant (`0` content, `1` management, `2` exec, `3` oplog, `4`
-holdings, `5` fences, `6` budget). An
+holdings, `5` fences, `6` budget, `7` capabilities, `8` sites, `9` block_maps). An
 unknown discriminant is dropped, never assumed. `domain_count` is bounded.
 
 ### Exec control verbs (within `ManageRequest`, type 15)
@@ -400,6 +404,13 @@ that predates the domain never receives them; such a peer still exchanges
 content, but its copies cannot be verified and a replication policy does not
 count them.
 
+### Block map exchange (types 34–35)
+
+- `BlockMapRequest` (34): `u64 request_id`, string `folder`, `u32 file_count`, then per file: string `path` and an opaque `content_id` of 32 bytes, the SHA-256 of the version's block hashes one after another. `file_count` is at most 128; a requester with more files sends several requests.
+- `BlockMapResponse` (35): `u64 request_id` (echoing the request's), `u32 file_count`, then per file asked, in the order asked, a `u32` sentinel (`0` absent, `1` present) followed when present by `u64 total_blocks` and the map as opaque bytes: block `i` is held when bit `i mod 8`, least significant first, of byte `i / 8` is set. The map is exactly `total_blocks` bits rounded up to a byte with the spare bits zero, and `total_blocks` is at most 524,288, the most a row that fits one frame can carry. It is absent for a version the answering node does not know, for another folder, and for a peer that may not read the folder.
+
+A node advertises this domain together with `holdings`, and sends these frames only to a peer that advertised it. A peer that predates the domain is given whole files only.
+
 ### Fence marks (types 26–27)
 
 - `FenceAdvance` (26): `u64 request_id`, string `folder`, `u32 mark_count`,
@@ -437,7 +448,7 @@ consumed by every implementation's CI:
 - `frames.v1.json` — for each frozen frame, the canonical message described for a
   human and the lowercase hex of its full `[len][type][body]` frame. A conformant
   codec must decode the hex to the message and re-encode the message to exactly
-  the same hex. Covers the handshake, the holdings and fences exchanges, the exec `ManageCommand` verbs, the
+  the same hex. Covers the handshake, the holdings, fences, budget, sites and block map exchanges, the exec `ManageCommand` verbs, the
   `ExecStream`/`ExecStreamAck`/`ExecExit` stdio frames, and the oplog frames
   (with arbitrary opaque entry bytes, since the entry payload is not frozen).
 - `handshake.v1.json` — for each `(local domains, peer domains)` pair, the

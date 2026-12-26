@@ -1729,3 +1729,49 @@ fn capability_frames_round_trip_and_belong_to_the_capabilities_domain() {
     round_trip(tokenless);
     round_trip(response);
 }
+
+#[test]
+fn block_map_frames_round_trip_and_belong_to_the_block_maps_domain() {
+    let request = BepMessage::BlockMapRequest {
+        request_id: 9,
+        folder: "docs".into(),
+        files: vec![FileContent {
+            path: "a/b.bin".into(),
+            content_id: [7; 32],
+        }],
+    };
+    let mut held = IndexSet::new(9);
+    held.insert(0);
+    held.insert(8);
+    let response = BepMessage::BlockMapResponse {
+        request_id: 9,
+        maps: vec![Some(held), None, Some(IndexSet::new(0))],
+    };
+    assert_eq!(request.frame_domain(), Some(CapabilityDomain::BlockMaps));
+    assert_eq!(response.frame_domain(), Some(CapabilityDomain::BlockMaps));
+    round_trip(request);
+    round_trip(response);
+}
+
+/// A map that claims more blocks than a file can have, or whose bytes do not
+/// fit the blocks it claims, is refused.
+#[test]
+fn a_block_map_that_does_not_fit_its_file_is_refused() {
+    let frame = |total: u64, bits: &[u8]| {
+        let mut body = Vec::new();
+        for word in [35u32, 0, 1, 1, 1] {
+            body.extend(word.to_be_bytes());
+        }
+        body.extend(total.to_be_bytes());
+        body.extend(u32::try_from(bits.len()).unwrap().to_be_bytes());
+        body.extend(bits);
+        body.extend(std::iter::repeat_n(0, (4 - bits.len() % 4) % 4));
+        let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend(body);
+        decode_message(&frame)
+    };
+    assert!(frame(8, &[0xff]).is_ok());
+    assert!(frame(7, &[0xff]).is_err(), "a bit past the last block");
+    assert!(frame(9, &[0xff]).is_err(), "a byte too few");
+    assert!(frame(u64::MAX, &[0xff]).is_err());
+}

@@ -22,6 +22,9 @@ const BLOCKS_DIR_NAME: &str = "blocks";
 #[derive(Debug)]
 pub struct BlockStore {
     root: PathBuf,
+    /// The bytes the stored blocks take, once counted; see
+    /// [`Self::tracked_bytes`].
+    tracked: std::sync::Mutex<Option<u64>>,
 }
 
 /// Directory under the blocks root where blocks are written before being
@@ -102,7 +105,10 @@ impl BlockStore {
         std::fs::create_dir_all(&partial_dir)
             .with_context(|| format!("creating blocks directory {}", blocks_dir.display()))?;
         sweep_partial_blocks(&partial_dir);
-        Ok(Self { root: blocks_dir })
+        Ok(Self {
+            root: blocks_dir,
+            tracked: std::sync::Mutex::new(None),
+        })
     }
 
     /// Return the default root path (`~/.config/cascade/`).
@@ -142,7 +148,9 @@ impl BlockStore {
             // next store opened on this directory.
             let _ = tokio::fs::remove_file(&temp).await;
         }
-        written.with_context(|| format!("storing block {hash}"))
+        written.with_context(|| format!("storing block {hash}"))?;
+        self.track(|bytes| bytes.saturating_add(data.len() as u64));
+        Ok(())
     }
 
     /// Retrieve a block by hash. Returns `None` if not found.
@@ -192,7 +200,9 @@ impl BlockStore {
     pub async fn remove_block(&self, hash: &BlockHash) -> Result<()> {
         let path = self.block_path(hash);
         if path.exists() {
+            let bytes = tokio::fs::metadata(&path).await?.len();
             tokio::fs::remove_file(&path).await?;
+            self.track(|tracked| tracked.saturating_sub(bytes));
         }
         Ok(())
     }
@@ -217,6 +227,42 @@ impl BlockStore {
             }
         }
         Ok(total)
+    }
+
+    /// [`Self::stored_bytes`], setting the running count
+    /// [`Self::tracked_bytes`] answers from.
+    ///
+    /// # Errors
+    ///
+    /// The block directories cannot be listed.
+    pub fn recount_bytes(&self) -> Result<u64> {
+        let bytes = self.stored_bytes()?;
+        *self.lock_tracked() = Some(bytes);
+        Ok(bytes)
+    }
+
+    /// Bytes the stored blocks take on disk, by a running count: the blocks
+    /// are listed once, and each block stored or removed through this store
+    /// adjusts the figure from then on. What another open store on the same
+    /// directory does is not seen until [`Self::recount_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// The block directories cannot be listed.
+    pub fn tracked_bytes(&self) -> Result<u64> {
+        let tracked = *self.lock_tracked();
+        tracked.map_or_else(|| self.recount_bytes(), Ok)
+    }
+
+    fn track(&self, change: impl FnOnce(u64) -> u64) {
+        let mut tracked = self.lock_tracked();
+        *tracked = tracked.map(change);
+    }
+
+    fn lock_tracked(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
+        self.tracked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Bytes free to this process on the disk the block store is on.
@@ -467,6 +513,33 @@ mod tests {
                 .join(&hex[..2])
                 .join(format!("{hex}.blk"))
         );
+    }
+
+    /// The running count follows what is stored and removed, a block stored
+    /// twice counting once.
+    #[tokio::test]
+    async fn the_running_count_matches_the_blocks_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(dir.path()).unwrap();
+        let blocks: Vec<Vec<u8>> = (1..5u8).map(|i| vec![i; usize::from(i) * 100]).collect();
+        store
+            .store_block(&BlockHash::from_data(&blocks[0]), &blocks[0])
+            .await
+            .unwrap();
+        assert_eq!(store.tracked_bytes().unwrap(), 100);
+        for block in blocks.iter().chain(&blocks) {
+            store
+                .store_block(&BlockHash::from_data(block), block)
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.tracked_bytes().unwrap(), 1000);
+        store
+            .remove_block(&BlockHash::from_data(&blocks[3]))
+            .await
+            .unwrap();
+        assert_eq!(store.tracked_bytes().unwrap(), 600);
+        assert_eq!(store.stored_bytes().unwrap(), 600);
     }
 
     #[tokio::test]

@@ -8,13 +8,15 @@ use std::path::Path;
 use anyhow::Result;
 use async_trait::async_trait;
 use cascade_engine::holdings::{
-    BlockHolder, HoldState, HolderBlocks, PeerHoldings, PeerQueryError, StorageBudget,
+    BlockHolder, Blocks, HoldState, HolderBlocks, HolderRole, IndexSet, PeerHoldings,
+    PeerQueryError, StorageBudget,
 };
 use cascade_engine::p2p::block::BlockHash;
 use futures_util::StreamExt;
 
 use crate::P2pBackend;
 use crate::index::IndexEntry;
+use crate::sync::{Keep, file_content};
 
 /// The width of one block hash in an index row's `block_hashes`.
 const HASH_LEN: usize = 32;
@@ -107,6 +109,18 @@ impl BlockHolder for P2pBackend {
         })
     }
 
+    async fn block_size(&self, path: &Path) -> Result<u32> {
+        Ok(self.live_entry(&path_key(path)?)?.effective_block_size())
+    }
+
+    fn hold_as(&self, role: HolderRole) {
+        self.sync.hold_as(role);
+    }
+
+    async fn part_holders(&self) -> Vec<String> {
+        self.sync.block_map_peers().await
+    }
+
     async fn own_neighbours(&self) -> Option<Vec<String>> {
         self.sync.lan_neighbours().await
     }
@@ -155,6 +169,8 @@ impl BlockHolder for P2pBackend {
             }
         };
         answer.progress = Some(progress);
+        // The rows of the paths the peer has some blocks of.
+        let mut parts: Vec<IndexEntry> = Vec::new();
         for report in reports {
             let Some((path, version, _)) = ours.iter().find(|(p, _, _)| *p == report.path) else {
                 continue;
@@ -164,6 +180,7 @@ impl BlockHolder for P2pBackend {
                 && report.held_blocks == report.total_blocks
             {
                 self.index.record_peer_copy(peer, path, version)?;
+                self.forget_block_map(peer, path);
                 answer.holdings.push((
                     path.clone(),
                     complete(peer, report.total_blocks, version.clone()),
@@ -171,6 +188,14 @@ impl BlockHolder for P2pBackend {
                 continue;
             }
             self.index.forget_peer_copy(peer, path)?;
+            if theirs.as_deref() == Some(version.as_str())
+                && report.held_blocks > 0
+                && let Ok(entry) = self.live_entry(path)
+            {
+                parts.push(entry);
+            } else {
+                self.forget_block_map(peer, path);
+            }
             let state = if report.error.is_none() && theirs.as_deref() == Some(version.as_str()) {
                 HoldState::Pending
             } else {
@@ -190,24 +215,31 @@ impl BlockHolder for P2pBackend {
                 },
             ));
         }
+        answer.maps = self.peer_block_maps(peer, parts).await;
+        // The peer may have stored more since it gave its counts.
+        for (path, map) in &answer.maps {
+            for (_, held) in answer.holdings.iter_mut().filter(|(p, _)| p == path) {
+                held.held_blocks = map.count();
+            }
+        }
         Ok(answer)
     }
 
-    async fn prefetch(&self, path: &Path) -> Result<u64> {
+    async fn prefetch(&self, path: &Path, blocks: Blocks<'_>) -> Result<u64> {
         let key = path_key(path)?;
         let entry = self.live_entry(&key)?;
         if !self.prefetching.lock().await.insert(key.clone()) {
             // Another prefetch of the path is running; it fetches the blocks.
             return Ok(0);
         }
-        let fetched = self.fetch_missing(&entry).await;
+        let fetched = self.fetch_missing(&entry, blocks).await;
         self.prefetching.lock().await.remove(&key);
         self.sync
             .note_fetch_outcome(&key, fetched.as_ref().err().map(|e| format!("{e:#}")));
         fetched
     }
 
-    async fn evict(&self, path: &Path) -> Result<u64> {
+    async fn evict(&self, path: &Path, blocks: Blocks<'_>) -> Result<u64> {
         let key = path_key(path)?;
         let entry = self.live_entry(&key)?;
         // Blocks are content-addressed and shared between files with equal
@@ -221,7 +253,7 @@ impl BlockHolder for P2pBackend {
             .collect();
         let mut freed = 0u64;
         for (index, hash) in (0u64..).zip(block_hashes(&entry)) {
-            if self.blocks.has_block(&hash) && !shared.contains(&hash) {
+            if blocks.contains(index) && self.blocks.has_block(&hash) && !shared.contains(&hash) {
                 self.blocks.remove_block(&hash).await?;
                 freed = freed.saturating_add(block_len(&entry, index));
             }
@@ -257,13 +289,58 @@ impl P2pBackend {
         self.sync.fetch_error(path)
     }
 
-    async fn fetch_missing(&self, entry: &IndexEntry) -> Result<u64> {
-        let missing: Vec<usize> = (0usize..)
-            .zip(block_hashes(entry))
-            .filter(|(_, hash)| !self.blocks.has_block(hash))
-            .map(|(index, _)| index)
-            .collect();
-        let blocks = self.sync.file_blocks(entry, missing);
+    /// Which blocks `peer` has of each of `parts`, by path, kept as well for
+    /// the block fetches to ask it for those. A peer that cannot be asked, or
+    /// has no such version any more, is left out.
+    async fn peer_block_maps(&self, peer: &str, parts: Vec<IndexEntry>) -> Vec<(String, IndexSet)> {
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        let asked: Vec<_> = parts.iter().map(file_content).collect();
+        let answered = match self.sync.request_block_maps(peer, &asked).await {
+            Ok(maps) => maps,
+            Err(PeerQueryError::Unsupported) => return Vec::new(),
+            Err(error) => {
+                tracing::debug!(
+                    target: "cascade::backend::p2p",
+                    peer = %peer,
+                    %error,
+                    "a peer did not say which blocks it has",
+                );
+                return Vec::new();
+            }
+        };
+        let mut maps = Vec::with_capacity(parts.len());
+        for (entry, map) in parts.into_iter().zip(answered) {
+            let map = map.filter(|m| m.len() == (entry.block_hashes.len() / HASH_LEN) as u64);
+            self.sync.note_block_map(peer, &entry, map.clone());
+            if let Some(map) = map {
+                maps.push((entry.path, map));
+            }
+        }
+        maps
+    }
+
+    fn forget_block_map(&self, peer: &str, path: &str) {
+        if let Ok(entry) = self.live_entry(path) {
+            self.sync.note_block_map(peer, &entry, None);
+        }
+    }
+
+    async fn fetch_missing(&self, entry: &IndexEntry, wanted: Blocks<'_>) -> Result<u64> {
+        let mut missing: Vec<usize> = Vec::new();
+        let mut bytes = 0u64;
+        for (index, hash) in (0u64..).zip(block_hashes(entry)) {
+            if wanted.contains(index) && !self.blocks.has_block(&hash) {
+                missing.push(usize::try_from(index)?);
+                bytes = bytes.saturating_add(block_len(entry, index));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        self.sync.ensure_room(bytes)?;
+        let blocks = self.sync.file_blocks(entry, missing, Keep::Always);
         futures_util::pin_mut!(blocks);
         let mut fetched = 0u64;
         while let Some(block) = blocks.next().await {

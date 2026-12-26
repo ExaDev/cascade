@@ -947,7 +947,7 @@ cascade folder holdings [OPTIONS] [FOLDER] [PATH]
 
 #### `cascade folder replication`
 
-The verified copy counts of the folder's last placement pass: files meeting the minimum, how many are under-replicated, the first of those by path with their verified and pending holders, and the targets placement passed over. It fails when the folder's backend places no copies or has not yet run a pass.
+The verified copy counts of the folder's last placement pass: files meeting the minimum, how many are placed by block range because too few targets have room for them whole, how many are under-replicated, the first of those by path with their verified and pending holders, and the targets placement passed over. It fails when the folder's backend places no copies or has not yet run a pass.
 
 ```
 cascade folder replication [OPTIONS] [FOLDER]

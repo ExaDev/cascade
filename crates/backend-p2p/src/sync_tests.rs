@@ -6,7 +6,8 @@
 use super::merge::incoming_wins_conflict;
 use super::*;
 use crate::framed::MAX_FRAME_BODY;
-use crate::protocol::encode_message;
+use crate::protocol::{FileContent, encode_message};
+use cascade_engine::holdings::IndexSet;
 use cascade_engine::p2p::identity::DeviceIdentity;
 use tempfile::tempdir;
 
@@ -4148,4 +4149,42 @@ async fn a_relayed_session_with_an_untrusted_device_is_refused_unanswered() {
         .await;
     assert!(refused.unwrap_err().to_string().contains("not trusted"));
     assert!(carry_rx.recv().await.is_none(), "it was sent something");
+}
+
+/// Which blocks a node has says what it stores, so only a peer that may read
+/// the folder, asking about that folder and a version this node knows, is told.
+#[tokio::test]
+async fn a_block_map_is_given_only_to_a_peer_that_may_read_the_folder() {
+    async fn asked(engine: &SyncEngine, folder: &str, file: &FileContent) -> Option<IndexSet> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        engine
+            .answer_block_maps("peer-x", 7, folder, std::slice::from_ref(file), &tx)
+            .await;
+        match rx.try_recv() {
+            Ok(BepMessage::BlockMapResponse {
+                request_id: 7,
+                mut maps,
+            }) if maps.len() == 1 => maps.remove(0),
+            other => panic!("unexpected answer {other:?}"),
+        }
+    }
+    let (_dir, engine) = make_engine("f");
+    let row = concurrent_row(200, vec![(2, 1)], 2);
+    engine.merge_files("peer-test", &[row], None).unwrap();
+    let entry = engine.index.get("doc.txt").unwrap().unwrap();
+    let file = file_content(&entry);
+    let map = asked(&engine, "f", &file).await.unwrap();
+    assert_eq!((map.len(), map.count()), (1, 0));
+    hold(&engine, &entry.block_hashes).await;
+    assert_eq!(asked(&engine, "f", &file).await.unwrap().count(), 1);
+    assert_eq!(asked(&engine, "g", &file).await, None);
+    let other = FileContent {
+        content_id: [9; 32],
+        ..file.clone()
+    };
+    assert_eq!(asked(&engine, "f", &other).await, None);
+    engine
+        .set_data_authority(FixedDataAuthority::new(false, true))
+        .await;
+    assert_eq!(asked(&engine, "f", &file).await, None);
 }

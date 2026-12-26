@@ -744,6 +744,11 @@ pub struct SyncEngine {
     holdings: Arc<holdings_exchange::HoldingsState>,
     /// The budget exchange: requests awaiting an answer.
     budget: Arc<budget_exchange::BudgetState>,
+    /// How this node keeps the blocks it stores; see [`Self::hold_as`].
+    role: Arc<std::sync::Mutex<cascade_engine::holdings::HolderRole>>,
+    /// The block map exchange: requests awaiting an answer and the maps peers
+    /// gave, which say whom to ask for a block.
+    block_maps: Arc<block_map_exchange::BlockMapState>,
     /// The site exchange and what this node hears on its link.
     sites: Arc<sites_exchange::SiteState>,
     /// The capability exchange: the registry served to peers and the sessions
@@ -824,6 +829,8 @@ impl SyncEngine {
             exec_stream_consumers: Arc::new(Mutex::new(HashMap::new())),
             holdings: Arc::new(holdings_exchange::HoldingsState::default()),
             budget: Arc::new(budget_exchange::BudgetState::default()),
+            role: Arc::default(),
+            block_maps: Arc::new(block_map_exchange::BlockMapState::default()),
             sites: Arc::new(sites_exchange::SiteState::default()),
             capability: Arc::new(capability_exchange::CapabilityState::default()),
             fences: Arc::new(fence_exchange::FenceState::default()),
@@ -2050,7 +2057,11 @@ mod holdings_exchange;
 
 // The storage budget a node reports to its peers lives in a child module of
 // its own.
+mod block_map_exchange;
 mod budget_exchange;
+mod keep;
+pub(crate) use block_map_exchange::file_content;
+pub(crate) use keep::Keep;
 mod sites_exchange;
 
 // The capability exchange: Herald frames carried between peers.

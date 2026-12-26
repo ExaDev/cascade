@@ -282,6 +282,7 @@ export interface CapabilityMap {
     output: {
       complete_holders: number;
       degraded: boolean;
+      fewest_copies: number;
       holders: Array<{
         cache?: boolean;
         error?: string | null;
@@ -309,11 +310,13 @@ export interface CapabilityMap {
       met_min_copies: number;
       pass: number;
       promoted_files: number;
+      split_files?: number;
       stalled_targets: Array<{
         cause: string;
         target: string;
       }>;
       under_replicated: Array<{
+        fewest_copies?: number;
         missing_zones?: number;
         path: string;
         pending: Array<{
@@ -350,11 +353,13 @@ export interface CapabilityMap {
       met_min_copies: number;
       pass: number;
       promoted_files: number;
+      split_files?: number;
       stalled_targets: Array<{
         cause: string;
         target: string;
       }>;
       under_replicated: Array<{
+        fewest_copies?: number;
         missing_zones?: number;
         path: string;
         pending: Array<{

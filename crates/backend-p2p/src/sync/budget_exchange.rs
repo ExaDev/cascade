@@ -30,7 +30,7 @@ impl SyncEngine {
     /// The block store or the disk cannot be read.
     pub fn own_budget(&self) -> anyhow::Result<StorageBudget> {
         Ok(StorageBudget {
-            stored_bytes: self.blocks.stored_bytes()?,
+            stored_bytes: self.blocks.recount_bytes()?,
             free_bytes: self.blocks.free_bytes()?,
         })
     }

@@ -536,14 +536,15 @@ version 1; kind query; needs `status:read`; scoped by `/folder`; idempotent; off
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `complete_holders` | integer | yes | How many holders that are not caches have every block. |
-| `degraded` | boolean | yes | Fewer holders are complete than the policy requires. |
+| `degraded` | boolean | yes | Some block has fewer copies than the policy requires. |
+| `fewest_copies` | integer | yes | The fewest copies any block has on holders that are not caches. It is more than `complete_holders` when the file is spread over several holders by block range. |
 | `holders` | array | yes | One entry per holder the node can see. |
 | `path` | string | yes |  |
-| `required_copies` | integer or null | no | The complete copies the replication policy requires, when one applies. |
+| `required_copies` | integer or null | no | The copies of every block the replication policy requires, when one applies. |
 
 ## `folder.replication`
 
-A folder's verified replication. The verified copy counts of the folder's last placement pass: files meeting the minimum, how many are under-replicated, the first of those by path with their verified and pending holders, and the targets placement passed over. It fails when the folder's backend places no copies or has not yet run a pass.
+A folder's verified replication. The verified copy counts of the folder's last placement pass: files meeting the minimum, how many are placed by block range because too few targets have room for them whole, how many are under-replicated, the first of those by path with their verified and pending holders, and the targets placement passed over. It fails when the folder's backend places no copies or has not yet run a pass.
 
 version 1; kind query; needs `status:read`; scoped by `/folder`; idempotent; offered on the command line, MCP and the HTTP API.
 
@@ -559,9 +560,10 @@ version 1; kind query; needs `status:read`; scoped by `/folder`; idempotent; off
 | --- | --- | --- | --- |
 | `budgets` | object | no | The weight in bytes placement shared copies by this pass, per store target; a target missing here reported nothing and, while any is missing, copies are shared evenly. |
 | `files` | integer | yes | Live files the pass placed. |
-| `met_min_copies` | integer | yes | Files with at least `min_copies` verified copies. |
+| `met_min_copies` | integer | yes | Files with at least `min_copies` verified copies of every block. |
 | `pass` | integer | yes | Placement passes run since the backend started. |
 | `promoted_files` | integer | yes | Files placed on a lower-ranked target because a named one stalled. |
+| `split_files` | integer | no | Files placed by block range, because too few targets have room for the whole file. |
 | `stalled_targets` | array | yes | Targets placement moved files away from because they stopped confirming copies. |
 | `under_replicated` | array | yes | The first of those files by path, at most [`MAX_LISTED_UNDER_REPLICATED`] of them. |
 | `under_replicated_files` | integer | yes | How many files are below `min_copies` verified copies, span fewer than `min_zones` zones, or are missing a copy on a `must_hold` target. |
