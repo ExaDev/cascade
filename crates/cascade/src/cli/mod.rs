@@ -255,7 +255,7 @@ pub enum Commands {
         #[arg(long)]
         no_mount: bool,
 
-        /// Serve the HTTP API and no filesystem: nothing is mounted and no `WebDAV` or NFS server listens. Needs --web or [web].enabled
+        /// Serve the HTTP API and no filesystem: nothing is mounted and no `WebDAV` or NFS server listens. Needs `--web` or `[web].enabled`
         #[arg(long, conflicts_with_all = ["mount_point", "file_provider"])]
         api_only: bool,
 
