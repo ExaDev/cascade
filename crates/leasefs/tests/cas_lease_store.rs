@@ -260,6 +260,44 @@ async fn trees_reconcile_by_path() {
 }
 
 #[tokio::test]
+async fn a_double_star_names_a_directory_and_all_below_it() {
+    let (store, dir) = store();
+    let (below, above) = (dir.path().join("below"), dir.path().join("above"));
+    write(&below, "kept", b"below");
+    let files = ["notes.tmp", "src/deep/main", "src2/main", "target/out"];
+    for file in files {
+        write(&above, file, b"above");
+    }
+    let base = store.ingest_tree(&below).await.unwrap();
+    let overlay = store.ingest_tree(&above).await.unwrap();
+
+    let cases: [(&[&str], &[&str], &[&str]); 4] = [
+        (&["**"], &[], &files),
+        (&["src/**"], &[], &["src/deep/main"]),
+        (&["target/out/**"], &[], &["target/out"]),
+        (&[], &["target/**", "src/**"], &["notes.tmp", "src2/main"]),
+    ];
+    let owned = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+    for (include, exclude, expected) in cases {
+        let report = store
+            .reconcile_merkle(base, overlay, &owned(include), &owned(exclude))
+            .await
+            .unwrap();
+        let mut added = store
+            .diff_trees(base, report.new_cas_root)
+            .await
+            .unwrap()
+            .added;
+        added.sort();
+        assert_eq!(
+            added,
+            owned(expected),
+            "include {include:?}, exclude {exclude:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn fsync_epoch_only_rises_and_a_commit_raises_it() {
     let (store, _dir) = store();
     let start = store.latest_fsync_epoch().await.unwrap();
