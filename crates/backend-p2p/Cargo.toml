@@ -6,8 +6,8 @@ license.workspace = true
 
 [dependencies]
 cascade-engine = { path = "../engine" }
-cascade-announce-wire = { version = "0.1.56", path = "../cascade-announce-wire" }
-cascade-exec = { version = "0.1.199", path = "../exec" }
+cascade-announce-wire = { path = "../cascade-announce-wire" }
+cascade-exec = { path = "../exec" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

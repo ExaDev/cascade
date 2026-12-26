@@ -117,7 +117,8 @@ class Workflows(unittest.TestCase):
         self.root = Path(directory.name)
         shutil.copytree(ROOT / ".github", self.root / ".github")
         (self.root / "scripts").mkdir()
-        for file in ("release-plz.toml", "scripts/release-assets.py"):
+        for file in ("Cargo.toml", "release-plz.toml", "scripts/release-assets.py", *(path.relative_to(ROOT) for path in ROOT.glob("crates/*/Cargo.toml"))):
+            (self.root / file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / file, self.root / file)
 
     def broken(self, file: str, old: str, new: str) -> list[str]:
@@ -175,6 +176,15 @@ class Workflows(unittest.TestCase):
         self.assertEqual(
             self.broken("release-plz.toml", "git_release_draft = true", ""), ["release-plz.toml: publishes a release of cascade before its files are attached"]
         )
+
+    def test_a_crate_that_holds_back_the_version_of_another(self) -> None:
+        wanted = "crates/config/Cargo.toml: asks for a version of cascade-config, which is a crate of this repository"
+        table = 'cascade-config = { version = "0.1.0", path = "../cascade-config" }\n'
+        for heading in ("dependencies", "dev-dependencies", "target.'cfg(unix)'.dependencies"):
+            with self.subTest(heading):
+                (self.root / "crates" / "config").mkdir(exist_ok=True)
+                (self.root / "crates" / "config" / "Cargo.toml").write_text(f"[{heading}]\n{table}")
+                self.assertEqual(check.violations(self.root), [wanted])
 
     def test_asset_builds_that_nothing_retries(self) -> None:
         self.assertEqual(
