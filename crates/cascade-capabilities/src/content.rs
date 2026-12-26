@@ -226,9 +226,7 @@ impl ContentHandler for Write {
                     .as_deref()
                     .is_some_and(|list| tags(list).contains(&"*"));
             let expects = replaces
-                .map(|version| {
-                    WritesIf::ReplaceIfVersion(ContentVersion::new(version.to_owned()))
-                })
+                .map(|version| WritesIf::ReplaceIfVersion(ContentVersion::new(version.to_owned())))
                 .or_else(|| creates.then_some(WritesIf::CreateIfAbsent));
             if let Some(expected) = expects {
                 let committed = backend
