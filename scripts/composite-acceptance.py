@@ -10,14 +10,14 @@ Hosts file (JSON; it holds bearer tokens, so keep it out of the repository). Eac
       "min_copies": 2,                 # the scope's min_copies for the files written
       "must_hold": "vault",            # optional: a slow target that must hold every file
       "placement_interval_secs": 30,   # the composite's placement_interval_secs
-      "writer": "m3-macbook",
+      "writer": "example-host",
       "durable_without_writer": false, # true when the scope's durability names a store child, so an acknowledged file survives the writer's death
       "hosts": {
-        "m3-macbook": {
-          "url": "http://m3-macbook:7420", "bearer": "<base64 token json>", "device": "<device id>",
-          "target": "m3",              # this machine's [[target]] name in the config_root tree
+        "example-host": {
+          "url": "http://example-host:7420", "bearer": "<base64 token json>", "device": "<device id>",
+          "target": "node-a",          # this machine's [[target]] name in the config_root tree
           "role": "store",             # store or cache; a cache is read from but never counted
-          "ssh": "m3", "data_dir": "~/.local/share/cascade",
+          "ssh": "example-host", "data_dir": "~/.local/share/cascade",
           "kill": "...", "start": "...", "cut": "...", "heal": "..."   # shell run over ssh for the matrix
         }
       }

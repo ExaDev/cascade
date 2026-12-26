@@ -9,7 +9,7 @@ use crate::types::MaxSize;
 fn full_policy() -> PolicyConfig {
     PolicyConfig {
         writers: Some(Writers::Lease),
-        durability: Some(vec!["m1".into(), "m3".into()]),
+        durability: Some(vec!["node-a".into(), "node-b".into()]),
         conflicts: Some(Conflicts::Reject),
         reads: Some(Reads::Latest),
         block_size: Some(BlockSize::new(64 * 1024).unwrap()),
@@ -24,7 +24,7 @@ fn full_policy() -> PolicyConfig {
 #[test]
 fn gitignore_policy_directive_parses_every_key() {
     let config = gitignore::parse(
-        "*.log\n:policy writers=lease durability=m1,m3 conflicts=reject reads=latest block_size=64KiB class=sync min_copies=2 min_zones=2 max_copies=3 must_hold=archive\n",
+        "*.log\n:policy writers=lease durability=node-a,node-b conflicts=reject reads=latest block_size=64KiB class=sync min_copies=2 min_zones=2 max_copies=3 must_hold=archive\n",
     )
     .unwrap();
     assert_eq!(config.policy, Some(full_policy()));
@@ -37,7 +37,7 @@ fn toml_policy_table_parses_every_key() {
         r#"
 [policy]
 writers = "lease"
-durability = ["m1", "m3"]
+durability = ["node-a", "node-b"]
 conflicts = "reject"
 reads = "latest"
 block_size = "64KiB"
@@ -55,7 +55,7 @@ must_hold = ["archive"]
 #[test]
 fn yaml_policy_table_parses_every_key() {
     let config = yaml::parse(
-        "policy:\n  writers: lease\n  durability: [m1, m3]\n  conflicts: reject\n  reads: latest\n  block_size: 64KiB\n  class: sync\n  min_copies: 2\n  min_zones: 2\n  max_copies: 3\n  must_hold: [archive]\n",
+        "policy:\n  writers: lease\n  durability: [node-a, node-b]\n  conflicts: reject\n  reads: latest\n  block_size: 64KiB\n  class: sync\n  min_copies: 2\n  min_zones: 2\n  max_copies: 3\n  must_hold: [archive]\n",
     )
     .unwrap();
     assert_eq!(config.policy, Some(full_policy()));
@@ -64,7 +64,7 @@ fn yaml_policy_table_parses_every_key() {
 #[test]
 fn json_policy_table_parses_every_key() {
     let config = json::parse(
-        r#"{"policy": {"writers": "lease", "durability": ["m1", "m3"], "conflicts": "reject",
+        r#"{"policy": {"writers": "lease", "durability": ["node-a", "node-b"], "conflicts": "reject",
             "reads": "latest", "block_size": "64KiB", "class": "sync",
             "min_copies": 2, "min_zones": 2, "max_copies": 3, "must_hold": ["archive"]}}"#,
     )
@@ -136,14 +136,14 @@ fn layer(directive: &str) -> CascadeConfig {
 fn every_key_is_nearest_wins_field_by_field() {
     let cases = [
         ("writers=lease", "writers=any"),
-        ("durability=m1", "durability=m3"),
+        ("durability=node-a", "durability=node-b"),
         ("conflicts=reject", "conflicts=fork"),
         ("reads=latest", "reads=local"),
         ("block_size=64KiB", "block_size=1MiB"),
         ("class=volume", "class=sync"),
         ("min_copies=3", "min_copies=1"),
         ("max_copies=5", "max_copies=2"),
-        ("must_hold=archive,r2", "must_hold=m3"),
+        ("must_hold=archive,r2", "must_hold=node-b"),
     ];
     for (parent, child) in cases {
         let parent_policy = PolicyConfig::parse_directive(parent).unwrap();
@@ -251,12 +251,12 @@ fn nearer_must_hold_replaces_the_whole_list() {
 fn full_targets() -> Vec<TargetConfig> {
     vec![
         TargetConfig {
-            name: "m3".into(),
+            name: "node-b".into(),
             class: TargetClass::Fast,
             role: TargetRole::Store,
             zone: Some("home".into()),
             capacity: Some(MaxSize::from_bytes(2_000_000_000_000)),
-            device: Some("DEVICE-M3".into()),
+            device: Some("DEVICE-B".into()),
         },
         TargetConfig {
             name: "archive".into(),
@@ -267,7 +267,7 @@ fn full_targets() -> Vec<TargetConfig> {
             device: None,
         },
         TargetConfig {
-            name: "i5".into(),
+            name: "node-c".into(),
             class: TargetClass::Slow,
             role: TargetRole::Cache,
             zone: None,
@@ -280,37 +280,37 @@ fn full_targets() -> Vec<TargetConfig> {
 #[test]
 fn every_format_parses_targets_the_same_way() {
     let gitignore = gitignore::parse(
-        ":target name=m3 class=fast role=store zone=home capacity=2TB device=DEVICE-M3\n:target name=archive class=archive\n:target name=i5 class=slow role=cache\n",
+        ":target name=node-b class=fast role=store zone=home capacity=2TB device=DEVICE-B\n:target name=archive class=archive\n:target name=node-c class=slow role=cache\n",
     )
     .unwrap();
     let toml = toml::parse(
         r#"
 [[target]]
-name = "m3"
+name = "node-b"
 class = "fast"
 role = "store"
 zone = "home"
 capacity = "2TB"
-device = "DEVICE-M3"
+device = "DEVICE-B"
 
 [[target]]
 name = "archive"
 class = "archive"
 
 [[target]]
-name = "i5"
+name = "node-c"
 class = "slow"
 role = "cache"
 "#,
     )
     .unwrap();
     let yaml = yaml::parse(
-        "target:\n  - {name: m3, class: fast, role: store, zone: home, capacity: 2TB, device: DEVICE-M3}\n  - {name: archive, class: archive}\n  - {name: i5, class: slow, role: cache}\n",
+        "target:\n  - {name: node-b, class: fast, role: store, zone: home, capacity: 2TB, device: DEVICE-B}\n  - {name: archive, class: archive}\n  - {name: node-c, class: slow, role: cache}\n",
     )
     .unwrap();
     let json = json::parse(
-        r#"{"target": [{"name": "m3", "class": "fast", "role": "store", "zone": "home", "capacity": "2TB", "device": "DEVICE-M3"},
-            {"name": "archive", "class": "archive"}, {"name": "i5", "class": "slow", "role": "cache"}]}"#,
+        r#"{"target": [{"name": "node-b", "class": "fast", "role": "store", "zone": "home", "capacity": "2TB", "device": "DEVICE-B"},
+            {"name": "archive", "class": "archive"}, {"name": "node-c", "class": "slow", "role": "cache"}]}"#,
     )
     .unwrap();
     for (format, config) in [
@@ -344,8 +344,8 @@ fn every_format_rejects_a_bad_target_class_role_or_key() {
 /// Targets describe the fleet, so a nested `.cascade` never adds to them.
 #[test]
 fn targets_are_root_only() {
-    let mut root = layer(":target name=m3\n");
+    let mut root = layer(":target name=node-b\n");
     root.merge(layer(":target name=rogue\n"));
     assert_eq!(root.target.len(), 1);
-    assert_eq!(root.target.first().map(|t| t.name.as_str()), Some("m3"));
+    assert_eq!(root.target.first().map(|t| t.name.as_str()), Some("node-b"));
 }

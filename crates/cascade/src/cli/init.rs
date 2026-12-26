@@ -644,7 +644,7 @@ mod tests {
             .backends
             .insert("personal".into(), toml::Value::try_from(&backend).unwrap());
         config.mount = MountConfig {
-            point: "/Users/joe/Cloud".to_string(),
+            point: "/home/user/Cloud".to_string(),
         };
 
         let toml_str = toml::to_string_pretty(&config).unwrap();
@@ -652,7 +652,7 @@ mod tests {
         assert!(toml_str.contains("type = \"gdrive\""));
         assert!(toml_str.contains("mount = \"personal\""));
         assert!(toml_str.contains("[mount]"));
-        assert!(toml_str.contains("point = \"/Users/joe/Cloud\""));
+        assert!(toml_str.contains("point = \"/home/user/Cloud\""));
     }
 
     #[test]
