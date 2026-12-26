@@ -205,8 +205,9 @@ pub fn variant_path(origin: &str, rel: &str) -> String {
 fn later_variant_path(origin: &str, rel: &str, content: &ContentDigest) -> String {
     let variant = variant_path(origin, rel);
     let digest = content.to_string();
+    // The digits follow the name of the digest's form.
     let hex: String = digest
-        .rsplit(':')
+        .rsplit(['=', ':'])
         .next()
         .unwrap_or(&digest)
         .chars()
