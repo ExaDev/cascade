@@ -4,17 +4,28 @@ on:
 permissions:
   contents: read
 jobs:
-  mount:
-    name: NFSv4 mount (${{ matrix.os }})
+  build:
+    name: Build the mount tests for macOS 14
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-14, macos-14-large, macos-14-xlarge]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
-      - run: sw_vers; uname -m; sysctl -n kern.hv_support
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-      - run: cargo test -p cascade-presenter-nfs --test kernel_client -- --ignored --test-threads=1 --nocapture
-      - run: cargo test -p cascade-presenter-nfs --test host_mount --config "target.'cfg(unix)'.runner='sudo'" -- --ignored --test-threads=1 --nocapture
+      - name: Build
+        run: |
+          mkdir out
+          cargo test -p cascade-presenter-nfs --test kernel_client --test host_mount --no-run --message-format=json > messages.json
+          for test in kernel_client host_mount; do
+            cp "$(jq -r --arg test "$test" 'select(.reason == "compiler-artifact" and .target.name == $test and .executable != null) | .executable' messages.json)" "out/$test"
+          done
+          cp scripts/nfs-mounts.sh out/
+          git rev-parse HEAD HEAD:crates/presenter-nfs > out/source.txt
+          tar czf mounts.tgz -C out .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mounts
+          path: mounts.tgz
+      - name: Run them here, as a control
+        run: out/nfs-mounts.sh
