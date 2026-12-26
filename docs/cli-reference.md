@@ -53,6 +53,7 @@ cascade start [OPTIONS]
 | --- | --- | --- |
 | `--mount-point <MOUNT_POINT>` | no | Mount point override |
 | `--no-mount` | no | Start the server without mounting the filesystem — useful for e2e testing against localhost |
+| `--api-only` | no | Serve the HTTP API and no filesystem: nothing is mounted and no `WebDAV` or NFS server listens. Needs --web or [web].enabled |
 | `--p2p` | no | Enable the P2P optimisation layer (overrides config.toml `[p2p].enabled`). When set, the daemon checks LAN peers for file blocks before falling back to the cloud backend |
 | `--no-p2p` | no | Disable the P2P optimisation layer even if config.toml enables it |
 | `--file-provider` | no | Serve the macOS File Provider RPC bridge instead of mounting over `WebDAV` or NFS. Stands up the File Provider Unix-socket server that the Swift extension connects to (`~/.config/cascade/fileprovider.sock`) and drives the sync runner to populate the state DB and change feed. The Swift host app must be built, codesigned, and have registered its File Provider domain separately — see `docs/fileprovider-smoke-test.md`. No effect on Linux or Windows. |

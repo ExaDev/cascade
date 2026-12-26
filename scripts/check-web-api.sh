@@ -28,7 +28,7 @@ exposure = "lan-only"
 CONFIG
 printf 'type = "local"\nroot_path = "%s"\n' "$node/files" > "$node/config/files.toml"
 
-"$binary" --config "$node/config" start --no-mount --web --web-bind "127.0.0.1:$port" > "$node/daemon.log" 2>&1 &
+"$binary" --config "$node/config" start --api-only --web --web-bind "127.0.0.1:$port" > "$node/daemon.log" 2>&1 &
 daemon=$!
 
 # One request a second for as long as the daemon runs, up to a minute: a cold runner starts slowly.

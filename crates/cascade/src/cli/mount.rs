@@ -49,6 +49,8 @@ const WEB_DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024 * 1024;
 pub struct WebFlags {
     /// `--web`: serve the HTTP API (overrides `[web].enabled`).
     pub enable: bool,
+    /// `--api-only`: serve the HTTP API and no filesystem.
+    pub api_only: bool,
     /// `--web-bind`: bind address override.
     pub bind: Option<String>,
     /// `--web-bundle-url`: advertised PWA bundle URL.
@@ -352,6 +354,64 @@ fn parse_relay_secret_hex(hex: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
+/// Run the daemon with the HTTP API as its only way to the files.
+///
+/// Every presenter, `--no-mount` included, serves the whole tree to any program on the machine that reaches its loopback port, with no credential. A node that holds secrets and is reached through the API must not.
+async fn serve_api_only(
+    ctx: &CliContext,
+    backends: Vec<cascade_engine::backend::MountedBackend>,
+    p2p: &ResolvedP2pConfig,
+    web: &WebOptions,
+) -> Result<()> {
+    anyhow::ensure!(
+        web.enabled,
+        "--api-only serves nothing without the HTTP API: add --web or set [web].enabled"
+    );
+    let replica_backends = backends.clone();
+    let engine = daemon_engine(EngineConfig {
+        db_path: ctx.db_path.clone(),
+        mount_point: PathBuf::from("/"),
+        backends,
+        cache_dir: None,
+        enable_p2p: p2p.enable_p2p,
+        p2p_data_dir: None,
+        p2p_posture: p2p.posture,
+        p2p_relay_endpoints: p2p.relay_endpoints.clone(),
+        p2p_relay_shared_secret: p2p.relay_shared_secret,
+        backend_factory: Some(cli_backend_factory(&this_device())),
+    })?;
+    engine.wire_manage_dispatch().await;
+    let registry = super::capabilities::serve_registry(ctx, &engine).await?;
+    let engine_for_web = engine.clone();
+    let engine_handle = engine.start()?;
+    let resources = PresenterResources {
+        engine,
+        engine_handle,
+        sync_handle: tokio::spawn(async {}),
+    };
+    if let Err(e) = write_pid_file(&ctx.pid_path, std::time::Duration::ZERO) {
+        resources.shutdown().await;
+        return Err(e);
+    }
+    println!("Cascade started (HTTP API only).");
+    println!("  PID: {}", std::process::id());
+
+    let web_runtime = start_web(&engine_for_web, web, &registry).await?;
+    mark_web_ready(&web_runtime);
+    run_replicas_until_shutdown(ctx, &replica_backends).await?;
+    stop_web(web_runtime).await;
+
+    tracing::info!("Shutting down...");
+    finish_shutdown(
+        &ctx.pid_path,
+        None,
+        std::time::Duration::ZERO,
+        async {},
+        resources.shutdown(),
+    )
+    .await
+}
+
 #[path = "mount_presenter_resources.rs"]
 mod presenter_resources;
 use presenter_resources::PresenterResources;
@@ -439,6 +499,12 @@ pub async fn start(
     // main runtime (the Drive TLS deadlock fix). All Drive backends share it.
     let shared_http: Arc<dyn cascade_engine::portable::HttpClient> =
         Arc::new(cascade_engine::portable::native::ReqwestClient::new());
+
+    // Ahead of the mount point: nothing is mounted, so none is resolved or touched.
+    if web_flags.api_only {
+        let backends = rebuild_backends(&main_config, &ctx.config_dir, shared_http)?;
+        return serve_api_only(ctx, backends, &p2p_config, &web_options).await;
+    }
 
     // Resolve mount point: CLI arg > config.toml [mount].point > ~/Cloud.
     let mount_path = if let Some(p) = mount_point {
