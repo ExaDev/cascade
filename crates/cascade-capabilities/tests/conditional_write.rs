@@ -77,6 +77,23 @@ impl Served {
         body: &str,
         replaces: Option<&str>,
     ) -> Result<ContentMeta, ContentError> {
+        self.write_when(path, body, replaces.map(str::to_owned), None)
+            .await
+    }
+
+    /// A write that must create the file: `If-None-Match: *`.
+    async fn create(&self, path: &str, body: &str) -> Result<ContentMeta, ContentError> {
+        self.write_when(path, body, None, Some("*".to_owned()))
+            .await
+    }
+
+    async fn write_when(
+        &self,
+        path: &str,
+        body: &str,
+        if_match: Option<String>,
+        if_none_match: Option<String>,
+    ) -> Result<ContentMeta, ContentError> {
         let (sender, chunks) = tokio::sync::mpsc::channel(1);
         sender.send(Ok(body.as_bytes().to_vec())).await.unwrap();
         drop(sender);
@@ -89,8 +106,8 @@ impl Served {
             .write_content(
                 self.request(path),
                 Precondition {
-                    if_match: replaces.map(str::to_owned),
-                    if_none_match: None,
+                    if_match,
+                    if_none_match,
                 },
                 upload,
                 cancellation().1,
@@ -139,6 +156,34 @@ async fn exactly_one_conditional_write_wins(folder: &Arc<Served>) {
     }
 }
 
+/// In every round, `WRITERS` writes that must create the same file: exactly one lands and the rest are refused, so none is told it holds a file that another writer made.
+async fn exactly_one_creating_write_wins(folder: &Arc<Served>) {
+    for round in 0..ROUNDS {
+        let path = format!("claim-{round}.txt");
+        let barrier = Arc::new(tokio::sync::Barrier::new(WRITERS));
+        let mut writers = Vec::new();
+        for writer in 0..WRITERS {
+            let (folder, barrier, path) = (Arc::clone(folder), Arc::clone(&barrier), path.clone());
+            writers.push(tokio::spawn(async move {
+                barrier.wait().await;
+                folder.create(&path, &format!("writer {writer}")).await
+            }));
+        }
+        let mut outcomes = Vec::new();
+        for writer in writers {
+            outcomes.push(writer.await.unwrap());
+        }
+        let won = outcomes.iter().filter(|o| o.is_ok()).count();
+        let lost = outcomes.iter().filter(|o| refused(o)).count();
+        assert_eq!((won, lost), (1, WRITERS - 1), "round {round}: {outcomes:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_creating_writes_on_a_local_backend() {
+    exactly_one_creating_write_wins(&Arc::new(Served::new("local", local_backend))).await;
+}
+
 fn local_backend(dir: &std::path::Path) -> Arc<dyn Backend> {
     let root = dir.join("local");
     std::fs::create_dir_all(&root).unwrap();
@@ -171,7 +216,9 @@ async fn racing_conditional_writes_on_a_p2p_backend() {
             .unwrap(),
         )
     });
-    exactly_one_conditional_write_wins(&Arc::new(folder)).await;
+    let folder = Arc::new(folder);
+    exactly_one_conditional_write_wins(&folder).await;
+    exactly_one_creating_write_wins(&folder).await;
 }
 
 /// A write naming a version the file no longer has, or a file that does not exist, is refused and writes nothing.
