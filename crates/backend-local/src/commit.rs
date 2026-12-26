@@ -131,7 +131,7 @@ impl StagedContent {
             std::fs::create_dir_all(parent)?;
         }
         let temp = &self.path;
-        match precondition {
+        let placed: anyhow::Result<()> = match precondition {
             Precondition::CreateIfAbsent => {
                 let linked = std::fs::hard_link(temp, abs);
                 std::fs::remove_file(temp)?;
@@ -150,7 +150,9 @@ impl StagedContent {
                 }
             }
             Precondition::ReplaceIfVersion(_) => Ok(std::fs::rename(temp, abs)?),
-        }
+        };
+        placed?;
+        sync_parent(abs)
     }
 
     /// The hex SHA-256 of the staged content.
@@ -167,6 +169,27 @@ impl Drop for StagedContent {
             tracing::warn!(%error, path = %self.path.display(), "could not remove a staged commit");
         }
     }
+}
+
+/// Make the name at `abs` survive a power loss: the content is synced before it is moved into place, but the move is durable only once the directory that records it is synced too.
+///
+/// # Errors
+///
+/// Any I/O error opening or syncing the directory.
+#[cfg(unix)]
+fn sync_parent(abs: &Path) -> anyhow::Result<()> {
+    let parent = abs
+        .parent()
+        .with_context(|| format!("{} has no parent directory", abs.display()))?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .with_context(|| format!("sync {}", parent.display()))
+}
+
+/// Windows offers no directory sync through the standard library.
+#[cfg(not(unix))]
+fn sync_parent(_abs: &Path) -> anyhow::Result<()> {
+    Ok(())
 }
 
 /// Write `content` to a temporary file under `root`, a piece at a time and before the commit lock is taken, so that a large write neither holds the content in memory nor the lock while it is copied.
