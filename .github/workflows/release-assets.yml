@@ -271,6 +271,8 @@ jobs:
         env:
           CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
           CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
+      - name: Check the binary serves the web API
+        run: scripts/check-web-api.sh target/aarch64-apple-darwin/release/cascade
       - name: sccache stats
         run: sccache --show-stats
       - name: Save sccache
@@ -344,6 +346,8 @@ jobs:
         env:
           CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
           CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
+      - name: Check the binary serves the web API
+        run: scripts/check-web-api.sh target/x86_64-apple-darwin/release/cascade
       - name: sccache stats
         run: sccache --show-stats
       - name: Save sccache
@@ -416,6 +420,8 @@ jobs:
         env:
           CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
           CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
+      - name: Check the binary serves the web API
+        run: scripts/check-web-api.sh target/x86_64-unknown-linux-gnu/release/cascade
       - name: sccache stats
         run: sccache --show-stats
       - name: Save sccache
@@ -494,6 +500,8 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
           CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
+      - name: Check the binary serves the web API
+        run: scripts/check-web-api.sh target/aarch64-unknown-linux-gnu/release/cascade
       - name: sccache stats
         run: sccache --show-stats
       - name: Save sccache
