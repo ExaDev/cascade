@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of release-assets.py, check-release-workflows.py and .github/scripts/retry-unacquired.sh. The tests of the check break one rule in a copy of this repository's workflows and expect the violation by name.
+"""Tests of release-assets.py, check-release-workflows.py and the scripts in .github/scripts. The tests of the check break one rule in a copy of this repository's workflows and expect the violation by name.
 
 Run from anywhere: `python3 scripts/test_release_assets.py`
 """
@@ -18,6 +18,7 @@ from types import ModuleType
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 RETRY = ROOT / ".github" / "scripts" / "retry-unacquired.sh"
+NEWER = ROOT / ".github" / "scripts" / "newer-deployment.sh"
 
 
 def load(name: str) -> ModuleType:
@@ -278,6 +279,52 @@ class Retry(unittest.TestCase):
     def test_the_last_attempt_fails(self) -> None:
         self.assertEqual(self.requests("1", "1", ATTEMPT="20"), (1, ""))
         self.assertEqual(self.requests("1", "1", TAG="cascade-v1.0.0", TRY="20", REF="main"), (1, ""))
+
+
+# Stands in for `gh`: the commit "old" is behind the others, and the filter of the script runs on the statuses in $STATUSES, which are the same for every deployment.
+GH_DEPLOYMENTS = """#!/bin/sh
+case "$2" in
+  */compare/old...old) echo identical ;;
+  */compare/old...*) echo ahead ;;
+  */compare/*) echo behind ;;
+  */statuses) echo "$STATUSES" | jq "$4" ;;
+  *) printf '7 %s\\n' $DEPLOYED ;;
+esac
+"""
+
+
+class NewerDeployment(unittest.TestCase):
+    def newer(self, commit: str, deployed: str, *statuses: tuple[str, str]) -> str:
+        """The commit that the script finds when each commit in `deployed` has the `statuses`, each a state and a URL."""
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "gh").write_text(GH_DEPLOYMENTS)
+            (Path(directory) / "gh").chmod(0o755)
+            environment = {
+                "PATH": f"{directory}:{os.environ['PATH']}",
+                "REPO": "example/cascade",
+                "COMMIT": commit,
+                "DEPLOYED": deployed,
+                "STATUSES": json.dumps([{"state": state, "environment_url": url} for state, url in statuses]),
+            }
+            return subprocess.run([str(NEWER)], env=environment, check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+    def test_a_newer_commit_that_was_deployed(self) -> None:
+        self.assertEqual(self.newer("old", "new", ("success", "https://example.com/")), "new")
+
+    def test_a_newer_commit_that_was_deployed_and_replaced(self) -> None:
+        self.assertEqual(self.newer("old", "new", ("inactive", ""), ("success", "https://example.com/")), "new")
+
+    def test_a_newer_commit_whose_job_only_waits(self) -> None:
+        self.assertEqual(self.newer("old", "new", ("queued", ""), ("waiting", "")), "")
+
+    def test_a_newer_commit_whose_job_skipped_its_deployment(self) -> None:
+        self.assertEqual(self.newer("old", "new", ("success", "")), "")
+
+    def test_no_newer_commit(self) -> None:
+        deployed = ("success", "https://example.com/")
+        self.assertEqual(self.newer("old", "old", deployed), "")
+        self.assertEqual(self.newer("new", "old", deployed), "")
+        self.assertEqual(self.newer("old", "", deployed), "")
 
 
 if __name__ == "__main__":
