@@ -13,7 +13,7 @@ use crate::{
     schema::Failure,
 };
 use cascade_engine::{
-    backend::Backend,
+    backend::{Backend, BackendError},
     commit::{Commit, CommitError, CommitOutcome, ContentVersion, Precondition as WritesIf},
     manage::DeviceId,
     types::{FileEntry, FileId},
@@ -214,20 +214,29 @@ impl ContentHandler for Write {
             let (backend, relative) = resolve(&engine, &base.join(path.trim_start_matches('/')));
             let served = self.0.served().of(&caller(request));
 
-            // A write that names the version it replaces is checked by the backend's commit in the same step as the write, so of two writers that read the same version one lands.
+            // A write that names the version it replaces, or says nothing may be there, is checked by the backend's commit in the same step as the write, so of two writers that expect the same thing one lands. Checking first and writing afterwards would tell both they had.
             let replaces = precondition
                 .if_match
                 .as_deref()
                 .map(tags)
                 .and_then(|list| list.first().copied().filter(|tag| *tag != "*"));
-            if let Some(version) = replaces {
+            let creates = precondition.if_match.is_none()
+                && precondition
+                    .if_none_match
+                    .as_deref()
+                    .is_some_and(|list| tags(list).contains(&"*"));
+            let expects = match replaces {
+                Some(version) => Some(WritesIf::ReplaceIfVersion(ContentVersion::new(
+                    version.to_owned(),
+                ))),
+                None => creates.then_some(WritesIf::CreateIfAbsent),
+            };
+            if let Some(expected) = expects {
                 let committed = backend
                     .commit(&Commit {
                         path: &relative,
                         content: cascade_engine::content::Content::Bytes(&bytes),
-                        precondition: WritesIf::ReplaceIfVersion(ContentVersion::new(
-                            version.to_owned(),
-                        )),
+                        precondition: expected,
                         fence: None,
                         block_size: None,
                     })
@@ -250,7 +259,20 @@ impl ContentHandler for Write {
                     ));
                 }
                 Ok(existing) => Some(existing),
-                Err(_) => None,
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<BackendError>(),
+                        Some(BackendError::NotFound(_))
+                    ) =>
+                {
+                    None
+                }
+                Err(error) => {
+                    return Err(source(
+                        "store",
+                        format!("could not read what is at the path: {error}"),
+                    ));
+                }
             };
             let current = match &existing {
                 Some(entry) => etag(backend.as_ref(), &relative, entry)
