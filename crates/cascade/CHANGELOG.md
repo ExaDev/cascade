@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/ExaDev/cascade/compare/cascade-v0.1.199...cascade-v0.2.0) - 2026-12-26
+
+### Added
+
+- *(peer-store)* let an application embed the store under its own rules
+- *(presenter-fskit)* [**breaking**] serve FSGenericURLResource volumes from Rust
+- store encrypted content with peers and publish files by hash
+
+### Fixed
+
+- *(cli)* let a remote command exit when it is done
+
+### Other
+
+- depend on the crates of this repository by path alone
+- fail on a file that names a person's machine
+
 ## [0.1.199](https://github.com/ExaDev/cascade/compare/cascade-v0.1.198...cascade-v0.1.199) - 2026-12-25
 
 ### Fixed

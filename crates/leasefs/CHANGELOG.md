@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/ExaDev/cascade/compare/cascade-leasefs-v0.1.199...cascade-leasefs-v0.2.0) - 2026-12-26
+
+### Added
+
+- *(leasefs)* store chunks, trees, fsync epochs and swap for fabric
+- *(m7)* add multi-peer CAS/WAL replication over wire-mesh-tokio and APFS F_FULLFSYNC backend
+- *(m2)* add Cauchy RS, 1+m WAL, CLOCK_BOOTTIME ABD, Loop 1 & Spike S1 io_uring recall
+- *(m1)* add leasefs CasLeaseStore, presenter-vm-attach, and presenter-fuse split DAX (Spike S3)
+
+### Fixed
+
+- *(leasefs)* match a directory and all below it with a double star
+- *(leasefs)* keep every commit when several run at once
+- *(leasefs)* [**breaking**] move to the wire-mesh revision with mutual TLS cluster RPC
+- *(m7)* satisfy Windows clippy const fn and cfg durability test in cascade-leasefs
+- *(m7)* pin cross-OS fabric-schema/traits and cfg-gate unix cas-direct
+
+### Other
+
+- *(leasefs)* visit only the discarded range of a swap device
+- *(leasefs)* write only the new extents of a volume in a commit
+- release v0.1.199 [skip ci]
+- check that every crate forbids unsafe code and holds only Rust
+- release v0.1.198 [skip ci]
+- release v0.1.197 [skip ci]
+- release v0.1.196 [skip ci]
+- release v0.1.195 [skip ci]
+- release v0.1.194 [skip ci]
+- release v0.1.193 [skip ci]
+- *(leasefs)* take wire-mesh from one revision named in the workspace
+- release v0.1.192 [skip ci]
+- release v0.1.191 [skip ci]
+- release v0.1.190 [skip ci]
+- release v0.1.189 [skip ci]
+- release v0.1.188 [skip ci]
+- release v0.1.187 [skip ci]
+- release v0.1.186 [skip ci]
+- release v0.1.185 [skip ci]
+- release v0.1.184 [skip ci]
+- release v0.1.183 [skip ci]
+- release v0.1.182 [skip ci]
+- release v0.1.181 [skip ci]
+- release v0.1.180 [skip ci]
+- release v0.1.179 [skip ci]
+- release v0.1.178 [skip ci]
+- release v0.1.177 [skip ci]
+- release v0.1.176 [skip ci]
+- release v0.1.175 [skip ci]
+- release v0.1.174 [skip ci]
+- release v0.1.173 [skip ci]
+- release v0.1.172 [skip ci]
+- release v0.1.171 [skip ci]
+- release v0.1.170 [skip ci]
+- release v0.1.169 [skip ci]
+
 ## [0.1.199](https://github.com/ExaDev/cascade/compare/cascade-leasefs-v0.1.198...cascade-leasefs-v0.1.199) - 2026-12-25
 
 ### Added

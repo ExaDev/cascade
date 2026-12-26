@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/ExaDev/cascade/compare/cascade-replica-v0.1.199...cascade-replica-v0.2.0) - 2026-12-26
+
+### Added
+
+- *(replica)* sync a directory with a shared folder, forking conflicts
+- *(replica)* add a bounded, debounced change source for a directory tree
+
+### Fixed
+
+- *(presenter-webdav)* store a PUT body without holding it in memory
+
+### Other
+
+- release v0.1.199 [skip ci]
+- check that every crate forbids unsafe code and holds only Rust
+- release v0.1.198 [skip ci]
+- release v0.1.197 [skip ci]
+- release v0.1.196 [skip ci]
+- release v0.1.195 [skip ci]
+- release v0.1.194 [skip ci]
+- release v0.1.193 [skip ci]
+- release v0.1.192 [skip ci]
+- release v0.1.191 [skip ci]
+- release v0.1.190 [skip ci]
+- release v0.1.189 [skip ci]
+- release v0.1.188 [skip ci]
+- release v0.1.187 [skip ci]
+- release v0.1.186 [skip ci]
+- release v0.1.185 [skip ci]
+- release v0.1.184 [skip ci]
+- release v0.1.183 [skip ci]
+- release v0.1.182 [skip ci]
+- release v0.1.181 [skip ci]
+- release v0.1.180 [skip ci]
+- release v0.1.179 [skip ci]
+- release v0.1.178 [skip ci]
+- release v0.1.177 [skip ci]
+
 ## [0.1.199](https://github.com/ExaDev/cascade/compare/cascade-replica-v0.1.198...cascade-replica-v0.1.199) - 2026-12-25
 
 ### Added
