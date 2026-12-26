@@ -212,7 +212,7 @@ async fn a_file_that_changes_between_runs_is_stored_beside_its_earlier_variants(
             let mut hasher = DigestHasher::new(DigestKind::Sha256);
             hasher.update(data);
             let digest = hasher.finish().to_string();
-            let hex = digest.rsplit(':').next().unwrap();
+            let hex = digest.strip_prefix("sha-256=").unwrap();
             let path = format!(".hosts/alpha/{}", tagged.replace("{}", &hex[..16]));
             assert_eq!(
                 stored.get(&path).map(Vec::as_slice),
