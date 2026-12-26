@@ -13,8 +13,8 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # A newer push replaces a pull request's run, but never a running `main` run: stopping its release job after the version bump is pushed leaves that version without a tag. `main` runs queue instead, one running and the newest waiting, so a push also cancels the run that waits, and the newest run releases the commits of both. The assets of a release are therefore built by release-assets.yml, whose runs no push replaces.
+  # A newer push replaces a pull request's run. Each run of `main` has a group of its own, because GitHub keeps only the newest of the runs that wait for a group: in a shared one a push would cancel the run before it, and running a job again that got no runner would cancel the run after it. What must not run twice at once, the release and the deployment of the PWA, has a group for its job.
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -62,7 +62,7 @@ jobs:
             echo "web=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # The iOS app links cascade-ffi and the PWA loads cascade-wasm, so their jobs run only for a change to that crate, a workspace crate it is built from, or what builds it. The iOS jobs are the longest on the macOS runners, which an account gets few of at once. The macOS NFS mounts are gated the same way. A pull request is compared with its base. A push is compared with the last release, not the previous push, whose run may have been superseded before these jobs ran. A manual run always builds them. No release job depends on them.
+      # The iOS app links cascade-ffi and the PWA loads cascade-wasm, so their jobs run only for a change to that crate, a workspace crate it is built from, or what builds it. The iOS jobs are the longest on the macOS runners, which an account gets few of at once. The macOS NFS mounts are gated the same way. A pull request is compared with its base. A push is compared with the last release, so that a failure stays in sight until it is fixed. A manual run always builds them. No release job depends on them.
       - id: linked
         shell: bash
         run: |
@@ -1095,6 +1095,9 @@ jobs:
     # warm releases finish well inside it.
     timeout-minutes: 60
     runs-on: ubuntu-latest
+    concurrency:
+      group: release
+      queue: max
     outputs:
       released: ${{ steps.release.outputs.released }}
       version: ${{ steps.release.outputs.version }}
@@ -1159,7 +1162,7 @@ jobs:
             echo "Forced patch bump v${CUR} -> v${NEW} (manual release, no new releasable commits)"
           fi
           VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed -E 's/version = "(.*)"/\1/')
-          # A push that landed while this run was testing has its own run queued behind this one, which releases these commits too. Releasing here would fail to push over it.
+          # A push that landed while this run was testing has a run of its own, which releases these commits too. Releasing here would fail to push over it.
           git fetch -q origin main
           if [ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ]; then
             # A release commit sitting on this one came from an earlier attempt of this run that pushed it and then failed. It has no run of its own (`[skip ci]`), so passing here would leave the version unpublished.
@@ -1285,13 +1288,34 @@ jobs:
     needs: [pages-build]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      queue: max
     permissions:
+      contents: read
+      deployments: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
+      # The runs of two pushes can get here in either order.
+      - name: Look for the deployment of a newer commit
+        id: newer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commits=$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=github-pages&per_page=10" --jq '.[].sha' | sort -u)
+          for commit in $commits; do
+            order=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$commit" --jq .status)
+            if [ "$order" = ahead ]; then
+              echo "$commit is newer and has been deployed."
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
       - name: Deploy to GitHub Pages
         id: deploy
+        if: steps.newer.outputs.exists != 'true'
         uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0

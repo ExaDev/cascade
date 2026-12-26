@@ -3,7 +3,7 @@
 #
 # With $TAG set, the run is the $TRY-th that builds the assets of that release, and this starts the next one, which builds only what the release still lacks. It does so even if other jobs failed too, since the release stays unpublished until it is complete.
 #
-# Otherwise the run is of CI, and its failed jobs are run again, but only when nothing else failed in it, since it could not pass, and only while it is the newest run of its branch.
+# Otherwise the run is of CI, and its failed jobs are run again, but only when nothing else failed in it, since it could not pass. A run of a pull request must also be the newest of its branch.
 set -euo pipefail
 : "${REPO:?}" "${RUN_ID:?}" "${ATTEMPT:?}"
 
@@ -40,12 +40,14 @@ if [ "$other" -gt 0 ]; then
   echo "$other jobs failed for another reason; leaving the run alone."
   exit 0
 fi
-# Re-running a superseded run would join its concurrency group and cancel or displace the newer one.
 read -r workflow branch < <(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '"\(.workflow_id) \(.head_branch)"')
-latest=$(gh api -X GET "repos/$REPO/actions/workflows/$workflow/runs" -f branch="$branch" -F per_page=1 --jq '.workflow_runs[0].id')
-if [ "$latest" != "$RUN_ID" ]; then
-  echo "A newer run exists for $branch; leaving this one alone."
-  exit 0
+# The runs of a pull request share a concurrency group, where running a superseded one again would cancel the newer. Each run of main has its own.
+if [ "$branch" != main ]; then
+  latest=$(gh api -X GET "repos/$REPO/actions/workflows/$workflow/runs" -f branch="$branch" -F per_page=1 --jq '.workflow_runs[0].id')
+  if [ "$latest" != "$RUN_ID" ]; then
+    echo "A newer run exists for $branch; leaving this one alone."
+    exit 0
+  fi
 fi
 if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
   echo "::error::Run $RUN_ID still had unplaced jobs after $ATTEMPT attempts."

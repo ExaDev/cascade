@@ -157,6 +157,20 @@ class Workflows(unittest.TestCase):
             self.broken(".github/workflows/ci.yml", "gh workflow run release-assets.yml", "echo"), ["ci.yml: creates releases, but does not start release-assets.yml"]
         )
 
+    def test_runs_of_main_that_replace_each_other(self) -> None:
+        self.assertEqual(
+            self.broken(".github/workflows/ci.yml", "github.ref == 'refs/heads/main' && github.run_id || github.ref", "github.ref"),
+            ["ci.yml: creates releases, but a push replaces the run of main that waits"],
+        )
+
+    def test_releases_at_the_same_time(self) -> None:
+        for old, new in (("      group: release\n      queue: max\n", "      group: release\n"), ("      group: release\n", "      group: ${{ github.sha }}\n")):
+            with self.subTest(old):
+                self.assertEqual(
+                    self.broken(".github/workflows/ci.yml", old, new), ["ci.yml: release creates releases, but not one at a time"]
+                )
+                self.setUp()
+
     def test_a_release_that_is_public_at_once(self) -> None:
         self.assertEqual(
             self.broken("release-plz.toml", "git_release_draft = true", ""), ["release-plz.toml: publishes a release of cascade before its files are attached"]
@@ -200,7 +214,7 @@ case "$*" in
   */attempts/*) printf '%s\\n' $FAILED ;;
   */annotations*) id=${2%/annotations}; id=${id##*/}; case " $UNPLACED " in *" $id "*) echo 1 ;; *) echo 0 ;; esac ;;
   */workflows/*) echo "$LATEST" ;;
-  *) echo 7 main ;;
+  *) echo 7 "$BRANCH" ;;
 esac
 """
 RERUN = "api -X POST repos/example/cascade/actions/runs/5/rerun-failed-jobs\n"
@@ -221,6 +235,7 @@ class Retry(unittest.TestCase):
                 "RUN_ID": "5",
                 "ATTEMPT": "1",
                 "LATEST": "5",
+                "BRANCH": "topic",
                 "FAILED": failed,
                 "UNPLACED": unplaced,
                 **settings,
@@ -230,6 +245,9 @@ class Retry(unittest.TestCase):
 
     def test_unplaced_jobs_of_ci_run_again(self) -> None:
         self.assertEqual(self.requests("1 2", "1 2"), (0, RERUN))
+
+    def test_unplaced_jobs_of_a_superseded_run_of_main_run_again(self) -> None:
+        self.assertEqual(self.requests("1", "1", BRANCH="main", LATEST="6"), (0, RERUN))
 
     def test_ci_is_left_alone(self) -> None:
         for reason, arguments, settings in (
