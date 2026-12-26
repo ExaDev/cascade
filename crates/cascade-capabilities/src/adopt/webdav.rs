@@ -24,7 +24,7 @@ use tokio::sync::Mutex;
 use tokio_util::bytes::Bytes;
 use tokio_util::io::ReaderStream;
 
-use super::run::{Probe, Put, Remote, Unreachable};
+use super::run::{Probe, Put, Remote, Unreachable, digest_file};
 
 /// How long a connection or a stalled transfer may wait before the request fails.
 const IO_TIMEOUT: Duration = Duration::from_mins(2);
@@ -219,25 +219,6 @@ fn shown(url: &Url) -> String {
     let _ = plain.set_username("");
     let _ = plain.set_password(None);
     plain.to_string()
-}
-
-/// How many bytes of a local file are read at a time to compute its digest.
-const DIGEST_CHUNK: usize = 1 << 20;
-
-/// The digest of a local file in form `kind`, read once in chunks.
-async fn digest_file(path: &Path, kind: DigestKind) -> Result<ContentDigest> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .with_context(|| format!("cannot open {}", path.display()))?;
-    let mut hasher = DigestHasher::new(kind);
-    let mut chunk = vec![0_u8; DIGEST_CHUNK];
-    loop {
-        let read = file.read(&mut chunk).await?;
-        let Some(data) = chunk.get(..read).filter(|data| !data.is_empty()) else {
-            return Ok(hasher.finish());
-        };
-        hasher.update(data);
-    }
 }
 
 #[async_trait]
