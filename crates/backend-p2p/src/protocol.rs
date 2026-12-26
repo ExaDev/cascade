@@ -7,6 +7,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::Result;
+use cascade_engine::holdings::IndexSet;
 use cascade_engine::manage::command::{
     ManageCommand, ManageConfigFormat, ManageErrorKind, ManageGrant, ManageResult, ManageScope,
 };
@@ -15,13 +16,14 @@ use cascade_announce_wire::candidate::{Candidate, CandidateKind};
 
 // ── Message type constants ── (see `message_types`)
 use message_types::{
-    MSG_BUDGET_REQUEST, MSG_BUDGET_RESPONSE, MSG_CANDIDATES, MSG_CAPABILITY_REQUEST,
-    MSG_CAPABILITY_RESPONSE, MSG_CLOSE, MSG_CLUSTER_CONFIG, MSG_EXEC_EXIT, MSG_EXEC_STREAM,
-    MSG_EXEC_STREAM_ACK, MSG_FENCE_ACK, MSG_FENCE_ADVANCE, MSG_GOSSIP, MSG_HANDSHAKE,
-    MSG_HOLDINGS_REQUEST, MSG_HOLDINGS_RESPONSE, MSG_INDEX, MSG_INDEX_UPDATE, MSG_MANAGE_REQUEST,
-    MSG_MANAGE_RESPONSE, MSG_OBSERVED_ADDRESS, MSG_OPLOG_DATA, MSG_OPLOG_HAVE, MSG_OPLOG_REQUEST,
-    MSG_PING, MSG_RELAY_CONNECT, MSG_RELAY_DATA, MSG_RELAY_INBOUND, MSG_RELAY_OFFER, MSG_REQUEST,
-    MSG_RESPONSE, MSG_SITES_REQUEST, MSG_SITES_RESPONSE, MSG_SYNC_PUNCH,
+    MSG_BLOCK_MAP_REQUEST, MSG_BLOCK_MAP_RESPONSE, MSG_BUDGET_REQUEST, MSG_BUDGET_RESPONSE,
+    MSG_CANDIDATES, MSG_CAPABILITY_REQUEST, MSG_CAPABILITY_RESPONSE, MSG_CLOSE, MSG_CLUSTER_CONFIG,
+    MSG_EXEC_EXIT, MSG_EXEC_STREAM, MSG_EXEC_STREAM_ACK, MSG_FENCE_ACK, MSG_FENCE_ADVANCE,
+    MSG_GOSSIP, MSG_HANDSHAKE, MSG_HOLDINGS_REQUEST, MSG_HOLDINGS_RESPONSE, MSG_INDEX,
+    MSG_INDEX_UPDATE, MSG_MANAGE_REQUEST, MSG_MANAGE_RESPONSE, MSG_OBSERVED_ADDRESS,
+    MSG_OPLOG_DATA, MSG_OPLOG_HAVE, MSG_OPLOG_REQUEST, MSG_PING, MSG_RELAY_CONNECT, MSG_RELAY_DATA,
+    MSG_RELAY_INBOUND, MSG_RELAY_OFFER, MSG_REQUEST, MSG_RESPONSE, MSG_SITES_REQUEST,
+    MSG_SITES_RESPONSE, MSG_SYNC_PUNCH,
 };
 
 /// The protocol version this implementation speaks. FROZEN; a version bump is
@@ -739,6 +741,27 @@ pub enum BepMessage {
         /// Bytes free on the disk that block store is on.
         free_bytes: u64,
     },
+    /// Ask a peer which blocks it has of each of `files`. Sent only to a peer
+    /// that advertised [`CapabilityDomain::BlockMaps`]; answered with a
+    /// [`BepMessage::BlockMapResponse`] echoing `request_id`. Bounded by
+    /// [`MAX_BLOCK_MAP_FILES`].
+    BlockMapRequest {
+        /// Correlation id chosen by the requester.
+        request_id: u64,
+        /// The folder the files belong to.
+        folder: String,
+        /// The versions asked about.
+        files: Vec<FileContent>,
+    },
+    /// The answer to a [`BepMessage::BlockMapRequest`].
+    BlockMapResponse {
+        /// Echoes the request's `request_id`.
+        request_id: u64,
+        /// Per file asked, in the order asked, the blocks the answering node
+        /// has, or `None` when it knows no such version or may not tell this
+        /// requester.
+        maps: Vec<Option<IndexSet>>,
+    },
     /// Run a capability on a peer that advertised
     /// [`CapabilityDomain::Capabilities`]: one Herald client frame, answered by
     /// [`BepMessage::CapabilityResponse`] frames carrying the request's id.
@@ -791,6 +814,8 @@ impl BepMessage {
             Self::BudgetResponse { .. } => MSG_BUDGET_RESPONSE,
             Self::SitesRequest { .. } => MSG_SITES_REQUEST,
             Self::SitesResponse { .. } => MSG_SITES_RESPONSE,
+            Self::BlockMapRequest { .. } => MSG_BLOCK_MAP_REQUEST,
+            Self::BlockMapResponse { .. } => MSG_BLOCK_MAP_RESPONSE,
             Self::CapabilityRequest { .. } => MSG_CAPABILITY_REQUEST,
             Self::CapabilityResponse { .. } => MSG_CAPABILITY_RESPONSE,
         }
@@ -815,6 +840,7 @@ impl BepMessage {
     /// - `holdings` covers `HoldingsRequest` / `HoldingsResponse`.
     /// - `fences` covers `FenceAdvance` / `FenceAck`.
     /// - `budget` covers `BudgetRequest` / `BudgetResponse`.
+    /// - `block_maps` covers `BlockMapRequest` / `BlockMapResponse`.
     /// - Everything else is transport plumbing (the handshake itself, keepalive,
     ///   NAT-traversal and relay frames) that every peer speaks regardless of the
     ///   negotiated capability set, so it maps to `None`.
@@ -846,6 +872,9 @@ impl BepMessage {
                 Some(CapabilityDomain::Budget)
             }
             Self::SitesRequest { .. } | Self::SitesResponse { .. } => Some(CapabilityDomain::Sites),
+            Self::BlockMapRequest { .. } | Self::BlockMapResponse { .. } => {
+                Some(CapabilityDomain::BlockMaps)
+            }
             Self::Ping
             | Self::Close { .. }
             | Self::Gossip { .. }
@@ -1102,6 +1131,14 @@ pub fn encode_message(msg: &BepMessage) -> Result<Vec<u8>> {
         BepMessage::SitesResponse { request_id, heard } => {
             sites::encode_response(&mut body, *request_id, heard.as_deref())?;
         }
+        BepMessage::BlockMapRequest {
+            request_id,
+            folder,
+            files,
+        } => block_maps::encode_request(&mut body, *request_id, folder, files)?,
+        BepMessage::BlockMapResponse { request_id, maps } => {
+            block_maps::encode_response(&mut body, *request_id, maps)?;
+        }
         BepMessage::CapabilityRequest { token, payload } => {
             capabilities::encode_request(&mut body, token.as_deref(), payload)?;
         }
@@ -1317,6 +1354,8 @@ pub fn decode_message(frame: &[u8]) -> Result<BepMessage> {
         MSG_BUDGET_RESPONSE => budget::decode_response(rest),
         MSG_SITES_REQUEST => sites::decode_request(rest),
         MSG_SITES_RESPONSE => sites::decode_response(rest),
+        MSG_BLOCK_MAP_REQUEST => block_maps::decode_request(rest),
+        MSG_BLOCK_MAP_RESPONSE => block_maps::decode_response(rest),
         MSG_CAPABILITY_REQUEST => capabilities::decode_request(rest),
         MSG_CAPABILITY_RESPONSE => capabilities::decode_response(rest),
         _ => anyhow::bail!("unknown message type: {msg_type}"),
@@ -1714,11 +1753,13 @@ use manage::{
     decode_manage_request, decode_manage_response, encode_manage_command, encode_manage_result,
     encode_manage_scope,
 };
+mod block_maps;
 mod budget;
 mod capabilities;
 mod fences;
 mod message_types;
 mod sites;
+pub use block_maps::{FileContent, MAX_BLOCK_MAP_FILES};
 pub use fences::{FenceMark, MAX_FENCE_MARKS};
 
 use xdr::{

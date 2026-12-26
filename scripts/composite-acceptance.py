@@ -28,7 +28,7 @@ Hosts file (JSON; it holds bearer tokens, so keep it out of the repository). Eac
 Subcommands, each exiting 1 on any failed check:
 
     write   --files N --size-mib S   PUT N files of deterministic content through the writer; acknowledged files go to the manifest
-    verify                           every file: holdings complete on at least min_copies stores (and on must_hold), every host's /replication listing no file under min_copies verified copies, read back with a matching SHA-256 from every host, disk per store near its share
+    verify                           every file: every block held by at least min_copies stores (and all of them by must_hold), every host's /replication listing no file under min_copies verified copies, read back with a matching SHA-256 from every host, disk per store near its share
     matrix  SCENARIO                 one fault scenario, then verify; SCENARIO is one of daemon-kill, writer-kill, cut-heal, holder-kill-during-read, partition-slow
 
 The manifest (`--manifest`, default `composite-acceptance-manifest.json`) records each acknowledged path and its SHA-256: an acknowledged write is one whose PUT returned 2xx, and it must never be lost.
@@ -183,18 +183,23 @@ class Run:
             self.check(200 <= status < 300, f"PUT {path_of(index)} through {self.writer.name}: {status}")
 
     def wait_for_copies(self, readers, passes):
-        """Poll until every manifest file has min_copies complete store copies across `readers` and every reader's replication status lists no file under min_copies, for up to `passes` placement intervals.
+        """Poll until every block of every manifest file has min_copies store copies by the word of `readers` and every reader's replication status lists no file under min_copies, for up to `passes` placement intervals.
 
         The status is the reader's last placement pass, so it can trail the holdings by up to one pass: waiting on the holdings alone would read a status taken before the last copy landed.
         """
         deadline = time.monotonic() + passes * self.config["placement_interval_secs"]
         while True:
-            short = [p for p in self.manifest["files"] if len(self.complete_stores(readers, p)) < self.config["min_copies"]]
+            short = [p for p in self.manifest["files"] if self.copies(readers, p) < self.config["min_copies"]]
             statuses = [host.replication() for host in readers]
             settled = all(status is not None and not status["under_replicated"] for status in statuses)
             if (not short and settled) or time.monotonic() > deadline:
                 return short
             time.sleep(self.config["placement_interval_secs"])
+
+    def copies(self, readers, path):
+        """The fewest store copies any block of `path` has, by the reader that has verified the most: a file no store has room for is spread over them, so no store need hold all of it."""
+        stores = len(self.complete_stores(readers, path))
+        return max([stores] + [(host.holdings(path) or {}).get("fewest_copies", 0) for host in readers])
 
     def complete_stores(self, readers, path):
         """The store targets holding every block of `path`, as the union of what each reader reports.
@@ -212,7 +217,7 @@ class Run:
         readers = readers or list(self.hosts.values())
         stores = [h for h in readers if h.spec.get("role", "store") == "store"]
         short = self.wait_for_copies(readers, passes)
-        self.check(not short, f"every file has >= {self.config['min_copies']} complete store copies across the hosts ({len(short)} short: {short[:5]})")
+        self.check(not short, f"every block of every file has >= {self.config['min_copies']} store copies across the hosts ({len(short)} short: {short[:5]})")
         for host in readers:
             status = host.replication()
             self.check(status is not None, f"{host.name} serves its replication status")

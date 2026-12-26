@@ -13,10 +13,153 @@
 //! files cheaply.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+
+/// The bytes of a disk's free space placement leaves alone.
+///
+/// A node at this limit can still finish a full window of blocks in flight and
+/// record an index row of the largest size twice over (in the write-ahead log
+/// and in the index), each at most two blocks of the largest block size: five
+/// blocks of 8 MiB in all.
+pub const RESERVED_FREE_BYTES: u64 = 5 * 8 * 1024 * 1024;
+
+#[cfg(feature = "p2p")]
+const _: () = assert!(RESERVED_FREE_BYTES == 5 * crate::p2p::block::MAX_BLOCK_SIZE as u64);
+
+/// A set of indexes below a fixed length, one bit each: the blocks of a file,
+/// or its block ranges, a holder has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSet {
+    /// Bit `i % 8` of byte `i / 8` is index `i`, least significant first.
+    bits: Vec<u8>,
+    len: u64,
+}
+
+impl IndexSet {
+    /// An empty set of indexes below `len`.
+    #[must_use]
+    pub fn new(len: u64) -> Self {
+        Self {
+            bits: vec![0; usize::try_from(len.div_ceil(8)).unwrap_or(usize::MAX)],
+            len,
+        }
+    }
+
+    /// The set whose bytes are `bits`, or `None` when they are not exactly
+    /// the bytes of a set of indexes below `len`.
+    #[must_use]
+    pub fn from_bytes(len: u64, bits: Vec<u8>) -> Option<Self> {
+        let spare = len.div_ceil(8) * 8 - len;
+        let fits = u64::try_from(bits.len()).ok()? == len.div_ceil(8)
+            && bits
+                .last()
+                .is_none_or(|last| u64::from(last.leading_zeros()) >= spare);
+        fits.then_some(Self { bits, len })
+    }
+
+    /// The set's bytes, as [`Self::from_bytes`] takes them.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bits
+    }
+
+    /// The bound of the indexes.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether no index is in the set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bits.iter().all(|byte| *byte == 0)
+    }
+
+    /// Add `index`. An index at or past the bound is not added.
+    pub fn insert(&mut self, index: u64) {
+        if index < self.len
+            && let Some(byte) = usize::try_from(index / 8)
+                .ok()
+                .and_then(|at| self.bits.get_mut(at))
+        {
+            *byte |= 1 << (index % 8);
+        }
+    }
+
+    /// Take `index` out.
+    pub fn remove(&mut self, index: u64) {
+        if let Some(byte) = usize::try_from(index / 8)
+            .ok()
+            .and_then(|at| self.bits.get_mut(at))
+        {
+            *byte &= !(1 << (index % 8));
+        }
+    }
+
+    /// Whether `index` is in the set.
+    #[must_use]
+    pub fn contains(&self, index: u64) -> bool {
+        usize::try_from(index / 8)
+            .ok()
+            .and_then(|at| self.bits.get(at))
+            .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
+    }
+
+    /// How many indexes are in the set.
+    #[must_use]
+    pub fn count(&self) -> u64 {
+        self.bits.iter().map(|b| u64::from(b.count_ones())).sum()
+    }
+
+    /// The indexes below the bound that are not in the set, ascending.
+    pub fn missing(&self) -> impl Iterator<Item = u64> + '_ {
+        (0..self.len).filter(|index| !self.contains(*index))
+    }
+}
+
+/// Which blocks of a file to fetch or drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocks<'a> {
+    /// Every block.
+    All,
+    /// The blocks these index ranges cover. They are ascending and none
+    /// overlaps another.
+    Ranges(&'a [Range<u64>]),
+}
+
+impl Blocks<'_> {
+    /// Whether block `index` is one of them.
+    #[must_use]
+    pub fn contains(self, index: u64) -> bool {
+        match self {
+            Self::All => true,
+            Self::Ranges(ranges) => ranges
+                .get(ranges.partition_point(|range| range.end <= index))
+                .is_some_and(|range| range.contains(&index)),
+        }
+    }
+}
+
+/// How a node keeps the blocks it stores: what a composite backend tells its
+/// P2P child of the machine target this node is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HolderRole {
+    /// Reads leave the blocks they fetched here while the disk has room.
+    #[default]
+    Cache,
+    /// The node stores the share placement gives it, at most `capacity` bytes
+    /// of it. A read leaves its blocks here only when there is room for the
+    /// whole file: part of a file too large for the node, once kept, would
+    /// take the room placement counts on.
+    Store {
+        /// The target's declared capacity.
+        capacity: Option<u64>,
+    },
+}
 
 /// How much of a file one holder has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,8 +236,13 @@ pub struct UnderReplicated {
     pub missing_zones: usize,
     /// The store targets holding every block of the current version.
     pub verified: Vec<String>,
-    /// Each store target placement names that has not confirmed a copy:
-    /// its blocks so far, when it answered, and why it is behind.
+    /// The fewest verified copies any block of the file has. It is more than
+    /// the length of `verified` when targets hold different parts of the file.
+    #[serde(default)]
+    pub fewest_copies: usize,
+    /// Each store target placement names that has not confirmed its share, the
+    /// whole file or some of its blocks: its blocks so far, when it answered,
+    /// and why it is behind.
     pub pending: Vec<HolderBlocks>,
 }
 
@@ -123,7 +271,7 @@ pub struct ReplicationStatus {
     pub pass: u64,
     /// Live files the pass placed.
     pub files: usize,
-    /// Files with at least `min_copies` verified copies.
+    /// Files with at least `min_copies` verified copies of every block.
     pub met_min_copies: usize,
     /// How many files are below `min_copies` verified copies, span fewer
     /// than `min_zones` zones, or are missing a copy on a `must_hold` target.
@@ -136,6 +284,10 @@ pub struct ReplicationStatus {
     pub stalled_targets: Vec<StalledTarget>,
     /// Files placed on a lower-ranked target because a named one stalled.
     pub promoted_files: usize,
+    /// Files placed by block range, because too few targets have room for the
+    /// whole file.
+    #[serde(default)]
+    pub split_files: usize,
     /// The weight in bytes placement shared copies by this pass, per store
     /// target; a target missing here reported nothing and, while any is
     /// missing, copies are shared evenly.
@@ -151,11 +303,15 @@ pub struct ReplicationStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PeerHoldings {
     /// One entry per path the peer accounted for, with the path, named after
-    /// the peer's device id. Block indexes are not exchanged, so
-    /// `missing_blocks` is empty. [`HoldState::Complete`] only when the peer holds every block
+    /// the peer's device id. `missing_blocks` is empty; [`Self::maps`] says
+    /// which blocks an incomplete copy has. [`HoldState::Complete`] only when the peer holds every block
     /// of the version this node holds; a copy confirmed earlier at that
     /// version is answered from this node's own record without asking again.
     pub holdings: Vec<(String, HolderBlocks)>,
+    /// The blocks the peer has of each path it holds only some blocks of, at
+    /// the version this node holds. A path whose peer cannot say which blocks
+    /// it has is missing.
+    pub maps: Vec<(String, IndexSet)>,
     /// The peer's count of blocks it has stored from its peers since it
     /// started, when this call asked it anything: it moves while the peer is
     /// fetching and stands still while it is stuck.
@@ -195,6 +351,17 @@ pub struct StorageBudget {
 }
 
 impl StorageBudget {
+    /// How many more bytes the target can take: what its disk has free less
+    /// [`RESERVED_FREE_BYTES`], and no more than its declared `capacity`
+    /// leaves.
+    #[must_use]
+    pub fn room(self, capacity: Option<u64>) -> u64 {
+        let free = self.free_bytes.saturating_sub(RESERVED_FREE_BYTES);
+        capacity.map_or(free, |capacity| {
+            free.min(capacity.saturating_sub(self.stored_bytes))
+        })
+    }
+
     /// What the target can hold in all, rounded down to its top three bits:
     /// four steps to each doubling, so a small change in free space leaves the
     /// weight, and with it where files go, unchanged until the figure crosses
@@ -230,13 +397,36 @@ impl PathHoldings {
             .count()
     }
 
-    /// Whether fewer holders have every block than the policy requires
+    /// The fewest copies any block of the file has, on holders that are not
+    /// caches. A holder that has some blocks and does not say which it lacks
+    /// counts for none.
+    #[must_use]
+    pub fn fewest_copies(&self) -> usize {
+        let parts: Vec<&HolderBlocks> = self
+            .holders
+            .iter()
+            .filter(|h| {
+                !h.cache
+                    && h.state != HoldState::Complete
+                    && h.held_blocks > 0
+                    && u64::try_from(h.missing_blocks.len())
+                        .is_ok_and(|missing| missing + h.held_blocks == h.total_blocks)
+            })
+            .collect();
+        let mut lacking: BTreeMap<u64, usize> = BTreeMap::new();
+        for index in parts.iter().flat_map(|h| &h.missing_blocks) {
+            *lacking.entry(*index).or_default() += 1;
+        }
+        self.complete_holders() + parts.len() - lacking.values().max().copied().unwrap_or(0)
+    }
+
+    /// Whether some block has fewer copies than the policy requires
     /// (cascade issue 58's under-replicated state). `false` when no policy
     /// applies.
     #[must_use]
     pub fn degraded(&self) -> bool {
         self.required_copies.is_some_and(|required| {
-            self.complete_holders() < usize::try_from(required).unwrap_or(usize::MAX)
+            self.fewest_copies() < usize::try_from(required).unwrap_or(usize::MAX)
         })
     }
 
@@ -261,22 +451,37 @@ pub trait BlockHolder: Send + Sync {
     /// The path is unknown, or the index cannot be read.
     async fn holdings(&self, path: &Path) -> anyhow::Result<HolderBlocks>;
 
-    /// Fetch every block of `path` this node lacks from connected peers, so it
-    /// holds a complete copy. Returns the bytes fetched.
+    /// The size of `path`'s blocks in bytes, the last one's excepted.
     ///
     /// # Errors
     ///
-    /// A block no connected peer could supply.
-    async fn prefetch(&self, path: &Path) -> anyhow::Result<u64>;
+    /// The path is unknown, or the index cannot be read.
+    async fn block_size(&self, path: &Path) -> anyhow::Result<u32>;
 
-    /// Drop this node's blocks of `path` that no other live file uses. The
-    /// index row stays, so the file still reads by streaming. Returns the
-    /// bytes freed.
+    /// Set how this node keeps the blocks it stores.
+    fn hold_as(&self, role: HolderRole);
+
+    /// Fetch and keep those of `blocks` of `path` this node lacks. Returns the
+    /// bytes fetched.
+    ///
+    /// # Errors
+    ///
+    /// A block no connected peer could supply, or too little room here for the
+    /// blocks, which is found before any is fetched.
+    async fn prefetch(&self, path: &Path, blocks: Blocks<'_>) -> anyhow::Result<u64>;
+
+    /// Drop those of `blocks` of `path` this node holds that no other live
+    /// file uses. The index row stays, so the file still reads by streaming.
+    /// Returns the bytes freed.
     ///
     /// # Errors
     ///
     /// The index or block store cannot be read or written.
-    async fn evict(&self, path: &Path) -> anyhow::Result<u64>;
+    async fn evict(&self, path: &Path, blocks: Blocks<'_>) -> anyhow::Result<u64>;
+
+    /// The connected peers that can say which blocks of a file they have, so
+    /// that part of a file on them can be verified.
+    async fn part_holders(&self) -> Vec<String>;
 
     /// What the peer `peer` (a device id) holds of each of `paths`, verified
     /// against this node's current version of each file.
@@ -323,46 +528,5 @@ pub trait BlockHolder: Send + Sync {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::StorageBudget;
-
-    fn weight(total: u64) -> u64 {
-        StorageBudget {
-            stored_bytes: total / 2,
-            free_bytes: total - total / 2,
-        }
-        .weight()
-    }
-
-    #[test]
-    fn weight_keeps_three_significant_bits_and_never_exceeds_the_total() {
-        assert_eq!(weight(0), 0);
-        assert_eq!(weight(7), 7);
-        for total in [8, 100, 1_000_000, 1_040_000, u64::MAX] {
-            let banded = weight(total);
-            assert!(banded <= total);
-            // Three significant bits keep at least four fifths of the value.
-            assert!(u128::from(banded) * 5 >= u128::from(total) * 4);
-        }
-    }
-
-    #[test]
-    fn nearby_totals_share_a_weight_and_a_doubling_does_not() {
-        assert_eq!(weight(1_000_000), weight(1_040_000));
-        assert_eq!(weight(2_000_000), 2 * weight(1_000_000));
-        assert_ne!(weight(1_000_000), weight(1_100_000));
-    }
-
-    #[test]
-    fn weight_ignores_how_the_total_splits_into_stored_and_free() {
-        let a = StorageBudget {
-            stored_bytes: 900,
-            free_bytes: 100,
-        };
-        let b = StorageBudget {
-            stored_bytes: 0,
-            free_bytes: 1000,
-        };
-        assert_eq!(a.weight(), b.weight());
-    }
-}
+#[path = "holdings_tests.rs"]
+mod tests;

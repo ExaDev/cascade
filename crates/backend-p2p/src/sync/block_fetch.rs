@@ -10,19 +10,22 @@
 //! rest of the window waits, so a whole window is never sent to a peer
 //! without the file. A peer that fails a block is asked last for the rest of
 //! the file, and the block is asked of every other connected peer before the
-//! fetch fails.
+//! fetch fails. Where peers have said which blocks of a file each has (it is
+//! spread over them by block range), a block is asked of those that have it
+//! first.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
+use cascade_engine::holdings::IndexSet;
 use cascade_engine::p2p::block::{BlockHash, MAX_BLOCK_SIZE};
 use futures_util::stream::{self, Stream, StreamExt};
 use tokio::sync::oneshot;
-use tracing::warn;
+use tracing::{debug, warn};
 
-use super::{BlockFetchError, PeerFetchFailure, PeerHandle, SyncEngine};
+use super::{BlockFetchError, Keep, PeerFetchFailure, PeerHandle, SyncEngine};
 use crate::index::IndexEntry;
 
 /// The most block bytes this node keeps requested and unanswered at once,
@@ -123,7 +126,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The identity of a row's content: the hash of its block hash list, so a
 /// hint learned for one version of a path is not used for another.
-fn content_key(entry: &IndexEntry) -> BlockHash {
+pub(super) fn content_key(entry: &IndexEntry) -> BlockHash {
     BlockHash::from_data(&entry.block_hashes)
 }
 
@@ -228,20 +231,31 @@ struct FileFetch {
     /// the probe asks the hinted peer first, and a wrong hint then costs one
     /// empty answer rather than a window of them.
     known: AtomicBool,
+    /// The blocks each peer that has part of the file last said it has.
+    maps: HashMap<String, IndexSet>,
+    /// What becomes of the blocks fetched.
+    keep: Keep,
     /// Held while the first block is asked of the peers one at a time.
     probe: tokio::sync::Mutex<()>,
 }
 
 impl FileFetch {
-    /// Where `peer` comes in the order of peers to ask: the known holder,
-    /// then peers not yet tried, then peers that failed.
-    fn rank(&self, peer: &str) -> u8 {
-        if lock(&self.holder).as_deref() == Some(peer) {
-            0
+    /// Where `peer` comes in the order of peers to ask for block `index`: one
+    /// that said it has the block, then the known holder, then peers not yet
+    /// tried, then peers that failed a block of the file whatever they said,
+    /// then one that said it lacks the block.
+    fn rank(&self, peer: &str, index: u64) -> u8 {
+        let has = self.maps.get(peer).map(|map| map.contains(index));
+        if has == Some(false) {
+            4
         } else if lock(&self.failed).contains(peer) {
-            2
-        } else {
+            3
+        } else if has == Some(true) {
+            0
+        } else if lock(&self.holder).as_deref() == Some(peer) {
             1
+        } else {
+            2
         }
     }
 
@@ -268,7 +282,7 @@ impl SyncEngine {
     ///
     /// [`BlockFetchError::NoPeerConnected`] when no session is open, and
     /// [`BlockFetchError::NotSupplied`] with each asked peer's reason when no
-    /// peer returned the block. Each peer's failure is logged at `warn`.
+    /// peer returned the block.
     pub async fn fetch_block(
         &self,
         name: &str,
@@ -296,7 +310,8 @@ impl SyncEngine {
 
     /// The blocks of `entry` at `indices`, in that order: each read from the
     /// local store, or fetched from peers with a window of requests in flight
-    /// (see the module documentation) and stored before it is yielded.
+    /// (see the module documentation) and stored as `keep` says before it is
+    /// yielded.
     ///
     /// The stream ends at the first block that cannot be had, with an error
     /// naming the block and why each peer did not supply it; the blocks
@@ -305,6 +320,7 @@ impl SyncEngine {
         &'a self,
         entry: &IndexEntry,
         indices: Vec<usize>,
+        keep: Keep,
     ) -> impl Stream<Item = Result<Vec<u8>>> + Send + 'a {
         let key = content_key(entry);
         let hint = self.holder_hints.get(&entry.path, &key);
@@ -315,6 +331,8 @@ impl SyncEngine {
             known: AtomicBool::new(false),
             holder: Mutex::new(hint),
             failed: Mutex::new(HashSet::new()),
+            maps: self.known_block_maps(entry),
+            keep,
             probe: tokio::sync::Mutex::new(()),
         });
         let hashes = Arc::new(entry.block_hashes.clone());
@@ -353,6 +371,10 @@ impl SyncEngine {
                 Join::Lead(lead) => break lead,
                 Join::Follow(rx) => {
                     if let Ok(data) = rx.await {
+                        // The reader that fetched it may not have kept it.
+                        if file.keep == Keep::Always && !self.blocks.has_block(&block) {
+                            self.keep_block(&block, &data, file.keep).await?;
+                        }
                         return Ok(data);
                     }
                     // The reader fetching it failed or gave up: try again.
@@ -371,23 +393,24 @@ impl SyncEngine {
             .acquire_many(file.block_size.min(FETCH_WINDOW_BYTES))
             .await
             .context("the block fetch budget was closed")?;
-        let peers = self.ordered_peers(Some(file)).await;
+        let peers = self.ordered_peers(Some((file, index as u64))).await;
         let (data, supplier) = self
             .ask_peers(&file.name, index, file.block_size, hash, peers, Some(file))
             .await?;
         file.supplied_by(&supplier);
         self.holder_hints
             .note(&file.name, file.key, &supplier, true);
-        self.blocks.store_block(&block, &data).await?;
-        self.note_fetched_block();
+        self.keep_block(&block, &data, file.keep).await?;
         lead.supply(&data);
         Ok(data)
     }
 
-    /// Every connected peer, in the order to ask it for a block of `file`:
-    /// the file's known holder, then the preferred peers in their order, then
-    /// the rest by device id, with peers that failed the file last.
-    async fn ordered_peers(&self, file: Option<&FileFetch>) -> Vec<(String, PeerHandle)> {
+    /// Every connected peer, in the order to ask it for the block at the index
+    /// given with `file`: the peers that said they have it and the file's
+    /// known holder, then the preferred peers in their order, then
+    /// the rest by device id, with peers that failed the file and those that
+    /// said they lack the block last.
+    async fn ordered_peers(&self, file: Option<(&FileFetch, u64)>) -> Vec<(String, PeerHandle)> {
         let mut peers: Vec<(String, PeerHandle)> = self
             .peers
             .lock()
@@ -398,7 +421,7 @@ impl SyncEngine {
         let preferred = self.preferred_peers.lock().await;
         peers.sort_by_cached_key(|(id, _)| {
             (
-                file.map_or(1, |file| file.rank(id)),
+                file.map_or(0, |(file, index)| file.rank(id, index)),
                 preferred
                     .iter()
                     .position(|p| p == id)
@@ -411,7 +434,9 @@ impl SyncEngine {
 
     /// Ask `peers` in turn for block `block_index` of `name`, returning the
     /// first matching block and the peer that supplied it. Each peer that
-    /// fails is recorded against `file` and logged at `warn`.
+    /// fails is recorded against `file` and logged at `warn`, or at `debug`
+    /// when it answered that it does not have the block, which is what a
+    /// holder of part of a file does.
     async fn ask_peers(
         &self,
         name: &str,
@@ -451,14 +476,24 @@ impl SyncEngine {
                     if let Some(file) = file {
                         file.failed_by(&device_id);
                     }
-                    warn!(
-                        target: "cascade::backend::p2p",
-                        peer = %device_id,
-                        path = %name,
-                        block = block_index,
-                        reason = %failure,
-                        "peer did not supply a block",
-                    );
+                    if matches!(failure, PeerFetchFailure::Empty) {
+                        debug!(
+                            target: "cascade::backend::p2p",
+                            peer = %device_id,
+                            path = %name,
+                            block = block_index,
+                            "peer does not have a block",
+                        );
+                    } else {
+                        warn!(
+                            target: "cascade::backend::p2p",
+                            peer = %device_id,
+                            path = %name,
+                            block = block_index,
+                            reason = %failure,
+                            "peer did not supply a block",
+                        );
+                    }
                     failures.push((device_id, failure));
                 }
             }

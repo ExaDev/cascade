@@ -13,12 +13,22 @@
 //! Targets are ranked per path by rendezvous hashing (highest SHA-256 of the
 //! path and target name first), so adding or removing one target moves only
 //! the files that target held or now wins.
+//!
+//! A file goes whole to each of its holders wherever enough targets have room
+//! for it. [`place_ranges`] places one that does not fit by ranges of its
+//! blocks, so that the targets together hold what none could alone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use cascade_config::{PolicyConfig, TargetClass, TargetConfig, TargetRole};
 use sha2::{Digest, Sha256};
+
+mod ranges;
+
+pub use ranges::{
+    BlockRanges, FileCopies, MAX_RANGES_PER_FILE, RangeCandidate, RangeRequest, place_ranges,
+};
 
 /// A scope's replication keys with defaults applied and checked against each
 /// other.
@@ -221,7 +231,7 @@ pub struct Target {
     pub role: TargetRole,
     /// Failure domain, if declared.
     pub zone: Option<String>,
-    /// Most bytes placement stores on it (`None`: unbounded).
+    /// Most bytes placement stores on it (`None`: unbounded but for its disk).
     pub capacity: Option<u64>,
     /// The P2P device id of a machine target.
     pub device: Option<String>,
@@ -320,8 +330,10 @@ pub struct TargetState {
     /// Whether the target can be reached (a connected peer, a configured
     /// cloud child, this node).
     pub live: bool,
-    /// Bytes the target already stores, counted against its capacity.
-    pub used_bytes: u64,
+    /// The bytes the target can take for this file, those it already stores of
+    /// it included. `None` when nothing is known of it, which passes over no
+    /// target.
+    pub room_bytes: Option<u64>,
     /// The bytes the target can hold for placement: what it stores plus what
     /// its disk has free, as the target itself measured and reported. It is
     /// the target's weight, so a file's copies land on targets in proportion
@@ -380,9 +392,7 @@ pub fn place(
         .filter(|t| t.role == TargetRole::Store && !holders.contains(&t.name))
         .filter(|t| {
             let s = state(t);
-            s.live
-                && t.capacity
-                    .is_none_or(|cap| s.used_bytes.saturating_add(size) <= cap)
+            s.live && s.room_bytes.is_none_or(|room| size <= room)
         })
         .collect();
     ranked.sort_by_key(|t| std::cmp::Reverse(rendezvous(path, &t.name)));

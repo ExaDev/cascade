@@ -13,7 +13,7 @@ mod p2p_harness;
 use std::path::Path;
 
 use cascade_engine::backend::Backend;
-use cascade_engine::holdings::HoldState;
+use cascade_engine::holdings::{Blocks, HoldState};
 use p2p_harness::{Node, assert_eventually, link, trust_all};
 
 /// Three blocks of the size-adaptive 128 KiB, the last one short.
@@ -51,7 +51,10 @@ async fn a_merged_row_streams_until_prefetched_and_then_is_complete() {
     assert_eq!(cold.missing_blocks, [0, 1, 2]);
     assert_eq!(cold.version, mine.version, "both describe the same version");
 
-    let fetched = holder.prefetch(Path::new("big.bin")).await.unwrap();
+    let fetched = holder
+        .prefetch(Path::new("big.bin"), Blocks::All)
+        .await
+        .unwrap();
     assert_eq!(
         fetched, LEN as u64,
         "prefetch fetches exactly the missing blocks"
@@ -60,7 +63,10 @@ async fn a_merged_row_streams_until_prefetched_and_then_is_complete() {
     assert_eq!((warm.state, warm.held_blocks), (HoldState::Complete, 3));
     assert!(reader.holds_blocks("big.bin"));
     assert_eq!(
-        holder.prefetch(Path::new("big.bin")).await.unwrap(),
+        holder
+            .prefetch(Path::new("big.bin"), Blocks::All)
+            .await
+            .unwrap(),
         0,
         "nothing left to fetch"
     );
@@ -82,13 +88,19 @@ async fn eviction_keeps_blocks_another_file_shares() {
     node.put("other.bin", &body(2)).await;
     let holder = node.backend.block_holder().unwrap();
     assert_eq!(
-        holder.evict(Path::new("one.bin")).await.unwrap(),
+        holder
+            .evict(Path::new("one.bin"), Blocks::All)
+            .await
+            .unwrap(),
         0,
         "every block is shared with copy.bin"
     );
     assert!(node.holds_blocks("copy.bin"));
     assert_eq!(
-        holder.evict(Path::new("other.bin")).await.unwrap(),
+        holder
+            .evict(Path::new("other.bin"), Blocks::All)
+            .await
+            .unwrap(),
         LEN as u64
     );
     assert!(!node.holds_blocks("other.bin"));

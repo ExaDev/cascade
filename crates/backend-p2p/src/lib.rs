@@ -1215,7 +1215,11 @@ impl Backend for P2pBackend {
             .ok_or_else(|| anyhow::anyhow!("not in index: {native}"))?;
         let count = entry.block_hashes.len() / 32;
         let mut buf = Vec::with_capacity(usize::try_from(entry.size).unwrap_or(0));
-        let blocks = self.sync.file_blocks(&entry, (0..count).collect());
+        let blocks = self.sync.file_blocks(
+            &entry,
+            (0..count).collect(),
+            self.sync.keep_for_read(&entry),
+        );
         futures_util::pin_mut!(blocks);
         while let Some(block) = blocks.next().await {
             buf.extend_from_slice(&block?);
@@ -1229,8 +1233,8 @@ impl Backend for P2pBackend {
     /// Rather than reconstructing the whole file (as the default impl
     /// does via [`Backend::download`]), this computes the span of blocks
     /// that cover the requested window, fetches just those blocks (local
-    /// store first, then peers — caching anything pulled over the wire,
-    /// exactly as `download` does), assembles them into a contiguous
+    /// store first, then peers, caching what they send while there is
+    /// room, exactly as `download` does), assembles them into a contiguous
     /// buffer aligned to the first block's file offset, then slices out
     /// the exact `[offset, offset + length)` window.
     ///
@@ -1292,9 +1296,11 @@ impl Backend for P2pBackend {
 
         // Fetch and concatenate only the covering blocks.
         let mut assembled: Vec<u8> = Vec::new();
-        let blocks = self
-            .sync
-            .file_blocks(&entry, (first_block..=last_block).collect());
+        let blocks = self.sync.file_blocks(
+            &entry,
+            (first_block..=last_block).collect(),
+            self.sync.keep_for_read(&entry),
+        );
         futures_util::pin_mut!(blocks);
         while let Some(block) = blocks.next().await {
             assembled.extend_from_slice(&block?);
