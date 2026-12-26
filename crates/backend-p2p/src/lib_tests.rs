@@ -9,6 +9,15 @@ use cascade_engine::content::Content;
 use tempfile::tempdir;
 
 fn make_backend() -> (tempfile::TempDir, P2pBackend) {
+    open_with(P2pBackendConfig {
+        // Nothing here looks for a direct path, which would bind every interface.
+        exposure: DiscoveryReach::LanOnly,
+        ..Default::default()
+    })
+}
+
+/// Open a backend that keeps its files in a directory of its own and takes its other settings from `settings`.
+pub fn open_with(settings: P2pBackendConfig) -> (tempfile::TempDir, P2pBackend) {
     let dir = tempdir().unwrap();
     let cfg = P2pBackendConfig {
         instance_id: "p2p-test".to_string(),
@@ -17,9 +26,7 @@ fn make_backend() -> (tempfile::TempDir, P2pBackend) {
         index_path: dir.path().join("index.db"),
         block_store_root: dir.path().join("blocks"),
         identity_dir: dir.path().join("identity"),
-        // Nothing here looks for a direct path, which would bind every interface.
-        exposure: DiscoveryReach::LanOnly,
-        ..Default::default()
+        ..settings
     };
     let backend = P2pBackend::open(cfg).unwrap();
     (dir, backend)
@@ -1239,26 +1246,40 @@ async fn the_change_feed_holds_every_row_across_its_pages() {
     assert!(after.is_empty());
 }
 
+/// Wait until `a` and `b` have a session with each other that is direct, or relayed if `wanted` is false.
+async fn until_direct(a: &SyncEngine, b: &SyncEngine, wanted: bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !(a.has_peer(b.device_id()).await
+        && b.has_peer(a.device_id()).await
+        && a.has_direct_peer(b.device_id()).await == wanted
+        && b.has_direct_peer(a.device_id()).await == wanted)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no session with direct = {wanted}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Assert that `reader` can fetch a block that only `holder` has.
+async fn assert_fetches_from(reader: &P2pBackend, holder: &P2pBackend) {
+    let block = b"held by the other device".to_vec();
+    let hash = cascade_engine::p2p::block::BlockHash::from_data(&block);
+    holder.blocks.store_block(&hash, &block).await.unwrap();
+    let fetched = reader
+        .sync()
+        .fetch_block("x.bin", 0, u32::try_from(block.len()).unwrap(), hash.0)
+        .await
+        .unwrap();
+    assert_eq!(fetched, block);
+}
+
 /// Two devices that met at a relay and then hear each other on the LAN move to a direct session, which is the one that serves them from then on.
 #[tokio::test]
 async fn a_lan_announcement_moves_a_relayed_pair_to_a_direct_session() {
     use crate::peer_relay::PeerRelayTransport;
     use crate::protocol::BepMessage;
-
-    async fn until_direct(a: &SyncEngine, b: &SyncEngine, wanted: bool) {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !(a.has_peer(b.device_id()).await
-            && b.has_peer(a.device_id()).await
-            && a.has_direct_peer(b.device_id()).await == wanted
-            && b.has_direct_peer(a.device_id()).await == wanted)
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "no session with direct = {wanted}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
 
     let (_dir_a, a) = make_backend();
     let (_dir_b, b) = make_backend();
@@ -1302,14 +1323,7 @@ async fn a_lan_announcement_moves_a_relayed_pair_to_a_direct_session() {
     connect_to_lan_peers(sync_a, vec![announced]).await;
     until_direct(sync_a, sync_b, true).await;
 
-    let block = b"held by b".to_vec();
-    let hash = cascade_engine::p2p::block::BlockHash::from_data(&block);
-    b.blocks.store_block(&hash, &block).await.unwrap();
-    let fetched = sync_a
-        .fetch_block("x.bin", 0, u32::try_from(block.len()).unwrap(), hash.0)
-        .await
-        .unwrap();
-    assert_eq!(fetched, block);
+    assert_fetches_from(&a, &b).await;
 }
 
 /// A peer that accepts and then says nothing holds neither the listen loop nor the record of the peers announced after it.
@@ -1344,4 +1358,112 @@ async fn a_silent_lan_peer_does_not_stall_the_listen_window() {
         sync.lan_neighbours().await,
         Some(vec!["first".to_owned(), "second".to_owned()])
     );
+}
+
+/// A device that accepts sessions at `address` and announces itself to nobody.
+pub struct ListeningPeer {
+    pub backend: P2pBackend,
+    pub address: std::net::SocketAddr,
+    _dir: tempfile::TempDir,
+    _cancel: tokio::sync::watch::Sender<bool>,
+}
+
+impl ListeningPeer {
+    pub async fn start() -> Self {
+        let (dir, backend) = make_backend();
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let (address, _) = backend
+            .sync()
+            .start_listener("127.0.0.1:0".parse().unwrap(), cancelled)
+            .await
+            .unwrap();
+        Self {
+            backend,
+            address,
+            _dir: dir,
+            _cancel: cancel,
+        }
+    }
+
+    pub fn device_id(&self) -> &str {
+        self.backend.sync().device_id()
+    }
+
+    pub fn candidate(&self) -> cascade_announce_wire::candidate::Candidate {
+        cascade_announce_wire::candidate::Candidate::new(
+            self.address,
+            cascade_announce_wire::candidate::CandidateKind::Host,
+            65_535,
+        )
+    }
+}
+
+/// The settings of a device that looks for its peers as far as `exposure` allows. It listens on loopback, which keeps its discovery and its direct paths off every other interface.
+pub fn seeking(exposure: DiscoveryReach) -> P2pBackendConfig {
+    P2pBackendConfig {
+        exposure,
+        listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+        ..Default::default()
+    }
+}
+
+/// Assert that `seeker`, whose configuration does not name `peer`, gets a direct session with it that carries data.
+///
+/// The peer must have been made known to one of the discovery sources of the seeker, because the address can only come from there.
+pub async fn assert_dials_discovered(seeker: &P2pBackend, peer: &ListeningPeer) {
+    assert!(seeker.cfg.peers.is_empty());
+    peer.backend
+        .sync()
+        .trust(seeker.sync().device_id().to_owned())
+        .await;
+    seeker.ensure_session(peer.device_id()).await.unwrap();
+    until_direct(seeker.sync(), peer.backend.sync(), true).await;
+    assert_fetches_from(seeker, &peer.backend).await;
+}
+
+#[tokio::test]
+async fn a_peer_known_from_gossip_is_dialled() {
+    let peer = ListeningPeer::start().await;
+    let (_dir, seeker) = open_with(seeking(DiscoveryReach::Private));
+    seeker
+        .sync()
+        .peer_book()
+        .write()
+        .await
+        .add_peer(peer.device_id().to_owned(), vec![peer.address]);
+
+    assert_dials_discovered(&seeker, &peer).await;
+}
+
+#[tokio::test]
+async fn a_peer_found_through_an_announce_server_is_dialled() {
+    use crate::discovery::Discovery;
+    use crate::discovery::announce::{AnnounceDiscovery, SHARED_SECRET_LEN};
+    use cascade_relay_server::announce::{AnnounceDirectory, serve_announce};
+
+    let secret = [7; SHARED_SECRET_LEN];
+    let (server, _serving) = serve_announce(
+        "127.0.0.1:0".parse().unwrap(),
+        AnnounceDirectory::new(),
+        secret,
+    )
+    .await
+    .unwrap();
+    let base_url = format!("http://{server}");
+    let peer = ListeningPeer::start().await;
+    AnnounceDiscovery::new(base_url.clone(), secret)
+        .unwrap()
+        .announce(peer.device_id(), &[peer.candidate()])
+        .await;
+
+    let (_dir, seeker) = open_with(P2pBackendConfig {
+        announce_servers: vec![AnnounceServer { base_url, secret }],
+        // The DHT is asked too at this exposure. With no node listed it would join the public one.
+        dht: DhtConfig {
+            bootstrap_nodes: vec!["127.0.0.1:1".parse().unwrap()],
+        },
+        ..seeking(DiscoveryReach::Public)
+    });
+
+    assert_dials_discovered(&seeker, &peer).await;
 }
