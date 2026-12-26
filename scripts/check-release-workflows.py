@@ -5,6 +5,7 @@ GitHub keeps one running and one waiting run for each concurrency group, and a n
 
 - A workflow that uploads release files is started by hand or by another workflow, with the tag as its input. Its concurrency group names that tag, and it cancels no run.
 - A workflow that runs `release-plz release` starts each uploading workflow.
+- Each run of `main` of that workflow has a concurrency group of its own, so that neither a push nor a job that is run again replaces another run. Its releasing job runs one at a time and none is dropped.
 - release-plz creates its releases as drafts, so that none is public before its files are attached.
 - An uploading workflow ends with a job that queues again those that no runner took. It waits for every other job, however they ended. A `workflow_run` trigger cannot do this, since GitHub starts none for a run that another workflow dispatched.
 - The job that publishes a release waits for every job that uploads to it.
@@ -83,6 +84,13 @@ def violations(repository: Path) -> list[str]:
     if not releasing:
         sys.exit("error: no workflow runs release-plz release")
     for name in releasing:
+        if "github.ref == 'refs/heads/main' && github.run_id" not in workflows[name]["concurrency"]["group"]:
+            found.append(f"{name}: creates releases, but a push replaces the run of main that waits")
+        for key, job in workflows[name]["jobs"].items():
+            if any("release-plz release" in run for run in runs(job)):
+                concurrency = job.get("concurrency", {})
+                if concurrency.get("queue") != "max" or "${{" in concurrency.get("group", "${{"):
+                    found.append(f"{name}: {key} creates releases, but not one at a time")
         for upload in uploading:
             if not any(f"gh workflow run {upload}" in run for job in workflows[name]["jobs"].values() for run in runs(job)):
                 found.append(f"{name}: creates releases, but does not start {upload}")
