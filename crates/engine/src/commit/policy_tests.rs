@@ -271,8 +271,8 @@ async fn volume_class_and_foreign_durability_are_refused_before_writing() {
     let path = Path::new("doc.txt");
     for (directive, key) in [
         ("class=volume", "class"),
-        ("durability=m1,m3", "durability"),
-        ("durability=mem,m3", "durability"),
+        ("durability=node-a,node-b", "durability"),
+        ("durability=mem,node-b", "durability"),
     ] {
         let error = commit_with_policy(
             &backend,

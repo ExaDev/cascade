@@ -140,7 +140,7 @@ account = "work"
 type = "s3"
 
 [mount]
-point = "/Users/joe/Cloud"
+point = "/home/user/Cloud"
 "#;
 
     let config: CascadeConfig = toml::from_str(toml_str).unwrap();
@@ -149,5 +149,5 @@ point = "/Users/joe/Cloud"
     assert!(config.backends.contains_key("personal"));
     assert!(config.backends.contains_key("work"));
     assert!(config.backends.contains_key("archive"));
-    assert_eq!(config.mount.point, "/Users/joe/Cloud");
+    assert_eq!(config.mount.point, "/home/user/Cloud");
 }

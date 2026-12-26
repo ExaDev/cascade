@@ -220,6 +220,12 @@ jobs:
         run: python3 scripts/test_release_assets.py
       - name: Check no push can leave a release without its files
         run: python3 scripts/check-release-workflows.py
+      - name: Test the check for the names of machines
+        run: python3 scripts/test_check_identifiers.py
+      - name: Check no file names a person's machine
+        run: python3 scripts/check-identifiers.py
+        env:
+          FLEET_IDENTIFIERS: ${{ secrets.FLEET_IDENTIFIERS }}
 
   # Builds the iOS File Provider extension: cross-compiles the cascade-ffi
   # static slices, generates the UniFFI Swift bindings, and ad-hoc-signs the
