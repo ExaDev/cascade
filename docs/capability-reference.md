@@ -33,7 +33,7 @@ version 1; kind query; needs `status:read`; idempotent; offered on the command l
 
 ## `adopt.run`
 
-Adopt a directory. Copy a directory's files into a shared tree over WebDAV without replacing anything already there. A file whose path holds the same bytes is skipped; one whose path holds other bytes is stored under .hosts/<origin>/<path>. Running it again changes nothing, so a stopped run is finished by running it again. A path that is taken is compared by the content digest the server sends, so no stored content is downloaded; only a server that sends no digest has the content read back. Progress (files and bytes done, each outcome, the rate) is reported every 1000 files or 10 seconds.
+Adopt a directory. Copy a directory's files into a shared tree over WebDAV without replacing anything already there. A file whose path holds the same bytes is skipped; one whose path holds other bytes is stored under .hosts/<origin>/<path>, or beside an earlier content there under <name>.adopt-<digest>.<extension>. Running it again changes nothing, so a stopped run is finished by running it again. A path that is taken is compared by the content digest the server sends, so no stored content is downloaded; only a server that sends no digest has the content read back. Progress (files and bytes done, each outcome, the rate) is reported every 1000 files or 10 seconds.
 
 version 1; kind operation; needs `data:write`; idempotent; offered on the command line and over local MCP only.
 
