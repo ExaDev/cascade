@@ -226,6 +226,8 @@ case "$*" in
   *rerun-failed-jobs*|"workflow run"*) echo "$*" >> "$CALLS" ;;
   */attempts/*) printf '%s\\n' $FAILED ;;
   */annotations*) id=${2%/annotations}; id=${id##*/}; case " $UNPLACED " in *" $id "*) echo 1 ;; *) echo 0 ;; esac ;;
+  */releases/latest*) echo "$NEWEST" ;;
+  */releases\\?*) printf '%s\\n' $PUBLISHED ;;
   */workflows/*) echo "$LATEST" ;;
   *) echo 7 "$BRANCH" ;;
 esac
@@ -251,6 +253,8 @@ class Retry(unittest.TestCase):
                 "BRANCH": "topic",
                 "FAILED": failed,
                 "UNPLACED": unplaced,
+                "NEWEST": "cascade-v1.0.0",
+                "PUBLISHED": "cascade-v1.0.0 cascade-v0.9.0",
                 **settings,
             }
             code = subprocess.run([str(RETRY)], env=environment, stdout=subprocess.DEVNULL).returncode
@@ -277,6 +281,15 @@ class Retry(unittest.TestCase):
         started = "workflow run release-assets.yml --repo example/cascade --ref main -f tag=cascade-v1.0.0 -f try=4\n"
         self.assertEqual(self.requests("1 2", "1", **release_run), (0, started))
         self.assertEqual(self.requests("1 2", "", **release_run), (0, ""))
+
+    def test_an_older_release_is_built_until_it_is_published_and_no_further(self) -> None:
+        older = {"TAG": "cascade-v0.9.0", "TRY": "3", "REF": "main"}
+        started = "workflow run release-assets.yml --repo example/cascade --ref main -f tag=cascade-v0.9.0 -f try=4\n"
+        # Still a draft, so its files are wanted however many releases followed.
+        self.assertEqual(self.requests("1", "1", PUBLISHED="cascade-v1.0.0", **older), (0, started))
+        # Published: all that is left installs whatever is newest, which is no longer this release.
+        self.assertEqual(self.requests("1", "1", **older), (0, ""))
+        self.assertEqual(self.requests("1", "1", ATTEMPT="1", **older | {"TRY": "20"}), (0, ""))
 
     def test_the_last_attempt_fails(self) -> None:
         self.assertEqual(self.requests("1", "1", ATTEMPT="20"), (1, ""))
