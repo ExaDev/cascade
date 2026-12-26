@@ -23,7 +23,7 @@ jobs:
           cp scripts/nfs-mounts.sh out/
           git rev-parse HEAD HEAD:crates/presenter-nfs > out/source.txt
           tar czf mounts.tgz -C out .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: mounts
           path: mounts.tgz
