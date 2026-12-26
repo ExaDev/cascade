@@ -617,7 +617,11 @@ async fn an_outage_of_half_an_hour_is_waited_out() {
     let dir = source(&[("one.txt", b"one")]);
     let started = tokio::time::Instant::now();
     let report = adopt_through(Arc::clone(&remote), &dir).await;
-    assert!(started.elapsed() > Duration::from_mins(29), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() > Duration::from_mins(29),
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(report.added, 1);
     assert_eq!(report.unreachable, None);
 }
@@ -638,7 +642,7 @@ async fn a_server_that_stays_away_stops_the_run_without_failing_the_rest() {
     // One file was tried, once and then after each pause; the other was never started.
     assert_eq!(
         *remote.probes.lock().unwrap(),
-        UNREACHABLE_PAUSES.len() as u64 + 1
+        unreachable_pauses().count() as u64 + 1
     );
 }
 
