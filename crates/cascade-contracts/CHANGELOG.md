@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/ExaDev/cascade/compare/cascade-contracts-v0.2.0...cascade-contracts-v0.2.1) - 2026-12-26
+
+### Added
+
+- *(contracts)* emit the PWA's capability types from the registry
+- *(wasm)* the worker answers capabilities from the registry's contracts
+
+### Fixed
+
+- *(cascade-contracts)* pass the PID file path to the liveness check
+
+### Other
+
+- release v0.2.0 [skip ci]
+- release v0.1.199 [skip ci]
+- check that every crate forbids unsafe code and holds only Rust
+- release v0.1.198 [skip ci]
+- release v0.1.197 [skip ci]
+- release v0.1.196 [skip ci]
+- release v0.1.195 [skip ci]
+- release v0.1.194 [skip ci]
+- release v0.1.193 [skip ci]
+- release v0.1.192 [skip ci]
+- release v0.1.191 [skip ci]
+- release v0.1.190 [skip ci]
+- release v0.1.189 [skip ci]
+- release v0.1.188 [skip ci]
+- release v0.1.187 [skip ci]
+- release v0.1.186 [skip ci]
+- release v0.1.185 [skip ci]
+- release v0.1.184 [skip ci]
+- release v0.1.183 [skip ci]
+
 ## [0.2.0](https://github.com/ExaDev/cascade/compare/cascade-contracts-v0.1.199...cascade-contracts-v0.2.0) - 2026-12-26
 
 ### Added
