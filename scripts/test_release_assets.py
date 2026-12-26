@@ -118,7 +118,8 @@ class Workflows(unittest.TestCase):
         self.root = Path(directory.name)
         shutil.copytree(ROOT / ".github", self.root / ".github")
         (self.root / "scripts").mkdir()
-        for file in ("Cargo.toml", "release-plz.toml", "scripts/release-assets.py", *(path.relative_to(ROOT) for path in ROOT.glob("crates/*/Cargo.toml"))):
+        crates = [str(path.relative_to(ROOT)) for path in ROOT.glob("crates/*/Cargo.toml")]
+        for file in ("Cargo.toml", "release-plz.toml", "scripts/release-assets.py", *crates):
             (self.root / file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / file, self.root / file)
 
@@ -127,7 +128,8 @@ class Workflows(unittest.TestCase):
         text = path.read_text()
         self.assertIn(old, text)
         path.write_text(text.replace(old, new, 1))
-        return check.violations(self.root)
+        found: list[str] = check.violations(self.root)
+        return found
 
     def test_this_repository_is_clean(self) -> None:
         self.assertEqual(check.violations(self.root), [])
