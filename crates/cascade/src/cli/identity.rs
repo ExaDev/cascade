@@ -36,8 +36,9 @@ pub(super) fn resolve_owner_identity(
             "no P2P backend configured and `[p2p]` is not enabled: the node has no device identity to act as. Add one with `cascade backend-add p2p`."
         );
         // Where the engine keeps the layer's state when the daemon starts it: beside the state database.
-        let engine = cascade_engine::p2p::P2pEngine::new(&config_dir.join(cascade_engine::p2p::P2P_DIR))
-            .context("resolving the P2P layer's device identity")?;
+        let engine =
+            cascade_engine::p2p::P2pEngine::new(&config_dir.join(cascade_engine::p2p::P2P_DIR))
+                .context("resolving the P2P layer's device identity")?;
         return Ok(engine.identity().clone());
     };
 
