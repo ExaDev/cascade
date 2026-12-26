@@ -255,6 +255,10 @@ pub enum Commands {
         #[arg(long)]
         no_mount: bool,
 
+        /// Serve the HTTP API and no filesystem: nothing is mounted and no `WebDAV` or NFS server listens. Needs --web or [web].enabled
+        #[arg(long, conflicts_with_all = ["mount_point", "file_provider"])]
+        api_only: bool,
+
         /// Enable the P2P optimisation layer (overrides config.toml `[p2p].enabled`).
         /// When set, the daemon checks LAN peers for file blocks before falling
         /// back to the cloud backend.
@@ -872,6 +876,7 @@ impl Cli {
             Commands::Start {
                 mount_point,
                 no_mount,
+                api_only,
                 p2p,
                 no_p2p,
                 file_provider,
@@ -891,6 +896,7 @@ impl Cli {
                     None
                 };
                 let web_flags = mount::WebFlags {
+                    api_only,
                     enable: web,
                     bind: web_bind,
                     bundle_url: web_bundle_url,
