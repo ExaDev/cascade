@@ -80,8 +80,8 @@ mod tests {
         let owner = resolve_owner_identity(dir.path()).unwrap();
 
         assert_eq!(
-            Some(owner.device_id()),
-            engine.device_identity().map(cascade_engine::p2p::identity::DeviceIdentity::device_id)
+            Some(&owner.device_id),
+            engine.device_identity().map(|identity| &identity.device_id)
         );
     }
 }
