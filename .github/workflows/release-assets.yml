@@ -452,12 +452,13 @@ jobs:
     name: Build Linux ARM64
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-linux.tar.gz')
-    # Full-workspace cross-compile gated on a release — cold sccache plus the
+    # Full-workspace build gated on a release — cold sccache plus the
     # release-plz Cargo.lock bump means a near-clean build of the whole
     # dependency graph. 60 minutes covers the cold path; warm builds finish
     # well inside it.
     timeout-minutes: 60
-    runs-on: ubuntu-latest
+    # Built natively, so that the step which starts the built binary can run it.
+    runs-on: ubuntu-24.04-arm
     permissions:
       contents: write
     env:
@@ -469,7 +470,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: aarch64-unknown-linux-gnu
-      - run: rustup target add aarch64-unknown-linux-gnu
       - name: Install sccache
         uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
         with:
@@ -490,14 +490,9 @@ jobs:
         with:
           key: build-aarch64-unknown-linux-gnu
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install cross-compilation toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
       - name: Build
         run: cargo build --release --target aarch64-unknown-linux-gnu -p cascade
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
           CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
       - name: Check the binary serves the web API
