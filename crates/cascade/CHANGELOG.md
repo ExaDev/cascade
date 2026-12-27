@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/ExaDev/cascade/compare/cascade-v0.2.2...cascade-v0.2.3) - 2026-12-27
+
+### Added
+
+- *(cli)* serve the HTTP API without any filesystem server
+- *(release)* serve the web API from every released binary
+
+### Fixed
+
+- *(cli)* sign as the daemon's device on a node with no peer-to-peer backend
+
+### Other
+
+- *(cli)* quote the web options in --api-only
+- *(cli)* mount a backend in the owner identity test
+- satisfy clippy and rustfmt
+- *(cli)* compare the owner's device id
+
 ## [0.2.2](https://github.com/ExaDev/cascade/compare/cascade-v0.2.1...cascade-v0.2.2) - 2026-12-26
 
 ### Other
