@@ -20,6 +20,7 @@ mod manifest;
 pub mod mesh_replication;
 mod swap;
 mod trees;
+pub mod wal;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
