@@ -36,7 +36,7 @@ impl LocalCasLeaseStore {
         minicbor::decode(&bytes).map_err(|e| FabricError::Transport(format!("decode tree: {e}")))
     }
 
-    fn store_tree(&self, tree: &MerkleTree) -> FabricResult<Digest32> {
+    pub(crate) fn store_tree(&self, tree: &MerkleTree) -> FabricResult<Digest32> {
         let (bytes, root) = tree.encode_with_root()?;
         if !self.has_tree(root)? {
             let name = format!("{}.cbor", encode_hex(&root.0));
@@ -141,14 +141,20 @@ impl LocalCasLeaseStore {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|e| failed(parent, &e))?;
             }
-            let mut content = Vec::new();
-            for chunk in &entry.chunks {
-                content.extend(self.get_chunk_verified(*chunk)?);
-            }
-            fs::write(&path, content).map_err(|e| failed(&path, &e))?;
-            if entry.executable {
-                make_executable(&path).map_err(|e| failed(&path, &e))?;
-            }
+            self.write_entry(entry, &path)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the file `entry` to `path`, whose directory exists.
+    pub(crate) fn write_entry(&self, entry: &TreeFileEntry, path: &Path) -> FabricResult<()> {
+        let mut content = Vec::new();
+        for chunk in &entry.chunks {
+            content.extend(self.get_chunk_verified(*chunk)?);
+        }
+        fs::write(path, content).map_err(|e| failed(path, &e))?;
+        if entry.executable {
+            make_executable(path).map_err(|e| failed(path, &e))?;
         }
         Ok(())
     }
@@ -177,19 +183,19 @@ impl LocalCasLeaseStore {
     }
 }
 
-fn failed(path: &Path, error: &io::Error) -> FabricError {
+pub fn failed(path: &Path, error: &io::Error) -> FabricError {
     FabricError::Transport(format!("{}: {error}", path.display()))
 }
 
 #[cfg(unix)]
-fn is_executable(path: &Path) -> io::Result<bool> {
+pub fn is_executable(path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::PermissionsExt;
     Ok(fs::metadata(path)?.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)] // The Unix version reads the file's mode, which can fail.
-const fn is_executable(_path: &Path) -> io::Result<bool> {
+pub const fn is_executable(_path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
