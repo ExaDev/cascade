@@ -20,6 +20,7 @@ mod manifest;
 pub mod mesh_replication;
 mod swap;
 mod trees;
+mod volume;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -40,6 +41,7 @@ use manifest::ExtentRef;
 use minicbor::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use swap::SwapPages;
+pub use volume::{BaseView, MAX_OVERLAY_DEPTH, ViewReads, VolumeSubscription, VolumeView};
 
 /// Content-addressed chunk granularity (`4 KiB`).
 pub const CAS_CHUNK_SIZE: usize = CAS_CHUNK_BYTES;
@@ -100,7 +102,7 @@ impl LocalCasLeaseStore {
     /// Open or initialize a `LocalCasLeaseStore` under `root_dir`, bumping `persisted_gen` across restart boundaries.
     pub fn open(root_dir: impl AsRef<Path>, policy: LeaseTimingPolicy) -> FabricResult<Self> {
         let root_dir = root_dir.as_ref().to_path_buf();
-        for sub in ["chunks", "manifests", "trees", "wal"] {
+        for sub in ["chunks", "manifests", "trees", volume::VOLUMES, "wal"] {
             fs::create_dir_all(root_dir.join(sub))
                 .map_err(|e| FabricError::Transport(format!("mkdir {sub}: {e}")))?;
         }

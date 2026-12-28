@@ -925,6 +925,7 @@ dependencies = [
  "fabric-schema",
  "fabric-traits",
  "minicbor",
+ "notify",
  "rustix",
  "serde",
  "serde_json",
