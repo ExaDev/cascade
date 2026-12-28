@@ -1,0 +1,303 @@
+//! Finding lost and damaged shards of the stripes, and making up for them.
+//!
+//! A host that answers without its shard, or with a damaged one, gets the shard again. A host that does not answer can stay away, and there can be no other host without a shard, so its stripe is written again over the hosts that are there. The new stripe names those that it replaces, and each host then deletes its own parts of them, also one that was away for long.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use fabric_schema::clock::BootTime;
+use fabric_schema::identity::HostId;
+use fabric_schema::lease::Digest32;
+use fabric_traits::{FabricError, FabricResult};
+use minicbor::bytes::ByteVec;
+
+use super::{
+    Index, PARITY, SHARDS, WalAnswer, WalPeers, WalRequest, WalStore, file_name, hash, ids_in,
+    to_usize,
+};
+use crate::distributed::encode_cauchy_rs;
+
+/// How a [`WalStore::repair`] looks for lost shards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// Whether each shard is there, which reads none.
+    Presence,
+    /// Whether the bytes of each shard are still the same, which reads them all from the disks.
+    Contents,
+}
+
+/// What one call of [`WalStore::repair`] did on this host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Repair {
+    /// Shards put back on the host that had lost them.
+    pub restored: usize,
+    /// Stripes written again, because a host with a shard does not answer.
+    pub replaced: usize,
+    /// Parts of replaced stripes deleted here.
+    pub dropped: usize,
+    /// Stripes that lack a shard still, because its host can come back in time or too few hosts took a part of a new stripe.
+    pub waiting: usize,
+    /// Stripes with fewer than `k` good shards among the hosts that answer. Nothing of them is deleted, since a host can come back.
+    pub unreadable: usize,
+}
+
+/// What is known of the shards of one stripe, in their order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Good,
+    /// Its host answers and does not have it whole.
+    Lost,
+    /// Its host does not answer.
+    Away,
+}
+
+impl WalStore {
+    /// Look at the shards of the stripes that this host knows, and make up for those that are lost.
+    ///
+    /// Run it on every host. The first of the `m + 1` hosts with the index of a stripe that answers repairs it.
+    ///
+    /// # Errors
+    ///
+    /// Only for the files of this host. A host that cannot be reached leaves work for the next call.
+    pub async fn repair(
+        &self,
+        peers: &dyn WalPeers,
+        look: Look,
+        now: BootTime,
+    ) -> FabricResult<Repair> {
+        // The compaction writes stripes too, and one that is half written has shards that nobody lost.
+        let _one_at_a_time = self.compacting.lock().await;
+        let mut done = Repair::default();
+        let parts = self.parts_here()?;
+        let mut answering = Vec::new();
+        let mut replaced = self.contents()?.replaced_by(self.host);
+        for host in peers.hosts().await {
+            let request = WalRequest::Replaced(parts.iter().copied().collect());
+            if let Ok(WalAnswer::Ids(ids)) = peers.call(host, request).await {
+                replaced.extend(ids);
+                answering.push(host);
+            }
+        }
+        for stripe in parts.intersection(&replaced) {
+            self.drop_parts(*stripe)?;
+            done.dropped = done.dropped.saturating_add(1);
+        }
+
+        let mine: Vec<_> = {
+            let contents = self.contents()?;
+            let stripes = contents.stripes.iter();
+            stripes
+                .filter(|(_, index)| self.is_to_repair(index, &answering))
+                .map(|(id, index)| (*id, index.clone()))
+                .collect()
+        };
+        let states = self.look_at(peers, &answering, &mine, look).await?;
+        let absent_ms = self.absent_ms(&mine, &states, now)?;
+        for ((stripe, index), states) in mine.iter().zip(states) {
+            if states.iter().all(|state| *state == State::Good) {
+                continue;
+            }
+            let good = states.iter().filter(|state| **state == State::Good).count();
+            let hosts = index.placement.hosts.iter();
+            let absences = hosts.filter_map(|host| absent_ms.get(host).copied());
+            let Some(parity_left) = good.checked_sub(to_usize(index.placement.k)?) else {
+                done.unreadable = done.unreadable.saturating_add(1);
+                continue;
+            };
+            let is_away = states.contains(&State::Away);
+            if is_away && !is_due(parity_left, absences.max(), self.policy.repair_after_ms) {
+                done.waiting = done.waiting.saturating_add(1);
+                continue;
+            }
+            let usable = |shard: usize| states.get(shard) == Some(&State::Good);
+            let Ok(data) = self.read_stripe(peers, index, usable).await else {
+                done.unreadable = done.unreadable.saturating_add(1);
+                continue;
+            };
+            if !is_away {
+                let restored = self.restore(peers, *stripe, index, &data, &states).await?;
+                done.restored = done.restored.saturating_add(restored);
+                if good.saturating_add(restored) == states.len() {
+                    continue;
+                }
+                // A host that does not take its shard back is as good as away.
+            }
+            let records = split(index, &data)?;
+            let mut older = index.replaces.clone();
+            older.push(*stripe);
+            let entries = &index.entries;
+            let written = self.write_stripe(peers, &mut answering, &records, entries, &older);
+            if written.await?.is_some() {
+                self.drop_parts(*stripe)?;
+                done.replaced = done.replaced.saturating_add(1);
+            } else {
+                done.waiting = done.waiting.saturating_add(1);
+            }
+        }
+        Ok(done)
+    }
+
+    /// Whether it is for this host to repair a stripe: it has the index, and no host with it before this one answers. The writer comes first unless it has no index, and then the stripe can be one that it did not finish.
+    fn is_to_repair(&self, index: &Index, answering: &[HostId]) -> bool {
+        let with_index = index.placement.hosts.iter().take(PARITY.saturating_add(1));
+        let mut before = with_index.take_while(|host| **host != self.host);
+        !before.any(|host| answering.contains(host))
+    }
+
+    /// The state of each shard of each of `stripes`.
+    async fn look_at(
+        &self,
+        peers: &dyn WalPeers,
+        answering: &[HostId],
+        stripes: &[(Digest32, Arc<Index>)],
+        look: Look,
+    ) -> FabricResult<Vec<Vec<State>>> {
+        let mut wanted: BTreeMap<HostId, Vec<Digest32>> = BTreeMap::new();
+        for (stripe, index) in stripes {
+            for host in &index.placement.hosts {
+                wanted.entry(*host).or_default().push(*stripe);
+            }
+        }
+        let mut whole: BTreeMap<HostId, BTreeSet<Digest32>> = BTreeMap::new();
+        for (host, stripes) in wanted {
+            if host == self.host {
+                whole.insert(host, self.whole_shards(stripes, look));
+            } else if answering.contains(&host) {
+                let request = WalRequest::WholeShards {
+                    stripes,
+                    read: look == Look::Contents,
+                };
+                if let Ok(WalAnswer::Ids(ids)) = peers.call(host, request).await {
+                    whole.insert(host, ids.into_iter().collect());
+                }
+            }
+        }
+        let state_of = |stripe: &Digest32, host: &HostId| match whole.get(host) {
+            Some(shards) if shards.contains(stripe) => State::Good,
+            Some(_) => State::Lost,
+            None => State::Away,
+        };
+        let states = stripes.iter().map(|(stripe, index)| {
+            let hosts = index.placement.hosts.iter();
+            hosts.map(|host| state_of(stripe, host)).collect()
+        });
+        Ok(states.collect())
+    }
+
+    /// For each host that does not answer about a shard, how long that has been so.
+    fn absent_ms(
+        &self,
+        stripes: &[(Digest32, Arc<Index>)],
+        states: &[Vec<State>],
+        now: BootTime,
+    ) -> FabricResult<BTreeMap<HostId, u64>> {
+        let pairs = stripes
+            .iter()
+            .zip(states)
+            .flat_map(|((_, index), states)| index.placement.hosts.iter().copied().zip(states));
+        let away: BTreeSet<_> = pairs
+            .filter(|(_, state)| **state == State::Away)
+            .map(|(host, _)| host)
+            .collect();
+        let mut since = self
+            .away_since
+            .lock()
+            .map_err(|_| FabricError::Transport("lock poisoned".into()))?;
+        since.retain(|host, _| away.contains(host));
+        let absences = away.into_iter().map(|host| {
+            let first = *since.entry(host).or_insert(now);
+            (host, now.saturating_sub_ms(first))
+        });
+        Ok(absences.collect())
+    }
+
+    /// Those of `stripes` whose shard is here whole.
+    pub(super) fn whole_shards(&self, stripes: Vec<Digest32>, look: Look) -> BTreeSet<Digest32> {
+        let is_whole = |stripe: &Digest32| match look {
+            Look::Presence => self.dir.join(SHARDS).join(file_name(*stripe)).exists(),
+            Look::Contents => matches!(self.load_shard(*stripe), Ok(Some(_))),
+        };
+        stripes.into_iter().filter(is_whole).collect()
+    }
+
+    /// Put the lost shards of a stripe of `data` back on their hosts. Returns how many hosts took theirs.
+    async fn restore(
+        &self,
+        peers: &dyn WalPeers,
+        stripe: Digest32,
+        index: &Index,
+        data: &[u8],
+        states: &[State],
+    ) -> FabricResult<usize> {
+        let of = &index.placement;
+        let shards = encode_cauchy_rs(data, to_usize(of.k)?, to_usize(of.m)?)?;
+        let mut restored = 0_usize;
+        for ((shard, host), state) in shards.into_iter().zip(&of.hosts).zip(states) {
+            if *state != State::Lost {
+                continue;
+            }
+            let digest = hash(&shard);
+            let took = if *host == self.host {
+                self.keep_shard(of.writer, stripe, digest, shard)?;
+                true
+            } else {
+                let request = WalRequest::PutShard {
+                    stripe,
+                    digest,
+                    data: shard,
+                    writer: of.writer,
+                };
+                matches!(peers.call(*host, request).await, Ok(WalAnswer::Done))
+            };
+            restored = restored.saturating_add(usize::from(took));
+        }
+        Ok(restored)
+    }
+
+    /// The stripes that this host has a shard or the index of.
+    fn parts_here(&self) -> FabricResult<BTreeSet<Digest32>> {
+        let mut parts: BTreeSet<_> = ids_in(&self.dir.join(SHARDS))?.into_iter().collect();
+        parts.extend(self.contents()?.stripes.keys());
+        Ok(parts)
+    }
+}
+
+/// Whether to repair a stripe with `parity_left` good shards above `k` now, although a host that has been absent for `absent_ms` can come back with its shard.
+fn is_due(parity_left: usize, absent_ms: Option<u64>, grace_ms: u64) -> bool {
+    parity_left <= 1 || absent_ms.is_none_or(|absent_ms| absent_ms >= grace_ms)
+}
+
+/// The records of a stripe with `data`.
+fn split(index: &Index, data: &[u8]) -> FabricResult<Vec<ByteVec>> {
+    let mut rest = data;
+    let mut records = Vec::with_capacity(index.records.len());
+    for record in &index.records {
+        let (this, after) = rest
+            .split_at_checked(to_usize(record.len)?)
+            .ok_or_else(|| {
+                FabricError::InvalidState("a stripe is shorter than its records".into())
+            })?;
+        if hash(this) != record.digest {
+            return Err(FabricError::Denied(
+                "a stripe does not have the record that its index names".into(),
+            ));
+        }
+        records.push(ByteVec::from(this.to_vec()));
+        rest = after;
+    }
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_due;
+
+    #[test]
+    fn an_absent_host_is_waited_for_only_while_more_than_one_parity_shard_is_left() {
+        for absent_ms in [0, 99, 100] {
+            assert!(is_due(0, Some(absent_ms), 100));
+            assert!(is_due(1, Some(absent_ms), 100));
+            assert_eq!(is_due(2, Some(absent_ms), 100), absent_ms == 100);
+        }
+    }
+}

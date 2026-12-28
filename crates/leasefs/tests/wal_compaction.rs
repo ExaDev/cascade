@@ -1,4 +1,4 @@
-//! The `1 + m` journal and its compaction, over stores on the disk that reach each other through [`WalStore::serve`].
+//! The `1 + m` journal, its compaction, and the repair of the stripes, over stores on the disk that reach each other through [`WalStore::serve`].
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -14,8 +14,8 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use cascade_leasefs::wal::{
-    Compaction, PARITY, RS_STRIPE_THRESHOLD, STRIPE_BYTES, WalAnswer, WalPeers, WalPolicy,
-    WalRequest, WalStore,
+    Compaction, Look, PARITY, RS_STRIPE_THRESHOLD, Repair, STRIPE_BYTES, WalAnswer, WalPeers,
+    WalPolicy, WalRequest, WalStore,
 };
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
@@ -27,6 +27,7 @@ use tokio::sync::Notify;
 const POLICY: WalPolicy = WalPolicy {
     compact_after_ms: 60_000,
     take_over_after_ms: 600_000,
+    repair_after_ms: 900_000,
 };
 /// The parts of the store that a test can compare after a crash.
 const PARTS: [&str; 4] = ["journal", "shards", "index", "unfinished"];
@@ -106,7 +107,10 @@ impl WalPeers for Seat<'_> {
         let node = node.expect("only hosts of the cluster are called");
         let changes = !matches!(
             request,
-            WalRequest::ReadShard { .. } | WalRequest::Compacted(_)
+            WalRequest::ReadShard { .. }
+                | WalRequest::Compacted(_)
+                | WalRequest::Replaced(_)
+                | WalRequest::WholeShards { .. }
         );
         let fault = {
             let mut network = cluster.network.lock().unwrap();
@@ -185,6 +189,31 @@ impl Cluster {
                 self.compact(node, now).await;
             }
         }
+    }
+
+    async fn repair(&self, node: usize, look: Look, now: BootTime) -> Repair {
+        let seat = Seat(self, node);
+        self.stores[node].repair(&seat, look, now).await.unwrap()
+    }
+
+    /// A pass on every host that is up, twice, because a host can only drop what another has replaced. Returns the sum of the first.
+    async fn repair_all(&self, look: Look) -> Repair {
+        let mut sum = Repair::default();
+        for round in 0..2 {
+            for node in 0..self.stores.len() {
+                if self.network.lock().unwrap().down.contains(&node) {
+                    continue;
+                }
+                let done = self.repair(node, look, BootTime::now()).await;
+                if round == 0 {
+                    sum.restored += done.restored;
+                    sum.replaced += done.replaced;
+                    sum.waiting += done.waiting;
+                    sum.unreadable += done.unreadable;
+                }
+            }
+        }
+        sum
     }
 
     /// The record as the hosts that are up can give it, whichever of them has the index.
@@ -539,10 +568,11 @@ async fn a_host_takes_only_what_the_sender_can_say() {
         stripe,
         digest,
         data: data.clone(),
+        writer: host(0),
     };
     let served = |from, request| cluster.stores[1].serve(host(from), request);
-    // Another host than the writer replaces or deletes a shard.
-    assert!(served(2, put(digest(&data))).is_err());
+    // Nobody replaces a shard, and only the writer deletes one.
+    assert!(served(0, put(digest(&data))).is_err());
     assert!(served(2, WalRequest::Abandon(stripe)).is_err());
     // The data is not what the digest says.
     assert!(served(0, put(digest(b"other"))).is_err());
@@ -562,4 +592,186 @@ async fn an_empty_record_and_one_longer_than_a_stripe_are_refused() {
         assert!(matches!(stored, Err(FabricError::InvalidState(_))), "{len}");
     }
     assert_eq!(cluster.counts(), [0; 4]);
+}
+
+/// Changes the last byte of a file, which is in the data for a shard.
+fn damage(file: &PathBuf) {
+    let mut bytes = fs::read(file).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(file, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn stripes_without_a_fault_are_left_alone() {
+    let cluster = Cluster::new(5);
+    let records = vec![record(0, RS_STRIPE_THRESHOLD)];
+    cluster.store(0, &records).await;
+    for look in [Look::Presence, Look::Contents] {
+        assert_eq!(cluster.repair_all(look).await, Repair::default());
+    }
+    assert_eq!(cluster.counts(), [0, 5, 1 + PARITY, 0]);
+}
+
+/// Every two shards, those of the hosts with the index among them.
+#[tokio::test]
+async fn deleted_and_damaged_shards_are_put_back() {
+    for deleted in 0..5 {
+        for damaged in 0..5 {
+            if deleted == damaged {
+                continue;
+            }
+            let cluster = Cluster::new(5);
+            let records = vec![record(0, RS_STRIPE_THRESHOLD)];
+            cluster.store(0, &records).await;
+            fs::remove_file(&cluster.files(deleted, "shards")[0]).unwrap();
+            damage(&cluster.files(damaged, "shards")[0]);
+
+            // Without a read of the shards only the deleted one is seen.
+            assert_eq!(cluster.repair_all(Look::Presence).await.restored, 1);
+            assert_eq!(cluster.repair_all(Look::Contents).await.restored, 1);
+            assert_eq!(cluster.repair_all(Look::Contents).await, Repair::default());
+            assert_eq!(cluster.counts(), [0, 5, 1 + PARITY, 0]);
+            let when = format!("after the repair of {deleted} and {damaged}");
+            cluster.assert_survives_any_loss(&records, &when).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stripe_is_written_again_without_the_host_that_is_gone() {
+    for gone in 0..5 {
+        let cluster = Cluster::new(5);
+        let records = vec![record(0, RS_STRIPE_THRESHOLD), record(1, 100)];
+        cluster.store(0, &records).await;
+        cluster.set_down(&[gone]);
+        let done = cluster.repair_all(Look::Presence).await;
+        assert_eq!((done.replaced, done.waiting), (1, 0), "without {gone}");
+
+        // Any two of the hosts that are left can go now.
+        let left: Vec<_> = (0..5).filter(|node| *node != gone).collect();
+        for first in &left {
+            for second in left.iter().filter(|second| *second > first) {
+                cluster.set_down(&[gone, *first, *second]);
+                let when = format!("without {gone}, {first} and {second}");
+                cluster.assert_readable(&records, &when).await;
+            }
+        }
+
+        // The host that returns drops its parts, and nothing is repaired twice.
+        cluster.set_down(&[]);
+        let done = cluster.repair_all(Look::Contents).await;
+        assert_eq!((done.replaced, done.restored), (0, 0), "{gone} returns");
+        assert_eq!(cluster.counts(), [0, 4, 1 + PARITY, 0], "{gone} returns");
+        cluster
+            .assert_survives_any_loss(&records, "after the return")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_repaired_stripe_still_stands_for_the_entries_of_an_absent_holder() {
+    let cluster = Cluster::new(5);
+    let records = small_records(2);
+    cluster.store(0, &records).await;
+    let holder = (1..5).find(|node| !cluster.files(*node, "journal").is_empty());
+    let holder = holder.unwrap();
+    cluster.set_down(&[holder]);
+    cluster.compact(0, aged()).await;
+    cluster.set_down(&[0, holder]);
+    // Three hosts are too few for a stripe, so the shards stay as they are.
+    let done = cluster.repair_all(Look::Presence).await;
+    assert_eq!((done.replaced, done.waiting), (0, 1));
+
+    let gone_again = (1..5).find(|node| *node != holder).unwrap();
+    cluster.set_down(&[gone_again]);
+    assert_eq!(cluster.repair_all(Look::Presence).await.replaced, 1);
+    cluster.set_down(&[]);
+    cluster.repair_all(Look::Presence).await;
+    cluster.compact_all(aged()).await;
+    assert_eq!(cluster.counts(), [0, 4, 1 + PARITY, 0]);
+    cluster
+        .assert_survives_any_loss(&records, "after the repair")
+        .await;
+}
+
+#[tokio::test]
+async fn a_shard_that_its_host_does_not_take_back_goes_to_other_hosts() {
+    let cluster = Cluster::new(5);
+    let records = vec![record(0, RS_STRIPE_THRESHOLD)];
+    cluster.store(0, &records).await;
+    fs::remove_file(&cluster.files(3, "shards")[0]).unwrap();
+    cluster.network.lock().unwrap().full = Some(3);
+    assert_eq!(cluster.repair_all(Look::Presence).await.replaced, 1);
+    assert_eq!(cluster.counts(), [0, 4, 1 + PARITY, 0]);
+    assert!(cluster.files(3, "shards").is_empty());
+    cluster
+        .assert_survives_any_loss(&records, "after the repair")
+        .await;
+}
+
+#[tokio::test]
+async fn a_stripe_with_too_few_shards_is_kept_until_its_hosts_return() {
+    let cluster = Cluster::new(5);
+    let records = vec![record(0, RS_STRIPE_THRESHOLD)];
+    cluster.store(0, &records).await;
+    let before = cluster.counts();
+    cluster.set_down(&[2, 3, 4]);
+    let done = cluster.repair_all(Look::Contents).await;
+    assert_eq!(done.replaced + done.restored, 0);
+    assert_eq!(cluster.counts(), before);
+    cluster.set_down(&[]);
+    assert_eq!(cluster.repair_all(Look::Contents).await, Repair::default());
+    cluster
+        .assert_survives_any_loss(&records, "after the return")
+        .await;
+}
+
+/// The requests of a repair that change another host fail in every way, one in each run.
+#[tokio::test]
+async fn no_step_of_a_repair_that_fails_loses_a_record() {
+    let faults = [
+        Fault::Refused,
+        Fault::AnswerLost,
+        Fault::CrashBefore,
+        Fault::CrashAfter,
+    ];
+    for fault in faults {
+        for step in 0.. {
+            // Six hosts, so that five are left, and one of them can refuse.
+            let mut cluster = Cluster::new(6);
+            let records = vec![record(0, RS_STRIPE_THRESHOLD)];
+            cluster.store(0, &records).await;
+            cluster.set_down(&[5]);
+            cluster.network.lock().unwrap().fault = Some((step, fault));
+            let crashed = tokio::select! {
+                biased;
+                _ = cluster.repair(0, Look::Presence, BootTime::now()) => false,
+                () = cluster.crashed.notified() => true,
+            };
+            let all_steps_done = cluster.network.lock().unwrap().fault.take().is_some();
+            if crashed {
+                cluster.reopen(0);
+            }
+            let when = format!("after {fault:?} of step {step}");
+            cluster.assert_readable(&records, &when).await;
+            for node in 1..5 {
+                cluster.repair(node, Look::Presence, BootTime::now()).await;
+            }
+            cluster.assert_readable(&records, &when).await;
+
+            cluster.set_down(&[]);
+            // The pass of the compaction deletes what an unfinished stripe left.
+            cluster.compact_all(aged()).await;
+            cluster.repair_all(Look::Contents).await;
+            let [_, shards, index, unfinished] = cluster.counts();
+            assert_eq!((index, unfinished), (1 + PARITY, 0), "{when}");
+            assert!((4..=6).contains(&shards), "{shards} {when}");
+            cluster.assert_survives_any_loss(&records, &when).await;
+            if all_steps_done {
+                assert!(step > 5, "a repair has a request for each shard and index");
+                break;
+            }
+        }
+    }
 }
