@@ -24,7 +24,7 @@ mod volume;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -48,6 +48,9 @@ pub const CAS_CHUNK_SIZE: usize = CAS_CHUNK_BYTES;
 
 /// Extension of the files that hold a chunk.
 const CHUNK_EXTENSION: &str = "blk";
+
+/// The file of the fences and epochs, in the directory `wal`.
+const FENCES: &str = "fence.cbor";
 
 /// Makes the name of every temporary file of this process unique.
 static TEMPORARY_FILES: AtomicU64 = AtomicU64::new(0);
@@ -94,7 +97,7 @@ struct WalShardIndexRecord {
 pub struct LocalCasLeaseStore {
     root_dir: PathBuf,
     policy: LeaseTimingPolicy,
-    state: Mutex<PersistedFenceState>,
+    persisted_gen: u64,
     swap: Mutex<SwapPages>,
 }
 
@@ -107,31 +110,16 @@ impl LocalCasLeaseStore {
                 .map_err(|e| FabricError::Transport(format!("mkdir {sub}: {e}")))?;
         }
 
-        let fence_path = root_dir.join("wal/fence.cbor");
-        let state = if fence_path.exists() {
-            let bytes = fs::read(&fence_path)
-                .map_err(|e| FabricError::Transport(format!("read fence wal: {e}")))?;
-            let mut decoded: PersistedFenceState = minicbor::decode(&bytes)
-                .map_err(|e| FabricError::Transport(format!("decode fence wal: {e}")))?;
-            decoded.persisted_gen = decoded.persisted_gen.saturating_add(1);
-            decoded
-        } else {
-            PersistedFenceState {
-                persisted_gen: 1,
-                last_fences: BTreeMap::new(),
-                pinned: BTreeMap::new(),
-                latest_root: Digest32([0u8; 32]),
-                fsync_epoch: 0,
-            }
-        };
-
-        let store = Self {
+        let mut store = Self {
             root_dir,
             policy,
-            state: Mutex::new(state),
+            persisted_gen: 0,
             swap: Mutex::default(),
         };
-        store.update_state(|_| Ok(()))?;
+        store.persisted_gen = store.update_state(|state| {
+            state.persisted_gen = state.persisted_gen.saturating_add(1);
+            Ok(state.persisted_gen)
+        })?;
         Ok(store)
     }
 
@@ -141,32 +129,47 @@ impl LocalCasLeaseStore {
         durability::host_durability_backend()
     }
 
-    /// Return the current monotonic host persistence generation anchored across durable flush.
-    pub fn persisted_gen(&self) -> FabricResult<u64> {
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| FabricError::Transport("lock poisoned".into()))?;
-        Ok(guard.persisted_gen)
+    /// Return the monotonic host persistence generation that this store got when it was opened.
+    pub const fn persisted_gen(&self) -> FabricResult<u64> {
+        Ok(self.persisted_gen)
     }
 
-    /// Apply `change` to the state and make the result durable before anyone sees it. On an error the state stays as it was, in memory and on disk.
+    /// Read the state from its file, because another process of the host can change it at any time.
+    fn load_state(&self) -> FabricResult<PersistedFenceState> {
+        match fs::read(self.root_dir.join("wal").join(FENCES)) {
+            Ok(bytes) => minicbor::decode(&bytes)
+                .map_err(|e| FabricError::Transport(format!("decode fence wal: {e}"))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(PersistedFenceState {
+                persisted_gen: 0,
+                last_fences: BTreeMap::new(),
+                pinned: BTreeMap::new(),
+                latest_root: Digest32([0u8; 32]),
+                fsync_epoch: 0,
+            }),
+            Err(e) => Err(FabricError::Transport(format!("read fence wal: {e}"))),
+        }
+    }
+
+    /// Apply `change` to the state and make the result durable, with no other writer of the host in between. On an error the state stays as it was.
     fn update_state<T>(
         &self,
         change: impl FnOnce(&mut PersistedFenceState) -> FabricResult<T>,
     ) -> FabricResult<T> {
-        // Held across the write, so that the file always holds the newest state.
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| FabricError::Transport("lock poisoned".into()))?;
-        let mut next = guard.clone();
-        let out = change(&mut next)?;
-        let bytes = minicbor::to_vec(&next)
+        let _alone = self.lock_file("wal/fence.lock")?;
+        let mut state = self.load_state()?;
+        let out = change(&mut state)?;
+        let bytes = minicbor::to_vec(&state)
             .map_err(|e| FabricError::Transport(format!("encode fence wal: {e}")))?;
-        write_file_durable(&self.root_dir.join("wal"), "fence.cbor", &bytes)?;
-        *guard = next;
+        write_file_durable(&self.root_dir.join("wal"), FENCES, &bytes)?;
         Ok(out)
+    }
+
+    /// Wait until no other thread or process of the host has the lock `name`, and take it. It lasts until the file is closed, which a crash does too.
+    fn lock_file(&self, name: &str) -> FabricResult<File> {
+        let path = self.root_dir.join(name);
+        File::create(&path)
+            .and_then(|file| file.lock().map(|()| file))
+            .map_err(|e| FabricError::Transport(format!("lock {}: {e}", path.display())))
     }
 
     fn swap(&self) -> FabricResult<MutexGuard<'_, SwapPages>> {
@@ -549,11 +552,7 @@ impl CasLeaseStore for LocalCasLeaseStore {
     }
 
     async fn latest_fsync_epoch(&self) -> FabricResult<u64> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| FabricError::Transport("lock poisoned".into()))?;
-        Ok(state.fsync_epoch)
+        Ok(self.load_state()?.fsync_epoch)
     }
 
     async fn advance_fsync_epoch(&self) -> FabricResult<u64> {
@@ -701,13 +700,13 @@ mod tests {
         const WRITERS: u8 = 8;
         let dir = tempfile::tempdir().unwrap();
         let open = || LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
-        let store = std::sync::Arc::new(open());
         let block = |writer: u8| vec![writer + 1; CAS_CHUNK_SIZE];
         let offset = |writer: u8| u64::from(writer) * CAS_CHUNK_SIZE as u64;
 
         let mut commits = tokio::task::JoinSet::new();
         for writer in 0..WRITERS {
-            let store = std::sync::Arc::clone(&store);
+            // Each stands for a process of the host.
+            let store = open();
             let write = (offset(writer), block(writer));
             commits.spawn(async move {
                 let lease = test_lease(writer, FencingToken::new(1, 1));
@@ -717,7 +716,7 @@ mod tests {
         commits.join_all().await;
 
         let reopened = open();
-        let root = reopened.state.lock().unwrap().latest_root;
+        let root = reopened.load_state().unwrap().latest_root;
         for writer in 0..WRITERS {
             let read = reopened
                 .fetch_range(root, offset(writer), CAS_CHUNK_SIZE as u64)
@@ -758,7 +757,7 @@ mod tests {
         fs::write(fence, minicbor::to_vec(&before).unwrap()).unwrap();
 
         let store = LocalCasLeaseStore::open(dir.path(), LeaseTimingPolicy::default()).unwrap();
-        let state = store.state.lock().unwrap();
+        let state = store.load_state().unwrap();
         assert_eq!(state.persisted_gen, 8);
         assert_eq!(state.last_fences, before.last_fences);
         assert_eq!(state.latest_root, before.latest_root);
