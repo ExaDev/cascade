@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::iter;
 use std::path::{Path, PathBuf};
@@ -180,10 +180,7 @@ impl LocalCasLeaseStore {
     /// Runs `change`, which reads and replaces the record of a volume, with no other writer of the host in between. Readers do not wait for it.
     fn change_volume<T>(&self, change: impl FnOnce() -> FabricResult<T>) -> FabricResult<T> {
         // Beside the records and not among them, so that it wakes no subscription.
-        let path = self.root_dir.join("names.lock");
-        let lock = File::create(&path).map_err(|e| failed(&path, &e))?;
-        // Until `lock` is closed, which a crash does too.
-        lock.lock().map_err(|e| failed(&path, &e))?;
+        let _alone = self.lock_file("names.lock")?;
         change()
     }
 
