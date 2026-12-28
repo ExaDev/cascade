@@ -39,6 +39,10 @@ pub const PARITY: usize = 2;
 /// The largest `k`. `(8, 2)` stores 1.25 bytes for each byte of data.
 pub const MAX_DATA_SHARDS: usize = 8;
 
+mod repair;
+
+pub use repair::{Look, Repair};
+
 const JOURNAL: &str = "journal";
 const SHARDS: &str = "shards";
 const INDEX: &str = "index";
@@ -52,6 +56,8 @@ pub struct WalPolicy {
     pub compact_after_ms: u64,
     /// The age from which a holder compacts an entry whose writer, and every holder before it, cannot be reached.
     pub take_over_after_ms: u64,
+    /// How long [`WalStore::repair`] waits for a host that does not answer while a stripe has more than one good shard above `k`.
+    pub repair_after_ms: u64,
 }
 
 /// Records that one host wrote, as each holder keeps them.
@@ -111,6 +117,9 @@ struct Shard {
     writer: HostId,
     #[cbor(n(1), with = "minicbor::bytes")]
     data: Vec<u8>,
+    /// Of `data`.
+    #[n(2)]
+    digest: Digest32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
@@ -133,6 +142,9 @@ pub struct Index {
     /// The entries that the stripe stands for.
     #[n(2)]
     entries: Vec<Digest32>,
+    /// The stripes that this one was written in place of, with those that they had replaced.
+    #[n(3)]
+    replaces: Vec<Digest32>,
 }
 
 impl Index {
@@ -189,7 +201,7 @@ pub enum WalRequest {
     /// Keep a copy of an entry of the sender. Answered with [`WalAnswer::Done`].
     #[n(0)]
     Land(#[n(0)] Entry),
-    /// Keep the shard of a stripe of the sender. Answered with [`WalAnswer::Done`].
+    /// Keep the shard of a stripe. One that is here whole does not change. Answered with [`WalAnswer::Done`].
     #[n(1)]
     PutShard {
         #[n(0)]
@@ -198,6 +210,9 @@ pub enum WalRequest {
         digest: Digest32,
         #[cbor(n(2), with = "minicbor::bytes")]
         data: Vec<u8>,
+        /// The host that wrote the stripe. The sender is another one if it repairs the stripe.
+        #[n(3)]
+        writer: HostId,
     },
     /// Keep the index of a stripe of the sender. Answered with [`WalAnswer::Done`].
     #[n(2)]
@@ -212,12 +227,23 @@ pub enum WalRequest {
         #[n(2)]
         len: u32,
     },
-    /// Ask which of these entries are in a durable stripe that the receiver wrote. Answered with [`WalAnswer::Entries`].
+    /// Ask which of these entries are in a durable stripe that the receiver wrote. Answered with [`WalAnswer::Ids`].
     #[n(4)]
     Compacted(#[n(0)] Vec<Digest32>),
     /// Delete the parts of a stripe of the sender. Answered with [`WalAnswer::Done`].
     #[n(5)]
     Abandon(#[n(0)] Digest32),
+    /// Ask which of these stripes a durable one that the receiver wrote stands for. Answered with [`WalAnswer::Ids`].
+    #[n(6)]
+    Replaced(#[n(0)] Vec<Digest32>),
+    /// Ask of which of these stripes the receiver has its shard, and has it whole if it is to `read` them. Answered with [`WalAnswer::Ids`].
+    #[n(7)]
+    WholeShards {
+        #[n(0)]
+        stripes: Vec<Digest32>,
+        #[n(1)]
+        read: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -227,7 +253,7 @@ pub enum WalAnswer {
     #[n(1)]
     Bytes(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
     #[n(2)]
-    Entries(#[n(0)] Vec<Digest32>),
+    Ids(#[n(0)] Vec<Digest32>),
 }
 
 /// The other hosts that have a [`WalStore`], as this host reaches them.
@@ -358,6 +384,17 @@ impl Contents {
             .collect()
     }
 
+    /// The stripes that those of `host` were written in place of.
+    fn replaced_by(&self, host: HostId) -> BTreeSet<Digest32> {
+        let written = self
+            .stripes
+            .values()
+            .filter(|index| index.placement.writer == host);
+        written
+            .flat_map(|index| index.replaces.iter().copied())
+            .collect()
+    }
+
     /// How many other hosts have a part of `record`, as far as `host` put it there itself.
     fn others_with(&self, host: HostId, record: Digest32) -> Option<usize> {
         let entries = self.entries_with(record);
@@ -381,8 +418,10 @@ pub struct WalStore {
     host: HostId,
     policy: WalPolicy,
     contents: Mutex<Contents>,
-    /// Held during a pass, so that no two code the same entries.
+    /// Held during a pass, so that no two code the same entries or repair the same stripe.
     compacting: AsyncMutex<()>,
+    /// The hosts that did not answer the last repair, with when that was first so.
+    away_since: Mutex<BTreeMap<HostId, BootTime>>,
 }
 
 impl WalStore {
@@ -417,6 +456,7 @@ impl WalStore {
             policy,
             contents: Mutex::new(contents),
             compacting: AsyncMutex::default(),
+            away_since: Mutex::default(),
         })
     }
 
@@ -450,7 +490,7 @@ impl WalStore {
         let mut candidates = peers.hosts().await;
         for records in batches(new, |record| record.len()) {
             if len >= RS_STRIPE_THRESHOLD {
-                let stripe = self.write_stripe(peers, &mut candidates, &records, &[]);
+                let stripe = self.write_stripe(peers, &mut candidates, &records, &[], &[]);
                 if let Some(hosts) = stripe.await? {
                     others = others.min(hosts.saturating_sub(1));
                     continue;
@@ -557,7 +597,7 @@ impl WalStore {
         if hash(&direct) == digest {
             return Ok(direct);
         }
-        let data = self.read_stripe(peers, index).await?;
+        let data = self.read_stripe(peers, index, |_| true).await?;
         let record = data.get(range).unwrap_or_default();
         if hash(record) != digest {
             return Err(FabricError::Denied(
@@ -567,15 +607,20 @@ impl WalStore {
         Ok(record.to_vec())
     }
 
-    /// The data of a stripe, from any `k` of its shards.
-    async fn read_stripe(&self, peers: &dyn WalPeers, index: &Index) -> FabricResult<Vec<u8>> {
+    /// The data of a stripe, from any `k` of its shards that are `usable`.
+    async fn read_stripe(
+        &self,
+        peers: &dyn WalPeers,
+        index: &Index,
+        usable: impl Fn(usize) -> bool + Send,
+    ) -> FabricResult<Vec<u8>> {
         let of = &index.placement;
         let (k, m) = (to_usize(of.k)?, to_usize(of.m)?);
         let whole = 0..index.shard_len()?;
         let mut shards = Vec::with_capacity(of.hosts.len());
         let mut good = 0_usize;
         for (shard, expected) in of.shard_digests.iter().enumerate() {
-            let read = if good < k {
+            let read = if good < k && usable(shard) {
                 self.read_shard(peers, index, shard, whole.clone())
                     .await
                     .ok()
@@ -636,7 +681,7 @@ impl WalStore {
         // Asked even about nothing, because the pass relies on the hosts that answer.
         for host in peers.hosts().await {
             let request = WalRequest::Compacted(asked.clone());
-            if let Ok(WalAnswer::Entries(entries)) = peers.call(host, request).await {
+            if let Ok(WalAnswer::Ids(entries)) = peers.call(host, request).await {
                 compacted.extend(entries);
                 candidates.push(host);
             }
@@ -682,7 +727,7 @@ impl WalStore {
             if ids.is_empty() {
                 continue;
             }
-            let stripe = self.write_stripe(peers, &mut candidates, &records, &ids);
+            let stripe = self.write_stripe(peers, &mut candidates, &records, &ids, &[]);
             if stripe.await?.is_some() {
                 done.stripes = done.stripes.saturating_add(1);
                 let released = self.release(&ids.into_iter().collect())?;
@@ -740,10 +785,11 @@ impl WalStore {
         candidates: &mut Vec<HostId>,
         records: &[ByteVec],
         entries: &[Digest32],
+        replaces: &[Digest32],
     ) -> FabricResult<Option<usize>> {
         while let Some(k) = data_shards(candidates) {
             let before = candidates.len();
-            let hosts = self.try_stripe(peers, candidates, k, records, entries);
+            let hosts = self.try_stripe(peers, candidates, k, records, entries, replaces);
             if let Some(hosts) = hosts.await? {
                 return Ok(Some(hosts));
             }
@@ -761,6 +807,7 @@ impl WalStore {
         k: usize,
         records: &[ByteVec],
         entries: &[Digest32],
+        replaces: &[Digest32],
     ) -> FabricResult<Option<usize>> {
         let data: Vec<u8> = records.iter().flat_map(|r| r.iter().copied()).collect();
         let shards = encode_cauchy_rs(&data, k, PARITY)?;
@@ -782,6 +829,7 @@ impl WalStore {
             },
             records: recorded.collect::<FabricResult<_>>()?,
             entries: entries.to_vec(),
+            replaces: replaces.to_vec(),
         };
         let stripe = index.id()?;
         let order = ranked(stripe, candidates);
@@ -824,6 +872,7 @@ impl WalStore {
                 stripe,
                 digest: hash(&data),
                 data,
+                writer: self.host,
             };
             loop {
                 let Some(host) = candidates.next() else {
@@ -918,13 +967,24 @@ impl WalStore {
                 stripe,
                 digest,
                 data,
+                writer,
             } => {
-                self.keep_shard(sender, stripe, digest, data)?;
+                self.keep_shard(writer, stripe, digest, data)?;
                 Ok(WalAnswer::Done)
             }
             WalRequest::Abandon(stripe) => {
                 self.abandon(sender, stripe)?;
                 Ok(WalAnswer::Done)
+            }
+            WalRequest::Replaced(asked) => {
+                let replaced = self.contents()?.replaced_by(self.host);
+                let known = asked.into_iter().filter(|id| replaced.contains(id));
+                Ok(WalAnswer::Ids(known.collect()))
+            }
+            WalRequest::WholeShards { stripes, read } => {
+                let look = if read { Look::Contents } else { Look::Presence };
+                let whole = self.whole_shards(stripes, look);
+                Ok(WalAnswer::Ids(whole.into_iter().collect()))
             }
             WalRequest::PutIndex(index) => {
                 if index.placement.writer != sender {
@@ -948,7 +1008,7 @@ impl WalStore {
             WalRequest::Compacted(asked) => {
                 let compacted = self.contents()?.compacted_by(self.host);
                 let known = asked.into_iter().filter(|id| compacted.contains(id));
-                Ok(WalAnswer::Entries(known.collect()))
+                Ok(WalAnswer::Ids(known.collect()))
             }
         }
     }
@@ -1011,25 +1071,53 @@ impl WalStore {
                 "a shard is too long or not what its digest says".into(),
             ));
         }
-        self.load_shard(writer, stripe)?;
-        self.keep(SHARDS, stripe, &encode(&Shard { writer, data })?)
+        match self.load_shard(stripe) {
+            Ok(Some(here)) if here.digest == digest => return Ok(()),
+            Ok(Some(_)) => {
+                return Err(FabricError::Denied(
+                    "the stripe has another shard here".into(),
+                ));
+            }
+            // A damaged one is replaced.
+            Ok(None) | Err(FabricError::Denied(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let shard = Shard {
+            writer,
+            data,
+            digest,
+        };
+        self.keep(SHARDS, stripe, &encode(&shard)?)
     }
 
     /// Delete the parts here of a stripe of `writer`.
     fn abandon(&self, writer: HostId, stripe: Digest32) -> FabricResult<()> {
-        if self.load_shard(writer, stripe)?.is_none() {
-            return Ok(());
+        match self.load_shard(stripe) {
+            Ok(Some(shard)) if shard.writer != writer => {
+                return Err(FabricError::Denied(
+                    "only the host that wrote a stripe can take it back".into(),
+                ));
+            }
+            // A damaged one is of no use to its writer either.
+            Ok(_) | Err(FabricError::Denied(_)) => {}
+            Err(e) => return Err(e),
         }
-        let failed = |e| FabricError::Transport(format!("delete a part of a stripe: {e}"));
-        // The index first, and durably, because one at its writer says that the whole stripe is there. A write of it that failed can have left the file.
+        self.drop_parts(stripe)
+    }
+
+    /// Delete what is here of a stripe. The index goes first, and durably, because one at its writer says that the whole stripe is there. A write of it that failed can have left the file.
+    fn drop_parts(&self, stripe: Digest32) -> FabricResult<()> {
         self.contents()?.remove_stripe(stripe);
-        let indexes = self.dir.join(INDEX);
-        match fs::remove_file(indexes.join(file_name(stripe))) {
-            Ok(()) => sync_dir_durable(&indexes).map_err(failed)?,
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(failed(e)),
+        for kind in [INDEX, SHARDS] {
+            let dir = self.dir.join(kind);
+            let deleted = match fs::remove_file(dir.join(file_name(stripe))) {
+                Ok(()) => sync_dir_durable(&dir),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            };
+            deleted.map_err(|e| FabricError::Transport(format!("delete from wal/{kind}: {e}")))?;
         }
-        fs::remove_file(self.dir.join(SHARDS).join(file_name(stripe))).map_err(failed)
+        Ok(())
     }
 
     /// The entry `id`, or `None` if it is not here any more.
@@ -1049,25 +1137,24 @@ impl WalStore {
         }
     }
 
-    /// The shard here of a stripe of `writer`, if there is one. Fails if another host wrote it.
-    fn load_shard(&self, writer: HostId, stripe: Digest32) -> FabricResult<Option<Shard>> {
-        let shard: Shard = match fs::read(self.dir.join(SHARDS).join(file_name(stripe))) {
-            Ok(bytes) => decode(&bytes)?,
+    /// The shard here of a stripe, if there is one. Fails with `Denied` if it is damaged.
+    fn load_shard(&self, stripe: Digest32) -> FabricResult<Option<Shard>> {
+        let bytes = match fs::read(self.dir.join(SHARDS).join(file_name(stripe))) {
+            Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(FabricError::Transport(format!("read a shard: {e}"))),
         };
-        if shard.writer != writer {
-            return Err(FabricError::Denied(
-                "only the host that wrote a stripe can change it".into(),
-            ));
-        }
-        Ok(Some(shard))
+        let shard = decode::<Shard>(&bytes).ok();
+        let whole = shard.filter(|shard| hash(&shard.data) == shard.digest);
+        let whole =
+            whole.ok_or_else(|| FabricError::Denied("a shard is damaged on the disk".into()))?;
+        Ok(Some(whole))
     }
 
     fn read_own_shard(&self, stripe: Digest32, range: Range<usize>) -> FabricResult<Vec<u8>> {
-        let bytes = fs::read(self.dir.join(SHARDS).join(file_name(stripe)))
-            .map_err(|e| FabricError::NotFound(format!("read a shard: {e}")))?;
-        let shard: Shard = decode(&bytes)?;
+        let shard = self
+            .load_shard(stripe)?
+            .ok_or_else(|| FabricError::NotFound("the shard is not here".into()))?;
         let part = shard.data.get(range);
         let part =
             part.ok_or_else(|| FabricError::InvalidState("not a range of a shard".into()))?;
@@ -1135,9 +1222,9 @@ fn with(pairs: &BTreeSet<(Digest32, Digest32)>, record: Digest32) -> Vec<Digest3
     pairs.range(all).map(|(_, id)| *id).collect()
 }
 
-/// The files of `dir` by the id in their names. A file of another name is what a crash left of a write.
-fn read_all(dir: &Path) -> FabricResult<Vec<(Digest32, Vec<u8>)>> {
-    let failed = |e| FabricError::Transport(format!("read {}: {e}", dir.display()));
+/// The ids in the names of the files of `dir`. A file of another name is what a crash left of a write.
+fn ids_in(dir: &Path) -> FabricResult<Vec<Digest32>> {
+    let failed = |e| FabricError::Transport(format!("list {}: {e}", dir.display()));
     let mut found = Vec::new();
     for file in fs::read_dir(dir).map_err(failed)? {
         let path = file.map_err(failed)?.path();
@@ -1149,9 +1236,19 @@ fn read_all(dir: &Path) -> FabricResult<Vec<(Digest32, Vec<u8>)>> {
         let id = id.ok_or_else(|| {
             FabricError::InvalidState(format!("{} has no id for a name", path.display()))
         })?;
-        found.push((Digest32(*id.as_bytes()), fs::read(&path).map_err(failed)?));
+        found.push(Digest32(*id.as_bytes()));
     }
     Ok(found)
+}
+
+/// The files of `dir` by the ids in their names.
+fn read_all(dir: &Path) -> FabricResult<Vec<(Digest32, Vec<u8>)>> {
+    let read = |id: Digest32| {
+        let bytes = fs::read(dir.join(file_name(id)))
+            .map_err(|e| FabricError::Transport(format!("read {}: {e}", dir.display())))?;
+        Ok((id, bytes))
+    };
+    ids_in(dir)?.into_iter().map(read).collect()
 }
 
 fn file_name(id: Digest32) -> String {
@@ -1190,7 +1287,7 @@ fn unexpected(answer: &WalAnswer) -> FabricError {
     let kind = match answer {
         WalAnswer::Done => "an acknowledgement",
         WalAnswer::Bytes(_) => "bytes",
-        WalAnswer::Entries(_) => "entries",
+        WalAnswer::Ids(_) => "ids",
     };
     FabricError::Transport(format!(
         "a host answered with {kind}, which was not asked for"
