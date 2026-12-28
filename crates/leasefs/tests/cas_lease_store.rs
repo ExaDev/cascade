@@ -492,3 +492,25 @@ async fn every_root_keeps_the_content_of_its_commit() {
         assert!(read == *content, "the root of commit {number} has changed");
     }
 }
+
+/// Each store stands for a process of the host.
+#[tokio::test]
+async fn a_store_goes_by_the_fences_and_epochs_that_another_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (open(dir.path()), open(dir.path()));
+    let lease_id = [7; 16];
+    first
+        .advance_fence(lease_id, FencingToken::new(2, 1))
+        .await
+        .unwrap();
+    let stale = second
+        .advance_fence(lease_id, FencingToken::new(1, 9))
+        .await;
+    assert!(matches!(stale, Err(FabricError::StaleFence { .. })));
+
+    for epoch in [1, 3] {
+        assert_eq!(first.advance_fsync_epoch().await.unwrap(), epoch);
+        assert_eq!(second.latest_fsync_epoch().await.unwrap(), epoch);
+        assert_eq!(second.advance_fsync_epoch().await.unwrap(), epoch + 1);
+    }
+}
