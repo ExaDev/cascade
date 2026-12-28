@@ -1,0 +1,565 @@
+//! The `1 + m` journal and its compaction, over stores on the disk that reach each other through [`WalStore::serve`].
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use cascade_leasefs::wal::{
+    Compaction, PARITY, RS_STRIPE_THRESHOLD, STRIPE_BYTES, WalAnswer, WalPeers, WalPolicy,
+    WalRequest, WalStore,
+};
+use fabric_schema::clock::BootTime;
+use fabric_schema::identity::HostId;
+use fabric_schema::lease::Digest32;
+use fabric_traits::{FabricError, FabricResult};
+use tempfile::TempDir;
+use tokio::sync::Notify;
+
+const POLICY: WalPolicy = WalPolicy {
+    compact_after_ms: 60_000,
+    take_over_after_ms: 600_000,
+};
+/// The parts of the store that a test can compare after a crash.
+const PARTS: [&str; 4] = ["journal", "shards", "index", "unfinished"];
+
+/// What happens to one request, and to the host that sends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// The receiver refuses it.
+    Refused,
+    /// The receiver does it, and the answer is lost.
+    AnswerLost,
+    /// The sender stops before the request leaves.
+    CrashBefore,
+    /// The sender stops when the receiver has done it.
+    CrashAfter,
+}
+
+#[derive(Debug, Default)]
+struct Network {
+    down: BTreeSet<usize>,
+    /// Refuses every shard.
+    full: Option<usize>,
+    /// Which of the requests that change something fails, counted from now.
+    fault: Option<(usize, Fault)>,
+}
+
+struct Cluster {
+    dirs: Vec<TempDir>,
+    stores: Vec<WalStore>,
+    network: Mutex<Network>,
+    crashed: Notify,
+}
+
+/// The cluster as the node with this number reaches it.
+struct Seat<'a>(&'a Cluster, usize);
+
+fn host(node: usize) -> HostId {
+    HostId([u8::try_from(node).unwrap() + 1; 32])
+}
+
+fn digest(record: &[u8]) -> Digest32 {
+    Digest32(*blake3::hash(record).as_bytes())
+}
+
+/// `len` bytes that no other `seed` gives, and that do not repeat.
+fn record(seed: usize, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&seed.to_le_bytes());
+    hasher.finalize_xof().fill(&mut bytes);
+    bytes
+}
+
+/// A time at which everything stored so far has the age `ms` or a little more.
+fn after(ms: u64) -> BootTime {
+    BootTime::now().saturating_add_ms(ms)
+}
+
+fn aged() -> BootTime {
+    after(POLICY.compact_after_ms)
+}
+
+#[async_trait]
+impl WalPeers for Seat<'_> {
+    async fn hosts(&self) -> Vec<HostId> {
+        let network = self.0.network.lock().unwrap();
+        let others = (0..self.0.stores.len()).filter(|node| *node != self.1);
+        others
+            .filter(|node| !network.down.contains(node))
+            .map(host)
+            .collect()
+    }
+
+    async fn call(&self, to: HostId, request: WalRequest) -> FabricResult<WalAnswer> {
+        let Self(cluster, from) = self;
+        let node = (0..cluster.stores.len()).find(|node| host(*node) == to);
+        let node = node.expect("only hosts of the cluster are called");
+        let changes = !matches!(
+            request,
+            WalRequest::ReadShard { .. } | WalRequest::Compacted(_)
+        );
+        let fault = {
+            let mut network = cluster.network.lock().unwrap();
+            if network.down.contains(&node) || network.down.contains(from) {
+                return Err(FabricError::Transport("down".into()));
+            }
+            if network.full == Some(node) && matches!(request, WalRequest::PutShard { .. }) {
+                return Err(FabricError::Transport("no space".into()));
+            }
+            match network.fault {
+                Some((0, fault)) if changes => {
+                    network.fault = None;
+                    Some(fault)
+                }
+                Some((left, fault)) if changes => {
+                    network.fault = Some((left - 1, fault));
+                    None
+                }
+                _ => None,
+            }
+        };
+        if fault == Some(Fault::Refused) {
+            return Err(FabricError::Denied("refused".into()));
+        }
+        if fault != Some(Fault::CrashBefore) {
+            let answer = cluster.stores[node].serve(host(*from), request);
+            match fault {
+                None => return answer,
+                Some(Fault::AnswerLost) => {
+                    return Err(FabricError::Transport("the answer is lost".into()));
+                }
+                Some(_) => {}
+            }
+        }
+        cluster.crashed.notify_one();
+        std::future::pending().await
+    }
+}
+
+impl Cluster {
+    fn new(nodes: usize) -> Self {
+        let dirs: Vec<_> = (0..nodes).map(|_| TempDir::new().unwrap()).collect();
+        let stores = dirs.iter().enumerate();
+        let stores = stores.map(|(node, dir)| WalStore::open(dir, host(node), POLICY).unwrap());
+        Self {
+            stores: stores.collect(),
+            dirs,
+            network: Mutex::default(),
+            crashed: Notify::new(),
+        }
+    }
+
+    fn reopen(&mut self, node: usize) {
+        self.stores[node] = WalStore::open(&self.dirs[node], host(node), POLICY).unwrap();
+    }
+
+    fn set_down(&self, nodes: &[usize]) {
+        self.network.lock().unwrap().down = nodes.iter().copied().collect();
+    }
+
+    async fn store(&self, node: usize, records: &[Vec<u8>]) -> usize {
+        let records: Vec<_> = records.iter().map(Vec::as_slice).collect();
+        let seat = Seat(self, node);
+        self.stores[node].store(&seat, &records).await.unwrap()
+    }
+
+    async fn compact(&self, node: usize, now: BootTime) -> Compaction {
+        let seat = Seat(self, node);
+        self.stores[node].compact(&seat, now).await.unwrap()
+    }
+
+    /// A pass on every host, twice, because a host can only release what another has coded.
+    async fn compact_all(&self, now: BootTime) {
+        for _ in 0..2 {
+            for node in 0..self.stores.len() {
+                self.compact(node, now).await;
+            }
+        }
+    }
+
+    /// The record as the hosts that are up can give it, whichever of them has the index.
+    async fn read(&self, wanted: Digest32) -> Option<Vec<u8>> {
+        for node in 0..self.stores.len() {
+            if self.network.lock().unwrap().down.contains(&node) {
+                continue;
+            }
+            if let Ok(record) = self.stores[node].read(&Seat(self, node), wanted).await {
+                return Some(record);
+            }
+        }
+        None
+    }
+
+    async fn assert_readable(&self, records: &[Vec<u8>], when: &str) {
+        for record in records {
+            let read = self.read(digest(record)).await;
+            assert!(read.as_ref() == Some(record), "a record is lost {when}");
+        }
+    }
+
+    /// Reads every record with each set of `PARITY` hosts down.
+    async fn assert_survives_any_loss(&self, records: &[Vec<u8>], when: &str) {
+        for first in 0..self.stores.len() {
+            for second in first + 1..self.stores.len() {
+                self.set_down(&[first, second]);
+                let when = format!("{when} without hosts {first} and {second}");
+                self.assert_readable(records, &when).await;
+            }
+        }
+        self.set_down(&[]);
+    }
+
+    fn files(&self, node: usize, part: &str) -> Vec<PathBuf> {
+        let dir = self.dirs[node].path().join("wal").join(part);
+        let files = fs::read_dir(dir).unwrap();
+        files.map(|file| file.unwrap().path()).collect()
+    }
+
+    /// How many files of `part` there are on all hosts.
+    fn count(&self, part: &str) -> usize {
+        (0..self.stores.len())
+            .map(|node| self.files(node, part).len())
+            .sum()
+    }
+
+    fn counts(&self) -> [usize; 4] {
+        PARTS.map(|part| self.count(part))
+    }
+
+    fn stored_bytes(&self) -> u64 {
+        let stores = self.stores.iter();
+        stores
+            .map(|store| store.stored_bytes().unwrap().total())
+            .sum()
+    }
+}
+
+fn small_records(count: usize) -> Vec<Vec<u8>> {
+    (0..count).map(|seed| record(seed, 4096 - seed)).collect()
+}
+
+#[tokio::test]
+async fn a_small_write_lands_as_whole_copies_on_1_plus_m_hosts() {
+    let cluster = Cluster::new(5);
+    let records = small_records(3);
+    assert_eq!(cluster.store(0, &records).await, PARITY);
+    assert_eq!(cluster.counts(), [1 + PARITY, 0, 0, 0]);
+    cluster
+        .assert_survives_any_loss(&records, "before the compaction")
+        .await;
+}
+
+#[tokio::test]
+async fn a_write_from_the_threshold_up_becomes_a_stripe_at_once() {
+    let cluster = Cluster::new(5);
+    let below = vec![record(0, RS_STRIPE_THRESHOLD - 1)];
+    cluster.store(0, &below).await;
+    assert_eq!(cluster.counts(), [1 + PARITY, 0, 0, 0]);
+
+    let cluster = Cluster::new(5);
+    let from = vec![record(0, RS_STRIPE_THRESHOLD - 7), record(1, 7)];
+    assert_eq!(cluster.store(0, &from).await, 4);
+    assert_eq!(cluster.counts(), [0, 5, 1 + PARITY, 0]);
+    cluster.assert_survives_any_loss(&from, "as a stripe").await;
+}
+
+#[tokio::test]
+async fn a_write_longer_than_a_stripe_is_split_and_reads_back() {
+    let cluster = Cluster::new(5);
+    let records: Vec<_> = (0..5)
+        .map(|seed| record(seed, STRIPE_BYTES / 2 - seed))
+        .collect();
+    cluster.store(0, &records).await;
+    assert_eq!(cluster.count("journal"), 0);
+    cluster
+        .assert_survives_any_loss(&records, "as stripes")
+        .await;
+}
+
+#[tokio::test]
+async fn aged_entries_are_compacted_into_a_stripe_and_their_copies_go() {
+    let cluster = Cluster::new(5);
+    let mut records = Vec::new();
+    for seed in 0..6 {
+        let one = vec![record(seed, 5000 + seed)];
+        cluster.store(0, &one).await;
+        records.extend(one);
+    }
+    // Nothing is due yet.
+    let early = cluster.compact(0, BootTime::now()).await;
+    assert_eq!(early, Compaction::default());
+    assert_eq!(cluster.counts(), [6 * (1 + PARITY), 0, 0, 0]);
+
+    cluster.compact_all(aged()).await;
+    assert_eq!(cluster.counts(), [0, 5, 1 + PARITY, 0]);
+    cluster
+        .assert_survives_any_loss(&records, "after the compaction")
+        .await;
+}
+
+#[tokio::test]
+async fn entries_that_fill_a_stripe_are_compacted_before_they_are_old() {
+    let cluster = Cluster::new(5);
+    let len = RS_STRIPE_THRESHOLD - 1;
+    let in_a_stripe = STRIPE_BYTES / len;
+    let records: Vec<_> = (0..=in_a_stripe).map(|seed| record(seed, len)).collect();
+    for one in &records {
+        cluster.store(0, std::slice::from_ref(one)).await;
+    }
+    let pass = cluster.compact(0, BootTime::now()).await;
+    assert_eq!((pass.stripes, pass.released), (1, in_a_stripe));
+    // The one entry that does not fill a stripe waits for others.
+    assert_eq!(cluster.files(0, "journal").len(), 1);
+    cluster
+        .assert_readable(&records, "after the compaction")
+        .await;
+}
+
+#[tokio::test]
+async fn compaction_over_ten_hosts_stores_about_five_quarters_of_the_data() {
+    let cluster = Cluster::new(10);
+    let len = 64 * 1024;
+    let records: Vec<_> = (0..STRIPE_BYTES / len)
+        .map(|seed| record(seed, len))
+        .collect();
+    for one in &records {
+        cluster.store(0, std::slice::from_ref(one)).await;
+    }
+    let data = u64::try_from(STRIPE_BYTES).unwrap();
+    assert!(cluster.stored_bytes() >= 3 * data);
+    cluster.compact_all(aged()).await;
+    let stored = cluster.stored_bytes();
+    // (8, 2) is 1.25. The rest, below 1/100, is the index and the headers of the files.
+    assert!(
+        stored * 100 >= data * 125 && stored * 100 < data * 126,
+        "{stored} bytes for {data} bytes of data"
+    );
+}
+
+/// Every request of a pass that changes another host fails in every way, one in each run.
+#[tokio::test]
+async fn no_step_of_a_pass_that_fails_loses_a_record() {
+    let faults = [
+        Fault::Refused,
+        Fault::AnswerLost,
+        Fault::CrashBefore,
+        Fault::CrashAfter,
+    ];
+    for nodes in [4, 5] {
+        for fault in faults {
+            for step in 0.. {
+                let mut cluster = Cluster::new(nodes);
+                let records = small_records(2);
+                for one in &records {
+                    cluster.store(0, std::slice::from_ref(one)).await;
+                }
+                cluster.network.lock().unwrap().fault = Some((step, fault));
+                let crashed = tokio::select! {
+                    biased;
+                    pass = cluster.compact(0, aged()) => { let _ = pass; false }
+                    () = cluster.crashed.notified() => true,
+                };
+                let all_steps_done = cluster.network.lock().unwrap().fault.take().is_some();
+                if crashed {
+                    cluster.reopen(0);
+                }
+                let when = format!("after {fault:?} of step {step} with {nodes} hosts");
+                cluster.assert_survives_any_loss(&records, &when).await;
+
+                // The others release only what is durable, whatever they see now.
+                for node in 1..nodes {
+                    cluster.compact(node, aged()).await;
+                }
+                let when = format!("{when} and a pass on the other hosts");
+                cluster.assert_survives_any_loss(&records, &when).await;
+
+                cluster.compact_all(aged()).await;
+                let [journal, shards, index, unfinished] = cluster.counts();
+                assert_eq!((journal, unfinished), (0, 0), "{when}");
+                // One stripe, of as many hosts as took a part, and nothing of the one that failed.
+                assert_eq!(index, 1 + PARITY, "{when}");
+                assert!(shards == nodes || shards == nodes - 1, "{shards} {when}");
+                cluster.assert_survives_any_loss(&records, &when).await;
+                if all_steps_done {
+                    assert!(
+                        step > nodes,
+                        "a pass has a request for each shard and index"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_host_without_space_does_not_stop_the_compaction() {
+    let cluster = Cluster::new(6);
+    let records = small_records(1);
+    cluster.store(0, &records).await;
+    cluster.network.lock().unwrap().full = Some(3);
+    cluster.compact_all(aged()).await;
+    assert_eq!(cluster.counts(), [0, 5, 1 + PARITY, 0]);
+    assert!(cluster.files(3, "shards").is_empty());
+}
+
+#[tokio::test]
+async fn copies_stay_while_there_are_too_few_hosts_for_a_stripe() {
+    let cluster = Cluster::new(4);
+    let records = small_records(1);
+    cluster.store(0, &records).await;
+    cluster.set_down(&[1]);
+    let pass = cluster.compact(0, aged()).await;
+    assert_eq!((pass.stripes, pass.released, pass.waiting), (0, 0, 1));
+    cluster.assert_readable(&records, "with three hosts").await;
+    assert_eq!(cluster.count("shards"), 0);
+
+    cluster.set_down(&[]);
+    cluster.compact_all(aged()).await;
+    assert_eq!(cluster.counts(), [0, 4, 1 + PARITY, 0]);
+}
+
+#[tokio::test]
+async fn copies_that_were_too_few_are_made_up_for() {
+    let cluster = Cluster::new(4);
+    let records = small_records(1);
+    cluster.set_down(&[1, 2, 3]);
+    assert_eq!(cluster.store(0, &records).await, 0);
+    cluster.set_down(&[]);
+    assert_eq!(cluster.compact(0, BootTime::now()).await.copied, PARITY);
+    assert_eq!(cluster.store(0, &records).await, PARITY);
+    assert_eq!(cluster.count("journal"), 1 + PARITY);
+    cluster
+        .assert_survives_any_loss(&records, "after the copies")
+        .await;
+}
+
+#[tokio::test]
+async fn a_holder_compacts_for_a_writer_that_is_gone_and_that_releases_when_it_returns() {
+    let cluster = Cluster::new(6);
+    let records = small_records(2);
+    cluster.store(0, &records).await;
+    cluster.set_down(&[0]);
+    cluster.compact_all(aged()).await;
+    assert_eq!(cluster.count("shards"), 0, "the writer can still return");
+
+    cluster.compact_all(after(POLICY.take_over_after_ms)).await;
+    assert_eq!(cluster.counts(), [1, 5, 1 + PARITY, 0]);
+    assert_eq!(cluster.files(0, "journal").len(), 1);
+
+    cluster.set_down(&[]);
+    cluster.compact_all(after(POLICY.take_over_after_ms)).await;
+    assert_eq!(cluster.counts(), [0, 5, 1 + PARITY, 0]);
+    cluster
+        .assert_survives_any_loss(&records, "after the takeover")
+        .await;
+}
+
+#[tokio::test]
+async fn a_store_that_opens_again_has_its_entries_and_stripes() {
+    let mut cluster = Cluster::new(5);
+    let striped = vec![record(0, RS_STRIPE_THRESHOLD)];
+    let small = small_records(1);
+    cluster.store(0, &striped).await;
+    cluster.store(0, &small).await;
+    let before = cluster.counts();
+    for node in 0..5 {
+        cluster.reopen(node);
+    }
+    cluster
+        .assert_survives_any_loss(&striped, "after a restart")
+        .await;
+    cluster
+        .assert_survives_any_loss(&small, "after a restart")
+        .await;
+    // Both are known, so neither is stored again.
+    assert_eq!(cluster.store(0, &striped).await, 4);
+    assert_eq!(cluster.store(0, &small).await, PARITY);
+    assert_eq!(cluster.counts(), before);
+}
+
+#[tokio::test]
+async fn a_damaged_shard_is_made_up_for_from_the_others() {
+    let cluster = Cluster::new(5);
+    let records = vec![record(0, RS_STRIPE_THRESHOLD)];
+    cluster.store(0, &records).await;
+    for node in [0, 1] {
+        let file = &cluster.files(node, "shards")[0];
+        let mut bytes = fs::read(file).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(file, bytes).unwrap();
+    }
+    cluster
+        .assert_readable(&records, "with two damaged shards")
+        .await;
+}
+
+#[tokio::test]
+async fn a_damaged_entry_does_not_stop_the_compaction_of_the_others() {
+    let cluster = Cluster::new(5);
+    let records = small_records(2);
+    cluster.store(0, &records[..1]).await;
+    let damaged = cluster.files(0, "journal").remove(0);
+    cluster.store(0, &records[1..]).await;
+    let mut bytes = fs::read(&damaged).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&damaged, bytes).unwrap();
+
+    let pass = cluster.compact(0, aged()).await;
+    assert_eq!((pass.stripes, pass.released, pass.damaged), (1, 1, 1));
+    cluster.compact_all(aged()).await;
+    assert_eq!(cluster.count("journal"), 1 + PARITY);
+    cluster
+        .assert_readable(&records, "with a damaged entry")
+        .await;
+}
+
+#[tokio::test]
+async fn a_host_takes_only_what_the_sender_can_say() {
+    let cluster = Cluster::new(5);
+    let records = vec![record(0, RS_STRIPE_THRESHOLD)];
+    cluster.store(0, &records).await;
+    let file = &cluster.files(1, "shards")[0];
+    let name = file.file_stem().unwrap().to_str().unwrap();
+    let stripe = Digest32(*blake3::Hash::from_hex(name).unwrap().as_bytes());
+    let data = vec![7; 8];
+    let put = |digest| WalRequest::PutShard {
+        stripe,
+        digest,
+        data: data.clone(),
+    };
+    let served = |from, request| cluster.stores[1].serve(host(from), request);
+    // Another host than the writer replaces or deletes a shard.
+    assert!(served(2, put(digest(&data))).is_err());
+    assert!(served(2, WalRequest::Abandon(stripe)).is_err());
+    // The data is not what the digest says.
+    assert!(served(0, put(digest(b"other"))).is_err());
+    cluster
+        .assert_survives_any_loss(&records, "after refused requests")
+        .await;
+}
+
+#[tokio::test]
+async fn an_empty_record_and_one_longer_than_a_stripe_are_refused() {
+    let cluster = Cluster::new(3);
+    for len in [0, STRIPE_BYTES + 1] {
+        let record = vec![1; len];
+        let stored = cluster.stores[0]
+            .store(&Seat(&cluster, 0), &[&record])
+            .await;
+        assert!(matches!(stored, Err(FabricError::InvalidState(_))), "{len}");
+    }
+    assert_eq!(cluster.counts(), [0; 4]);
+}
