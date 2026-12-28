@@ -20,7 +20,7 @@ use fabric_traits::{CasLeaseStore, FabricError};
 use tempfile::TempDir;
 
 /// Longer than any wake of a watcher takes, and only waited out by a test that fails.
-const PATIENCE: Duration = Duration::from_secs(60);
+const PATIENCE: Duration = Duration::from_mins(1);
 
 fn open(dir: &TempDir) -> LocalCasLeaseStore {
     LocalCasLeaseStore::open(dir.path().join("store"), LeaseTimingPolicy::default()).unwrap()
