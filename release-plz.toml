@@ -14,6 +14,8 @@ git_tag_enable = true
 git_release_enable = true
 # `.github/workflows/release-assets.yml` publishes the draft once every file is attached.
 git_release_draft = true
+# The crates cascade is built from, so that its release notes list their changes and not only those in its own directory. `scripts/check-release-changelog.py` fails CI when this list falls behind the manifests.
+changelog_include = ["cascade-announce-wire", "cascade-backend-composite", "cascade-backend-gdrive", "cascade-backend-local", "cascade-backend-p2p", "cascade-backend-s3", "cascade-capabilities", "cascade-config", "cascade-engine", "cascade-exec", "cascade-expr", "cascade-membership", "cascade-node-config", "cascade-peer-store", "cascade-presenter-fileprovider", "cascade-presenter-fuse", "cascade-presenter-nfs", "cascade-presenter-projfs", "cascade-presenter-webdav", "cascade-private-fs", "cascade-replica", "cascade-web-api"]
 # All workspace crates share the same version.
 version_group = "workspace"
 # Pin the tag name. release-plz defaults to a bare `v{version}` tag when only a
