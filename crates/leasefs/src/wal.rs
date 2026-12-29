@@ -420,6 +420,8 @@ pub struct WalStore {
     contents: Mutex<Contents>,
     /// Held during a pass, so that no two code the same entries or repair the same stripe.
     compacting: AsyncMutex<()>,
+    /// The hosts that did not take what they were last asked to. They are asked first, so that nothing goes to the others if a stripe fails for want of them.
+    refusing: Mutex<BTreeSet<HostId>>,
     /// The hosts that did not answer the last repair, with when that was first so.
     away_since: Mutex<BTreeMap<HostId, BootTime>>,
 }
@@ -456,6 +458,7 @@ impl WalStore {
             policy,
             contents: Mutex::new(contents),
             compacting: AsyncMutex::default(),
+            refusing: Mutex::default(),
             away_since: Mutex::default(),
         })
     }
@@ -832,7 +835,11 @@ impl WalStore {
             replaces: replaces.to_vec(),
         };
         let stripe = index.id()?;
-        let order = ranked(stripe, candidates);
+        let mut order = ranked(stripe, candidates);
+        {
+            let refusing = self.refusing()?;
+            order.sort_by_key(|host| !refusing.contains(host));
+        }
         self.keep(UNFINISHED, stripe, &encode(&order)?)?;
         let mut asked = Vec::new();
         let placed = self
@@ -848,6 +855,17 @@ impl WalStore {
         self.contents()?.unfinished.insert(stripe, strays.clone());
         self.clean_up_one(peers, &strays, stripe).await?;
         candidates.retain(|host| !asked.contains(&(*host, false)));
+        {
+            // In the order of the answers, since a host can take its shard and then refuse the index.
+            let mut refusing = self.refusing()?;
+            for (host, took) in &asked {
+                if *took {
+                    refusing.remove(host);
+                } else {
+                    refusing.insert(*host);
+                }
+            }
+        }
         Ok(placed?.then_some(hosts.len()))
     }
 
@@ -867,7 +885,7 @@ impl WalStore {
             let digest = hash(&data);
             self.keep_shard(self.host, stripe, digest, data)?;
         }
-        for data in shards {
+        while let Some(data) = shards.next() {
             let request = WalRequest::PutShard {
                 stripe,
                 digest: hash(&data),
@@ -875,7 +893,9 @@ impl WalStore {
                 writer: self.host,
             };
             loop {
-                let Some(host) = candidates.next() else {
+                // One for this shard and one for each after it, or those that take theirs do so for nothing.
+                let are_enough = candidates.len() > shards.len();
+                let Some(host) = candidates.next().filter(|_| are_enough) else {
                     return Ok(false);
                 };
                 let answer = peers.call(*host, request.clone()).await;
@@ -1033,6 +1053,12 @@ impl WalStore {
             shards: bytes_in(SHARDS)?,
             index: bytes_in(INDEX)?,
         })
+    }
+
+    fn refusing(&self) -> FabricResult<MutexGuard<'_, BTreeSet<HostId>>> {
+        self.refusing
+            .lock()
+            .map_err(|_| FabricError::Transport("lock poisoned".into()))
     }
 
     fn contents(&self) -> FabricResult<MutexGuard<'_, Contents>> {

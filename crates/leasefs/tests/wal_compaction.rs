@@ -50,6 +50,8 @@ struct Network {
     down: BTreeSet<usize>,
     /// Refuses every shard.
     full: Option<usize>,
+    /// The hosts that a shard was sent to, whether they took it or not.
+    sent: Vec<usize>,
     /// Which of the requests that change something fails, counted from now.
     fault: Option<(usize, Fault)>,
 }
@@ -117,8 +119,11 @@ impl WalPeers for Seat<'_> {
             if network.down.contains(&node) || network.down.contains(from) {
                 return Err(FabricError::Transport("down".into()));
             }
-            if network.full == Some(node) && matches!(request, WalRequest::PutShard { .. }) {
-                return Err(FabricError::Transport("no space".into()));
+            if matches!(request, WalRequest::PutShard { .. }) {
+                network.sent.push(node);
+                if network.full == Some(node) {
+                    return Err(FabricError::Transport("no space".into()));
+                }
             }
             match network.fault {
                 Some((0, fault)) if changes => {
@@ -165,6 +170,11 @@ impl Cluster {
 
     fn reopen(&mut self, node: usize) {
         self.stores[node] = WalStore::open(&self.dirs[node], host(node), POLICY).unwrap();
+    }
+
+    /// The hosts that a shard was sent to since the last call.
+    fn take_sent(&self) -> Vec<usize> {
+        std::mem::take(&mut self.network.lock().unwrap().sent)
     }
 
     fn set_down(&self, nodes: &[usize]) {
@@ -443,6 +453,28 @@ async fn a_host_without_space_does_not_stop_the_compaction() {
 }
 
 #[tokio::test]
+async fn a_pass_with_too_few_hosts_offers_a_shard_only_to_the_one_that_refused_before() {
+    let cluster = Cluster::new(4);
+    let records = small_records(1);
+    cluster.store(0, &records).await;
+    cluster.network.lock().unwrap().full = Some(3);
+    cluster.compact(0, aged()).await;
+    cluster.take_sent();
+    // Each pass ranks the hosts in another order.
+    for _ in 0..8 {
+        let pass = cluster.compact(0, aged()).await;
+        assert_eq!((pass.stripes, pass.waiting), (0, 1));
+        assert_eq!(cluster.take_sent(), [3]);
+    }
+
+    cluster.network.lock().unwrap().full = None;
+    assert_eq!(cluster.compact(0, aged()).await.stripes, 1);
+    cluster
+        .assert_survives_any_loss(&records, "once it takes shards again")
+        .await;
+}
+
+#[tokio::test]
 async fn copies_stay_while_there_are_too_few_hosts_for_a_stripe() {
     let cluster = Cluster::new(4);
     let records = small_records(1);
@@ -708,6 +740,34 @@ async fn a_shard_that_its_host_does_not_take_back_goes_to_other_hosts() {
     cluster
         .assert_survives_any_loss(&records, "after the repair")
         .await;
+}
+
+#[tokio::test]
+async fn a_repair_offers_a_host_that_refuses_one_shard_for_each_pass() {
+    let cluster = Cluster::new(4);
+    let records: Vec<_> = (0..3)
+        .map(|seed| record(seed, RS_STRIPE_THRESHOLD))
+        .collect();
+    for record in &records {
+        cluster.store(0, std::slice::from_ref(record)).await;
+    }
+    for shard in cluster.files(3, "shards") {
+        fs::remove_file(shard).unwrap();
+    }
+    cluster.network.lock().unwrap().full = Some(3);
+    cluster.take_sent();
+    for _ in 0..2 {
+        let pass = cluster.repair(0, Look::Presence, BootTime::now()).await;
+        assert_eq!((pass.restored, pass.waiting), (0, 3));
+        assert_eq!(cluster.take_sent(), [3]);
+    }
+    cluster
+        .assert_readable(&records, "while a host refuses")
+        .await;
+
+    cluster.network.lock().unwrap().full = None;
+    let pass = cluster.repair(0, Look::Presence, BootTime::now()).await;
+    assert_eq!((pass.restored, pass.waiting), (3, 0));
 }
 
 #[tokio::test]
