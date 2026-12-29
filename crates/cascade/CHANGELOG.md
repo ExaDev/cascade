@@ -7,6 +7,307 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7](https://github.com/ExaDev/cascade/compare/cascade-v0.2.6...cascade-v0.2.7) - 2026-12-29
+
+### Added
+
+- place a file no target has room for by ranges of its blocks
+- infer replication zones from LAN discovery
+- require copies in more than one zone with min_zones
+- *(capabilities)* folder.replication.watch, folder.changes and sync.progress subscriptions
+- *(backend-composite)* report the authority's content digest
+- *(engine)* add a conditional delete to the backend trait
+- *(placement)* keep zones, settled files and last figures under weighted placement
+- *(p2p)* exchange storage budgets between peers and weigh placement by them
+- *(engine)* commit a plain write against the version its client was served
+- *(backend-composite)* name paths by native id
+- *(backend-composite)* place files on several backends by policy
+- *(peer-store)* let an application embed the store under its own rules
+- store encrypted content with peers and publish files by hash
+- *(backend-p2p)* share over relayed and hole-punched sessions
+- *(capabilities)* link peers to a group and import its records
+- *(capabilities)* add share.restrict and share.unrestrict
+- *(capabilities)* answer node.identity and call the registry from the TUI and the browser node
+- *(contracts)* emit the PWA's capability types from the registry
+- *(wasm)* the worker answers capabilities from the registry's contracts
+- *(cascade)* run adoptions as the adopt.run capability
+- *(cascade)* the daemon offers one capability registry to its HTTP API and its peers
+- *(capabilities)* serve the registry to peers as the device the handshake named
+- *(capabilities)* session.describe, peer.list and config.push
+- *(capabilities)* terminal and process sessions as stream capabilities
+- *(capabilities)* file.read, file.write and file.archive as content capabilities
+- *(capabilities)* daemon.stop, daemon.restart, backend.add and backend.remove
+- *(capabilities)* file.mkdir, file.move and file.remove
+- *(capabilities)* folder reads as capabilities
+- *(capabilities)* config.show and config.validate as capabilities
+- *(capabilities)* replicas as capabilities
+- *(capabilities)* share and token management as capabilities
+- *(capabilities)* confer and withdraw grants as capabilities
+- *(web-api)* serve the capability registry beside the hand-written routes
+- *(capabilities)* a verified owner has the authority of the node
+- *(capabilities)* lifecycle policies as capabilities
+- *(capabilities)* list grants, tokens and the audit log as capabilities
+- *(capabilities)* pin and cache as capabilities, and derive their commands
+- *(capabilities)* authorise by the node's grants and audit before the effect
+- *(capabilities)* declare the first reads once and derive their commands
+- *(exec)* make session kill and teardown race-free for the data plane
+- *(exec)* add crates/exec — PTY and process capability provider
+- *(leasefs)* store chunks, trees, fsync epochs and swap for fabric
+- *(membership)* end a peer's access with its removal from a wire-mesh group
+- *(replica)* sync a directory with a shared folder, forking conflicts
+- *(replica)* add a bounded, debounced change source for a directory tree
+- *(web-api)* serve the registry to agents at /mcp
+- *(web-api)* serve a folder's verified replication status
+- *(p2p)* exchange block holdings between peers
+- *(web-api)* serve a path's block holdings
+- *(engine)* carry each listed file's size in DirEntry
+- *(engine)* compile vfs/engine/changefeed under the portable feature
+- *(engine)* mount backends uniformly under a neutral VFS root
+- *(auth)* PWA authentication via pairing code, shared secret, and device code
+- *(web-api)* add daemon HTTP JSON API for the v1 PWA
+
+### Fixed
+
+- *(composite)* bound the list of under-replicated files
+- *(backend-composite)* pass the data authority on to the children
+- *(cascade)* keep an entry called root apart from the backend's root
+- *(backend-composite)* handle a moved entry when collecting the files to place
+- *(presenter-webdav)* store a PUT body without holding it in memory
+- *(backend-composite)* ask each child for a directory by its own id
+- *(composite)* refuse a stale fenced commit before the authority takes it
+- *(composite)* write durability copies under the commit's fence
+- *(backend-composite)* count only verified copies and pass over stalled targets
+- *(composite)* report the other children's changes when a store child cannot answer
+- *(composite)* place every file when one of them fails
+- *(composite)* write a file under a directory at its full path
+- *(backend-composite)* join an upload's directory and name with a slash
+- *(backend-composite)* report absent paths as not found and close every child
+- *(web-api)* create a file atomically when the write says it must not exist
+- *(adopt)* store a file that changed again beside its earlier variant
+- *(adopt)* store nothing for a file that changes during its upload
+- allow large uploads time to finish, and fail a file alone
+- *(capabilities)* name the file when its local source cannot be opened
+- *(capabilities)* fail only the file whose upload body ends early
+- *(capabilities)* wait for an unreachable server during adoption
+- *(cascade)* count a PID file only while its daemon holds the lock
+- *(cascade)* answer uploads in flight before closing the backends on stop
+- *(capabilities)* compare the capability reference without its line endings
+- *(exec)* a pseudo-terminal session's exit no longer waits for end of file
+- *(capabilities)* pin.list needs status:read, and check every name
+- *(capabilities)* declare no content on the reads
+- *(exec)* report a process's exit after all of its output
+- *(exec)* de-flake the Windows process-event tests
+- *(exec)* use cmd on Windows in the PTY spawn test
+- *(docs)* resolve two broken intra-doc links
+- *(web-api)* stop declaring the removed error schema module
+- *(web-api)* serve the registry under the configured allowed hosts
+- *(web-api)* list only a session's own tokens unless it is an owner
+- *(engine)* record who approved each owner session and audit the logins
+- *(web-api)* refuse requests naming a foreign host and narrow CORS origins
+- *(web-api)* rate-limit the logins and take only JSON bodies
+- *(web-api)* hold grant and share creation to the delegation subset rule
+- *(web-api)* check the exec ticket first and refuse it once its chain is revoked
+- *(engine)* store the shared secret only as a hash
+- *(web-api)* re-check the token grant when an exec ticket is redeemed
+- *(web-api)* issue an owner session only on proof of control of the node
+- *(web-api)* take a P2P backend's folder id from its registered id
+- keep a plain write over a version its client never read on every presenter
+- *(web-api)* serve every mounted backend through the file routes
+- *(engine)* register each mounted backend under its configured type
+- *(web-api)* check If-Match in the same step as the write
+- *(webdav)* keep the 10 MiB PUT body limit
+- *(webdav)* reject a PUT whose body cannot be read whole
+
+### Other
+
+- update Cargo.toml dependencies
+- release v0.2.6 [skip ci]
+- release v0.2.5 [skip ci]
+- release v0.2.4 [skip ci]
+- release v0.2.3 [skip ci]
+- release v0.2.2 [skip ci]
+- release v0.2.1 [skip ci]
+- release v0.2.0 [skip ci]
+- release v0.1.199 [skip ci]
+- move the peer transport into cascade-backend-p2p
+- check that every crate forbids unsafe code and holds only Rust
+- release v0.1.198 [skip ci]
+- release v0.1.197 [skip ci]
+- release v0.1.196 [skip ci]
+- release v0.1.195 [skip ci]
+- release v0.1.194 [skip ci]
+- release v0.1.193 [skip ci]
+- release v0.1.192 [skip ci]
+- release v0.1.191 [skip ci]
+- release v0.1.190 [skip ci]
+- release v0.1.189 [skip ci]
+- *(backend-composite)* merge child change feeds in linear time
+- release v0.1.188 [skip ci]
+- release v0.1.187 [skip ci]
+- *(backend-composite)* do not let a placement pass stall the requests beside it
+- release v0.1.186 [skip ci]
+- keep a request's cost from growing with the size of the store
+- release v0.1.185 [skip ci]
+- release v0.1.184 [skip ci]
+- release v0.1.183 [skip ci]
+- release v0.1.182 [skip ci]
+- release v0.1.181 [skip ci]
+- release v0.1.180 [skip ci]
+- release v0.1.179 [skip ci]
+- release v0.1.178 [skip ci]
+- release v0.1.177 [skip ci]
+- release v0.1.176 [skip ci]
+- release v0.1.175 [skip ci]
+- release v0.1.174 [skip ci]
+- release v0.1.173 [skip ci]
+- release v0.1.172 [skip ci]
+- release v0.1.171 [skip ci]
+- release v0.1.170 [skip ci]
+- release v0.1.169 [skip ci]
+- release v0.1.168 [skip ci]
+- release v0.1.167 [skip ci]
+- release v0.1.166 [skip ci]
+- release v0.1.165 [skip ci]
+- *(placement)* format the budget test holder
+- *(placement)* keep a node figure across one unreadable disk pass
+- release v0.1.164 [skip ci]
+- release v0.1.163 [skip ci]
+- *(composite)* cover how measured budgets become placement weights
+- *(p2p)* cover the budget frames, the weight banding and the exchange
+- *(engine)* placement copies follow each target's budget
+- release v0.1.162 [skip ci]
+- format the volume-class and stale-writer tests
+- pin the disabled volume class and same-node stale-writer refusal
+- release v0.1.161 [skip ci]
+- release v0.1.160 [skip ci]
+- release v0.1.159 [skip ci]
+- release v0.1.158 [skip ci]
+- release v0.1.157 [skip ci]
+- release v0.1.156 [skip ci]
+- release v0.1.155 [skip ci]
+- release v0.1.154 [skip ci]
+- run the scaled composite scenario once, in a release build
+- *(backend-composite)* format and satisfy clippy on the close and not-found paths
+- *(backend-composite)* a malformed policy tree fails the resolve
+- *(backend-composite)* a replica arriving in a later poll is not reported
+- rustfmt
+- satisfy clippy and rustfmt
+- *(web-api)* race writes that must create a file
+- *(adopt)* store every later variant and name every failure
+- depend on the crates of this repository by path alone
+- *(capabilities)* kill a program only once it has started
+- *(capabilities)* apply rustfmt to the upload body
+- *(capabilities)* give every test runtime a retention that outlasts it
+- *(capabilities)* keep operation records for the whole conformance run
+- *(capabilities)* hold changes to the same answers on every surface
+- *(web-api)* open terminals through the terminal.open stream
+- *(web-api)* serve file content through the content capabilities only
+- *(cascade)* keep the source files under the length cap and link the docs
+- *(cascade)* follow the exec crate's released version
+- generate the capability reference and check the contract against the router
+- move the node's config.toml into its own crate
+- depend on Herald's release tag through one workspace entry
+- *(exec)* print with cmd's echo on Windows
+- release v0.1.153 [skip ci]
+- release v0.1.152 [skip ci]
+- release v0.1.151 [skip ci]
+- release v0.1.150 [skip ci]
+- release v0.1.149 [skip ci]
+- release v0.1.148 [skip ci]
+- release v0.1.147 [skip ci]
+- release v0.1.146 [skip ci]
+- release v0.1.145 [skip ci]
+- release v0.1.144 [skip ci]
+- release v0.1.143 [skip ci]
+- release v0.1.142 [skip ci]
+- release v0.1.141 [skip ci]
+- release v0.1.140 [skip ci]
+- release v0.1.139 [skip ci]
+- release v0.1.138 [skip ci]
+- release v0.1.137 [skip ci]
+- release v0.1.136 [skip ci]
+- release v0.1.135 [skip ci]
+- release v0.1.134 [skip ci]
+- release v0.1.133 [skip ci]
+- release v0.1.132 [skip ci]
+- release v0.1.131 [skip ci]
+- release v0.1.130 [skip ci]
+- release v0.1.129 [skip ci]
+- release v0.1.128 [skip ci]
+- release v0.1.127 [skip ci]
+- release v0.1.126 [skip ci]
+- release v0.1.125 [skip ci]
+- release v0.1.124 [skip ci]
+- release v0.1.123 [skip ci]
+- release v0.1.122 [skip ci]
+- release v0.1.121 [skip ci]
+- *(web-api)* drop the error schema nothing parses
+- *(web-api)* drop the REST management routes the registry replaced
+- *(web-api)* read route paths without slicing strings
+- *(web-api)* do not link a private item from public documentation
+- *(web-api)* classify every route and scan every source for registrations
+- *(web-api)* drop an unused closure parameter
+- *(web-api)* refuse any route outside the logins that answers without a session
+- format the plain-write changes and import the moved commit types in policy tests
+- Android SAF create/delete/rename, write-back error surfacing, and a single-use exec-websocket ticket ([#35](https://github.com/ExaDev/cascade/pull/35))
+- Fill the read-only UI gaps: web/mobile/CLI writes, exec, TUI ([#33](https://github.com/ExaDev/cascade/pull/33))
+- bump tower-http from 0.6.11 to 0.7.0 ([#27](https://github.com/ExaDev/cascade/pull/27))
+- release v0.1.120 [skip ci]
+- release v0.1.119 [skip ci]
+- release v0.1.118 [skip ci]
+- *(web-api)* cover route handler error/validation/auth paths
+- release v0.1.117 [skip ci]
+- release v0.1.116 [skip ci]
+- release v0.1.115 [skip ci]
+- release v0.1.114 [skip ci]
+- release v0.1.113 [skip ci]
+- release v0.1.112 [skip ci]
+- release v0.1.111 [skip ci]
+- release v0.1.110 [skip ci]
+- release v0.1.109 [skip ci]
+- release v0.1.108 [skip ci]
+- release v0.1.107 [skip ci]
+- release v0.1.106 [skip ci]
+- release v0.1.105 [skip ci]
+- release v0.1.104 [skip ci]
+- release v0.1.103 [skip ci]
+- release v0.1.102 [skip ci]
+- release v0.1.101 [skip ci]
+- release v0.1.100 [skip ci]
+- release v0.1.99 [skip ci]
+- release v0.1.98 [skip ci]
+- release v0.1.97 [skip ci]
+- release v0.1.96 [skip ci]
+- release v0.1.95 [skip ci]
+- release v0.1.94 [skip ci]
+- release v0.1.93 [skip ci]
+- release v0.1.92 [skip ci]
+- release v0.1.91 [skip ci]
+- release v0.1.90 [skip ci]
+- release v0.1.89 [skip ci]
+- release v0.1.88 [skip ci]
+- release v0.1.87 [skip ci]
+- release v0.1.86 [skip ci]
+- release v0.1.85 [skip ci]
+- release v0.1.84 [skip ci]
+- release v0.1.83 [skip ci]
+- release v0.1.82 [skip ci]
+- release v0.1.81 [skip ci]
+- *(engine)* port engine/cache/sync to portable traits for WASM
+- integrate max-file-length branch into main
+- *(presenters)* update all presenters to portable Backend trait signatures
+- release v0.1.79 [skip ci]
+- release v0.1.78 [skip ci]
+- release v0.1.77 [skip ci]
+- release v0.1.76 [skip ci]
+- release v0.1.75 [skip ci]
+- release v0.1.74 [skip ci]
+- release v0.1.73 [skip ci]
+- release v0.1.72 [skip ci]
+- release v0.1.71 [skip ci]
+- release v0.1.70 [skip ci]
+- *(web-api)* apply cargo fmt to web-api crate
+
 ## [0.2.6](https://github.com/ExaDev/cascade/compare/cascade-v0.2.5...cascade-v0.2.6) - 2026-12-29
 
 ### Added
