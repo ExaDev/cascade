@@ -3,24 +3,27 @@
 #
 # With $TAG set, the run is the $TRY-th that builds the assets of that release, and this starts the next one, which builds only what the release still lacks. It does so even if other jobs failed too, since the release stays unpublished until it is complete. A release that is published and no longer the newest is left alone.
 #
-# Otherwise the run is of CI, and its failed jobs are run again, but only when nothing else failed in it, since it could not pass. A run of a pull request must also be the newest of its branch.
+# Otherwise the run is of CI, and its failed jobs are run again, but only when nothing else failed in it, since it could not pass. A run of a pull request must also be the newest of its branch. Checks from an older main push can be left alone once a newer main push has passed them all.
 set -euo pipefail
 : "${REPO:?}" "${RUN_ID:?}" "${ATTEMPT:?}"
 
 # Bounds the loop. GitHub keeps a job queued for between minutes and hours before it gives up on it.
 readonly MAX_ATTEMPTS=20
 
-jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .id')
+jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | [.id, .name] | @tsv')
 unplaced=0
 other=0
-for job in $jobs; do
+unplaced_names=()
+while IFS=$'\t' read -r job name; do
+  [ -n "$job" ] || continue
   annotations=$(gh api "repos/$REPO/check-runs/$job/annotations" --jq '[.[] | select(.message | contains("was not acquired by Runner"))] | length')
   if [ "$annotations" -gt 0 ]; then
     unplaced=$((unplaced + 1))
+    unplaced_names+=("$name")
   else
     other=$((other + 1))
   fi
-done
+done <<<"$jobs"
 if [ "$unplaced" -eq 0 ]; then
   echo "No job was left without a runner."
   exit 0
@@ -47,13 +50,54 @@ if [ "$other" -gt 0 ]; then
   echo "$other jobs failed for another reason; leaving the run alone."
   exit 0
 fi
-read -r workflow branch < <(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '"\(.workflow_id) \(.head_branch)"')
+run=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '[.workflow_id, .head_branch, .event, .head_sha, .created_at] | @tsv')
+IFS=$'\t' read -r workflow branch event commit created <<<"$run"
+
+superseding_run() {
+  local name needed candidates candidate sha passed missing relation
+  local LC_ALL=C
+  export LC_ALL
+
+  # Release and Pages jobs (including their prerequisites) can have work specific to this run.
+  for name in "${unplaced_names[@]}"; do
+    case "$name" in
+      'Release'|"Start the release's asset builds"|'Check ('*|'Test ('*|'Composite scaled scenario'|\
+      'Detect changed paths'|'PWA build'|'Deploy to GitHub Pages') return 1 ;;
+    esac
+  done
+
+  needed=$(printf '%s\n' "${unplaced_names[@]}" | sort -u)
+  candidates=$(gh api --paginate -X GET "repos/$REPO/actions/workflows/$workflow/runs" \
+    -f branch=main -f event=push -f created=">$created" -F per_page=100 \
+    --jq '.workflow_runs[] | [.id, .head_sha] | @tsv') || return 2
+
+  while IFS=$'\t' read -r candidate sha; do
+    [ -n "$candidate" ] && [ "$sha" != "$commit" ] || continue
+    passed=$(gh api --paginate "repos/$REPO/actions/runs/$candidate/jobs?per_page=100" \
+      --jq '.jobs[] | select(.conclusion == "success") | .name') || return 2
+    missing=$(comm -23 - <(sort -u <<<"$passed") <<<"$needed") || return 2
+    [ -z "$missing" ] || continue
+    relation=$(gh api "repos/$REPO/compare/$commit...$sha?per_page=1" --jq .status) || return 2
+    [ "$relation" = ahead ] || continue
+    echo "$candidate"
+    return 0
+  done <<<"$candidates"
+  return 1
+}
+
 # The runs of a pull request share a concurrency group, where running a superseded one again would cancel the newer. Each run of main has its own.
 if [ "$branch" != main ]; then
   latest=$(gh api -X GET "repos/$REPO/actions/workflows/$workflow/runs" -f branch="$branch" -F per_page=1 --jq '.workflow_runs[0].id')
   if [ "$latest" != "$RUN_ID" ]; then
     echo "A newer run exists for $branch; leaving this one alone."
     exit 0
+  fi
+elif [ "$event" = push ]; then
+  if replacement=$(superseding_run); then
+    echo "Main run $replacement passed every unplaced check of run $RUN_ID; leaving this one alone."
+    exit 0
+  elif [ "$?" -eq 2 ]; then
+    echo "::warning::Could not verify newer main checks; using the normal retry policy."
   fi
 fi
 if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
