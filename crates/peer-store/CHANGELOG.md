@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.6](https://github.com/ExaDev/cascade/compare/cascade-peer-store-v0.2.5...cascade-peer-store-v0.2.6) - 2026-12-29
+
+### Added
+
+- *(peer-store)* let an application embed the store under its own rules
+- store encrypted content with peers and publish files by hash
+
+### Other
+
+- release v0.2.5 [skip ci]
+- release v0.2.4 [skip ci]
+- release v0.2.3 [skip ci]
+- release v0.2.2 [skip ci]
+- release v0.2.1 [skip ci]
+- release v0.2.0 [skip ci]
+
 ## [0.2.5](https://github.com/ExaDev/cascade/compare/cascade-peer-store-v0.2.4...cascade-peer-store-v0.2.5) - 2026-12-27
 
 ### Added
