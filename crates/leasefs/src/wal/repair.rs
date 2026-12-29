@@ -115,7 +115,9 @@ impl WalStore {
                 continue;
             };
             if !is_away {
-                let restored = self.restore(peers, *stripe, index, &data, &states).await?;
+                let restored = self
+                    .restore(peers, &mut answering, *stripe, index, &data, &states)
+                    .await?;
                 done.restored = done.restored.saturating_add(restored);
                 if good.saturating_add(restored) == states.len() {
                     continue;
@@ -220,10 +222,11 @@ impl WalStore {
         stripes.into_iter().filter(is_whole).collect()
     }
 
-    /// Put the lost shards of a stripe of `data` back on their hosts. Returns how many hosts took theirs.
+    /// Put the lost shards of a stripe of `data` back on their hosts, if they are among `answering`. Returns how many hosts took theirs, and removes those that did not from `answering`.
     async fn restore(
         &self,
         peers: &dyn WalPeers,
+        answering: &mut Vec<HostId>,
         stripe: Digest32,
         index: &Index,
         data: &[u8],
@@ -240,6 +243,8 @@ impl WalStore {
             let took = if *host == self.host {
                 self.keep_shard(of.writer, stripe, digest, shard)?;
                 true
+            } else if !answering.contains(host) {
+                false
             } else {
                 let request = WalRequest::PutShard {
                     stripe,
@@ -247,7 +252,11 @@ impl WalStore {
                     data: shard,
                     writer: of.writer,
                 };
-                matches!(peers.call(*host, request).await, Ok(WalAnswer::Done))
+                let took = matches!(peers.call(*host, request).await, Ok(WalAnswer::Done));
+                if !took {
+                    answering.retain(|other| other != host);
+                }
+                took
             };
             restored = restored.saturating_add(usize::from(took));
         }
