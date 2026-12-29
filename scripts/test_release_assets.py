@@ -224,12 +224,23 @@ class Workflows(unittest.TestCase):
 GH_RUNS = """#!/bin/sh
 case "$*" in
   *rerun-failed-jobs*|"workflow run"*) echo "$*" >> "$CALLS" ;;
-  */attempts/*) printf '%s\\n' $FAILED ;;
+  */attempts/*) for id in $FAILED; do
+    case "$*" in *'| .id') printf '%s\\n' "$id"; continue ;; esac
+    case "$id" in
+      1) name='NFSv4 mount (macos-26)' ;;
+      2) name='NFSv4 mount (macos-15)' ;;
+      3) name="Start the release's asset builds" ;;
+    esac
+    printf '%s\\t%s\\n' "$id" "$name"
+  done ;;
   */annotations*) id=${2%/annotations}; id=${id##*/}; case " $UNPLACED " in *" $id "*) echo 1 ;; *) echo 0 ;; esac ;;
   */releases/latest*) echo "$NEWEST" ;;
   */releases\\?*) printf '%s\\n' $PUBLISHED ;;
+  *event=push*) printf '%s' "$NEWER_RUNS" ;;
+  */runs/6/jobs*) printf '%s\\n' "$PASSED" ;;
+  */compare/*) echo "$COMPARISON" ;;
   */workflows/*) echo "$LATEST" ;;
-  *) echo 7 "$BRANCH" ;;
+  *) printf '7\\t%s\\t%s\\told\\t2026-01-01T00:00:00Z\\n' "$BRANCH" "$EVENT" ;;
 esac
 """
 RERUN = "api -X POST repos/example/cascade/actions/runs/5/rerun-failed-jobs\n"
@@ -251,6 +262,10 @@ class Retry(unittest.TestCase):
                 "ATTEMPT": "1",
                 "LATEST": "5",
                 "BRANCH": "topic",
+                "EVENT": "push",
+                "NEWER_RUNS": "",
+                "PASSED": "",
+                "COMPARISON": "ahead",
                 "FAILED": failed,
                 "UNPLACED": unplaced,
                 "NEWEST": "cascade-v1.0.0",
@@ -263,8 +278,25 @@ class Retry(unittest.TestCase):
     def test_unplaced_jobs_of_ci_run_again(self) -> None:
         self.assertEqual(self.requests("1 2", "1 2"), (0, RERUN))
 
-    def test_unplaced_jobs_of_a_superseded_run_of_main_run_again(self) -> None:
-        self.assertEqual(self.requests("1", "1", BRANCH="main", LATEST="6"), (0, RERUN))
+    def test_newer_main_checks_can_supersede_unplaced_checks(self) -> None:
+        macos_26 = "NFSv4 mount (macos-26)"
+        macos_15 = "NFSv4 mount (macos-15)"
+        settings = {"BRANCH": "main", "NEWER_RUNS": "6\tnew\n"}
+        self.assertEqual(self.requests("1 2", "1 2", PASSED=f"{macos_26}\n{macos_15}", **settings), (0, ""))
+
+    def test_main_retries_when_a_newer_run_cannot_replace_it(self) -> None:
+        macos_26 = "NFSv4 mount (macos-26)"
+        settings = {"BRANCH": "main", "NEWER_RUNS": "6\tnew\n", "PASSED": macos_26}
+        for reason, jobs, overrides in (
+            ("no newer run", "1", {"NEWER_RUNS": ""}),
+            ("one matrix entry missing", "1 2", {}),
+            ("a different commit history", "1", {"COMPARISON": "diverged"}),
+            ("the same commit", "1", {"COMPARISON": "identical"}),
+            ("an explicit dispatch", "1", {"EVENT": "workflow_dispatch"}),
+            ("the release dispatch", "3", {"PASSED": "Start the release's asset builds"}),
+        ):
+            with self.subTest(reason):
+                self.assertEqual(self.requests(jobs, jobs, **(settings | overrides)), (0, RERUN))
 
     def test_ci_is_left_alone(self) -> None:
         for reason, arguments, settings in (
