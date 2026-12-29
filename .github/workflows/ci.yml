@@ -218,8 +218,6 @@ jobs:
         run: python3 scripts/check-crate-sources.py
       - name: Test the release scripts
         run: python3 scripts/test_release_assets.py
-      - name: Check the release notes cover every crate that ships
-        run: python3 scripts/check-release-changelog.py
       - name: Check no push can leave a release without its files
         run: python3 scripts/check-release-workflows.py
       - name: Test the check for the names of machines
@@ -1222,6 +1220,17 @@ jobs:
           fi
 
           exit $RC
+      # release-plz writes notes only from commits under crates/cascade, and most of what ships lives in other crates, so GitHub's list of merged pull requests replaces them. `changelog_include` does not do this: the other crates have no tags, so it lists their whole history.
+      - name: Write the release notes from the merged pull requests
+        if: steps.release.outputs.released == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          PREVIOUS=$(git ls-remote --tags --refs --sort=-v:refname origin 'cascade-v*' | sed 's#.*refs/tags/##' | grep -vxF "$TAG" | sed -n 1p)
+          gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" -f previous_tag_name="$PREVIOUS" --jq .body > "$RUNNER_TEMP/notes.md"
+          gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
       - name: sccache stats
         run: sccache --show-stats
       - name: Save sccache
