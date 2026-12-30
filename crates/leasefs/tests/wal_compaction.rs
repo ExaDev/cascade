@@ -52,6 +52,9 @@ struct Network {
     full: Option<usize>,
     /// The hosts that a shard was sent to, whether they took it or not.
     sent: Vec<usize>,
+    metered: BTreeSet<usize>,
+    /// The hosts that a shard was read from over the network.
+    read: Vec<usize>,
     /// Which of the requests that change something fails, counted from now.
     fault: Option<(usize, Fault)>,
 }
@@ -103,6 +106,11 @@ impl WalPeers for Seat<'_> {
             .collect()
     }
 
+    async fn is_metered(&self, other: HostId) -> bool {
+        let network = self.0.network.lock().unwrap();
+        network.metered.iter().any(|node| host(*node) == other)
+    }
+
     async fn call(&self, to: HostId, request: WalRequest) -> FabricResult<WalAnswer> {
         let Self(cluster, from) = self;
         let node = (0..cluster.stores.len()).find(|node| host(*node) == to);
@@ -118,6 +126,9 @@ impl WalPeers for Seat<'_> {
             let mut network = cluster.network.lock().unwrap();
             if network.down.contains(&node) || network.down.contains(from) {
                 return Err(FabricError::Transport("down".into()));
+            }
+            if matches!(request, WalRequest::ReadShard { .. }) {
+                network.read.push(node);
             }
             if matches!(request, WalRequest::PutShard { .. }) {
                 network.sent.push(node);
@@ -643,6 +654,37 @@ async fn stripes_without_a_fault_are_left_alone() {
         assert_eq!(cluster.repair_all(look).await, Repair::default());
     }
     assert_eq!(cluster.counts(), [0, 5, 1 + PARITY, 0]);
+}
+
+/// A stripe over five hosts has three data shards, so with one lost there are three good ones besides that of any one host.
+#[tokio::test]
+async fn a_repair_reads_nothing_from_a_metered_host_that_it_can_do_without() {
+    for lost in 0..5 {
+        for metered in (0..5).filter(|node| *node != lost) {
+            let cluster = Cluster::new(5);
+            cluster.store(0, &[record(0, RS_STRIPE_THRESHOLD)]).await;
+            fs::remove_file(&cluster.files(lost, "shards")[0]).unwrap();
+            cluster.network.lock().unwrap().metered = BTreeSet::from([metered]);
+
+            assert_eq!(cluster.repair_all(Look::Presence).await.restored, 1);
+            let read = cluster.network.lock().unwrap().read.clone();
+            assert!(!read.is_empty() && !read.contains(&metered), "{read:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_repair_reads_from_metered_hosts_what_no_other_host_has() {
+    let cluster = Cluster::new(5);
+    let records = vec![record(0, RS_STRIPE_THRESHOLD)];
+    cluster.store(0, &records).await;
+    fs::remove_file(&cluster.files(0, "shards")[0]).unwrap();
+    cluster.network.lock().unwrap().metered = (1..5).collect();
+
+    assert_eq!(cluster.repair_all(Look::Presence).await.restored, 1);
+    cluster
+        .assert_survives_any_loss(&records, "after the repair")
+        .await;
 }
 
 /// Every two shards, those of the hosts with the index among them.
