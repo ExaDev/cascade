@@ -48,6 +48,10 @@ enum Fault {
 #[derive(Debug, Default)]
 struct Network {
     down: BTreeSet<usize>,
+    /// Whether `hosts` names those that are down as well, as it does before anyone has noticed.
+    lists_all: bool,
+    /// The hosts that a copy was sent to, whether they took it or not.
+    copied: Vec<usize>,
     /// Refuses every shard.
     full: Option<usize>,
     /// The hosts that a shard was sent to, whether they took it or not.
@@ -103,7 +107,7 @@ impl WalPeers for Seat<'_> {
         let network = self.0.network.lock().unwrap();
         let others = (0..self.0.stores.len()).filter(|node| *node != self.1);
         others
-            .filter(|node| !network.down.contains(node))
+            .filter(|node| network.lists_all || !network.down.contains(node))
             .map(host)
             .collect()
     }
@@ -134,6 +138,12 @@ impl WalPeers for Seat<'_> {
         );
         let fault = {
             let mut network = cluster.network.lock().unwrap();
+            if matches!(request, WalRequest::Land(_)) {
+                network.copied.push(node);
+            }
+            if matches!(request, WalRequest::PutShard { .. }) {
+                network.sent.push(node);
+            }
             if network.down.contains(&node) || network.down.contains(from) {
                 return Err(FabricError::Transport("down".into()));
             }
@@ -143,11 +153,8 @@ impl WalPeers for Seat<'_> {
             if matches!(request, WalRequest::ReadShard { .. }) {
                 network.read.push(node);
             }
-            if matches!(request, WalRequest::PutShard { .. }) {
-                network.sent.push(node);
-                if network.full == Some(node) {
-                    return Err(FabricError::Transport("no space".into()));
-                }
+            if matches!(request, WalRequest::PutShard { .. }) && network.full == Some(node) {
+                return Err(FabricError::Transport("no space".into()));
             }
             match network.fault {
                 Some((0, fault)) if changes => {
@@ -1169,4 +1176,67 @@ async fn a_repair_with_too_few_domains_uses_the_hosts_that_are_left() {
             cluster.assert_readable(&records, &when).await;
         }
     }
+}
+
+/// How often a copy or a shard was sent to `nodes` since the last call.
+fn take_asked(cluster: &Cluster, nodes: &[usize]) -> usize {
+    let mut network = cluster.network.lock().unwrap();
+    let mut asked = std::mem::take(&mut network.copied);
+    asked.append(&mut network.sent);
+    asked.iter().filter(|node| nodes.contains(node)).count()
+}
+
+#[tokio::test]
+async fn a_write_does_not_wait_for_a_site_that_was_silent_before() {
+    let cluster = Cluster::new(7);
+    cluster.set_domains(two_sites(5));
+    cluster.network.lock().unwrap().lists_all = true;
+    cluster.set_down(&[5, 6]);
+    let records = small_records(MANY);
+    for (seed, one) in records.iter().enumerate() {
+        assert_eq!(cluster.store(0, std::slice::from_ref(one)).await, PARITY);
+        let asked = take_asked(&cluster, &[5, 6]);
+        assert_eq!(asked, if seed == 0 { 2 } else { 0 }, "write {seed}");
+    }
+    let large = record(MANY, RS_STRIPE_THRESHOLD);
+    assert_eq!(cluster.store(0, &[large]).await, PARITY);
+    assert_eq!(take_asked(&cluster, &[5, 6]), 0);
+
+    // The first pass that they answer gives them what they missed, and later writes ask them again.
+    cluster.set_down(&[]);
+    let pass = cluster.compact(0, BootTime::now()).await;
+    assert_eq!(pass.copied, MANY + 1);
+    cluster
+        .assert_survives_each_domain(&records, "after the site returned")
+        .await;
+    take_asked(&cluster, &[5, 6]);
+    cluster.store(0, &[record(MANY + 1, 100)]).await;
+    assert_ne!(take_asked(&cluster, &[5, 6]), 0);
+
+    // A pass that gets no answer spares the next write the wait.
+    cluster.set_down(&[5, 6]);
+    cluster.compact(0, BootTime::now()).await;
+    cluster.store(0, &[record(MANY + 2, 100)]).await;
+    assert_eq!(take_asked(&cluster, &[5, 6]), 0);
+}
+
+#[tokio::test]
+async fn a_silent_host_is_asked_again_for_a_copy_that_no_other_one_takes() {
+    let cluster = Cluster::new(3);
+    cluster.network.lock().unwrap().lists_all = true;
+    cluster.set_down(&[2]);
+    assert_eq!(cluster.store(0, &[record(0, 100)]).await, 1);
+    cluster.set_down(&[]);
+    assert_eq!(cluster.store(0, &[record(1, 100)]).await, PARITY);
+
+    // One of two silent hosts is enough.
+    let cluster = Cluster::new(4);
+    cluster.set_domains(two_sites(2));
+    cluster.network.lock().unwrap().lists_all = true;
+    cluster.set_down(&[2, 3]);
+    assert_eq!(cluster.store(0, &[record(0, 100)]).await, 1);
+    cluster.set_down(&[]);
+    take_asked(&cluster, &[2, 3]);
+    assert_eq!(cluster.store(0, &[record(1, 100)]).await, PARITY);
+    assert_eq!(take_asked(&cluster, &[2, 3]), 1);
 }
