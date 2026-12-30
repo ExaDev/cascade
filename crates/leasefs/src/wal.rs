@@ -1,12 +1,12 @@
 //! The `1 + m` journal of small writes, and its compaction into full `(k, m)` stripes.
 //!
-//! A write shorter than [`RS_STRIPE_THRESHOLD`] lands as an [`Entry`]: a whole copy on the host that writes and on [`PARITY`] others. [`WalStore::compact`] later codes the entries that are old, or that fill a stripe, into `k + m` shards on as many hosts, and the copies go. Both forms survive the loss of any `m` hosts.
+//! A write shorter than [`RS_STRIPE_THRESHOLD`] lands as an [`Entry`]: a whole copy on the host that writes and on [`PARITY`] others. [`WalStore::compact`] later codes the entries that are old, or that fill a stripe, into `k + m` shards on as many hosts, and the copies go. Both forms survive the loss of any `m` hosts, and that of any one fault domain that the hosts name, as far as there are hosts in others.
 //!
 //! A stripe is written in this order: the shards on all `k + m` hosts, its [`Index`] on `m` other hosts, and last the index on the host that writes the stripe, its *writer*. An index at the writer thus says that the whole stripe is durable, and nothing else lets a copy go. Whatever step fails, the copies are still there and the next pass begins again, as another stripe. What the failed one left is deleted, also after a crash: the writer notes a stripe in `unfinished/` before it sends the first shard.
 //!
 //! The files are in `wal/` below the directory of the store: `journal/`, `shards/`, `index/` and `unfinished/`. They are apart from `chunks/`, whose content anything can refer to.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::ops::Range;
@@ -39,8 +39,11 @@ pub const PARITY: usize = 2;
 /// The largest `k`. `(8, 2)` stores 1.25 bytes for each byte of data.
 pub const MAX_DATA_SHARDS: usize = 8;
 
+mod placement;
 mod repair;
 
+pub use placement::FaultDomains;
+use placement::{Candidates, Plan, TooFewDomains};
 pub use repair::{Look, Repair};
 
 const JOURNAL: &str = "journal";
@@ -263,6 +266,8 @@ pub trait WalPeers: Send + Sync {
     async fn hosts(&self) -> Vec<HostId>;
     /// Whether it costs money to read from `host` in the background. A repair reads from such a host only what no other one has.
     async fn is_metered(&self, host: HostId) -> bool;
+    /// The fault domains of every known host, this one and those that cannot be reached included. A stripe has at most [`PARITY`] shards in one domain, so a domain that goes missing here while its hosts are down lets all shards go to another.
+    async fn fault_domains(&self) -> FaultDomains;
     /// Have [`WalStore::serve`] of `host` answer `request`, and name this host to it as the sender.
     async fn call(&self, host: HostId, request: WalRequest) -> FabricResult<WalAnswer>;
 }
@@ -492,10 +497,12 @@ impl WalStore {
             }
         }
         let len: usize = new.iter().map(|record| record.len()).sum();
-        let mut candidates = peers.hosts().await;
+        let hosts = peers.hosts().await;
+        let mut candidates = Candidates::new(self.host, hosts, peers.fault_domains().await);
         for records in batches(new, |record| record.len()) {
             if len >= RS_STRIPE_THRESHOLD {
-                let stripe = self.write_stripe(peers, &mut candidates, &records, &[], &[]);
+                let or = TooFewDomains::Wait;
+                let stripe = self.write_stripe(peers, &mut candidates, or, &records, &[], &[]);
                 if let Some(hosts) = stripe.await? {
                     others = others.min(hosts.saturating_sub(1));
                     continue;
@@ -513,21 +520,18 @@ impl WalStore {
         Ok(if others == usize::MAX { 0 } else { others })
     }
 
-    /// Give copies of `entry` to those of `candidates` without one until there are `1 + m`. Returns how many got one.
+    /// Give copies of `entry` to those of `candidates` without one until there are enough. Returns how many got one.
     async fn spread(
         &self,
         peers: &dyn WalPeers,
-        candidates: &[HostId],
+        candidates: &Candidates,
         entry: &mut Entry,
     ) -> FabricResult<usize> {
         let before = entry.holders.len();
-        for host in ranked(entry.id()?, candidates) {
-            if entry.holders.len() > PARITY {
-                break;
-            }
-            if entry.holders.contains(&host) {
-                continue;
-            }
+        let id = entry.id()?;
+        let mut free = candidates.hosts.clone();
+        while let Some(host) = candidates.next_copy(&free, &entry.holders, id) {
+            free.retain(|other| *other != host);
             let mut copy = entry.clone();
             copy.holders.push(host);
             if matches!(
@@ -675,7 +679,7 @@ impl WalStore {
     /// Only for the files of this host. A host that cannot be reached leaves work for the next pass.
     pub async fn compact(&self, peers: &dyn WalPeers, now: BootTime) -> FabricResult<Compaction> {
         let _one_at_a_time = self.compacting.lock().await;
-        let mut candidates = Vec::new();
+        let mut answering = Vec::new();
         let mut done = Compaction::default();
 
         // First, because what another host has coded, or this one before a crash, is not to be coded again.
@@ -691,17 +695,28 @@ impl WalStore {
             let request = WalRequest::Compacted(asked.clone());
             if let Ok(WalAnswer::Ids(entries)) = peers.call(host, request).await {
                 compacted.extend(entries);
-                candidates.push(host);
+                answering.push(host);
             }
         }
         done.released = self.release(&compacted)?;
-        self.clean_up(peers, &candidates).await?;
+        self.clean_up(peers, &answering).await?;
+
+        let mut domains = peers.fault_domains().await;
+        let absent = domains.keys().copied();
+        let absent = absent.filter(|host| *host != self.host && !answering.contains(host));
+        // A metered host never takes a shard, so its domain is not one to wait for.
+        for host in absent.collect::<Vec<_>>() {
+            if peers.is_metered(host).await {
+                domains.remove(&host);
+            }
+        }
+        let mut candidates = Candidates::new(self.host, answering, domains);
 
         let mut mine: Vec<(Digest32, Held)> = {
             let contents = self.contents()?;
             let entries = contents.entries.iter();
             entries
-                .filter(|(_, held)| self.is_to_code(held, &candidates, now))
+                .filter(|(_, held)| self.is_to_code(held, &candidates.hosts, now))
                 .map(|(id, held)| (*id, held.clone()))
                 .collect()
         };
@@ -712,7 +727,7 @@ impl WalStore {
             if batches.peek().is_none() && !batch.iter().any(|(_, held)| old(held)) {
                 break;
             }
-            if data_shards(&candidates).is_none() {
+            if candidates.plan(self.seed()?, TooFewDomains::Wait).is_none() {
                 done.waiting = done.waiting.saturating_add(batch.len());
                 continue;
             }
@@ -735,7 +750,8 @@ impl WalStore {
             if ids.is_empty() {
                 continue;
             }
-            let stripe = self.write_stripe(peers, &mut candidates, &records, &ids, &[]);
+            let or = TooFewDomains::Wait;
+            let stripe = self.write_stripe(peers, &mut candidates, or, &records, &ids, &[]);
             if stripe.await?.is_some() {
                 done.stripes = done.stripes.saturating_add(1);
                 let released = self.release(&ids.into_iter().collect())?;
@@ -761,13 +777,14 @@ impl WalStore {
     async fn make_up_copies(
         &self,
         peers: &dyn WalPeers,
-        candidates: &[HostId],
+        candidates: &Candidates,
     ) -> FabricResult<usize> {
         let short: Vec<_> = {
             let contents = self.contents()?;
             let entries = contents.entries.iter();
+            let next = |id, held: &Held| candidates.next_copy(&candidates.hosts, &held.holders, id);
             entries
-                .filter(|(_, held)| held.origin == self.host && held.holders.len() <= PARITY)
+                .filter(|(id, held)| held.origin == self.host && next(**id, held).is_some())
                 .map(|(id, _)| *id)
                 .collect()
         };
@@ -786,38 +803,47 @@ impl WalStore {
         Ok(copied)
     }
 
-    /// Code `records` into a stripe on this host and on as many of `candidates` as it can use, and return on how many hosts it is. `None` means that there are too few hosts, and that no stripe is durable. A host that does not take its part is removed from `candidates`.
+    /// Code `records` into a stripe on this host and on as many of `candidates` as it can use, and return on how many hosts it is. `None` means that there are too few hosts, or too few domains if it is to wait for those, and that no stripe is durable. A host that does not take its part is removed from `candidates`.
     async fn write_stripe(
         &self,
         peers: &dyn WalPeers,
-        candidates: &mut Vec<HostId>,
+        candidates: &mut Candidates,
+        too_few: TooFewDomains,
         records: &[ByteVec],
         entries: &[Digest32],
         replaces: &[Digest32],
     ) -> FabricResult<Option<usize>> {
-        while let Some(k) = data_shards(candidates) {
-            let before = candidates.len();
-            let hosts = self.try_stripe(peers, candidates, k, records, entries, replaces);
+        loop {
+            let Some(plan) = candidates.plan(self.seed()?, too_few) else {
+                return Ok(None);
+            };
+            let before = candidates.hosts.len();
+            let hosts = self.try_stripe(peers, candidates, &plan, records, entries, replaces);
             if let Some(hosts) = hosts.await? {
                 return Ok(Some(hosts));
             }
-            if candidates.len() == before {
-                break;
+            if candidates.hosts.len() == before {
+                return Ok(None);
             }
         }
-        Ok(None)
+    }
+
+    /// Another one on each call, for the choice of the hosts of a stripe. The id of the stripe cannot be it, because that depends on how many hosts there are.
+    fn seed(&self) -> FabricResult<Digest32> {
+        Ok(hash(&encode(&(&self.host, nanos_since_1970()?))?))
     }
 
     async fn try_stripe(
         &self,
         peers: &dyn WalPeers,
-        candidates: &mut Vec<HostId>,
-        k: usize,
+        candidates: &mut Candidates,
+        plan: &Plan,
         records: &[ByteVec],
         entries: &[Digest32],
         replaces: &[Digest32],
     ) -> FabricResult<Option<usize>> {
         let data: Vec<u8> = records.iter().flat_map(|r| r.iter().copied()).collect();
+        let k = plan.hosts.len().saturating_sub(PARITY);
         let shards = encode_cauchy_rs(&data, k, PARITY)?;
         let recorded = records.iter().map(|record| {
             Ok(Record {
@@ -840,15 +866,11 @@ impl WalStore {
             replaces: replaces.to_vec(),
         };
         let stripe = index.id()?;
-        let mut order = ranked(stripe, candidates);
-        {
-            let refusing = self.refusing()?;
-            order.sort_by_key(|host| !refusing.contains(host));
-        }
-        self.keep(UNFINISHED, stripe, &encode(&order)?)?;
+        // Every host that can get a part, also in place of another.
+        self.keep(UNFINISHED, stripe, &encode(&candidates.hosts)?)?;
         let mut asked = Vec::new();
         let placed = self
-            .place_stripe(peers, &order, &mut index, shards, &mut asked)
+            .place_stripe(peers, candidates, plan, &mut index, shards, &mut asked)
             .await;
         let durable = matches!(placed, Ok(true));
         let hosts = &index.placement.hosts;
@@ -859,7 +881,6 @@ impl WalStore {
         let strays: Vec<_> = strays.map(|(host, _)| *host).collect();
         self.contents()?.unfinished.insert(stripe, strays.clone());
         self.clean_up_one(peers, &strays, stripe).await?;
-        candidates.retain(|host| !asked.contains(&(*host, false)));
         {
             // In the order of the answers, since a host can take its shard and then refuse the index.
             let mut refusing = self.refusing()?;
@@ -874,42 +895,51 @@ impl WalStore {
         Ok(placed?.then_some(hosts.len()))
     }
 
-    /// Put `shards` on this host and on the first of `candidates` that take one, and then `index`. Returns whether all did. `asked` gets each host that was asked, and whether it took what it was asked to.
+    /// Put `shards` on the hosts of `plan`, and then `index`. Another host stands in for one that does not take its shard. Returns whether all shards and indexes are where they have to be. `asked` gets each host that was asked, and whether it took what it was asked to. One that did not is removed from `candidates`.
     async fn place_stripe(
         &self,
         peers: &dyn WalPeers,
-        candidates: &[HostId],
+        candidates: &mut Candidates,
+        plan: &Plan,
         index: &mut Index,
         shards: Vec<Vec<u8>>,
         asked: &mut Vec<(HostId, bool)>,
     ) -> FabricResult<bool> {
         let stripe = index.id()?;
-        let mut candidates = candidates.iter();
         let mut shards = shards.into_iter();
         if let Some(data) = shards.next() {
             let digest = hash(&data);
             self.keep_shard(self.host, stripe, digest, data)?;
         }
-        while let Some(data) = shards.next() {
+        let mut next: VecDeque<_> = plan.hosts.iter().copied().skip(1).collect();
+        {
+            // If one of these refuses again and nobody stands in for it, no other host has taken a shard for nothing.
+            let refusing = self.refusing()?;
+            next.make_contiguous()
+                .sort_by_key(|host| !refusing.contains(host));
+        }
+        for data in shards {
             let request = WalRequest::PutShard {
                 stripe,
                 digest: hash(&data),
                 data,
                 writer: self.host,
             };
-            loop {
-                // One for this shard and one for each after it, or those that take theirs do so for nothing.
-                let are_enough = candidates.len() > shards.len();
-                let Some(host) = candidates.next().filter(|_| are_enough) else {
-                    return Ok(false);
-                };
-                let answer = peers.call(*host, request.clone()).await;
+            while let Some(host) = next.pop_front() {
+                let answer = peers.call(host, request.clone()).await;
                 let took = matches!(answer, Ok(WalAnswer::Done));
-                asked.push((*host, took));
+                asked.push((host, took));
                 if took {
-                    index.placement.hosts.push(*host);
+                    index.placement.hosts.push(host);
                     break;
                 }
+                candidates.remove(host);
+                let held = index.placement.hosts.iter().chain(&next);
+                let held: Vec<_> = held.copied().collect();
+                let Some(other) = candidates.substitute(plan, &held) else {
+                    return Ok(false);
+                };
+                next.push_front(other);
             }
         }
         index.check()?;
@@ -917,6 +947,7 @@ impl WalStore {
             let answer = peers.call(*host, WalRequest::PutIndex(index.clone())).await;
             if !matches!(answer, Ok(WalAnswer::Done)) {
                 asked.push((*host, false));
+                candidates.remove(*host);
                 return Ok(false);
             }
         }
@@ -1208,24 +1239,6 @@ impl WalStore {
         }
         Ok(here.len())
     }
-}
-
-/// `k` for a stripe on this host and `others`, or `None` if they are too few to survive the loss of [`PARITY`] with less than whole copies.
-fn data_shards(others: &[HostId]) -> Option<usize> {
-    let k = others.len().saturating_add(1).checked_sub(PARITY)?;
-    (k >= 2).then_some(k.min(MAX_DATA_SHARDS))
-}
-
-/// `hosts` in the order in which they are asked to hold `id`: another one for each id, so that the load spreads, and the same on every call.
-fn ranked(id: Digest32, hosts: &[HostId]) -> Vec<HostId> {
-    let mut ranked = hosts.to_vec();
-    ranked.sort_by_cached_key(|host| {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&id.0);
-        hasher.update(&host.0);
-        *hasher.finalize().as_bytes()
-    });
-    ranked
 }
 
 /// Split `items`, in this order, into groups of at most [`STRIPE_BYTES`].

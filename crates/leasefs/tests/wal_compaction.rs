@@ -7,15 +7,15 @@
 )]
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use cascade_leasefs::wal::{
-    Compaction, Look, PARITY, RS_STRIPE_THRESHOLD, Repair, STRIPE_BYTES, WalAnswer, WalPeers,
-    WalPolicy, WalRequest, WalStore,
+    Compaction, FaultDomains, Look, PARITY, RS_STRIPE_THRESHOLD, Repair, STRIPE_BYTES, WalAnswer,
+    WalPeers, WalPolicy, WalRequest, WalStore,
 };
 use fabric_schema::clock::BootTime;
 use fabric_schema::identity::HostId;
@@ -53,6 +53,8 @@ struct Network {
     /// The hosts that a shard was sent to, whether they took it or not.
     sent: Vec<usize>,
     metered: BTreeSet<usize>,
+    /// The names of the fault domains of each host. Empty unless the test sets them.
+    domains: Vec<Vec<Option<String>>>,
     /// The hosts that a shard was read from over the network.
     read: Vec<usize>,
     /// Which of the requests that change something fails, counted from now.
@@ -111,6 +113,14 @@ impl WalPeers for Seat<'_> {
         network.metered.iter().any(|node| host(*node) == other)
     }
 
+    async fn fault_domains(&self) -> FaultDomains {
+        let network = self.0.network.lock().unwrap();
+        let named = network.domains.iter().enumerate();
+        named
+            .map(|(node, names)| (host(node), names.clone()))
+            .collect()
+    }
+
     async fn call(&self, to: HostId, request: WalRequest) -> FabricResult<WalAnswer> {
         let Self(cluster, from) = self;
         let node = (0..cluster.stores.len()).find(|node| host(*node) == to);
@@ -126,6 +136,9 @@ impl WalPeers for Seat<'_> {
             let mut network = cluster.network.lock().unwrap();
             if network.down.contains(&node) || network.down.contains(from) {
                 return Err(FabricError::Transport("down".into()));
+            }
+            if network.metered.contains(&node) && matches!(request, WalRequest::Compacted(_)) {
+                return Err(FabricError::Denied("metered".into()));
             }
             if matches!(request, WalRequest::ReadShard { .. }) {
                 network.read.push(node);
@@ -190,6 +203,64 @@ impl Cluster {
 
     fn set_down(&self, nodes: &[usize]) {
         self.network.lock().unwrap().down = nodes.iter().copied().collect();
+    }
+
+    /// Give each host its domains, one name for each level. An empty name is one that the host does not say.
+    fn set_domains<const LEVELS: usize>(&self, names_of: impl Fn(usize) -> [String; LEVELS]) {
+        let names = (0..self.stores.len()).map(|node| {
+            let names = names_of(node).into_iter();
+            names
+                .map(|name| Some(name).filter(|n| !n.is_empty()))
+                .collect()
+        });
+        self.network.lock().unwrap().domains = names.collect();
+    }
+
+    /// The hosts of each domain, of every level.
+    fn domains(&self) -> Vec<Vec<usize>> {
+        let mut domains: BTreeMap<(usize, String), Vec<usize>> = BTreeMap::new();
+        let network = self.network.lock().unwrap();
+        for (node, names) in network.domains.iter().enumerate() {
+            for (level, name) in names.iter().enumerate() {
+                if let Some(name) = name {
+                    let hosts = domains.entry((level, name.clone())).or_default();
+                    hosts.push(node);
+                }
+            }
+        }
+        domains.into_values().collect()
+    }
+
+    /// The hosts that have each file of `part`.
+    fn holders(&self, part: &str) -> Vec<BTreeSet<usize>> {
+        let mut holders: BTreeMap<_, BTreeSet<usize>> = BTreeMap::new();
+        for node in 0..self.stores.len() {
+            for file in self.files(node, part) {
+                let name = file.file_name().unwrap().to_owned();
+                holders.entry(name).or_default().insert(node);
+            }
+        }
+        holders.into_values().collect()
+    }
+
+    /// Fails if a stripe has more than `PARITY` shards in one domain.
+    fn assert_stripes_are_spread(&self, when: &str) {
+        for hosts in self.holders("shards") {
+            for domain in self.domains() {
+                let shards = domain.iter().filter(|node| hosts.contains(node)).count();
+                assert!(shards <= PARITY, "{hosts:?} with {domain:?} {when}");
+            }
+        }
+    }
+
+    /// Reads every record with each domain down as a whole.
+    async fn assert_survives_each_domain(&self, records: &[Vec<u8>], when: &str) {
+        for domain in self.domains() {
+            self.set_down(&domain);
+            let when = format!("{when} without the domain {domain:?}");
+            self.assert_readable(records, &when).await;
+        }
+        self.set_down(&[]);
     }
 
     async fn store(&self, node: usize, records: &[Vec<u8>]) -> usize {
@@ -874,6 +945,228 @@ async fn no_step_of_a_repair_that_fails_loses_a_record() {
                 assert!(step > 5, "a repair has a request for each shard and index");
                 break;
             }
+        }
+    }
+}
+
+/// Enough records, each a stripe or an entry of its own, that an order by hash alone would break any rule on their hosts.
+const MANY: usize = 16;
+
+/// Store `MANY` small records, each as an entry of its own.
+async fn store_many(cluster: &Cluster) -> Vec<Vec<u8>> {
+    let records = small_records(MANY);
+    for one in &records {
+        cluster.store(0, std::slice::from_ref(one)).await;
+    }
+    records
+}
+
+/// Store `MANY` records that are each a stripe at once.
+async fn store_many_stripes(cluster: &Cluster) -> Vec<Vec<u8>> {
+    let records: Vec<_> = (0..MANY)
+        .map(|seed| record(seed, RS_STRIPE_THRESHOLD))
+        .collect();
+    for one in &records {
+        cluster.store(0, std::slice::from_ref(one)).await;
+    }
+    records
+}
+
+/// Twelve hosts, of which 10 and 11 are in the sites of 0 and 1.
+fn ten_sites(node: usize) -> [String; 1] {
+    [format!("site {}", node % 10)]
+}
+
+/// `count` hosts in the first site, and the others in the second.
+fn two_sites(count: usize) -> impl Fn(usize) -> [String; 1] {
+    move |node| [if node < count { "first" } else { "second" }.into()]
+}
+
+#[tokio::test]
+async fn no_two_shards_share_a_domain_while_another_one_is_free() {
+    let cluster = Cluster::new(12);
+    cluster.set_domains(ten_sites);
+    store_many_stripes(&cluster).await;
+    let stripes = cluster.holders("shards");
+    assert_eq!(stripes.len(), MANY);
+    for hosts in stripes {
+        let sites: BTreeSet<_> = hosts.iter().map(|node| ten_sites(*node)).collect();
+        assert_eq!((hosts.len(), sites.len()), (10, 10), "{hosts:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_copies_of_an_entry_go_to_as_many_domains() {
+    let cluster = Cluster::new(6);
+    let site_of = |node: usize| [format!("site {}", node / 2)];
+    cluster.set_domains(site_of);
+    let records = store_many(&cluster).await;
+    let entries = cluster.holders("journal");
+    assert_eq!(entries.len(), MANY);
+    for hosts in entries {
+        let sites: BTreeSet<_> = hosts.iter().map(|node| site_of(*node)).collect();
+        assert_eq!((hosts.len(), sites.len()), (3, 3), "{hosts:?}");
+    }
+    cluster
+        .assert_survives_each_domain(&records, "as copies")
+        .await;
+}
+
+/// The power feeds here go across the sites, so neither level follows from the other.
+#[tokio::test]
+async fn data_survives_the_loss_of_any_one_domain_before_and_after_the_compaction() {
+    let cluster = Cluster::new(9);
+    cluster.set_domains(|node| [format!("site {}", node / 3), format!("feed {}", node % 3)]);
+    let mut records = store_many(&cluster).await;
+    cluster
+        .assert_survives_each_domain(&records, "before the compaction")
+        .await;
+
+    cluster.compact_all(aged()).await;
+    records.extend(store_many_stripes(&cluster).await);
+    assert_eq!(cluster.count("journal"), 0);
+    cluster.assert_stripes_are_spread("after the compaction");
+    cluster
+        .assert_survives_each_domain(&records, "after the compaction")
+        .await;
+    cluster
+        .assert_survives_any_loss(&records, "after the compaction")
+        .await;
+}
+
+/// Two shards in a site with five hosts and two in one with two are a `(2, 2)` stripe. With one host in the second site there is none, and the copies stay.
+#[tokio::test]
+async fn too_few_domains_make_a_stripe_smaller_and_then_keep_the_copies() {
+    let cluster = Cluster::new(7);
+    cluster.set_domains(two_sites(5));
+    let mut records = store_many(&cluster).await;
+    cluster.compact_all(aged()).await;
+    records.extend(store_many_stripes(&cluster).await);
+    assert_eq!(cluster.count("journal"), 0);
+    for hosts in cluster.holders("shards") {
+        assert_eq!(hosts.len(), 4, "{hosts:?}");
+    }
+    cluster
+        .assert_survives_each_domain(&records, "as small stripes")
+        .await;
+
+    let cluster = Cluster::new(6);
+    cluster.set_domains(two_sites(5));
+    let mut records = store_many(&cluster).await;
+    let pass = cluster.compact(0, aged()).await;
+    assert_eq!((pass.stripes, pass.waiting), (0, MANY));
+    let large = vec![record(MANY, RS_STRIPE_THRESHOLD)];
+    assert_eq!(cluster.store(0, &large).await, PARITY);
+    records.extend(large);
+    assert_eq!(cluster.counts(), [(MANY + 1) * (1 + PARITY), 0, 0, 0]);
+    cluster
+        .assert_survives_each_domain(&records, "as copies")
+        .await;
+}
+
+#[tokio::test]
+async fn a_domain_of_every_host_and_one_without_a_name_restrict_nothing() {
+    let cluster = Cluster::new(5);
+    cluster.set_domains(two_sites(5));
+    cluster.store(0, &[record(0, RS_STRIPE_THRESHOLD)]).await;
+    assert_eq!(cluster.counts(), [0, 5, 1 + PARITY, 0]);
+
+    // Three hosts say the same name, and four say none.
+    let cluster = Cluster::new(7);
+    cluster.set_domains(|node| [if node < 3 { "first" } else { "" }.into()]);
+    store_many_stripes(&cluster).await;
+    for hosts in cluster.holders("shards") {
+        assert_eq!(hosts.len(), 6, "{hosts:?}");
+    }
+    cluster.assert_stripes_are_spread("with hosts that say no name");
+}
+
+#[tokio::test]
+async fn the_compaction_waits_for_a_domain_that_is_down_but_not_for_a_metered_one() {
+    let cluster = Cluster::new(6);
+    cluster.set_domains(two_sites(5));
+    let records = store_many(&cluster).await;
+    cluster.set_down(&[5]);
+    let pass = cluster.compact(0, aged()).await;
+    assert_eq!((pass.stripes, pass.waiting), (0, MANY));
+
+    cluster.set_down(&[]);
+    cluster.network.lock().unwrap().metered = BTreeSet::from([5]);
+    assert!(cluster.compact(0, aged()).await.stripes > 0);
+    for hosts in cluster.holders("shards") {
+        assert_eq!(hosts, (0..5).collect(), "{hosts:?}");
+    }
+    cluster
+        .assert_readable(&records, "after the compaction")
+        .await;
+}
+
+#[tokio::test]
+async fn copies_that_are_all_in_one_domain_get_one_more_when_another_domain_returns() {
+    let cluster = Cluster::new(5);
+    cluster.set_domains(two_sites(3));
+    let records = small_records(1);
+    cluster.set_down(&[3, 4]);
+    assert_eq!(cluster.store(0, &records).await, PARITY);
+    assert_eq!(cluster.compact(0, BootTime::now()).await.copied, 0);
+
+    cluster.set_down(&[]);
+    assert_eq!(cluster.compact(0, BootTime::now()).await.copied, 1);
+    assert_eq!(cluster.compact(0, BootTime::now()).await.copied, 0);
+    cluster
+        .assert_survives_each_domain(&records, "after the other site returned")
+        .await;
+}
+
+#[tokio::test]
+async fn a_host_in_the_same_domain_stands_in_for_one_that_refuses() {
+    let cluster = Cluster::new(12);
+    cluster.set_domains(ten_sites);
+    cluster.network.lock().unwrap().full = Some(1);
+    for seed in 0..MANY {
+        cluster.store(0, &[record(seed, RS_STRIPE_THRESHOLD)]).await;
+        let sent = cluster.take_sent();
+        // No shard is sent twice, besides the one that was refused.
+        assert_eq!(sent.len(), 9 + usize::from(sent.contains(&1)), "{sent:?}");
+    }
+    for hosts in cluster.holders("shards") {
+        let sites: BTreeSet<_> = hosts.iter().map(|node| ten_sites(*node)).collect();
+        assert_eq!((hosts.len(), sites.len()), (10, 10), "{hosts:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_repair_chooses_hosts_by_the_same_rule() {
+    // Four sites of three hosts, so that a stripe has eight of the twelve.
+    let cluster = Cluster::new(12);
+    cluster.set_domains(|node| [format!("site {}", node % 4)]);
+    let records = store_many_stripes(&cluster).await;
+    cluster.set_down(&[1, 2]);
+    let done = cluster.repair_all(Look::Presence).await;
+    assert!(done.replaced > 0);
+    assert_eq!((done.waiting, done.unreadable), (0, 0));
+    cluster.set_down(&[]);
+    cluster.repair_all(Look::Presence).await;
+    cluster.assert_stripes_are_spread("after the repair");
+    cluster
+        .assert_survives_each_domain(&records, "after the repair")
+        .await;
+}
+
+/// The stripe has two shards in each site. When the second site is gone for good, any more loss would lose the data, so the shards go to the first site alone.
+#[tokio::test]
+async fn a_repair_with_too_few_domains_uses_the_hosts_that_are_left() {
+    let cluster = Cluster::new(7);
+    cluster.set_domains(two_sites(5));
+    let records = store_many_stripes(&cluster).await;
+    cluster.set_down(&[5, 6]);
+    let done = cluster.repair_all(Look::Presence).await;
+    assert_eq!((done.replaced, done.waiting), (MANY, 0));
+    for first in 0..5 {
+        for second in first + 1..5 {
+            cluster.set_down(&[5, 6, first, second]);
+            let when = format!("without {first}, {second} and the second site");
+            cluster.assert_readable(&records, &when).await;
         }
     }
 }
