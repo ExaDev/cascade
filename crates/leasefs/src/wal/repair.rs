@@ -1,6 +1,6 @@
 //! Finding lost and damaged shards of the stripes, and making up for them.
 //!
-//! A host that answers without its shard, or with a damaged one, gets the shard again. A host that does not answer can stay away, and there can be no other host without a shard, so its stripe is written again over the hosts that are there. The new stripe names those that it replaces, and each host then deletes its own parts of them, also one that was away for long.
+//! A host that answers without its shard, or with a damaged one, gets the shard again. A host that does not answer can stay away, and there can be no other host without a shard, so its stripe is written again over the hosts that are there, in too few fault domains if there are no others. The new stripe names those that it replaces, and each host then deletes its own parts of them, also one that was away for long.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -12,8 +12,8 @@ use fabric_traits::{FabricError, FabricResult};
 use minicbor::bytes::ByteVec;
 
 use super::{
-    Index, PARITY, SHARDS, WalAnswer, WalPeers, WalRequest, WalStore, file_name, hash, ids_in,
-    to_usize,
+    Candidates, Index, PARITY, SHARDS, TooFewDomains, WalAnswer, WalPeers, WalRequest, WalStore,
+    file_name, hash, ids_in, to_usize,
 };
 use crate::distributed::encode_cauchy_rs;
 
@@ -93,6 +93,7 @@ impl WalStore {
         };
         let states = self.look_at(peers, &answering, &mine, look).await?;
         let absent_ms = self.absent_ms(&mine, &states, now)?;
+        let mut candidates = Candidates::new(self.host, answering, peers.fault_domains().await);
         for ((stripe, index), states) in mine.iter().zip(states) {
             if states.iter().all(|state| *state == State::Good) {
                 continue;
@@ -116,7 +117,7 @@ impl WalStore {
             };
             if !is_away {
                 let restored = self
-                    .restore(peers, &mut answering, *stripe, index, &data, &states)
+                    .restore(peers, &mut candidates.hosts, *stripe, index, &data, &states)
                     .await?;
                 done.restored = done.restored.saturating_add(restored);
                 if good.saturating_add(restored) == states.len() {
@@ -128,7 +129,8 @@ impl WalStore {
             let mut older = index.replaces.clone();
             older.push(*stripe);
             let entries = &index.entries;
-            let written = self.write_stripe(peers, &mut answering, &records, entries, &older);
+            let or = TooFewDomains::Share;
+            let written = self.write_stripe(peers, &mut candidates, or, &records, entries, &older);
             if written.await?.is_some() {
                 self.drop_parts(*stripe)?;
                 done.replaced = done.replaced.saturating_add(1);
