@@ -429,6 +429,8 @@ pub struct WalStore {
     compacting: AsyncMutex<()>,
     /// The hosts that did not take what they were last asked to. They are asked first, so that nothing goes to the others if a stripe fails for want of them.
     refusing: Mutex<BTreeSet<HostId>>,
+    /// The hosts that did not take what they were last asked to, or did not answer the last compaction. A host that is off can take long to not answer, so a write asks these only for a copy that it lacks otherwise. A compaction that gets an answer ends it.
+    silent: Mutex<BTreeSet<HostId>>,
     /// The hosts that did not answer the last repair, with when that was first so.
     away_since: Mutex<BTreeMap<HostId, BootTime>>,
 }
@@ -466,6 +468,7 @@ impl WalStore {
             contents: Mutex::new(contents),
             compacting: AsyncMutex::default(),
             refusing: Mutex::default(),
+            silent: Mutex::default(),
             away_since: Mutex::default(),
         })
     }
@@ -498,11 +501,14 @@ impl WalStore {
         }
         let len: usize = new.iter().map(|record| record.len()).sum();
         let hosts = peers.hosts().await;
-        let mut candidates = Candidates::new(self.host, hosts, peers.fault_domains().await);
+        let candidates = Candidates::new(self.host, hosts, peers.fault_domains().await);
         for records in batches(new, |record| record.len()) {
             if len >= RS_STRIPE_THRESHOLD {
                 let or = TooFewDomains::Wait;
-                let stripe = self.write_stripe(peers, &mut candidates, or, &records, &[], &[]);
+                let mut answering = candidates.clone();
+                let silent = self.silent()?.clone();
+                answering.hosts.retain(|host| !silent.contains(host));
+                let stripe = self.write_stripe(peers, &mut answering, or, &records, &[], &[]);
                 if let Some(hosts) = stripe.await? {
                     others = others.min(hosts.saturating_sub(1));
                     continue;
@@ -529,16 +535,23 @@ impl WalStore {
     ) -> FabricResult<usize> {
         let before = entry.holders.len();
         let id = entry.id()?;
-        let mut free = candidates.hosts.clone();
-        while let Some(host) = candidates.next_copy(&free, &entry.holders, id) {
-            free.retain(|other| *other != host);
-            let mut copy = entry.clone();
-            copy.holders.push(host);
-            if matches!(
-                peers.call(host, WalRequest::Land(copy)).await,
-                Ok(WalAnswer::Done)
-            ) {
-                entry.holders.push(host);
+        let silent = self.silent()?.clone();
+        let hosts = candidates.hosts.iter().copied();
+        let (last, first): (Vec<_>, Vec<_>) = hosts.partition(|host| silent.contains(host));
+        for (mut free, are_silent) in [(first, false), (last, true)] {
+            while let Some(host) = candidates.next_copy(&free, &entry.holders, id) {
+                if are_silent && entry.holders.len() > PARITY {
+                    break;
+                }
+                free.retain(|other| *other != host);
+                let mut copy = entry.clone();
+                copy.holders.push(host);
+                let answer = peers.call(host, WalRequest::Land(copy)).await;
+                let took = matches!(answer, Ok(WalAnswer::Done));
+                self.note_silent(host, !took)?;
+                if took {
+                    entry.holders.push(host);
+                }
             }
         }
         Ok(entry.holders.len().saturating_sub(before))
@@ -693,7 +706,11 @@ impl WalStore {
         // Asked even about nothing, because the pass relies on the hosts that answer.
         for host in peers.hosts().await {
             let request = WalRequest::Compacted(asked.clone());
-            if let Ok(WalAnswer::Ids(entries)) = peers.call(host, request).await {
+            let answer = peers.call(host, request).await;
+            // A host that refuses background data still takes a copy that a caller waits for.
+            let has_answered = matches!(answer, Ok(_) | Err(FabricError::Denied(_)));
+            self.note_silent(host, !has_answered)?;
+            if let Ok(WalAnswer::Ids(entries)) = answer {
                 compacted.extend(entries);
                 answering.push(host);
             }
@@ -881,15 +898,14 @@ impl WalStore {
         let strays: Vec<_> = strays.map(|(host, _)| *host).collect();
         self.contents()?.unfinished.insert(stripe, strays.clone());
         self.clean_up_one(peers, &strays, stripe).await?;
-        {
-            // In the order of the answers, since a host can take its shard and then refuse the index.
+        // In the order of the answers, since a host can take its shard and then refuse the index.
+        for (host, took) in &asked {
+            self.note_silent(*host, !took)?;
             let mut refusing = self.refusing()?;
-            for (host, took) in &asked {
-                if *took {
-                    refusing.remove(host);
-                } else {
-                    refusing.insert(*host);
-                }
+            if *took {
+                refusing.remove(host);
+            } else {
+                refusing.insert(*host);
             }
         }
         Ok(placed?.then_some(hosts.len()))
@@ -1095,6 +1111,22 @@ impl WalStore {
         self.refusing
             .lock()
             .map_err(|_| FabricError::Transport("lock poisoned".into()))
+    }
+
+    fn silent(&self) -> FabricResult<MutexGuard<'_, BTreeSet<HostId>>> {
+        self.silent
+            .lock()
+            .map_err(|_| FabricError::Transport("lock poisoned".into()))
+    }
+
+    fn note_silent(&self, host: HostId, is_silent: bool) -> FabricResult<()> {
+        let mut silent = self.silent()?;
+        if is_silent {
+            silent.insert(host);
+        } else {
+            silent.remove(&host);
+        }
+        Ok(())
     }
 
     fn contents(&self) -> FabricResult<MutexGuard<'_, Contents>> {
