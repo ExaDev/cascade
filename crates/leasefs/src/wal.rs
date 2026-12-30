@@ -429,8 +429,8 @@ pub struct WalStore {
     compacting: AsyncMutex<()>,
     /// The hosts that did not take what they were last asked to. They are asked first, so that nothing goes to the others if a stripe fails for want of them.
     refusing: Mutex<BTreeSet<HostId>>,
-    /// The hosts that did not take what they were last asked to, or did not answer the last compaction. A host that is off can take long to not answer, so a write asks these only for a copy that it lacks otherwise. A compaction that gets an answer ends it.
-    silent: Mutex<BTreeSet<HostId>>,
+    /// The hosts that did not take what they were last asked to, or did not answer the last compaction. A host that is off can take long to not answer, so a write asks these only for a copy that it lacks otherwise. A compaction that gets an answer ends it, and so does [`WalPolicy::compact_after_ms`] without another failure, since the owner of the store can leave out the compactions.
+    silent: Mutex<BTreeMap<HostId, BootTime>>,
     /// The hosts that did not answer the last repair, with when that was first so.
     away_since: Mutex<BTreeMap<HostId, BootTime>>,
 }
@@ -506,7 +506,7 @@ impl WalStore {
             if len >= RS_STRIPE_THRESHOLD {
                 let or = TooFewDomains::Wait;
                 let mut answering = candidates.clone();
-                let silent = self.silent()?.clone();
+                let silent = self.silent()?;
                 answering.hosts.retain(|host| !silent.contains(host));
                 let stripe = self.write_stripe(peers, &mut answering, or, &records, &[], &[]);
                 if let Some(hosts) = stripe.await? {
@@ -535,7 +535,7 @@ impl WalStore {
     ) -> FabricResult<usize> {
         let before = entry.holders.len();
         let id = entry.id()?;
-        let silent = self.silent()?.clone();
+        let silent = self.silent()?;
         let hosts = candidates.hosts.iter().copied();
         let (last, first): (Vec<_>, Vec<_>) = hosts.partition(|host| silent.contains(host));
         for (mut free, are_silent) in [(first, false), (last, true)] {
@@ -1113,16 +1113,25 @@ impl WalStore {
             .map_err(|_| FabricError::Transport("lock poisoned".into()))
     }
 
-    fn silent(&self) -> FabricResult<MutexGuard<'_, BTreeSet<HostId>>> {
+    /// The hosts that a write does not wait for now.
+    fn silent(&self) -> FabricResult<BTreeSet<HostId>> {
+        let now = BootTime::now();
+        let mut silent = self.silent_since()?;
+        silent.retain(|_, since| now.saturating_sub_ms(*since) < self.policy.compact_after_ms);
+        Ok(silent.keys().copied().collect())
+    }
+
+    /// When each silent host last failed.
+    fn silent_since(&self) -> FabricResult<MutexGuard<'_, BTreeMap<HostId, BootTime>>> {
         self.silent
             .lock()
             .map_err(|_| FabricError::Transport("lock poisoned".into()))
     }
 
     fn note_silent(&self, host: HostId, is_silent: bool) -> FabricResult<()> {
-        let mut silent = self.silent()?;
+        let mut silent = self.silent_since()?;
         if is_silent {
-            silent.insert(host);
+            silent.insert(host, BootTime::now());
         } else {
             silent.remove(&host);
         }

@@ -1240,3 +1240,27 @@ async fn a_silent_host_is_asked_again_for_a_copy_that_no_other_one_takes() {
     assert_eq!(cluster.store(0, &[record(1, 100)]).await, PARITY);
     assert_eq!(take_asked(&cluster, &[2, 3]), 1);
 }
+
+/// A host whose own link is metered runs no compaction, and nothing else would tell it that the others are back.
+#[tokio::test]
+async fn a_silent_host_is_asked_again_in_time_without_a_compaction() {
+    let mut cluster = Cluster::new(7);
+    // With this age, a host counts as silent for no time at all.
+    let policy = WalPolicy {
+        compact_after_ms: 0,
+        ..POLICY
+    };
+    cluster.stores[0] = WalStore::open(&cluster.dirs[0], host(0), policy).unwrap();
+    cluster.set_domains(two_sites(5));
+    cluster.network.lock().unwrap().lists_all = true;
+    cluster.set_down(&[5, 6]);
+    assert_eq!(cluster.store(0, &[record(0, 100)]).await, PARITY);
+    cluster.set_down(&[]);
+    take_asked(&cluster, &[5, 6]);
+    let records = vec![record(1, 100)];
+    cluster.store(0, &records).await;
+    assert_ne!(take_asked(&cluster, &[5, 6]), 0);
+    cluster
+        .assert_survives_each_domain(&records, "after the site returned")
+        .await;
+}
