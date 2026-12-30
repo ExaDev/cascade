@@ -109,8 +109,8 @@ impl WalStore {
                 done.waiting = done.waiting.saturating_add(1);
                 continue;
             }
-            let usable = |shard: usize| states.get(shard) == Some(&State::Good);
-            let Ok(data) = self.read_stripe(peers, index, usable).await else {
+            let to_read = self.order_to_read(peers, index, &states).await;
+            let Ok(data) = self.read_stripe(peers, index, to_read).await else {
                 done.unreadable = done.unreadable.saturating_add(1);
                 continue;
             };
@@ -137,6 +137,28 @@ impl WalStore {
             }
         }
         Ok(done)
+    }
+
+    /// The good shards of a stripe, those on metered hosts last.
+    async fn order_to_read(
+        &self,
+        peers: &dyn WalPeers,
+        index: &Index,
+        states: &[State],
+    ) -> Vec<usize> {
+        let (mut free, mut metered) = (Vec::new(), Vec::new());
+        for (shard, (host, state)) in index.placement.hosts.iter().zip(states).enumerate() {
+            if *state != State::Good {
+                continue;
+            }
+            if *host != self.host && peers.is_metered(*host).await {
+                metered.push(shard);
+            } else {
+                free.push(shard);
+            }
+        }
+        free.append(&mut metered);
+        free
     }
 
     /// Whether it is for this host to repair a stripe: it has the index, and no host with it before this one answers. The writer comes first unless it has no index, and then the stripe can be one that it did not finish.

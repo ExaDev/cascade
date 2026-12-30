@@ -261,6 +261,8 @@ pub enum WalAnswer {
 pub trait WalPeers: Send + Sync {
     /// The hosts that can be asked to hold data, without this one.
     async fn hosts(&self) -> Vec<HostId>;
+    /// Whether it costs money to read from `host` in the background. A repair reads from such a host only what no other one has.
+    async fn is_metered(&self, host: HostId) -> bool;
     /// Have [`WalStore::serve`] of `host` answer `request`, and name this host to it as the sender.
     async fn call(&self, host: HostId, request: WalRequest) -> FabricResult<WalAnswer>;
 }
@@ -600,7 +602,9 @@ impl WalStore {
         if hash(&direct) == digest {
             return Ok(direct);
         }
-        let data = self.read_stripe(peers, index, |_| true).await?;
+        let data = self
+            .read_stripe(peers, index, 0..index.placement.hosts.len())
+            .await?;
         let record = data.get(range).unwrap_or_default();
         if hash(record) != digest {
             return Err(FabricError::Denied(
@@ -610,29 +614,30 @@ impl WalStore {
         Ok(record.to_vec())
     }
 
-    /// The data of a stripe, from any `k` of its shards that are `usable`.
+    /// The data of a stripe, from the first `k` of its shards in `order` that can be read whole.
     async fn read_stripe(
         &self,
         peers: &dyn WalPeers,
         index: &Index,
-        usable: impl Fn(usize) -> bool + Send,
+        order: impl IntoIterator<Item = usize, IntoIter: Send> + Send,
     ) -> FabricResult<Vec<u8>> {
         let of = &index.placement;
         let (k, m) = (to_usize(of.k)?, to_usize(of.m)?);
         let whole = 0..index.shard_len()?;
-        let mut shards = Vec::with_capacity(of.hosts.len());
+        let mut shards = vec![None; of.hosts.len()];
         let mut good = 0_usize;
-        for (shard, expected) in of.shard_digests.iter().enumerate() {
-            let read = if good < k && usable(shard) {
-                self.read_shard(peers, index, shard, whole.clone())
-                    .await
-                    .ok()
-            } else {
-                None
+        for shard in order {
+            if good == k {
+                break;
+            }
+            let read = self.read_shard(peers, index, shard, whole.clone()).await;
+            let (Ok(bytes), Some(slot)) = (read, shards.get_mut(shard)) else {
+                continue;
             };
-            let read = read.filter(|bytes| hash(bytes) == *expected);
-            good = good.saturating_add(usize::from(read.is_some()));
-            shards.push(read);
+            if of.shard_digests.get(shard) == Some(&hash(&bytes)) {
+                *slot = Some(bytes);
+                good = good.saturating_add(1);
+            }
         }
         reconstruct_cauchy_rs(&shards, k, m, to_usize(of.len)?)
     }
