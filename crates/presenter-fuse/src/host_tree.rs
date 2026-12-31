@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ use crate::node_fs::{
     FsError, FsResult, NewTime, NodeAttr, NodeEntry, NodeFs, Owner, S_IFREG, SetAttr, Timestamp,
     Usage,
 };
+use crate::tree_changes::{Change, ChangeObserver, TO_THE_END};
 
 /// How to open a directory on the way to a file. Linux needs no permission to list it.
 #[cfg(target_os = "linux")]
@@ -164,6 +165,20 @@ impl Nodes {
         }
     }
 
+    /// Follow a rename that was done on the disk with these flags.
+    fn moved(&mut self, from: (u64, &OsStr), to: (u64, &OsStr), flags: rustix::fs::RenameFlags) {
+        let leads_to = |(parent, name): (u64, &OsStr)| self.by_name.get(&(parent, name.to_owned()));
+        // Two names of one file both stay, as rename(2) says.
+        if leads_to(from).is_some() && leads_to(from) == leads_to(to) {
+            return;
+        }
+        if flags.contains(rustix::fs::RenameFlags::EXCHANGE) {
+            self.exchange(from, to);
+        } else {
+            self.rename(from, to);
+        }
+    }
+
     /// Have `place`, which leads nowhere, lead to the node `ino`.
     fn link(&mut self, ino: u64, (parent, name): (u64, &OsStr)) {
         let place = (parent, name.to_owned());
@@ -208,6 +223,7 @@ pub struct HostTree {
     root: OwnedFd,
     options: HostTreeOptions,
     nodes: Mutex<Nodes>,
+    observer: Option<Arc<dyn ChangeObserver>>,
 }
 
 /// The attributes of the node `ino`, from what `stat(2)` says of its file. The fields of that have other widths on other systems, and none of their values is out of range here.
@@ -318,7 +334,47 @@ impl HostTree {
                 by_identity: BTreeMap::new(),
                 open: BTreeMap::new(),
             }),
+            observer: None,
         })
+    }
+
+    /// Tell `observer` of every change that is made through this tree from now on.
+    #[must_use]
+    pub fn observed_by(self, observer: Arc<dyn ChangeObserver>) -> Self {
+        Self {
+            observer: Some(observer),
+            ..self
+        }
+    }
+
+    /// Tell the observer of a change of the node `ino`.
+    fn tell(&self, ino: u64, change: Change) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        let names = self.nodes().path(ino);
+        // Nobody finds a file that has no name left.
+        if let Ok(names) = names {
+            observer.changed(&names.iter().collect::<PathBuf>(), change);
+        }
+    }
+
+    /// Tell the observer of a change of everything from `offset` on in the file `ino`.
+    fn tell_from(&self, ino: u64, offset: u64) {
+        let length = TO_THE_END;
+        self.tell(ino, Change::Content { offset, length });
+    }
+
+    /// Tell the observer that `name` may lead to something else now.
+    fn tell_name(&self, parent: u64, name: &OsStr) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        let names = self.nodes().path(parent);
+        if let Ok(names) = names {
+            let dir: PathBuf = names.iter().collect();
+            observer.changed(&dir.join(name), Change::Name);
+        }
     }
 
     fn nodes(&self) -> MutexGuard<'_, Nodes> {
@@ -431,16 +487,59 @@ impl HostTree {
             look(dir, name)
         });
         match finished {
-            Ok(stat) => Ok(self.entry(parent, name, &stat)),
+            Ok(stat) => {
+                let attr = self.entry(parent, name, &stat);
+                self.tell_name(parent, name);
+                Ok(attr)
+            }
             Err(error) => {
                 let removed = rustix::fs::unlinkat(dir, name, AtFlags::empty())
                     .or_else(|_| rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR));
                 if let Err(left) = removed {
                     tracing::warn!(error = %left, "cannot remove a file that could not be given to its owner");
+                    self.tell_name(parent, name);
                 }
                 Err(error.into())
             }
         }
+    }
+
+    fn set_attributes(&self, ino: u64, change: &SetAttr) -> FsResult<()> {
+        let opened = change.handle.map(|handle| self.file(handle)).transpose()?;
+        if let Some(size) = change.size {
+            if let Some(file) = &opened {
+                file.set_len(size)?;
+            } else {
+                let handle = self.open(ino, libc::O_WRONLY)?;
+                let resized = self.file(handle).and_then(|file| Ok(file.set_len(size)?));
+                self.release(ino, handle);
+                resized?;
+            }
+        }
+        if let Some(mode) = change.mode {
+            let (dir, name) = self.place(ino)?;
+            set_mode(&dir, &name, permissions(mode))?;
+        }
+        if change.uid.is_some() || change.gid.is_some() {
+            let (dir, name) = self.place(ino)?;
+            let (uid, gid) = (change.uid.map(Uid::from_raw), change.gid.map(Gid::from_raw));
+            rustix::fs::chownat(&dir, name, uid, gid, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(io::Error::from)?;
+        }
+        if change.accessed.is_some() || change.modified.is_some() {
+            let times = Timestamps {
+                last_access: timespec(change.accessed),
+                last_modification: timespec(change.modified),
+            };
+            if let Some(file) = &opened {
+                rustix::fs::futimens(file, &times).map_err(io::Error::from)?;
+            } else {
+                let (dir, name) = self.place(ino)?;
+                rustix::fs::utimensat(&dir, name, &times, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(io::Error::from)?;
+            }
+        }
+        Ok(())
     }
 
     fn insert_open(&self, ino: u64, file: File) -> u64 {
@@ -529,6 +628,9 @@ impl NodeFs for HostTree {
         let (dir, name) = self.place(ino)?;
         let file = rustix::fs::openat(&dir, name, host_flags(flags), Mode::empty())
             .map_err(io::Error::from)?;
+        if flags & libc::O_TRUNC != 0 {
+            self.tell_from(ino, 0);
+        }
         Ok(self.insert_open(ino, file.into()))
     }
 
@@ -566,8 +668,11 @@ impl NodeFs for HostTree {
         Ok(data)
     }
 
-    fn write(&self, _ino: u64, handle: u64, offset: u64, data: &[u8]) -> FsResult<u32> {
-        self.file(handle)?.write_all_at(data, offset)?;
+    fn write(&self, ino: u64, handle: u64, offset: u64, data: &[u8]) -> FsResult<u32> {
+        let written = self.file(handle)?.write_all_at(data, offset);
+        let length = data.len() as u64;
+        self.tell(ino, Change::Content { offset, length });
+        written?;
         u32::try_from(data.len()).map_err(|_| FsError(libc::EINVAL))
     }
 
@@ -605,7 +710,11 @@ impl NodeFs for HostTree {
                 if error.kind() == io::ErrorKind::AlreadyExists && flags & libc::O_EXCL == 0 =>
             {
                 let file = open(OFlags::empty())?;
-                (self.entry(parent, name, &stat_of(&file)?), file)
+                let attr = self.entry(parent, name, &stat_of(&file)?);
+                if flags & libc::O_TRUNC != 0 {
+                    self.tell_from(attr.ino, 0);
+                }
+                (attr, file)
             }
             Err(error) => return Err(error.into()),
         };
@@ -659,30 +768,30 @@ impl NodeFs for HostTree {
             rustix::fs::unlinkat(&to, name, AtFlags::empty()).map_err(io::Error::from)?;
             return Err(FsError(libc::ESTALE));
         }
+        // The number of its links is an attribute too. Told by a name that the file had before, this is how the observer learns which file the new name leads to.
+        self.tell(ino, Change::Attributes);
         let ino = self
             .nodes()
             .look_up(parent, name, identity_of(&stat), Some(ino));
+        self.tell_name(parent, name);
         Ok(attr_of(ino, &stat))
     }
 
     #[cfg(target_os = "linux")]
-    fn allocate(
-        &self,
-        _ino: u64,
-        handle: u64,
-        offset: u64,
-        length: u64,
-        mode: u32,
-    ) -> FsResult<()> {
+    fn allocate(&self, ino: u64, handle: u64, offset: u64, length: u64, mode: u32) -> FsResult<()> {
         let file = self.file(handle)?;
         let flags = rustix::fs::FallocateFlags::from_bits_retain(mode);
-        Ok(rustix::fs::fallocate(&file, flags, offset, length).map_err(io::Error::from)?)
+        let allocated = rustix::fs::fallocate(&file, flags, offset, length);
+        // Some modes move everything that comes after the range.
+        self.tell_from(ino, offset);
+        Ok(allocated.map_err(io::Error::from)?)
     }
 
     fn unlink(&self, parent: u64, name: &OsStr) -> FsResult<()> {
         rustix::fs::unlinkat(&self.directory(parent)?, name, AtFlags::empty())
             .map_err(io::Error::from)?;
         self.nodes().unlink(parent, name);
+        self.tell_name(parent, name);
         Ok(())
     }
 
@@ -690,6 +799,7 @@ impl NodeFs for HostTree {
         rustix::fs::unlinkat(&self.directory(parent)?, name, AtFlags::REMOVEDIR)
             .map_err(io::Error::from)?;
         self.nodes().unlink(parent, name);
+        self.tell_name(parent, name);
         Ok(())
     }
 
@@ -704,19 +814,10 @@ impl NodeFs for HostTree {
         let (from, to) = (self.directory(parent)?, self.directory(new_parent)?);
         let flags = rename_flags(flags).ok_or(FsError(libc::EINVAL))?;
         rustix::fs::renameat_with(&from, name, &to, new_name, flags).map_err(io::Error::from)?;
-        let mut nodes = self.nodes();
-        let (from, to) = ((parent, name), (new_parent, new_name));
-        let leads_to =
-            |(parent, name): (u64, &OsStr)| nodes.by_name.get(&(parent, name.to_owned()));
-        // Two names of one file both stay, as rename(2) says.
-        if leads_to(from).is_some() && leads_to(from) == leads_to(to) {
-            return Ok(());
-        }
-        if flags.contains(rustix::fs::RenameFlags::EXCHANGE) {
-            nodes.exchange(from, to);
-        } else {
-            nodes.rename(from, to);
-        }
+        self.nodes()
+            .moved((parent, name), (new_parent, new_name), flags);
+        self.tell_name(parent, name);
+        self.tell_name(new_parent, new_name);
         Ok(())
     }
 
@@ -743,40 +844,13 @@ impl NodeFs for HostTree {
     }
 
     fn setattr(&self, ino: u64, change: &SetAttr) -> FsResult<NodeAttr> {
-        let opened = change.handle.map(|handle| self.file(handle)).transpose()?;
+        let changed = self.set_attributes(ino, change);
         if let Some(size) = change.size {
-            if let Some(file) = &opened {
-                file.set_len(size)?;
-            } else {
-                let handle = self.open(ino, libc::O_WRONLY)?;
-                let resized = self.file(handle).and_then(|file| Ok(file.set_len(size)?));
-                self.release(ino, handle);
-                resized?;
-            }
+            // What was cut off is zero if the file grows again.
+            self.tell_from(ino, size);
         }
-        if let Some(mode) = change.mode {
-            let (dir, name) = self.place(ino)?;
-            set_mode(&dir, &name, permissions(mode))?;
-        }
-        if change.uid.is_some() || change.gid.is_some() {
-            let (dir, name) = self.place(ino)?;
-            let (uid, gid) = (change.uid.map(Uid::from_raw), change.gid.map(Gid::from_raw));
-            rustix::fs::chownat(&dir, name, uid, gid, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(io::Error::from)?;
-        }
-        if change.accessed.is_some() || change.modified.is_some() {
-            let times = Timestamps {
-                last_access: timespec(change.accessed),
-                last_modification: timespec(change.modified),
-            };
-            if let Some(file) = &opened {
-                rustix::fs::futimens(file, &times).map_err(io::Error::from)?;
-            } else {
-                let (dir, name) = self.place(ino)?;
-                rustix::fs::utimensat(&dir, name, &times, AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(io::Error::from)?;
-            }
-        }
+        self.tell(ino, Change::Attributes);
+        changed?;
         self.getattr(ino)
     }
 
