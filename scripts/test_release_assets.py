@@ -196,7 +196,7 @@ class Workflows(unittest.TestCase):
         )
 
     def test_a_retry_that_a_failure_skips(self) -> None:
-        self.assertEqual(self.broken(".github/workflows/release-assets.yml", "    if: always()\n", ""), ["release-assets.yml: retry does not run when another job fails"])
+        self.assertEqual(self.broken(".github/workflows/release-assets.yml", f"    if: {check.RETRY_CONDITION}\n", ""), ["release-assets.yml: retry does not run when another job fails"])
 
     def test_a_retry_that_does_not_wait_for_a_job(self) -> None:
         self.assertEqual(
