@@ -398,6 +398,8 @@ impl Filesystem for Adapter {
             ));
         }
         let _ = config.set_max_readahead(MAX_TRANSFER);
+        // Something else than the mount may change a file that is open, and then its time tells the kernel to drop what it has cached of the content. Every kernel that this mounts on can do that.
+        let _ = config.add_capabilities(InitFlags::FUSE_AUTO_INVAL_DATA);
         let io_uring = self.wanted.io_uring
             && config
                 .add_capabilities(InitFlags::FUSE_OVER_IO_URING)
