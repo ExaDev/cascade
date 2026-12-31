@@ -353,6 +353,45 @@ fn unmount_with_an_open_file() {
     }
 }
 
+#[test]
+#[ignore = "mounts FUSE over io_uring; see the module documentation"]
+fn a_change_from_outside_reaches_a_file_that_is_open() {
+    for io_uring in [true, false] {
+        let (root, mount_point) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = root.path().join("file");
+        std::fs::write(&file, "before").unwrap();
+        let options = HostTreeOptions {
+            time_to_live: Duration::ZERO,
+            symlinks: true,
+        };
+        let plan = MountPlan {
+            mount_point: mount_point.path().to_path_buf(),
+            name: "shared".to_owned(),
+            read_only: false,
+            audience: Audience::OwnUser,
+            io_uring,
+            passthrough: false,
+        };
+        let tree = HostTree::open(root.path(), options).unwrap();
+        let mount = FuseMount::new(&plan, Arc::new(tree)).unwrap();
+        assert_eq!(mount.negotiated().io_uring, io_uring);
+        let path = mount_point.path().join("file");
+        let seen = within_bound("reads around a change", move || {
+            let mut open = std::fs::File::open(path).unwrap();
+            let before = std::io::read_to_string(&mut open).unwrap();
+            // The size stays, so only the time tells.
+            let changed = OpenOptions::new().write(true).open(&file).unwrap();
+            (&changed).write_all(b"after!").unwrap();
+            let later = std::time::SystemTime::now() + Duration::from_secs(1);
+            changed.set_modified(later).unwrap();
+            open.seek(SeekFrom::Start(0)).unwrap();
+            [before, std::io::read_to_string(&mut open).unwrap()]
+        });
+        assert_eq!(seen, ["before", "after!"]);
+        within_bound("unmount", move || mount.unmount()).unwrap();
+    }
+}
+
 /// A filesystem that notes when its files are resized.
 #[derive(Debug)]
 struct Noting {
