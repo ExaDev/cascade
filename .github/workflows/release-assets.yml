@@ -22,10 +22,14 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # A registry that drops a connection is tried again, since a release is not published until every build has passed.
+  CARGO_NET_RETRY: 10
   # The Homebrew tap and Scoop bucket are separate repositories that need not share this repository's owner, so each is named here and nowhere else. Everything about this repository comes from the GitHub context.
   HOMEBREW_TAP_REPO: Mearman/homebrew-cascade
   SCOOP_BUCKET_REPO: Mearman/scoop-cascade
 
+# The relay is built by the job that builds cascade for the same target, so that a release waits for fewer macOS runners, which an account gets few of at once. Each has a cargo command of its own, since one command would build both with the features that either asks for. A file that the release already has is not built again, because its checksum is recorded elsewhere.
+#
 # A job that runs after a build carries `!failure()`, because GitHub otherwise skips it whenever a build was skipped as not missing.
 jobs:
   plan:
@@ -228,7 +232,7 @@ jobs:
   build-macos-arm:
     name: Build macOS ARM
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-macos.tar.gz')
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-macos.tar.gz') || contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-macos.tar.gz')
     # Full-workspace release build gated on a release: see the release job —
     # the same Cargo.lock churn + cold sccache means a near-clean compile of
     # the whole dependency graph. 60 minutes covers the cold path on
@@ -267,12 +271,17 @@ jobs:
           key: build-aarch64-apple-darwin
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-macos.tar.gz')
         run: cargo build --release --target aarch64-apple-darwin -p cascade
         env:
           CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
           CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
       - name: Check the binary serves the web API
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-macos.tar.gz')
         run: scripts/check-web-api.sh target/aarch64-apple-darwin/release/cascade
+      - name: Build the relay
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-macos.tar.gz')
+        run: cargo build --release --target aarch64-apple-darwin -p cascade-relay-server
       - name: sccache stats
         run: sccache --show-stats
       - name: Save sccache
@@ -286,6 +295,7 @@ jobs:
           path: ${{ runner.temp }}/sccache
           key: sccache-build-aarch64-apple-darwin-${{ github.sha }}
       - name: Package archive
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-macos.tar.gz')
         run: |
           mkdir -p dist
           cp target/aarch64-apple-darwin/release/cascade dist/cascade
@@ -293,16 +303,31 @@ jobs:
           tar czf cascade-aarch64-macos.tar.gz cascade
           shasum -a 256 cascade-aarch64-macos.tar.gz | awk '{print $1}' > cascade-aarch64-macos.tar.gz.sha256
       - name: Upload to release
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-macos.tar.gz')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: gh release upload "$TAG" dist/cascade-aarch64-macos.tar.gz dist/cascade-aarch64-macos.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Package the relay archive
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-macos.tar.gz')
+        run: |
+          mkdir -p dist
+          cp target/aarch64-apple-darwin/release/cascade-relay dist/cascade-relay
+          cd dist
+          tar czf cascade-relay-aarch64-macos.tar.gz cascade-relay
+          shasum -a 256 cascade-relay-aarch64-macos.tar.gz | awk '{print $1}' > cascade-relay-aarch64-macos.tar.gz.sha256
+      - name: Upload the relay to the release
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-macos.tar.gz')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-relay-aarch64-macos.tar.gz dist/cascade-relay-aarch64-macos.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
 
   build-macos-x86:
     name: Build macOS x86_64
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-macos.tar.gz')
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-macos.tar.gz') || contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-x86_64-macos.tar.gz')
     # Full-workspace cross-compile gated on a release — cold sccache plus the
     # release-plz Cargo.lock bump means a near-clean build of the whole
     # dependency graph. 60 minutes covers the cold path; warm builds finish
@@ -342,12 +367,17 @@ jobs:
           key: build-x86_64-apple-darwin
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-macos.tar.gz')
         run: cargo build --release --target x86_64-apple-darwin -p cascade
         env:
           CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
           CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
       - name: Check the binary serves the web API
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-macos.tar.gz')
         run: scripts/check-web-api.sh target/x86_64-apple-darwin/release/cascade
+      - name: Build the relay
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-x86_64-macos.tar.gz')
+        run: cargo build --release --target x86_64-apple-darwin -p cascade-relay-server
       - name: sccache stats
         run: sccache --show-stats
       - name: Save sccache
@@ -361,6 +391,7 @@ jobs:
           path: ${{ runner.temp }}/sccache
           key: sccache-build-x86_64-apple-darwin-${{ github.sha }}
       - name: Package archive
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-macos.tar.gz')
         run: |
           mkdir -p dist
           cp target/x86_64-apple-darwin/release/cascade dist/cascade
@@ -368,16 +399,31 @@ jobs:
           tar czf cascade-x86_64-macos.tar.gz cascade
           shasum -a 256 cascade-x86_64-macos.tar.gz | awk '{print $1}' > cascade-x86_64-macos.tar.gz.sha256
       - name: Upload to release
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-macos.tar.gz')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: gh release upload "$TAG" dist/cascade-x86_64-macos.tar.gz dist/cascade-x86_64-macos.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Package the relay archive
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-x86_64-macos.tar.gz')
+        run: |
+          mkdir -p dist
+          cp target/x86_64-apple-darwin/release/cascade-relay dist/cascade-relay
+          cd dist
+          tar czf cascade-relay-x86_64-macos.tar.gz cascade-relay
+          shasum -a 256 cascade-relay-x86_64-macos.tar.gz | awk '{print $1}' > cascade-relay-x86_64-macos.tar.gz.sha256
+      - name: Upload the relay to the release
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-x86_64-macos.tar.gz')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-relay-x86_64-macos.tar.gz dist/cascade-relay-x86_64-macos.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
 
   build-linux-x86:
     name: Build Linux x86_64
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-linux.tar.gz')
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-linux.tar.gz') || contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-x86_64-linux.tar.gz')
     # Full-workspace release build gated on a release — cold sccache plus the
     # release-plz Cargo.lock bump means a near-clean build of the whole
     # dependency graph. 60 minutes covers the cold path; warm builds finish
@@ -416,12 +462,17 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libfuse3-dev
       - name: Build
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-linux.tar.gz')
         run: cargo build --release --target x86_64-unknown-linux-gnu -p cascade
         env:
           CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
           CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
       - name: Check the binary serves the web API
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-linux.tar.gz')
         run: scripts/check-web-api.sh target/x86_64-unknown-linux-gnu/release/cascade
+      - name: Build the relay
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-x86_64-linux.tar.gz')
+        run: cargo build --release --target x86_64-unknown-linux-gnu -p cascade-relay-server
       - name: sccache stats
         run: sccache --show-stats
       - name: Save sccache
@@ -435,6 +486,7 @@ jobs:
           path: ${{ runner.temp }}/sccache
           key: sccache-build-x86_64-unknown-linux-gnu-${{ github.sha }}
       - name: Package archive
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-linux.tar.gz')
         run: |
           mkdir -p dist
           cp target/x86_64-unknown-linux-gnu/release/cascade dist/cascade
@@ -442,16 +494,31 @@ jobs:
           tar czf cascade-x86_64-linux.tar.gz cascade
           sha256sum cascade-x86_64-linux.tar.gz | awk '{print $1}' > cascade-x86_64-linux.tar.gz.sha256
       - name: Upload to release
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-x86_64-linux.tar.gz')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: gh release upload "$TAG" dist/cascade-x86_64-linux.tar.gz dist/cascade-x86_64-linux.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Package the relay archive
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-x86_64-linux.tar.gz')
+        run: |
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/cascade-relay dist/cascade-relay
+          cd dist
+          tar czf cascade-relay-x86_64-linux.tar.gz cascade-relay
+          sha256sum cascade-relay-x86_64-linux.tar.gz | awk '{print $1}' > cascade-relay-x86_64-linux.tar.gz.sha256
+      - name: Upload the relay to the release
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-x86_64-linux.tar.gz')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-relay-x86_64-linux.tar.gz dist/cascade-relay-x86_64-linux.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
 
   build-linux-arm:
     name: Build Linux ARM64
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-linux.tar.gz')
+    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-linux.tar.gz') || contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-linux.tar.gz')
     # Full-workspace build gated on a release — cold sccache plus the
     # release-plz Cargo.lock bump means a near-clean build of the whole
     # dependency graph. 60 minutes covers the cold path; warm builds finish
@@ -491,12 +558,17 @@ jobs:
           key: build-aarch64-unknown-linux-gnu
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-linux.tar.gz')
         run: cargo build --release --target aarch64-unknown-linux-gnu -p cascade
         env:
           CASCADE_GDRIVE_CLIENT_ID: ${{ secrets.CASCADE_GDRIVE_CLIENT_ID }}
           CASCADE_GDRIVE_CLIENT_SECRET: ${{ secrets.CASCADE_GDRIVE_CLIENT_SECRET }}
       - name: Check the binary serves the web API
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-linux.tar.gz')
         run: scripts/check-web-api.sh target/aarch64-unknown-linux-gnu/release/cascade
+      - name: Build the relay
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-linux.tar.gz')
+        run: cargo build --release --target aarch64-unknown-linux-gnu -p cascade-relay-server
       - name: sccache stats
         run: sccache --show-stats
       - name: Save sccache
@@ -510,6 +582,7 @@ jobs:
           path: ${{ runner.temp }}/sccache
           key: sccache-build-aarch64-unknown-linux-gnu-${{ github.sha }}
       - name: Package archive
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-linux.tar.gz')
         run: |
           mkdir -p dist
           cp target/aarch64-unknown-linux-gnu/release/cascade dist/cascade
@@ -517,11 +590,26 @@ jobs:
           tar czf cascade-aarch64-linux.tar.gz cascade
           sha256sum cascade-aarch64-linux.tar.gz | awk '{print $1}' > cascade-aarch64-linux.tar.gz.sha256
       - name: Upload to release
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-linux.tar.gz')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: gh release upload "$TAG" dist/cascade-aarch64-linux.tar.gz dist/cascade-aarch64-linux.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Package the relay archive
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-linux.tar.gz')
+        run: |
+          mkdir -p dist
+          cp target/aarch64-unknown-linux-gnu/release/cascade-relay dist/cascade-relay
+          cd dist
+          tar czf cascade-relay-aarch64-linux.tar.gz cascade-relay
+          sha256sum cascade-relay-aarch64-linux.tar.gz | awk '{print $1}' > cascade-relay-aarch64-linux.tar.gz.sha256
+      - name: Upload the relay to the release
+        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-linux.tar.gz')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release upload "$TAG" dist/cascade-relay-aarch64-linux.tar.gz dist/cascade-relay-aarch64-linux.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
 
   build-windows-x86:
     name: Build Windows x86_64
@@ -596,344 +684,6 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: gh release upload "$TAG" dist/cascade-x86_64-windows.zip dist/cascade-x86_64-windows.zip.sha256 --repo "$GITHUB_REPOSITORY" --clobber
 
-  build-relay-macos-arm:
-    name: Build relay macOS ARM
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-macos.tar.gz')
-    timeout-minutes: 30
-    runs-on: macos-latest
-    permissions:
-      contents: write
-    env:
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          ref: ${{ inputs.tag }}
-      - name: Install Rust toolchain
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-            sh -s -- -y --default-toolchain stable --target aarch64-apple-darwin
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Install sccache
-        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
-        with:
-          tool: sccache
-      - name: Configure sccache dir
-        # runner.temp is not available in job-level env, so export SCCACHE_DIR
-        # here (bash is present on every runner OS, so this is uniform across
-        # Linux/macOS/Windows). It matches the actions/cache path below.
-        shell: bash
-        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
-      - name: Restore sccache
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: sccache-relay-aarch64-apple-darwin-${{ github.sha }}
-          restore-keys: sccache-relay-aarch64-apple-darwin-
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          key: relay-aarch64-apple-darwin
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build
-        # Retry on transient cargo registry network failures. The last
-        # attempt's exit code propagates, so permanent build errors
-        # still fail the job.
-        shell: bash
-        run: |
-          status=1
-          for i in 1 2 3; do
-            if cargo build --release --target aarch64-apple-darwin -p cascade-relay-server; then
-              status=0
-              break
-            fi
-            echo "::warning::Build attempt $i failed, retrying..."
-            sleep 10
-          done
-          exit $status
-      - name: sccache stats
-        run: sccache --show-stats
-      - name: Save sccache
-        if: github.ref == 'refs/heads/main'
-        # sccache is a build-time accelerator; an empty or failed cache save
-        # is a noisy warning, not a real failure. Continue on error so the
-        # post-build upload doesn't pollute the run summary.
-        continue-on-error: true
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: sccache-relay-aarch64-apple-darwin-${{ github.sha }}
-      - name: Package archive
-        run: |
-          mkdir -p dist
-          cp target/aarch64-apple-darwin/release/cascade-relay dist/cascade-relay
-          cd dist
-          tar czf cascade-relay-aarch64-macos.tar.gz cascade-relay
-          shasum -a 256 cascade-relay-aarch64-macos.tar.gz | awk '{print $1}' \
-            > cascade-relay-aarch64-macos.tar.gz.sha256
-      - name: Upload to release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-        run: gh release upload "$TAG" dist/cascade-relay-aarch64-macos.tar.gz dist/cascade-relay-aarch64-macos.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
-
-  build-relay-macos-x86:
-    name: Build relay macOS x86_64
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-x86_64-macos.tar.gz')
-    timeout-minutes: 30
-    runs-on: macos-latest
-    permissions:
-      contents: write
-    env:
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          ref: ${{ inputs.tag }}
-      - name: Install Rust toolchain
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-            sh -s -- -y --default-toolchain stable --target x86_64-apple-darwin
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          rustup target add x86_64-apple-darwin
-      - name: Install sccache
-        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
-        with:
-          tool: sccache
-      - name: Configure sccache dir
-        # runner.temp is not available in job-level env, so export SCCACHE_DIR
-        # here (bash is present on every runner OS, so this is uniform across
-        # Linux/macOS/Windows). It matches the actions/cache path below.
-        shell: bash
-        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
-      - name: Restore sccache
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: sccache-relay-x86_64-apple-darwin-${{ github.sha }}
-          restore-keys: sccache-relay-x86_64-apple-darwin-
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          key: relay-x86_64-apple-darwin
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build
-        # Retry on transient cargo registry network failures. The last
-        # attempt's exit code propagates, so permanent build errors
-        # still fail the job.
-        shell: bash
-        run: |
-          status=1
-          for i in 1 2 3; do
-            if cargo build --release --target x86_64-apple-darwin -p cascade-relay-server; then
-              status=0
-              break
-            fi
-            echo "::warning::Build attempt $i failed, retrying..."
-            sleep 10
-          done
-          exit $status
-      - name: sccache stats
-        run: sccache --show-stats
-      - name: Save sccache
-        if: github.ref == 'refs/heads/main'
-        # sccache is a build-time accelerator; an empty or failed cache save
-        # is a noisy warning, not a real failure. Continue on error so the
-        # post-build upload doesn't pollute the run summary.
-        continue-on-error: true
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: sccache-relay-x86_64-apple-darwin-${{ github.sha }}
-      - name: Package archive
-        run: |
-          mkdir -p dist
-          cp target/x86_64-apple-darwin/release/cascade-relay dist/cascade-relay
-          cd dist
-          tar czf cascade-relay-x86_64-macos.tar.gz cascade-relay
-          shasum -a 256 cascade-relay-x86_64-macos.tar.gz | awk '{print $1}' \
-            > cascade-relay-x86_64-macos.tar.gz.sha256
-      - name: Upload to release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-        run: gh release upload "$TAG" dist/cascade-relay-x86_64-macos.tar.gz dist/cascade-relay-x86_64-macos.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
-
-  build-relay-linux-x86:
-    name: Build relay Linux x86_64
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-x86_64-linux.tar.gz')
-    timeout-minutes: 30
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          ref: ${{ inputs.tag }}
-      - name: Install Rust toolchain
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-            sh -s -- -y --default-toolchain stable
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Install sccache
-        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
-        with:
-          tool: sccache
-      - name: Configure sccache dir
-        # runner.temp is not available in job-level env, so export SCCACHE_DIR
-        # here (bash is present on every runner OS, so this is uniform across
-        # Linux/macOS/Windows). It matches the actions/cache path below.
-        shell: bash
-        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
-      - name: Restore sccache
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: sccache-relay-x86_64-unknown-linux-gnu-${{ github.sha }}
-          restore-keys: sccache-relay-x86_64-unknown-linux-gnu-
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          key: relay-x86_64-unknown-linux-gnu
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev
-      - name: Build
-        # Retry on transient cargo registry network failures. The last
-        # attempt's exit code propagates, so permanent build errors
-        # still fail the job.
-        shell: bash
-        run: |
-          status=1
-          for i in 1 2 3; do
-            if cargo build --release --target x86_64-unknown-linux-gnu -p cascade-relay-server; then
-              status=0
-              break
-            fi
-            echo "::warning::Build attempt $i failed, retrying..."
-            sleep 10
-          done
-          exit $status
-      - name: sccache stats
-        run: sccache --show-stats
-      - name: Save sccache
-        if: github.ref == 'refs/heads/main'
-        # sccache is a build-time accelerator; an empty or failed cache save
-        # is a noisy warning, not a real failure. Continue on error so the
-        # post-build upload doesn't pollute the run summary.
-        continue-on-error: true
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: sccache-relay-x86_64-unknown-linux-gnu-${{ github.sha }}
-      - name: Package archive
-        run: |
-          mkdir -p dist
-          cp target/x86_64-unknown-linux-gnu/release/cascade-relay dist/cascade-relay
-          cd dist
-          tar czf cascade-relay-x86_64-linux.tar.gz cascade-relay
-          sha256sum cascade-relay-x86_64-linux.tar.gz | awk '{print $1}' \
-            > cascade-relay-x86_64-linux.tar.gz.sha256
-      - name: Upload to release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-        run: gh release upload "$TAG" dist/cascade-relay-x86_64-linux.tar.gz dist/cascade-relay-x86_64-linux.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
-
-  build-relay-linux-arm:
-    name: Build relay Linux ARM64
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-linux.tar.gz')
-    timeout-minutes: 30
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      RUSTC_WRAPPER: sccache
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          ref: ${{ inputs.tag }}
-      - name: Install Rust toolchain and cross target
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-            sh -s -- -y --default-toolchain stable
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          rustup target add aarch64-unknown-linux-gnu
-      - name: Install sccache
-        uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
-        with:
-          tool: sccache
-      - name: Configure sccache dir
-        # runner.temp is not available in job-level env, so export SCCACHE_DIR
-        # here (bash is present on every runner OS, so this is uniform across
-        # Linux/macOS/Windows). It matches the actions/cache path below.
-        shell: bash
-        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
-      - name: Restore sccache
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: sccache-relay-aarch64-unknown-linux-gnu-${{ github.sha }}
-          restore-keys: sccache-relay-aarch64-unknown-linux-gnu-
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          key: relay-aarch64-unknown-linux-gnu
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install cross-compilation toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu libfuse3-dev
-      - name: Build
-        # Retry on transient cargo registry network failures. The last
-        # attempt's exit code propagates, so permanent build errors
-        # still fail the job.
-        shell: bash
-        run: |
-          status=1
-          for i in 1 2 3; do
-            if cargo build --release --target aarch64-unknown-linux-gnu -p cascade-relay-server; then
-              status=0
-              break
-            fi
-            echo "::warning::Build attempt $i failed, retrying..."
-            sleep 10
-          done
-          exit $status
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-      - name: sccache stats
-        run: sccache --show-stats
-      - name: Save sccache
-        if: github.ref == 'refs/heads/main'
-        # sccache is a build-time accelerator; an empty or failed cache save
-        # is a noisy warning, not a real failure. Continue on error so the
-        # post-build upload doesn't pollute the run summary.
-        continue-on-error: true
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: sccache-relay-aarch64-unknown-linux-gnu-${{ github.sha }}
-      - name: Package archive
-        run: |
-          mkdir -p dist
-          cp target/aarch64-unknown-linux-gnu/release/cascade-relay dist/cascade-relay
-          cd dist
-          tar czf cascade-relay-aarch64-linux.tar.gz cascade-relay
-          sha256sum cascade-relay-aarch64-linux.tar.gz | awk '{print $1}' \
-            > cascade-relay-aarch64-linux.tar.gz.sha256
-      - name: Upload to release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-        run: gh release upload "$TAG" dist/cascade-relay-aarch64-linux.tar.gz dist/cascade-relay-aarch64-linux.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --clobber
-
   publish:
     name: Publish the release
     needs:
@@ -945,10 +695,6 @@ jobs:
       - build-linux-x86
       - build-linux-arm
       - build-windows-x86
-      - build-relay-macos-arm
-      - build-relay-macos-x86
-      - build-relay-linux-x86
-      - build-relay-linux-arm
     if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -2002,10 +1748,6 @@ jobs:
       - build-linux-x86
       - build-linux-arm
       - build-windows-x86
-      - build-relay-macos-arm
-      - build-relay-macos-x86
-      - build-relay-linux-x86
-      - build-relay-linux-arm
       - publish
       - update-tap
       - update-scoop
