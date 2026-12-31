@@ -17,10 +17,9 @@ use rustix::fs::{
     AtFlags, Dir, FileType, Gid, Mode, OFlags, RawMode, Stat, Timespec, Timestamps, Uid,
 };
 
-use crate::inode::ROOT_INODE;
 use crate::node_fs::{
-    FsError, FsResult, NewTime, NodeAttr, NodeEntry, NodeFs, Owner, S_IFREG, SetAttr, Timestamp,
-    Usage,
+    FsError, FsResult, NewTime, NodeAttr, NodeEntry, NodeFs, Owner, ROOT_INODE, S_IFREG, SetAttr,
+    Timestamp, Usage,
 };
 use crate::tree_changes::{Change, ChangeObserver, TO_THE_END};
 

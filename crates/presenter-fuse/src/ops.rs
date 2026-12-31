@@ -6,7 +6,10 @@ use cascade_engine::types::{DirEntry, FileEntry, ItemId, VfsItem};
 use cascade_engine::vfs::VfsTree;
 
 use crate::inode::{InodeMap, ROOT_INODE, ROOT_PATH};
-use crate::node_fs::{FsError, FsResult, NodeAttr, NodeEntry, NodeFs, S_IFDIR, S_IFREG, Timestamp};
+use crate::node_fs::{
+    FsError, FsResult, NodeAttr, NodeEntry, NodeFs, S_IFDIR, S_IFREG, Timestamp, current_gid,
+    current_uid,
+};
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -141,31 +144,6 @@ impl FileAttr {
             gid: current_gid(),
         }
     }
-}
-
-/// Resolve the calling process's effective UID. On Windows there is no
-/// equivalent concept so the crate (which is a no-op outside Linux)
-/// reports 0.
-#[cfg(unix)]
-#[allow(unsafe_code)]
-pub(crate) fn current_uid() -> u32 {
-    unsafe { libc::getuid() }
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-pub(crate) fn current_gid() -> u32 {
-    unsafe { libc::getgid() }
-}
-
-#[cfg(not(unix))]
-pub(crate) const fn current_uid() -> u32 {
-    0
-}
-
-#[cfg(not(unix))]
-pub(crate) const fn current_gid() -> u32 {
-    0
 }
 
 /// Convert a `VfsItem` to `FileAttr` using the inode from the map.

@@ -16,16 +16,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::inode::ROOT_INODE;
 use crate::io_uring_recall::{
     FdPinRoute, FuseIoUringConfig, IoUringRecallController, IoUringRecallError, OpenFdDescriptor,
     ProcessDescriptor, QueuedFuseOp, RecallQuiesceReport, TaskFreezeState,
 };
 use crate::node_fs::{
-    FsError, FsResult, NodeAttr, NodeEntry, NodeFs, Owner, S_IFDIR, S_IFREG, SetAttr, Timestamp,
-    Usage, opens_for_writing,
+    FsError, FsResult, NodeAttr, NodeEntry, NodeFs, Owner, ROOT_INODE, S_IFDIR, S_IFREG, SetAttr,
+    Timestamp, Usage, current_gid, current_uid, opens_for_writing,
 };
-use crate::ops::{current_gid, current_uid};
 use crate::split_dax::{DaxBacking, SplitDaxError, SplitDaxManager};
 
 /// Detected Linux kernel and `/dev/fuse` host dataplane capabilities.
