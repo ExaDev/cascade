@@ -219,18 +219,9 @@ pub fn detach(mount_point: &Path) -> io::Result<()> {
         return Ok(());
     }
     // An ordinary user may not unmount, and this program does it for the user who mounted.
-    let output = Command::new("fusermount3")
-        .args(["-u", "-z", "--"])
-        .arg(mount_point)
-        .output()?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(io::Error::other(format!(
-        "{} is still mounted: {}",
-        mount_point.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    )))
+    let mut unmount = Command::new("fusermount3");
+    unmount.args(["-u", "-z", "--"]).arg(mount_point);
+    succeed(unmount, "cannot unmount", mount_point)
 }
 
 /// The thread that reads `/dev/fuse`. The rest of the session is dropped, which unmounts.
@@ -240,9 +231,25 @@ fn reader_of(session: fuser::BackgroundSession) -> JoinHandle<io::Result<()>> {
 }
 
 /// Have the kernel send every write that its page cache holds back.
+///
+/// Another process waits for that. This one answers for the mount, and a killed thread that waits for an answer ends only once it has one. If that thread were one of this process, neither would ever come: the kernel fails what waits once the process is gone, and that would wait for the thread.
 fn write_back(mount_point: &Path) -> io::Result<()> {
-    let root = std::fs::File::open(mount_point)?;
-    Ok(rustix::fs::syncfs(root)?)
+    let mut sync = Command::new("sync");
+    sync.args(["--file-system", "--"]).arg(mount_point);
+    succeed(sync, "cannot write back", mount_point)
+}
+
+/// Run `command`, and fail with `failure`, `mount_point` and what it printed if it does.
+fn succeed(mut command: Command, failure: &str, mount_point: &Path) -> io::Result<()> {
+    let output = command.output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{failure} {}: {}",
+        mount_point.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
 }
 
 impl Drop for FuseMount {

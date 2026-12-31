@@ -34,7 +34,7 @@ The bet is that one filesystem client that works the same on every laptop is mor
 - Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (currently 1.96.0, edition 2024). `rustup` installs it automatically on first build.
     - **rustup (recommended)** — the project pins its Rust toolchain in `rust-toolchain.toml`. Install rustup from <https://rustup.rs/> so local builds, the pre-push hook, and CI all use the same compiler.
 - macOS: Xcode Command Line Tools (for the Swift File Provider extension). The FSKit presenter requires macOS 26.0 or later.
-- Linux: `fusermount3` for the FUSE presenter (`apt install fuse3` on Debian/Ubuntu, `dnf install fuse3` on RHEL/Fedora). The binary links no libfuse library. NFS fallback additionally needs `mount.nfs4` (`nfs-common` or `nfs-utils`) and root to mount.
+- Linux: `fusermount3` for the FUSE presenter (`apt install fuse3` on Debian/Ubuntu, `dnf install fuse3` on RHEL/Fedora), and `sync` of GNU coreutils to write back before an unmount. The binary links no libfuse library. NFS fallback additionally needs `mount.nfs4` (`nfs-common` or `nfs-utils`) and root to mount.
 - Windows: the built-in `WebClient` service for the WebDAV mount. It ships with Windows but is often set to manual start — `sc config WebClient start= auto` (in an elevated shell) makes it come up automatically. A native ProjFS presenter (`presenter-projfs`) is implemented and tried first by `cascade start` — it serves directory browsing and on-demand file reads through an engine-backed content provider — with WebDAV as the fallback if ProjFS cannot start (for example when the Client-ProjFS optional feature is disabled).
 
 ### Install

@@ -13,9 +13,10 @@ use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ use cascade_presenter_fuse::io_uring_recall::{
 use cascade_presenter_fuse::live_mount::{
     CasFuseState, LiveCasFuseConfig, LiveCasFuseMount, mount_live_cas_fuse,
 };
-use cascade_presenter_fuse::mount::{Audience, FuseMount, MountPlan, Negotiated};
+use cascade_presenter_fuse::mount::{Audience, FuseMount, MountPlan, Negotiated, detach};
 use cascade_presenter_fuse::node_fs::{FsResult, NodeAttr, NodeEntry, NodeFs, SetAttr};
 
 /// Bound on an operation that takes no measurable time unless it hangs.
@@ -515,6 +516,102 @@ fn a_ring_that_dies_fails_its_callers_and_leaves_no_hang() {
     );
     let ended = within_bound("unmount", move || mount.unmount());
     assert!(ended.unwrap_err().to_string().contains("panicked"));
+}
+
+/// Names the directory of [`Silent`] to the process that is to be killed, which has a ring if [`RING`] is set too.
+const KILLED: &str = "CASCADE_TEST_KILLED_WHILE_IT_UNMOUNTS";
+const RING: &str = "CASCADE_TEST_RING";
+
+/// A filesystem that stops answering once `unmounts` is set, and then makes the file `asked` when the kernel asks it something.
+#[derive(Debug)]
+struct Silent {
+    state: Arc<CasFuseState>,
+    unmounts: AtomicBool,
+    asked: PathBuf,
+}
+
+impl NodeFs for Silent {
+    fn time_to_live(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn lookup(&self, parent: u64, name: &OsStr) -> FsResult<NodeAttr> {
+        self.state.lookup(parent, name)
+    }
+    fn getattr(&self, ino: u64) -> FsResult<NodeAttr> {
+        if self.unmounts.load(Ordering::Acquire) {
+            std::fs::write(&self.asked, []).unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        self.state.getattr(ino)
+    }
+    fn read_dir(&self, ino: u64) -> FsResult<Vec<NodeEntry>> {
+        self.state.read_dir(ino)
+    }
+    fn read(&self, ino: u64, handle: u64, offset: u64, size: u32) -> FsResult<Vec<u8>> {
+        self.state.read(ino, handle, offset, size)
+    }
+}
+
+/// The process that [`a_process_that_is_killed_while_it_unmounts_ends`] kills.
+#[test]
+#[ignore = "only a process of another test does this"]
+fn a_silent_filesystem_is_unmounted() {
+    let Some(dir) = std::env::var_os(KILLED).map(PathBuf::from) else {
+        return;
+    };
+    let fs = Arc::new(Silent {
+        state: seeded_state(),
+        unmounts: AtomicBool::new(false),
+        asked: dir.join("asked"),
+    });
+    let io_uring = std::env::var_os(RING).is_some();
+    let plan = MountPlan {
+        mount_point: dir.join("mount"),
+        name: "silent".to_owned(),
+        read_only: false,
+        audience: Audience::OwnUser,
+        io_uring,
+        passthrough: false,
+    };
+    let mount = FuseMount::new(&plan, fs.clone()).unwrap();
+    assert_eq!(mount.negotiated().io_uring, io_uring);
+    fs.unmounts.store(true, Ordering::Release);
+    mount.unmount().unwrap();
+}
+
+#[test]
+#[ignore = "mounts FUSE over io_uring; see the module documentation"]
+fn a_process_that_is_killed_while_it_unmounts_ends() {
+    for io_uring in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("mount")).unwrap();
+        let point = dir.path().canonicalize().unwrap().join("mount");
+        let mut unmounts = Command::new(std::env::current_exe().unwrap());
+        unmounts
+            .args(["--ignored", "--exact", "a_silent_filesystem_is_unmounted"])
+            .env(KILLED, dir.path());
+        if io_uring {
+            unmounts.env(RING, "");
+        }
+        let mut process = unmounts.spawn().unwrap();
+        let asked = dir.path().join("asked");
+        within_bound("the kernel to ask the filesystem", move || {
+            while !asked.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        process.kill().unwrap();
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || done.send(process.wait()));
+        let ended = ended.recv_timeout(HANG);
+        // Nobody answers for the mount, and so the directory cannot be removed before this.
+        detach(&point).unwrap();
+        let status = ended.expect("the killed process ends").unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "ring: {io_uring}");
+    }
 }
 
 /// Commands of a user of the mount that leave names, kinds and modes behind for the test to check.
