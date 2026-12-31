@@ -34,6 +34,8 @@ mod passthrough;
 pub mod posix_presenter;
 pub mod split_dax;
 #[cfg(unix)]
+pub mod tree_changes;
+#[cfg(unix)]
 pub mod tree_presenter;
 #[cfg(target_os = "linux")]
 mod uring;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::node_fs::{S_IFDIR, S_IFMT};
+use crate::tree_changes::{Change, ChangeObserver, TO_THE_END};
 
 fn tree(dir: &Path) -> HostTree {
     let options = HostTreeOptions {
@@ -303,4 +304,141 @@ fn space_is_reserved_and_given_back() {
     assert_eq!(content[4096..8192], [7; 4096]);
     let unknown = fs.allocate(file.ino, handle + 1, 0, 1, 0);
     assert_eq!(errno(unknown), libc::EBADF);
+}
+
+/// Notes what it is told, and the size of the file that it finds at the path at that moment.
+#[derive(Debug)]
+struct Notes {
+    root: PathBuf,
+    told: Mutex<Vec<(PathBuf, Change, Option<u64>)>>,
+}
+
+impl ChangeObserver for Notes {
+    fn changed(&self, path: &Path, change: Change) {
+        let found = std::fs::symlink_metadata(self.root.join(path)).ok();
+        let size = found.filter(std::fs::Metadata::is_file);
+        let note = (path.to_owned(), change, size.map(|file| file.len()));
+        self.told.lock().unwrap().push(note);
+    }
+}
+
+impl Notes {
+    /// Check that exactly this was told since the last call.
+    fn check(&self, expected: &[(&str, Change, Option<u64>)]) {
+        let told = std::mem::take(&mut *self.told.lock().unwrap());
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(path, change, size)| (PathBuf::from(path), *change, *size))
+            .collect();
+        assert_eq!(told, expected);
+    }
+}
+
+#[test]
+fn every_change_is_told_once_it_is_on_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let notes = Arc::new(Notes {
+        root: dir.path().to_owned(),
+        told: Mutex::default(),
+    });
+    let fs = tree(dir.path()).observed_by(notes.clone());
+    let from = |offset| Change::Content {
+        offset,
+        length: TO_THE_END,
+    };
+
+    let sub = fs.mkdir(ROOT_INODE, name("sub"), 0o755, None).unwrap().ino;
+    notes.check(&[("sub", Change::Name, None)]);
+    let (file, handle) = fs
+        .create(sub, name("file"), 0o644, libc::O_RDWR, None)
+        .unwrap();
+    notes.check(&[("sub/file", Change::Name, Some(0))]);
+    fs.write(file.ino, handle, 5, b"12345").unwrap();
+    let written = Change::Content {
+        offset: 5,
+        length: 5,
+    };
+    notes.check(&[("sub/file", written, Some(10))]);
+    let cut = SetAttr {
+        size: Some(3),
+        ..SetAttr::default()
+    };
+    fs.setattr(file.ino, &cut).unwrap();
+    let attributes = ("sub/file", Change::Attributes, Some(3));
+    notes.check(&[("sub/file", from(3), Some(3)), attributes]);
+    fs.setattr(ROOT_INODE, &SetAttr::default()).unwrap();
+    notes.check(&[("", Change::Attributes, None)]);
+
+    // What only reads is not told.
+    fs.lookup(sub, name("file")).unwrap();
+    fs.read(file.ino, handle, 0, 9).unwrap();
+    fs.open(file.ino, libc::O_RDWR).unwrap();
+    notes.check(&[]);
+    fs.open(file.ino, libc::O_RDWR | libc::O_TRUNC).unwrap();
+    notes.check(&[("sub/file", from(0), Some(0))]);
+
+    #[cfg(target_os = "linux")]
+    {
+        fs.allocate(file.ino, handle, 4, 4, 0).unwrap();
+        notes.check(&[("sub/file", from(4), Some(8))]);
+        fs.setattr(
+            file.ino,
+            &SetAttr {
+                size: Some(0),
+                ..cut
+            },
+        )
+        .unwrap();
+        notes.check(&[
+            ("sub/file", from(0), Some(0)),
+            ("sub/file", Change::Attributes, Some(0)),
+        ]);
+    }
+
+    fs.link(file.ino, ROOT_INODE, name("link")).unwrap();
+    fs.symlink(ROOT_INODE, name("soft"), name("target"), None)
+        .unwrap();
+    notes.check(&[
+        ("sub/file", Change::Attributes, Some(0)),
+        ("link", Change::Name, Some(0)),
+        ("soft", Change::Name, None),
+    ]);
+
+    // A file is told by the name that it has at the time, below directories that have moved as well.
+    fs.unlink(ROOT_INODE, name("link")).unwrap();
+    fs.rename(ROOT_INODE, name("sub"), ROOT_INODE, name("moved"), 0)
+        .unwrap();
+    let gone = ["link", "sub", "moved"];
+    notes.check(&gone.map(|path| (path, Change::Name, None)));
+    fs.write(file.ino, handle, 0, b"12").unwrap();
+    let written = Change::Content {
+        offset: 0,
+        length: 2,
+    };
+    notes.check(&[("moved/file", written, Some(2))]);
+
+    // Nobody can look at a file without a name.
+    fs.unlink(sub, name("file")).unwrap();
+    fs.write(file.ino, handle, 0, b"12").unwrap();
+    fs.rmdir(ROOT_INODE, name("moved")).unwrap();
+    notes.check(&["moved/file", "moved"].map(|path| (path, Change::Name, None)));
+}
+
+#[test]
+fn a_change_that_fails_half_way_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("file"), b"123").unwrap();
+    let notes = Arc::new(Notes {
+        root: dir.path().to_owned(),
+        told: Mutex::default(),
+    });
+    let fs = tree(dir.path()).observed_by(notes.clone());
+    let file = fs.lookup(ROOT_INODE, name("file")).unwrap();
+    let handle = fs.open(file.ino, libc::O_RDONLY).unwrap();
+    assert_eq!(errno(fs.write(file.ino, handle, 1, b"x")), libc::EBADF);
+    let tried = Change::Content {
+        offset: 1,
+        length: 1,
+    };
+    notes.check(&[("file", tried, Some(3))]);
 }
