@@ -67,7 +67,7 @@ enum State {
 impl WalStore {
     /// Look at the shards of the stripes that this host knows, and make up for those that are lost.
     ///
-    /// Run it on every host. The first of the `m + 1` hosts with the index of a stripe that answers repairs it.
+    /// Run it on every host whose link is not metered. The first of those among the `m + 1` hosts with the index of a stripe repairs it.
     ///
     /// # Errors
     ///
@@ -83,11 +83,12 @@ impl WalStore {
         let mut done = Repair::default();
         let (answering, dropped) = self.drop_replaced(peers).await?;
         done.dropped = dropped;
+        let working = without_metered(peers, &answering).await;
         let mine: Vec<_> = {
             let contents = self.contents()?;
             let stripes = contents.stripes.iter();
             stripes
-                .filter(|(_, index)| self.is_to_repair(index, &answering))
+                .filter(|(_, index)| self.is_to_repair(index, &working))
                 .map(|(id, index)| (*id, index.clone()))
                 .collect()
         };
@@ -243,11 +244,11 @@ impl WalStore {
         free
     }
 
-    /// Whether it is for this host to repair a stripe: it has the index, and no host with it before this one answers. The writer comes first unless it has no index, and then the stripe can be one that it did not finish.
-    fn is_to_repair(&self, index: &Index, answering: &[HostId]) -> bool {
+    /// Whether it is for this host to repair a stripe: it has the index, and no host with it before this one is among `working`. The writer comes first unless it has no index, and then the stripe can be one that it did not finish.
+    fn is_to_repair(&self, index: &Index, working: &[HostId]) -> bool {
         let with_index = index.placement.hosts.iter().take(PARITY.saturating_add(1));
         let mut before = with_index.take_while(|host| **host != self.host);
-        !before.any(|host| answering.contains(host))
+        !before.any(|host| working.contains(host))
     }
 
     /// The state of each shard of each of `stripes`.
