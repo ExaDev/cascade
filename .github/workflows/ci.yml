@@ -476,11 +476,7 @@ jobs:
         # macos-13 (Intel) here is value-low and macos-13 runners are
         # heavily oversubscribed.
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          # aarch64-apple-darwin is linted by the `test` job, so that it takes one macOS runner rather than two.
+          # The other targets are linted by the `test` job, so that each takes one runner rather than two. On Windows both would not fit in the time that the other jobs of a run take.
           - os: windows-2025-vs2026
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
@@ -493,7 +489,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          components: rustfmt, clippy
+          components: clippy
       - name: Install sccache
         uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
         with:
@@ -520,11 +516,6 @@ jobs:
           # main-line cache (GHA's 10 GB LRU).
           shared-key: ${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install system dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev
-      - name: Format
-        run: cargo fmt --check
       - name: Clippy
         # --all-targets so test and bench code is linted too, not just lib/bin.
         # -D warnings promotes every clippy warning (including default-level
@@ -533,14 +524,6 @@ jobs:
         # string_slice) are scoped out of test code at each crate root — see
         # the comment in the root Cargo.toml's [workspace.lints.clippy].
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Clippy (feature-gated integration code)
-        # The Clippy step above builds default features only, so the nat-integration tests are never linted there. Lint them once, on Linux, the only platform they run on.
-        if: runner.os == 'Linux'
-        run: cargo clippy -p cascade-backend-p2p --all-targets --features nat-integration -- -D warnings
-      - name: Clippy (web and mcp features)
-        # The workspace steps build default features only, so the daemon's HTTP API and MCP code in the cascade crate, and the /mcp route, are never linted there.
-        if: runner.os == 'Linux'
-        run: cargo clippy -p cascade -p cascade-web-api --all-targets --features cascade/web,cascade/mcp,cascade-web-api/mcp -- -D warnings
       - name: Docs
         run: cargo doc --workspace --no-deps --document-private-items
         env:
@@ -562,7 +545,7 @@ jobs:
 
   test:
     name: Test (${{ matrix.target }})
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -582,7 +565,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
-          components: clippy
+          components: rustfmt, clippy
       - name: Install sccache
         uses: taiki-e/install-action@15449e3094499af05d8d964a1c884208e4b8b595 # v2.81.11
         with:
@@ -606,12 +589,23 @@ jobs:
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libfuse3-dev
-      # macOS has no `check` job (runners are scarce), so its lint and docs run here. Formatting is checked on the other targets.
+      # Windows is linted by the `check` job. Formatting does not depend on the target.
+      - name: Format
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo fmt --check
       - name: Clippy
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (feature-gated integration code)
+        # The Clippy step above builds default features only, so the nat-integration tests are never linted there. Lint them once, on Linux, the only platform they run on.
+        if: runner.os == 'Linux'
+        run: cargo clippy -p cascade-backend-p2p --all-targets --features nat-integration -- -D warnings
+      - name: Clippy (web and mcp features)
+        # The workspace steps build default features only, so the daemon's HTTP API and MCP code in the cascade crate, and the /mcp route, are never linted there.
+        if: runner.os == 'Linux'
+        run: cargo clippy -p cascade -p cascade-web-api --all-targets --features cascade/web,cascade/mcp,cascade-web-api/mcp -- -D warnings
       - name: Docs
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         run: cargo doc --workspace --no-deps --document-private-items
         env:
           RUSTDOCFLAGS: "-D warnings"
