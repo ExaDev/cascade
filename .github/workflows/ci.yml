@@ -34,6 +34,7 @@ jobs:
       ios: ${{ steps.linked.outputs.ios }}
       wasm: ${{ steps.linked.outputs.wasm }}
       nfs: ${{ steps.linked.outputs.nfs }}
+      fskit: ${{ steps.linked.outputs.fskit }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -62,7 +63,7 @@ jobs:
             echo "web=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # The iOS app links cascade-ffi and the PWA loads cascade-wasm, so their jobs run only for a change to that crate, a workspace crate it is built from, or what builds it. The iOS jobs are the longest on the macOS runners, which an account gets few of at once. The macOS NFS mounts are gated the same way. A pull request is compared with its base. A push is compared with the last release, so that a failure stays in sight until it is fixed. A manual run always builds them. No release job depends on them.
+      # The iOS app links cascade-ffi and the PWA loads cascade-wasm, so their jobs run only for a change to that crate, a workspace crate it is built from, or what builds it. The iOS jobs are the longest on the macOS runners, which an account gets few of at once. The macOS NFS mounts and the FSKit tests are gated the same way. A pull request is compared with its base. A push is compared with the last release, so that a failure stays in sight until it is fixed. A manual run always builds them. No release job depends on them.
       - id: linked
         shell: bash
         run: |
@@ -71,6 +72,7 @@ jobs:
               echo "ios=true" >> "$GITHUB_OUTPUT"
               echo "wasm=true" >> "$GITHUB_OUTPUT"
               echo "nfs=true" >> "$GITHUB_OUTPUT"
+              echo "fskit=true" >> "$GITHUB_OUTPUT"
               exit 0
               ;;
             pull_request)
@@ -99,8 +101,9 @@ jobs:
           }
           linked ios cascade-ffi aarch64-apple-ios swift/ tools/uniffi-bindgen/ scripts/ios-simulator-destination.py
           linked wasm cascade-wasm wasm32-unknown-unknown scripts/build-wasm.sh
-          # The mounts are tests, so what only the tests link counts too.
+          # The mounts and the FSKit job are tests, so what only the tests link counts too.
           edges=normal,build,dev linked nfs cascade-presenter-nfs aarch64-apple-darwin
+          edges=normal,build,dev linked fskit cascade-presenter-fskit aarch64-apple-darwin
 
   # Lints the browser crates against the wasm32 target. The host clippy in
   # `check` cannot see wasm-only code paths (and the crate-root test-cfg allow
@@ -695,6 +698,8 @@ jobs:
   # Tests the FSKit classes against the first version of macOS that lets a file system control the data cache of the kernel. The runners that test everything else on macOS may have an older one, where those tests have nothing to run against.
   fskit-coherency:
     name: FSKit cache coherency (macOS 27)
+    needs: [changes]
+    if: needs.changes.outputs.fskit == 'true'
     runs-on: xcode-27
     timeout-minutes: 40
     steps:
