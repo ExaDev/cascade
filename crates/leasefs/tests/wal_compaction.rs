@@ -315,6 +315,20 @@ impl Cluster {
         sum
     }
 
+    /// Spread stripes from every host that is up. Returns how many.
+    async fn spread_all(&self) -> usize {
+        let mut sum = 0;
+        for node in 0..self.stores.len() {
+            if !self.network.lock().unwrap().down.contains(&node) {
+                sum += self.stores[node]
+                    .spread_stripes(&Seat(self, node), MANY)
+                    .await
+                    .unwrap();
+            }
+        }
+        sum
+    }
+
     /// The record as the hosts that are up can give it, whichever of them has the index.
     async fn read(&self, wanted: Digest32) -> Option<Vec<u8>> {
         for node in 0..self.stores.len() {
@@ -1263,4 +1277,73 @@ async fn a_silent_host_is_asked_again_in_time_without_a_compaction() {
     cluster
         .assert_survives_each_domain(&records, "after the site returned")
         .await;
+}
+
+/// The second site is away for so long that its shards are made up for at the first, and then it returns.
+#[tokio::test]
+async fn stripes_that_a_repair_put_at_one_site_are_spread_when_the_other_returns() {
+    let cluster = Cluster::new(7);
+    cluster.set_domains(two_sites(5));
+    let records = store_many_stripes(&cluster).await;
+    cluster.set_down(&[5, 6]);
+    assert_eq!(cluster.repair_all(Look::Presence).await.replaced, MANY);
+    let moved = || {
+        let mut network = cluster.network.lock().unwrap();
+        (
+            std::mem::take(&mut network.read),
+            std::mem::take(&mut network.sent),
+        )
+    };
+    moved();
+    // No pass can do better while the site is away or takes no data, and none moves a shard to find that out.
+    assert_eq!(cluster.spread_all().await, 0);
+    assert_eq!(moved(), (vec![], vec![]));
+    cluster.set_down(&[]);
+    cluster.network.lock().unwrap().metered = BTreeSet::from([5, 6]);
+    assert_eq!(cluster.spread_all().await, 0);
+    assert_eq!(moved(), (vec![], vec![]));
+    // One host of the site is not enough, and a new stripe that breaks the rule too is no better.
+    cluster.network.lock().unwrap().metered.clear();
+    cluster.network.lock().unwrap().full = Some(6);
+    assert_eq!(cluster.spread_all().await, 0);
+
+    cluster.network.lock().unwrap().full = None;
+    assert_eq!(cluster.spread_all().await, MANY);
+    cluster.assert_stripes_are_spread("after the site returned");
+    cluster
+        .assert_survives_each_domain(&records, "after the site returned")
+        .await;
+    cluster
+        .assert_survives_any_loss(&records, "after the site returned")
+        .await;
+    // Nothing of the old stripes is left after one more pass, and there is nothing more to do.
+    assert_eq!(cluster.spread_all().await, 0);
+    assert_eq!(cluster.counts(), [0, 4 * MANY, (1 + PARITY) * MANY, 0]);
+    assert_eq!(cluster.repair_all(Look::Contents).await, Repair::default());
+}
+
+#[tokio::test]
+async fn stripes_from_before_the_names_are_spread_a_few_at_a_time() {
+    let cluster = Cluster::new(7);
+    let records = store_many_stripes(&cluster).await;
+    fs::remove_file(cluster.files(1, "shards").remove(0)).unwrap();
+    cluster.set_domains(two_sites(5));
+    let seat = Seat(&cluster, 0);
+    let spread = |most| cluster.stores[0].spread_stripes(&seat, most);
+    // The stripe that lacks a shard is one for the repair.
+    let mut left = MANY - 1;
+    while left > 0 {
+        let done = spread(5).await.unwrap();
+        assert_eq!(done, left.min(5));
+        left -= done;
+        cluster
+            .assert_readable(&records, "between two passes")
+            .await;
+    }
+    assert_eq!(spread(5).await.unwrap(), 0);
+    let repaired = cluster.repair(0, Look::Presence, BootTime::now()).await;
+    assert_eq!(repaired.restored, 1);
+    assert_eq!(spread(5).await.unwrap(), 1);
+    cluster.spread_all().await;
+    cluster.assert_stripes_are_spread("in the end");
 }

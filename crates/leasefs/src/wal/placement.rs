@@ -98,6 +98,13 @@ impl Candidates {
         self.next(&self.hosts, held, plan.seed, plan.most)
     }
 
+    /// Whether a stripe on `hosts` has more shards in one domain than it can lose, while there are hosts for one that has not.
+    pub(super) fn can_spread(&self, hosts: &[HostId], seed: Digest32) -> bool {
+        // Each host is counted with its own domain.
+        let is_over = |host: &HostId| self.shared(*host, hosts).iter().any(|n| *n > PARITY);
+        hosts.iter().any(is_over) && self.plan(seed, TooFewDomains::Wait).is_some()
+    }
+
     /// Which of `free` gets the next copy of the entry `id`, which `holders` have. `None` if they are enough: `1 + m`, and in more than one domain if there is a host in another one.
     pub(super) fn next_copy(
         &self,

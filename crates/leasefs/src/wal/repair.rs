@@ -1,6 +1,8 @@
 //! Finding lost and damaged shards of the stripes, and making up for them.
 //!
 //! A host that answers without its shard, or with a damaged one, gets the shard again. A host that does not answer can stay away, and there can be no other host without a shard, so its stripe is written again over the hosts that are there, in too few fault domains if there are no others. The new stripe names those that it replaces, and each host then deletes its own parts of them, also one that was away for long.
+//!
+//! [`WalStore::spread_stripes`] writes a whole stripe again in the same way when it has too many shards in one fault domain. That is a pass of its own, because a stripe that has lost nothing can wait for all other traffic.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -41,6 +43,17 @@ pub struct Repair {
     pub unreadable: usize,
 }
 
+/// Those of `hosts` that take data in the background now.
+async fn without_metered(peers: &dyn WalPeers, hosts: &[HostId]) -> Vec<HostId> {
+    let mut free = Vec::new();
+    for host in hosts {
+        if !peers.is_metered(*host).await {
+            free.push(*host);
+        }
+    }
+    free
+}
+
 /// What is known of the shards of one stripe, in their order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -68,21 +81,8 @@ impl WalStore {
         // The compaction writes stripes too, and one that is half written has shards that nobody lost.
         let _one_at_a_time = self.compacting.lock().await;
         let mut done = Repair::default();
-        let parts = self.parts_here()?;
-        let mut answering = Vec::new();
-        let mut replaced = self.contents()?.replaced_by(self.host);
-        for host in peers.hosts().await {
-            let request = WalRequest::Replaced(parts.iter().copied().collect());
-            if let Ok(WalAnswer::Ids(ids)) = peers.call(host, request).await {
-                replaced.extend(ids);
-                answering.push(host);
-            }
-        }
-        for stripe in parts.intersection(&replaced) {
-            self.drop_parts(*stripe)?;
-            done.dropped = done.dropped.saturating_add(1);
-        }
-
+        let (answering, dropped) = self.drop_replaced(peers).await?;
+        done.dropped = dropped;
         let mine: Vec<_> = {
             let contents = self.contents()?;
             let stripes = contents.stripes.iter();
@@ -125,20 +125,100 @@ impl WalStore {
                 }
                 // A host that does not take its shard back is as good as away.
             }
-            let records = split(index, &data)?;
-            let mut older = index.replaces.clone();
-            older.push(*stripe);
-            let entries = &index.entries;
             let or = TooFewDomains::Share;
-            let written = self.write_stripe(peers, &mut candidates, or, &records, entries, &older);
-            if written.await?.is_some() {
-                self.drop_parts(*stripe)?;
+            let written = self.write_again(peers, &mut candidates, or, *stripe, index, &data);
+            if written.await? {
                 done.replaced = done.replaced.saturating_add(1);
             } else {
                 done.waiting = done.waiting.saturating_add(1);
             }
         }
         Ok(done)
+    }
+
+    /// Write the whole stripes again that have more than [`PARITY`] shards in one fault domain, if the hosts that take data now can hold one that has not. Such a stripe is older than the names of the domains, or a repair had too few of them. Returns how many are spread.
+    ///
+    /// Run it on the same hosts after [`WalStore::repair`], which has the stripes that lack a shard. It reads `most` stripes at most, since every stripe can need it when hosts get names.
+    ///
+    /// # Errors
+    ///
+    /// Only for the files of this host. A host that cannot be reached leaves work for the next call.
+    pub async fn spread_stripes(&self, peers: &dyn WalPeers, most: usize) -> FabricResult<usize> {
+        let _one_at_a_time = self.compacting.lock().await;
+        let (answering, _) = self.drop_replaced(peers).await?;
+        let free = without_metered(peers, &answering).await;
+        let mut candidates = Candidates::new(self.host, free.clone(), peers.fault_domains().await);
+        let mut mine = Vec::new();
+        for (id, index) in &self.contents()?.stripes {
+            let hosts = &index.placement.hosts;
+            if self.is_to_repair(index, &free) && candidates.can_spread(hosts, self.seed()?) {
+                mine.push((*id, index.clone()));
+            }
+        }
+        let states = self.look_at(peers, &answering, &mine, Look::Presence);
+        let (mut tried, mut spread) = (0_usize, 0_usize);
+        for ((stripe, index), states) in mine.iter().zip(states.await?) {
+            if tried >= most {
+                break;
+            }
+            // A host that refused a shard is no candidate any more.
+            if states.iter().any(|state| *state != State::Good)
+                || !candidates.can_spread(&index.placement.hosts, self.seed()?)
+            {
+                continue;
+            }
+            tried = tried.saturating_add(1);
+            let to_read = self.order_to_read(peers, index, &states).await;
+            let Ok(data) = self.read_stripe(peers, index, to_read).await else {
+                continue;
+            };
+            let or = TooFewDomains::Wait;
+            let written = self.write_again(peers, &mut candidates, or, *stripe, index, &data);
+            spread = spread.saturating_add(usize::from(written.await?));
+        }
+        Ok(spread)
+    }
+
+    /// Delete the parts here of stripes that others replace. Returns the hosts that answer, and how many stripes had parts here.
+    async fn drop_replaced(&self, peers: &dyn WalPeers) -> FabricResult<(Vec<HostId>, usize)> {
+        let parts = self.parts_here()?;
+        let mut answering = Vec::new();
+        let mut replaced = self.contents()?.replaced_by(self.host);
+        for host in peers.hosts().await {
+            let request = WalRequest::Replaced(parts.iter().copied().collect());
+            if let Ok(WalAnswer::Ids(ids)) = peers.call(host, request).await {
+                replaced.extend(ids);
+                answering.push(host);
+            }
+        }
+        let mut dropped = 0_usize;
+        for stripe in parts.intersection(&replaced) {
+            self.drop_parts(*stripe)?;
+            dropped = dropped.saturating_add(1);
+        }
+        Ok((answering, dropped))
+    }
+
+    /// Write a stripe of `data` in place of the stripe `old`, and delete the parts of that here. Returns whether the new one is durable. If it is not, the old one stays as it is.
+    async fn write_again(
+        &self,
+        peers: &dyn WalPeers,
+        candidates: &mut Candidates,
+        too_few: TooFewDomains,
+        old: Digest32,
+        index: &Index,
+        data: &[u8],
+    ) -> FabricResult<bool> {
+        let records = split(index, data)?;
+        let mut older = index.replaces.clone();
+        older.push(old);
+        let entries = &index.entries;
+        let written = self.write_stripe(peers, candidates, too_few, &records, entries, &older);
+        let is_durable = written.await?.is_some();
+        if is_durable {
+            self.drop_parts(old)?;
+        }
+        Ok(is_durable)
     }
 
     /// The good shards of a stripe, those on metered hosts last.
