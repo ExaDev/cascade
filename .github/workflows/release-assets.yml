@@ -695,7 +695,8 @@ jobs:
       - build-linux-x86
       - build-linux-arm
       - build-windows-x86
-    if: ${{ !cancelled() && !failure() }}
+    # A build that no runner took counts as cancelled, not as failed, and without its file there is nothing to publish.
+    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -1646,7 +1647,7 @@ jobs:
           git diff --cached --quiet || git commit -m "chore: update cascade-relay formula to ${RELAY_TAG}"
           git push
 
-  # Runs last, whatever became of the others, and starts another run for the jobs that no runner took.
+  # Runs last if another job failed or was cancelled, which is how GitHub ends one that no runner took, and starts another run for those.
   retry:
     name: Queue unplaced jobs again
     needs:
@@ -1673,7 +1674,7 @@ jobs:
       - docker-daemon-manifest
       - docker-latest
       - update-tap-relay
-    if: always()
+    if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

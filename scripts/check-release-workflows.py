@@ -7,7 +7,7 @@ GitHub keeps one running and one waiting run for each concurrency group, and a n
 - A workflow that runs `release-plz release` starts each uploading workflow.
 - Each run of `main` of that workflow has a concurrency group of its own, so that neither a push nor a job that is run again replaces another run. Its releasing job runs one at a time and none is dropped.
 - release-plz creates its releases as drafts, so that none is public before its files are attached.
-- An uploading workflow ends with a job that queues again those that no runner took. It waits for every other job, however they ended. A `workflow_run` trigger cannot do this, since GitHub starts none for a run that another workflow dispatched.
+- An uploading workflow ends with a job that queues again those that no runner took. It waits for every other job, and runs if any failed or was cancelled. A `workflow_run` trigger cannot do this, since GitHub starts none for a run that another workflow dispatched.
 - The job that publishes a release waits for every job that uploads to it.
 - Each asset that `release-assets.py` expects is built by one job, whose condition names it, and which uploads it with its checksum. If the condition names more than one, each upload is a step whose own condition names its asset, so that an asset the release already has is not replaced.
 - A crate depends on another crate of this repository by path alone. release-plz does not raise the version that a dependency asks for if the crate has `release = false`, so a release with a breaking change would find that no crate matches it.
@@ -26,6 +26,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 RETRY_SCRIPT = ".github/scripts/retry-unacquired.sh"
+RETRY_CONDITION = "always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))"
 
 UPLOAD_COMMAND = re.compile(r"\bgh release (?:upload|create)\b")
 PLANNED = re.compile(r"contains\(fromJSON\(needs\.plan\.outputs\.missing\), '([^']+)'\)")
@@ -86,7 +87,7 @@ def violations(repository: Path) -> list[str]:
             found.append(f"{name}: queues unplaced jobs again in {len(retrying)} jobs instead of one")
             continue
         retry = workflow["jobs"][retrying[0]]
-        if retry.get("if") != "always()":
+        if retry.get("if") != RETRY_CONDITION:
             found.append(f"{name}: {retrying[0]} does not run when another job fails")
         found.extend(f"{name}: {retrying[0]} does not wait for {key}" for key in workflow["jobs"] if key not in (retrying[0], *retry["needs"]))
 
