@@ -24,8 +24,8 @@ use rustix::mount::UnmountFlags;
 
 use crate::connection::{self, Connection};
 use crate::node_fs::{
-    FsError, FsResult, NewTime, NodeAttr, NodeFs, Op, Reply, S_IFDIR, S_IFMT, S_IFREG, Server,
-    SetAttr, Timestamp, Traffic, position_after,
+    FsError, FsResult, NewTime, NodeAttr, NodeFs, Op, Owner, Reply, S_IFDIR, S_IFMT, S_IFREG,
+    Server, SetAttr, Timestamp, Traffic, position_after,
 };
 use crate::passthrough::Backings;
 use crate::uring::{Ring, RingServer, is_disconnect};
@@ -43,10 +43,20 @@ pub struct MountPlan {
     /// The source that the mount table shows.
     pub name: String,
     pub read_only: bool,
+    pub audience: Audience,
     /// Serve requests from an `io_uring` ring when the kernel offers it.
     pub io_uring: bool,
     /// Let the kernel read the files that have a backing file by itself. It takes effect on a read-only mount only, since a recall must see every write, and needs `CAP_SYS_ADMIN`.
     pub passthrough: bool,
+}
+
+/// Who may reach a mount. The kernel checks the modes of its files as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Audience {
+    /// The user of this process.
+    OwnUser,
+    /// Every user of this host. A user other than root may allow that only where `/etc/fuse.conf` says so.
+    EveryUser,
 }
 
 /// What the kernel and this process agreed on for a mount.
@@ -96,6 +106,10 @@ impl FuseMount {
         if plan.read_only {
             config.mount_options.push(fuser::MountOption::RO);
         }
+        config.acl = match plan.audience {
+            Audience::OwnUser => fuser::SessionACL::Owner,
+            Audience::EveryUser => fuser::SessionACL::All,
+        };
         // This returns once the kernel has the answer to its INIT request, and unmounts again if the session is dropped.
         let session = fuser::Session::new(adapter, &mount_point, &config)?;
         let connection = Connection::of(&mount_point)?;
@@ -313,6 +327,14 @@ fn new_time(time: TimeOrNow) -> NewTime {
     NewTime::At(timestamp)
 }
 
+/// Whoever made the request, to whom what it makes belongs.
+fn caller(request: &Request) -> Owner {
+    Owner {
+        uid: request.uid(),
+        gid: request.gid(),
+    }
+}
+
 const fn file_type(mode: u32) -> FileType {
     match mode & S_IFMT {
         S_IFDIR => FileType::Directory,
@@ -451,20 +473,73 @@ impl Filesystem for Adapter {
 
     fn symlink(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         target: &Path,
         reply: ReplyEntry,
     ) {
         let target = target.as_os_str();
-        answer!(self.serve(parent, Op::Symlink { name, target }), reply,
+        let owner = Some(caller(req));
+        answer!(self.serve(parent, Op::Symlink { name, target, owner }), reply,
             Reply::Entry(attr) => reply.entry(&self.ttl(), &file_attr(&attr), Generation(0)));
+    }
+
+    fn mknod(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        rdev: u32,
+        reply: ReplyEntry,
+    ) {
+        let op = Op::MkNod {
+            name,
+            mode: mode & !umask,
+            device: rdev,
+            owner: Some(caller(req)),
+        };
+        answer!(self.serve(parent, op), reply,
+            Reply::Entry(attr) => reply.entry(&self.ttl(), &file_attr(&attr), Generation(0)));
+    }
+
+    fn link(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        new_parent: INodeNo,
+        name: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        let node = u64::from(ino);
+        answer!(self.serve(new_parent, Op::Link { node, name }), reply,
+            Reply::Entry(attr) => reply.entry(&self.ttl(), &file_attr(&attr), Generation(0)));
+    }
+
+    fn fallocate(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        handle: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        let op = Op::Allocate {
+            handle: u64::from(handle),
+            offset,
+            length,
+            mode: mode.cast_unsigned(),
+        };
+        answer!(self.serve(ino, op), reply, Reply::Done => reply.ok());
     }
 
     fn mkdir(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
@@ -472,7 +547,8 @@ impl Filesystem for Adapter {
         reply: ReplyEntry,
     ) {
         let mode = mode & !umask;
-        answer!(self.serve(parent, Op::MkDir { name, mode }), reply,
+        let owner = Some(caller(req));
+        answer!(self.serve(parent, Op::MkDir { name, mode, owner }), reply,
             Reply::Entry(attr) => reply.entry(&self.ttl(), &file_attr(&attr), Generation(0)));
     }
 
@@ -530,7 +606,7 @@ impl Filesystem for Adapter {
 
     fn create(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
@@ -539,7 +615,13 @@ impl Filesystem for Adapter {
         reply: ReplyCreate,
     ) {
         let mode = mode & !umask;
-        answer!(self.serve(parent, Op::Create { name, mode, flags }), reply,
+        let op = Op::Create {
+            name,
+            mode,
+            flags,
+            owner: Some(caller(req)),
+        };
+        answer!(self.serve(parent, op), reply,
         Reply::Created(attr, handle) => reply.created(
             &self.ttl(),
             &file_attr(&attr),

@@ -19,7 +19,8 @@ use rustix::fs::{
 
 use crate::inode::ROOT_INODE;
 use crate::node_fs::{
-    FsError, FsResult, NewTime, NodeAttr, NodeEntry, NodeFs, S_IFREG, SetAttr, Timestamp, Usage,
+    FsError, FsResult, NewTime, NodeAttr, NodeEntry, NodeFs, Owner, S_IFREG, SetAttr, Timestamp,
+    Usage,
 };
 
 /// How to open a directory on the way to a file. Linux needs no permission to list it.
@@ -36,16 +37,17 @@ const STEP: OFlags = STEP_ACCESS
 /// Device and inode number, which tell whether a name still leads to the same file.
 type Identity = (u64, u64);
 
+/// A name in the directory that a node number names.
+type Place = (u64, OsString);
+
 #[derive(Debug)]
 struct Node {
-    parent: u64,
-    name: OsString,
+    /// The names that lead to the node, of which the last was confirmed most recently. Only a file with hard links has several.
+    places: Vec<Place>,
     /// `None` until the node was looked up: a listing gives a node its number only.
     identity: Option<Identity>,
     /// References that the kernel holds.
     lookups: u64,
-    /// Whether the name still leads to the node.
-    linked: bool,
 }
 
 #[derive(Debug)]
@@ -53,7 +55,9 @@ struct Nodes {
     last_ino: u64,
     last_handle: u64,
     by_ino: BTreeMap<u64, Node>,
-    by_name: BTreeMap<(u64, OsString), u64>,
+    by_name: BTreeMap<Place, u64>,
+    /// The node that was last found to be a file. It may have lost its names since.
+    by_identity: BTreeMap<Identity, u64>,
     open: BTreeMap<u64, (u64, Arc<File>)>,
 }
 
@@ -68,40 +72,52 @@ impl Nodes {
         self.by_ino.insert(
             self.last_ino,
             Node {
-                parent,
-                name: name.to_owned(),
+                places: vec![key.clone()],
                 identity: None,
                 lookups: 0,
-                linked: true,
             },
         );
         self.by_name.insert(key, self.last_ino);
         self.last_ino
     }
 
-    /// Give the kernel a reference to the node called `name`, which is the file `identity`. A name that led to another file gets a new node.
-    fn look_up(&mut self, parent: u64, name: &OsStr, identity: Identity) -> u64 {
-        let known = self.by_name.get(&(parent, name.to_owned()));
-        let replaced = known
-            .and_then(|ino| self.by_ino.get(ino))
-            .and_then(|node| node.identity)
-            .is_some_and(|before| before != identity);
-        if replaced {
+    /// Give the kernel a reference to the node called `name`, which is the file `identity`. A name that led to another file gets a new node, or the node `same` if that is known to be this file under another name.
+    fn look_up(&mut self, parent: u64, name: &OsStr, identity: Identity, same: Option<u64>) -> u64 {
+        let known = self.by_name.get(&(parent, name.to_owned())).copied();
+        let before = known
+            .and_then(|ino| self.by_ino.get(&ino))
+            .and_then(|node| node.identity);
+        if before != Some(identity)
+            && let Some(same) = same.filter(|ino| self.by_ino.contains_key(ino))
+        {
+            self.unlink(parent, name);
+            self.link(same, (parent, name));
+        } else if before.is_some_and(|before| before != identity) {
             self.unlink(parent, name);
         }
         let ino = self.number(parent, name);
         if let Some(node) = self.by_ino.get_mut(&ino) {
             node.identity = Some(identity);
             node.lookups += 1;
+            if let Some(at) = node
+                .places
+                .iter()
+                .position(|(dir, called)| *dir == parent && called == name)
+            {
+                let confirmed = node.places.remove(at);
+                node.places.push(confirmed);
+            }
         }
+        self.by_identity.insert(identity, ino);
         ino
     }
 
     fn unlink(&mut self, parent: u64, name: &OsStr) {
-        if let Some(ino) = self.by_name.remove(&(parent, name.to_owned()))
+        let place = (parent, name.to_owned());
+        if let Some(ino) = self.by_name.remove(&place)
             && let Some(node) = self.by_ino.get_mut(&ino)
         {
-            node.linked = false;
+            node.places.retain(|other| *other != place);
             self.drop_if_unused(ino);
         }
     }
@@ -110,23 +126,37 @@ impl Nodes {
         let unused = self
             .by_ino
             .get(&ino)
-            .is_some_and(|node| !node.linked && node.lookups == 0);
+            .is_some_and(|node| node.places.is_empty() && node.lookups == 0);
         if unused && !self.open.values().any(|(opened, _)| *opened == ino) {
-            self.by_ino.remove(&ino);
+            let identity = self.by_ino.remove(&ino).and_then(|node| node.identity);
+            if let Some(identity) = identity
+                && self.by_identity.get(&identity) == Some(&ino)
+            {
+                self.by_identity.remove(&identity);
+            }
         }
     }
 
     /// Lead the name `to` to the node that `from` leads to.
     fn rename(&mut self, from: (u64, &OsStr), to: (u64, &OsStr)) {
         self.unlink(to.0, to.1);
-        if let Some(ino) = self.by_name.remove(&(from.0, from.1.to_owned())) {
+        if let Some(ino) = self.take_name(from) {
             self.link(ino, to);
         }
     }
 
+    /// Have `place` lead nowhere, and return the node that it led to, which may have no name then.
+    fn take_name(&mut self, (parent, name): (u64, &OsStr)) -> Option<u64> {
+        let place = (parent, name.to_owned());
+        let ino = self.by_name.remove(&place)?;
+        if let Some(node) = self.by_ino.get_mut(&ino) {
+            node.places.retain(|other| *other != place);
+        }
+        Some(ino)
+    }
+
     fn exchange(&mut self, one: (u64, &OsStr), other: (u64, &OsStr)) {
-        let first = self.by_name.remove(&(one.0, one.1.to_owned()));
-        let second = self.by_name.remove(&(other.0, other.1.to_owned()));
+        let (first, second) = (self.take_name(one), self.take_name(other));
         for (ino, place) in [(first, other), (second, one)] {
             if let Some(ino) = ino {
                 self.link(ino, place);
@@ -134,11 +164,12 @@ impl Nodes {
         }
     }
 
+    /// Have `place`, which leads nowhere, lead to the node `ino`.
     fn link(&mut self, ino: u64, (parent, name): (u64, &OsStr)) {
-        self.by_name.insert((parent, name.to_owned()), ino);
+        let place = (parent, name.to_owned());
+        self.by_name.insert(place.clone(), ino);
         if let Some(node) = self.by_ino.get_mut(&ino) {
-            node.parent = parent;
-            name.clone_into(&mut node.name);
+            node.places.push(place);
         }
     }
 
@@ -146,10 +177,11 @@ impl Nodes {
     fn path(&self, mut ino: u64) -> FsResult<Vec<OsString>> {
         let mut names = Vec::new();
         while ino != ROOT_INODE {
-            let node = self.by_ino.get(&ino).filter(|node| node.linked);
-            let node = node.ok_or(FsError(libc::ESTALE))?;
-            names.push(node.name.clone());
-            ino = node.parent;
+            let node = self.by_ino.get(&ino);
+            let place = node.and_then(|node| node.places.last());
+            let (parent, name) = place.ok_or(FsError(libc::ESTALE))?;
+            names.push(name.clone());
+            ino = *parent;
         }
         names.reverse();
         Ok(names)
@@ -250,6 +282,9 @@ const fn permissions(mode: u32) -> Mode {
     Mode::from_raw_mode((mode & 0o7777) as RawMode)
 }
 
+/// `S_ISGID`.
+const SET_GROUP_ID: RawMode = 0o2000;
+
 fn timespec(time: Option<NewTime>) -> Timespec {
     let nanoseconds = |special| Timespec {
         tv_sec: 0,
@@ -280,6 +315,7 @@ impl HostTree {
                 last_handle: 0,
                 by_ino: BTreeMap::new(),
                 by_name: BTreeMap::new(),
+                by_identity: BTreeMap::new(),
                 open: BTreeMap::new(),
             }),
         })
@@ -301,12 +337,12 @@ impl HostTree {
         })
     }
 
-    /// The directory that holds the node, or `None` for the root and for a node that no name leads to.
+    /// A directory that holds the node, or `None` for the root and for a node that no name leads to.
     #[must_use]
     pub fn parent(&self, ino: u64) -> Option<u64> {
         let nodes = self.nodes();
-        let node = nodes.by_ino.get(&ino).filter(|node| node.linked)?;
-        Some(node.parent)
+        let (parent, _) = nodes.by_ino.get(&ino)?.places.last()?;
+        Some(*parent)
     }
 
     fn walk(&self, names: &[OsString]) -> FsResult<OwnedFd> {
@@ -342,8 +378,69 @@ impl HostTree {
     }
 
     fn entry(&self, parent: u64, name: &OsStr, stat: &Stat) -> NodeAttr {
-        let ino = self.nodes().look_up(parent, name, identity_of(stat));
+        let same = self.other_name(stat);
+        let ino = self.nodes().look_up(parent, name, identity_of(stat), same);
         attr_of(ino, stat)
+    }
+
+    /// The node of a file with hard links that the kernel may know by another name. One that has lost its names is not that file: the number of a file that is gone names the next one.
+    fn other_name(&self, stat: &Stat) -> Option<u64> {
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        if stat.st_nlink < 2 || kind == FileType::Directory {
+            return None;
+        }
+        let known = self.nodes().by_identity.get(&identity_of(stat)).copied()?;
+        self.look_at(known).ok().map(|_| known)
+    }
+
+    /// Give `name`, which was just made in `dir`, to `owner`, and return what it leads to. In a directory with the set-group-ID bit it keeps the group of that directory, which the disk gave it.
+    ///
+    /// Changing the owner takes the set-ID bits of a file away, so its mode has to be set after this.
+    fn give(dir: &OwnedFd, name: &OsStr, owner: Option<Owner>) -> io::Result<Stat> {
+        let made = look(dir, name)?;
+        let Some(owner) = owner else {
+            return Ok(made);
+        };
+        let keeps_group = rustix::fs::fstat(dir)?.st_mode & SET_GROUP_ID != 0;
+        let gid = if keeps_group { made.st_gid } else { owner.gid };
+        if (made.st_uid, made.st_gid) == (owner.uid, gid) {
+            return Ok(made);
+        }
+        let (uid, gid) = (Uid::from_raw(owner.uid), Gid::from_raw(gid));
+        rustix::fs::chownat(dir, name, Some(uid), Some(gid), AtFlags::SYMLINK_NOFOLLOW)?;
+        look(dir, name)
+    }
+
+    /// Finish what was just made as `name` in `dir`, and take it away again if that fails.
+    fn finish(
+        &self,
+        (parent, dir): (u64, &OwnedFd),
+        name: &OsStr,
+        owner: Option<Owner>,
+        mode: Option<Mode>,
+    ) -> FsResult<NodeAttr> {
+        let finished = Self::give(dir, name, owner).and_then(|made| {
+            let Some(mode) = mode else {
+                return Ok(made);
+            };
+            // Directories pass the bit on.
+            let inherited = Mode::from_raw_mode(made.st_mode & SET_GROUP_ID);
+            let is_dir = FileType::from_raw_mode(made.st_mode) == FileType::Directory;
+            let mode = if is_dir { mode | inherited } else { mode };
+            set_mode(dir, name, mode)?;
+            look(dir, name)
+        });
+        match finished {
+            Ok(stat) => Ok(self.entry(parent, name, &stat)),
+            Err(error) => {
+                let removed = rustix::fs::unlinkat(dir, name, AtFlags::empty())
+                    .or_else(|_| rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR));
+                if let Err(left) = removed {
+                    tracing::warn!(error = %left, "cannot remove a file that could not be given to its owner");
+                }
+                Err(error.into())
+            }
+        }
     }
 
     fn insert_open(&self, ino: u64, file: File) -> u64 {
@@ -490,6 +587,7 @@ impl NodeFs for HostTree {
         name: &OsStr,
         mode: u32,
         flags: i32,
+        owner: Option<Owner>,
     ) -> FsResult<(NodeAttr, u64)> {
         let dir = self.directory(parent)?;
         let open = |extra| {
@@ -497,28 +595,88 @@ impl NodeFs for HostTree {
                 .map(File::from)
                 .map_err(io::Error::from)
         };
-        let file = match open(OFlags::CREATE | OFlags::EXCL) {
+        let (attr, file) = match open(OFlags::CREATE | OFlags::EXCL) {
             Ok(file) => {
                 // The umask of this process has no say in the files of the mount.
-                rustix::fs::fchmod(&file, permissions(mode)).map_err(io::Error::from)?;
-                file
+                let mode = Some(permissions(mode));
+                (self.finish((parent, &dir), name, owner, mode)?, file)
             }
             Err(error)
                 if error.kind() == io::ErrorKind::AlreadyExists && flags & libc::O_EXCL == 0 =>
             {
-                open(OFlags::empty())?
+                let file = open(OFlags::empty())?;
+                (self.entry(parent, name, &stat_of(&file)?), file)
             }
             Err(error) => return Err(error.into()),
         };
-        let attr = self.entry(parent, name, &stat_of(&file)?);
         Ok((attr, self.insert_open(attr.ino, file)))
     }
 
-    fn mkdir(&self, parent: u64, name: &OsStr, mode: u32) -> FsResult<NodeAttr> {
+    fn mkdir(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        owner: Option<Owner>,
+    ) -> FsResult<NodeAttr> {
         let dir = self.directory(parent)?;
         rustix::fs::mkdirat(&dir, name, permissions(mode)).map_err(io::Error::from)?;
-        set_mode(&dir, name, permissions(mode))?;
-        Ok(self.entry(parent, name, &look(&dir, name)?))
+        self.finish((parent, &dir), name, owner, Some(permissions(mode)))
+    }
+
+    /// Of the devices, only the one with number zero is made, with which `overlayfs` marks what is deleted. Any other would lead to a device of this host.
+    #[cfg(target_os = "linux")]
+    fn mknod(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        device: u32,
+        owner: Option<Owner>,
+    ) -> FsResult<NodeAttr> {
+        let kind = FileType::from_raw_mode(mode);
+        let is_allowed = match kind {
+            FileType::RegularFile | FileType::Fifo | FileType::Socket => true,
+            FileType::CharacterDevice => device == 0,
+            _ => false,
+        };
+        if !is_allowed {
+            return Err(FsError(libc::EPERM));
+        }
+        let dir = self.directory(parent)?;
+        rustix::fs::mknodat(&dir, name, kind, permissions(mode), 0).map_err(io::Error::from)?;
+        self.finish((parent, &dir), name, owner, Some(permissions(mode)))
+    }
+
+    fn link(&self, ino: u64, parent: u64, name: &OsStr) -> FsResult<NodeAttr> {
+        let expected = identity_of(&self.look_at(ino)?);
+        let ((from, old_name), to) = (self.place(ino)?, self.directory(parent)?);
+        rustix::fs::linkat(&from, old_name, &to, name, AtFlags::empty())
+            .map_err(io::Error::from)?;
+        let stat = look(&to, name)?;
+        if identity_of(&stat) != expected {
+            // Something else took the place of the node meanwhile.
+            rustix::fs::unlinkat(&to, name, AtFlags::empty()).map_err(io::Error::from)?;
+            return Err(FsError(libc::ESTALE));
+        }
+        let ino = self
+            .nodes()
+            .look_up(parent, name, identity_of(&stat), Some(ino));
+        Ok(attr_of(ino, &stat))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn allocate(
+        &self,
+        _ino: u64,
+        handle: u64,
+        offset: u64,
+        length: u64,
+        mode: u32,
+    ) -> FsResult<()> {
+        let file = self.file(handle)?;
+        let flags = rustix::fs::FallocateFlags::from_bits_retain(mode);
+        Ok(rustix::fs::fallocate(&file, flags, offset, length).map_err(io::Error::from)?)
     }
 
     fn unlink(&self, parent: u64, name: &OsStr) -> FsResult<()> {
@@ -547,22 +705,35 @@ impl NodeFs for HostTree {
         let flags = rename_flags(flags).ok_or(FsError(libc::EINVAL))?;
         rustix::fs::renameat_with(&from, name, &to, new_name, flags).map_err(io::Error::from)?;
         let mut nodes = self.nodes();
+        let (from, to) = ((parent, name), (new_parent, new_name));
+        let leads_to =
+            |(parent, name): (u64, &OsStr)| nodes.by_name.get(&(parent, name.to_owned()));
+        // Two names of one file both stay, as rename(2) says.
+        if leads_to(from).is_some() && leads_to(from) == leads_to(to) {
+            return Ok(());
+        }
         if flags.contains(rustix::fs::RenameFlags::EXCHANGE) {
-            nodes.exchange((parent, name), (new_parent, new_name));
-        } else if (parent, name) != (new_parent, new_name) {
-            nodes.rename((parent, name), (new_parent, new_name));
+            nodes.exchange(from, to);
+        } else {
+            nodes.rename(from, to);
         }
         Ok(())
     }
 
-    fn symlink(&self, parent: u64, name: &OsStr, target: &OsStr) -> FsResult<NodeAttr> {
+    fn symlink(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        target: &OsStr,
+        owner: Option<Owner>,
+    ) -> FsResult<NodeAttr> {
         if !self.options.symlinks {
             // What symlink(2) says of a filesystem without them.
             return Err(FsError(libc::EPERM));
         }
         let dir = self.directory(parent)?;
         rustix::fs::symlinkat(target, &dir, name).map_err(io::Error::from)?;
-        Ok(self.entry(parent, name, &look(&dir, name)?))
+        self.finish((parent, &dir), name, owner, None)
     }
 
     fn read_link(&self, ino: u64) -> FsResult<Vec<u8>> {

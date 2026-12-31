@@ -246,6 +246,7 @@ impl VfsPresenter for FusePresenter {
                 mount_point: mount_point.to_path_buf(),
                 name: "cascade".to_string(),
                 read_only: true,
+                audience: mount::Audience::OwnUser,
                 io_uring: true,
                 // The content comes from backends, so there is no file for the kernel to read.
                 passthrough: false,

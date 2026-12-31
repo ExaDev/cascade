@@ -422,6 +422,7 @@ impl VolumeState {
                     name,
                     mode: change.mode.unwrap_or(0o644),
                     flags: libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                    owner: None,
                 };
                 let Reply::Created(attr, handle) = self.server.serve(parent, op)? else {
                     return Err(FsError(libc::EIO));
@@ -435,6 +436,7 @@ impl VolumeState {
                 let op = Op::MkDir {
                     name,
                     mode: change.mode.unwrap_or(0o755),
+                    owner: None,
                 };
                 let Reply::Entry(attr) = self.server.serve(parent, op)? else {
                     return Err(FsError(libc::EIO));
@@ -841,6 +843,7 @@ define_class!(
                 let op = Op::Symlink {
                     name: &name,
                     target: &target,
+                    owner: None,
                 };
                 state.server.serve(directory.ivars().ino, op)
             });

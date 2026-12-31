@@ -12,7 +12,7 @@
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::Ordering;
@@ -24,13 +24,14 @@ use cascade_engine::presenter::VfsPresenter;
 use cascade_engine::types::ItemId;
 use cascade_engine::vfs::VfsTree;
 use cascade_presenter_fuse::FusePresenter;
+use cascade_presenter_fuse::host_tree::{HostTree, HostTreeOptions};
 use cascade_presenter_fuse::io_uring_recall::{
     FdPinRoute, OpenFdDescriptor, ProcessDescriptor, TaskFreezeState,
 };
 use cascade_presenter_fuse::live_mount::{
     CasFuseState, LiveCasFuseConfig, LiveCasFuseMount, mount_live_cas_fuse,
 };
-use cascade_presenter_fuse::mount::{FuseMount, MountPlan, Negotiated};
+use cascade_presenter_fuse::mount::{Audience, FuseMount, MountPlan, Negotiated};
 use cascade_presenter_fuse::node_fs::{FsResult, NodeAttr, NodeEntry, NodeFs, SetAttr};
 
 /// Bound on an operation that takes no measurable time unless it hangs.
@@ -406,6 +407,7 @@ fn a_change_of_size_is_reported_around_its_answer() {
             mount_point: dir.path().to_path_buf(),
             name: "noting".to_owned(),
             read_only: false,
+            audience: Audience::OwnUser,
             io_uring,
             passthrough: false,
         };
@@ -455,6 +457,7 @@ fn a_ring_that_dies_fails_its_callers_and_leaves_no_hang() {
         mount_point: dir.path().to_path_buf(),
         name: "dying".to_owned(),
         read_only: true,
+        audience: Audience::OwnUser,
         io_uring: true,
         passthrough: false,
     };
@@ -473,4 +476,73 @@ fn a_ring_that_dies_fails_its_callers_and_leaves_no_hang() {
     );
     let ended = within_bound("unmount", move || mount.unmount());
     assert!(ended.unwrap_err().to_string().contains("panicked"));
+}
+
+/// Commands of a user of the mount that leave names, kinds and modes behind for the test to check.
+const GUEST_WORK: &str = "set -e
+cd \"$1\"
+umask 022
+echo content > file
+mkdir dir
+ln -s file symlink
+ln file hard
+mkfifo pipe
+fallocate -l 65536 reserved
+test \"$(stat -c %i file)\" = \"$(stat -c %i hard)\"
+rm file
+test \"$(cat hard)\" = content
+test ! -r closed";
+
+#[test]
+#[ignore = "needs CAP_SYS_ADMIN; see the module documentation"]
+fn privileged_what_any_user_makes_belongs_to_that_user() {
+    const USER: u32 = 12_345;
+    const GROUP: u32 = 23_456;
+    for io_uring in [true, false] {
+        let content = tempfile::tempdir().unwrap();
+        let everyone = std::fs::Permissions::from_mode(0o777);
+        std::fs::set_permissions(content.path(), everyone).unwrap();
+        let closed = content.path().join("closed");
+        std::fs::write(&closed, b"of root").unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // The directory that a tempdir makes is closed to other users.
+        let place = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o755))
+            .tempdir()
+            .unwrap();
+        let options = HostTreeOptions {
+            time_to_live: Duration::ZERO,
+            symlinks: true,
+        };
+        let plan = MountPlan {
+            mount_point: place.path().to_path_buf(),
+            name: "shared".to_owned(),
+            read_only: false,
+            audience: Audience::EveryUser,
+            io_uring,
+            passthrough: false,
+        };
+        let tree = HostTree::open(content.path(), options).unwrap();
+        let mount = FuseMount::new(&plan, Arc::new(tree)).unwrap();
+        assert_eq!(mount.negotiated().io_uring, io_uring);
+
+        let mut work = Command::new("timeout");
+        work.arg(HANG.as_secs().to_string());
+        work.args(["setpriv", "--clear-groups"]);
+        work.args([format!("--reuid={USER}"), format!("--regid={GROUP}")]);
+        work.args(["sh", "-c", GUEST_WORK, "sh"]).arg(place.path());
+        let output = work.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        within_bound("unmount", move || mount.unmount()).unwrap();
+
+        let made = |name: &str| {
+            let meta = std::fs::symlink_metadata(content.path().join(name)).unwrap();
+            assert_eq!((meta.uid(), meta.gid()), (USER, GROUP), "{name}");
+            meta
+        };
+        let modes = ["hard", "dir", "pipe"].map(|name| made(name).mode());
+        assert_eq!(modes, [0o100_644, 0o040_755, 0o010_644]);
+        assert!(made("symlink").is_symlink());
+        assert_eq!((made("hard").nlink(), made("reserved").len()), (1, 65536));
+    }
 }

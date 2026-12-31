@@ -8,6 +8,8 @@ fn header(opcode: u32) -> Vec<u8> {
     out.u32(opcode);
     out.u64(42);
     out.u64(7);
+    out.u32(1000);
+    out.u32(1001);
     out.0.resize(OP_HEADER_AT, 0);
     out.0
 }
@@ -55,6 +57,60 @@ fn attr(ino: u64, mode: u32) -> NodeAttr {
         gid: 502,
         rdev: 0,
     }
+}
+
+/// Who makes the requests of [`header`].
+const CALLER: Option<Owner> = Some(Owner {
+    uid: 1000,
+    gid: 1001,
+});
+
+#[test]
+fn requests_that_make_or_reserve_something_decode_into_their_operations() {
+    let name = OsStr::new("made");
+    // The umask takes bits away from the mode here too, and leaves the type.
+    decoded(8, &[0o010_666, 5, 0o022], b"made\0", |request| {
+        let (mode, device) = (0o010_644, 5);
+        let owner = CALLER;
+        assert_eq!(
+            request.op,
+            Op::MkNod {
+                name,
+                mode,
+                device,
+                owner
+            }
+        );
+    });
+    decoded(6, &[], b"made\0target\0", |request| {
+        let (target, owner) = (OsStr::new("target"), CALLER);
+        assert_eq!(
+            request.op,
+            Op::Symlink {
+                name,
+                target,
+                owner
+            }
+        );
+    });
+    let [low, high] = halves(1 << 40);
+    decoded(13, &[low, high], b"made\0", |request| {
+        let node = 1 << 40;
+        assert_eq!(request.op, Op::Link { node, name });
+    });
+    let ([handle_a, handle_b], [length_a, length_b]) = (halves(9), halves(4096));
+    let words = [handle_a, handle_b, low, high, length_a, length_b, 3, 0];
+    decoded(43, &words, &[], |request| {
+        assert_eq!(
+            request.op,
+            Op::Allocate {
+                handle: 9,
+                offset: 1 << 40,
+                length: 4096,
+                mode: 3
+            }
+        );
+    });
 }
 
 #[test]
@@ -119,7 +175,8 @@ fn requests_decode_into_their_operations() {
             Op::Create {
                 name: OsStr::new("made"),
                 mode: 0o100_644,
-                flags: 2
+                flags: 2,
+                owner: CALLER
             }
         );
     });
@@ -128,7 +185,8 @@ fn requests_decode_into_their_operations() {
             request.op,
             Op::MkDir {
                 name: OsStr::new("dir"),
-                mode: 0o750
+                mode: 0o750,
+                owner: CALLER
             }
         );
     });
