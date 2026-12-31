@@ -912,129 +912,6 @@ jobs:
           git diff --cached --quiet || git commit -m "chore: update manifest to ${VERSION}"
           git push
 
-  verify-brew-macos:
-    name: Verify Homebrew install (macOS)
-    needs: update-tap
-    if: ${{ !cancelled() && !failure() && needs.update-tap.result == 'success' }}
-    timeout-minutes: 15
-    runs-on: macos-latest
-    steps:
-      - name: Cache Homebrew downloads
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ~/Library/Caches/Homebrew/downloads
-          key: brew-cache-macos-${{ inputs.tag }}
-          restore-keys: brew-cache-macos-
-      - name: Tap Homebrew formula
-        run: brew tap "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}"
-      - name: Install via Homebrew
-        run: brew install "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}/cascade"
-      - name: Run cascade --version
-        run: |
-          cascade --version
-          # Verify the installed version matches the release tag.
-          INSTALLED=$(cascade --version | awk '{print $2}')
-          EXPECTED="${VERSION#cascade-v}"
-          if [ "$INSTALLED" != "$EXPECTED" ]; then
-            echo "version mismatch: installed=$INSTALLED expected=$EXPECTED"
-            exit 1
-          fi
-        env:
-          VERSION: ${{ inputs.tag }}
-
-  verify-brew-linux:
-    name: Verify Homebrew install (Linux)
-    needs: update-tap
-    if: ${{ !cancelled() && !failure() && needs.update-tap.result == 'success' }}
-    timeout-minutes: 15
-    runs-on: ubuntu-latest
-    steps:
-      - name: Cache Linuxbrew downloads
-        # Only cache the bottle download dir — caching the full prefix
-        # would restore an older cascade binary across versions and
-        # `brew install` would no-op, causing the version check below
-        # to fail with the previous release's version.
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ~/.cache/Homebrew/downloads
-          key: linuxbrew-downloads-${{ inputs.tag }}
-          restore-keys: linuxbrew-downloads-
-      - name: Install Homebrew on Linux
-        run: |
-          if ! command -v brew >/dev/null 2>&1 && ! [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
-            /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/null
-          fi
-          echo "/home/linuxbrew/.linuxbrew/bin" >> $GITHUB_PATH
-      - name: Tap Homebrew formula
-        # brew tap can trigger SIGPIPE (exit 141) on Linux when its verbose
-        # output overflows the Actions runner's stdout pipe.  The tap itself
-        # succeeds — the failure is in output flushing.  Suppress stdout and
-        # verify the tap directory exists instead of relying on the exit code.
-        run: |
-          brew tap "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}" >/dev/null || true
-          # Homebrew lower-cases the tap's directory path.
-          test -d "/home/linuxbrew/.linuxbrew/Homebrew/Library/Taps/${HOMEBREW_TAP_REPO,,}"
-      - name: Install via Homebrew
-        run: brew install "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}/cascade"
-      - name: Run cascade --version
-        run: |
-          cascade --version
-          INSTALLED=$(cascade --version | awk '{print $2}')
-          EXPECTED="${VERSION#cascade-v}"
-          if [ "$INSTALLED" != "$EXPECTED" ]; then
-            echo "version mismatch: installed=$INSTALLED expected=$EXPECTED"
-            exit 1
-          fi
-        env:
-          VERSION: ${{ inputs.tag }}
-
-  verify-scoop:
-    name: Verify Scoop install (Windows)
-    needs: update-scoop
-    if: ${{ !cancelled() && !failure() && needs.update-scoop.result == 'success' }}
-    timeout-minutes: 15
-    runs-on: windows-2025-vs2026
-    steps:
-      - name: Install Scoop
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "$env:USERPROFILE\scoop\shims\scoop.ps1")) {
-            Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
-            # The host answers 503 when it is short of connections.
-            Invoke-RestMethod -Uri https://get.scoop.sh -MaximumRetryCount 6 -RetryIntervalSec 10 | Invoke-Expression
-          }
-          Add-Content $env:GITHUB_PATH "$env:USERPROFILE\scoop\shims"
-      - name: Cache Scoop downloads
-        # Runs after Install Scoop: restoring ~\scoop\cache first creates a non-empty ~\scoop, and the installer refuses to run into it.
-        # Caching the full ~/scoop dir restores an older cascade across
-        # releases, so `scoop install` becomes a no-op and the version
-        # check fails. Cache only the bottle download dir.
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ~\scoop\cache
-          key: scoop-downloads-${{ inputs.tag }}
-          restore-keys: scoop-downloads-
-      - name: Add bucket and install cascade
-        shell: pwsh
-        run: |
-          if (-not (scoop bucket list | Select-String -Quiet '^cascade')) {
-            scoop bucket add cascade "$env:GITHUB_SERVER_URL/$env:SCOOP_BUCKET_REPO"
-          }
-          scoop install cascade
-      - name: Run cascade --version
-        shell: pwsh
-        env:
-          VERSION: ${{ inputs.tag }}
-        run: |
-          $output = cascade --version
-          Write-Host $output
-          $installed = ($output -split '\s+')[1]
-          $expected = $env:VERSION -replace '^cascade-v',''
-          if ($installed -ne $expected) {
-            Write-Host "version mismatch: installed=$installed expected=$expected"
-            exit 1
-          }
-
   smoke-macos:
     name: Smoke test (macOS — daemon + mount)
     needs: update-tap
@@ -1052,6 +929,17 @@ jobs:
         run: brew tap "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}"
       - name: Install via Homebrew
         run: brew install "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}/cascade"
+      - name: Check that the release is what was installed
+        run: |
+          cascade --version
+          INSTALLED=$(cascade --version | awk '{print $2}')
+          EXPECTED="${VERSION#cascade-v}"
+          if [ "$INSTALLED" != "$EXPECTED" ]; then
+            echo "version mismatch: installed=$INSTALLED expected=$EXPECTED"
+            exit 1
+          fi
+        env:
+          VERSION: ${{ inputs.tag }}
       - name: Prepare smoke config (local backend)
         run: |
           set -eux
@@ -1121,8 +1009,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y fuse3
       - name: Cache Linuxbrew downloads
-        # See verify-brew-linux above: caching the prefix breaks the
-        # per-release install.
+        # Only the downloads: a cached prefix would hold the cascade of an earlier release, and `brew install` would leave it in place.
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.cache/Homebrew/downloads
@@ -1141,6 +1028,17 @@ jobs:
           test -d "/home/linuxbrew/.linuxbrew/Homebrew/Library/Taps/${HOMEBREW_TAP_REPO,,}"
       - name: Install via Homebrew
         run: brew install "${HOMEBREW_TAP_REPO%%/*}/${HOMEBREW_TAP_REPO#*/homebrew-}/cascade"
+      - name: Check that the release is what was installed
+        run: |
+          cascade --version
+          INSTALLED=$(cascade --version | awk '{print $2}')
+          EXPECTED="${VERSION#cascade-v}"
+          if [ "$INSTALLED" != "$EXPECTED" ]; then
+            echo "version mismatch: installed=$INSTALLED expected=$EXPECTED"
+            exit 1
+          fi
+        env:
+          VERSION: ${{ inputs.tag }}
       - name: Prepare smoke config (local backend)
         run: |
           set -eux
@@ -1231,6 +1129,19 @@ jobs:
             scoop bucket add cascade "$env:GITHUB_SERVER_URL/$env:SCOOP_BUCKET_REPO"
           }
           scoop install cascade
+      - name: Check that the release is what was installed
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          $output = cascade --version
+          Write-Host $output
+          $installed = ($output -split '\s+')[1]
+          $expected = $env:VERSION -replace '^cascade-v',''
+          if ($installed -ne $expected) {
+            Write-Host "version mismatch: installed=$installed expected=$expected"
+            exit 1
+          }
       - name: Note WebClient service availability
         shell: pwsh
         # windows-latest is Windows Server, which does not ship the
@@ -1751,9 +1662,6 @@ jobs:
       - publish
       - update-tap
       - update-scoop
-      - verify-brew-macos
-      - verify-brew-linux
-      - verify-scoop
       - smoke-macos
       - smoke-linux
       - smoke-windows
