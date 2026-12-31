@@ -9,7 +9,7 @@ GitHub keeps one running and one waiting run for each concurrency group, and a n
 - release-plz creates its releases as drafts, so that none is public before its files are attached.
 - An uploading workflow ends with a job that queues again those that no runner took. It waits for every other job, however they ended. A `workflow_run` trigger cannot do this, since GitHub starts none for a run that another workflow dispatched.
 - The job that publishes a release waits for every job that uploads to it.
-- Each asset that `release-assets.py` expects is built by the job whose condition names it, which uploads it with its checksum.
+- Each asset that `release-assets.py` expects is built by one job, whose condition names it, and which uploads it with its checksum. If the condition names more than one, each upload is a step whose own condition names its asset, so that an asset the release already has is not replaced.
 - A crate depends on another crate of this repository by path alone. release-plz does not raise the version that a dependency asks for if the crate has `release = false`, so a release with a breaking change would find that no crate matches it.
 
 Needs PyYAML. Run from anywhere: `python3 scripts/check-release-workflows.py [repository]`. Exits 1 and lists every violation, and fails with an error if there is nothing to check.
@@ -128,14 +128,24 @@ def violations(repository: Path) -> list[str]:
             if not uploads(job):
                 continue
             assets = PLANNED.findall(str(job.get("if", "")))
-            if len(assets) != 1:
+            if not assets:
                 found.append(f"{name}: {key} uploads release files, but its condition names no planned asset")
                 continue
-            built.append(assets[0])
-            attached = " ".join(run for run in runs(job) if UPLOAD_COMMAND.search(run))
-            for file in (assets[0], f"{assets[0]}.sha256"):
-                if not re.search(rf"(?<=/){re.escape(file)}(?=\s|$)", attached):
-                    found.append(f"{name}: {key} does not upload {file}")
+            built.extend(assets)
+            attached = {asset: "" for asset in assets}
+            for step in job["steps"]:
+                if not UPLOAD_COMMAND.search(step.get("run", "")):
+                    continue
+                planned = PLANNED.findall(str(step.get("if", ""))) or assets
+                if len(planned) != 1 or planned[0] not in attached:
+                    found.append(f"{name}: {key} has an upload whose condition does not name one asset of the job")
+                    continue
+                attached[planned[0]] += f" {step['run']}"
+            for asset, commands in attached.items():
+                for file in (asset, f"{asset}.sha256"):
+                    if not re.search(rf"(?<=/){re.escape(file)}(?=\s|$)", commands):
+                        found.append(f"{name}: {key} does not upload {file}")
+    found.extend(f"{asset}: built by more than one job" for asset in sorted(set(built)) if built.count(asset) > 1)
     for asset in sorted(expected_assets(repository) ^ set(built)):
         found.append(f"{asset}: {'expected, but no job builds it' if asset not in built else 'built, but release-assets.py does not expect it'}")
     return found

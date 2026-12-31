@@ -219,6 +219,22 @@ class Workflows(unittest.TestCase):
             ["release-assets.yml: release-android does not upload cascade-android.apk.sha256"],
         )
 
+    def test_an_upload_that_replaces_what_the_release_has(self) -> None:
+        step = "      - name: Upload the relay to the release\n"
+        condition = "        if: contains(fromJSON(needs.plan.outputs.missing), 'cascade-relay-aarch64-macos.tar.gz')\n"
+        ambiguous = "release-assets.yml: build-macos-arm has an upload whose condition does not name one asset of the job"
+        self.assertIn(ambiguous, self.broken(".github/workflows/release-assets.yml", step + condition, step))
+
+    def test_an_upload_under_the_condition_of_another_asset(self) -> None:
+        step = "      - name: Upload the relay to the release\n        if: contains(fromJSON(needs.plan.outputs.missing), "
+        found = self.broken(".github/workflows/release-assets.yml", f"{step}'cascade-relay-aarch64-macos.tar.gz')", f"{step}'cascade-aarch64-macos.tar.gz')")
+        self.assertIn("release-assets.yml: build-macos-arm does not upload cascade-relay-aarch64-macos.tar.gz", found)
+
+    def test_an_asset_that_two_jobs_build(self) -> None:
+        first = "contains(fromJSON(needs.plan.outputs.missing), 'cascade-aarch64-macos.tar.gz') ||"
+        found = self.broken(".github/workflows/release-assets.yml", first, f"contains(fromJSON(needs.plan.outputs.missing), 'cascade-android.apk') || {first}")
+        self.assertIn("cascade-android.apk: built by more than one job", found)
+
 
 # Stands in for `gh`: jobs whose number is in $UNPLACED have the annotation, and $LATEST is the newest run.
 GH_RUNS = """#!/bin/sh
