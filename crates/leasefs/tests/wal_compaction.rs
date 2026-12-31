@@ -779,6 +779,21 @@ async fn a_repair_reads_from_metered_hosts_what_no_other_host_has() {
         .await;
 }
 
+/// A host with a metered link runs no pass, and it answers all the same.
+#[tokio::test]
+async fn a_stripe_is_repaired_while_the_link_of_its_writer_is_metered() {
+    let cluster = Cluster::new(5);
+    cluster.store(0, &[record(0, RS_STRIPE_THRESHOLD)]).await;
+    fs::remove_file(&cluster.files(4, "shards")[0]).unwrap();
+    cluster.network.lock().unwrap().metered = BTreeSet::from([0]);
+    let mut restored = 0;
+    for node in 1..5 {
+        let done = cluster.repair(node, Look::Presence, BootTime::now()).await;
+        restored += done.restored;
+    }
+    assert_eq!(restored, 1);
+}
+
 /// Every two shards, those of the hosts with the index among them.
 #[tokio::test]
 async fn deleted_and_damaged_shards_are_put_back() {
