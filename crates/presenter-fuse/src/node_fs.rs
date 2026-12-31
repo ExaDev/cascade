@@ -66,6 +66,13 @@ pub enum NewTime {
     At(Timestamp),
 }
 
+/// The user and the group that something new belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// The changes of one `SETATTR`; `None` leaves the attribute as it is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SetAttr {
@@ -92,6 +99,8 @@ pub struct Usage {
 }
 
 /// A filesystem addressed by node number. Node 1 is the root, and a node number never names a second node during a mount.
+///
+/// What a method makes belongs to its `owner`, or to the process that serves the filesystem when there is none.
 ///
 /// A method that is not overridden answers `ENOSYS`, which tells the kernel not to ask again, except for those whose default does what a filesystem without the matching state should do.
 pub trait NodeFs: Send + Sync + std::fmt::Debug {
@@ -149,10 +158,44 @@ pub trait NodeFs: Send + Sync + std::fmt::Debug {
         _name: &OsStr,
         _mode: u32,
         _flags: i32,
+        _owner: Option<Owner>,
     ) -> FsResult<(NodeAttr, u64)> {
         Err(FsError(libc::ENOSYS))
     }
-    fn mkdir(&self, _parent: u64, _name: &OsStr, _mode: u32) -> FsResult<NodeAttr> {
+    fn mkdir(
+        &self,
+        _parent: u64,
+        _name: &OsStr,
+        _mode: u32,
+        _owner: Option<Owner>,
+    ) -> FsResult<NodeAttr> {
+        Err(FsError(libc::ENOSYS))
+    }
+    /// Make a file of the type that `mode` holds. `device` is the number of a device file as the kernel encodes it, and zero for every other type.
+    fn mknod(
+        &self,
+        _parent: u64,
+        _name: &OsStr,
+        _mode: u32,
+        _device: u32,
+        _owner: Option<Owner>,
+    ) -> FsResult<NodeAttr> {
+        Err(FsError(libc::ENOSYS))
+    }
+    /// Give the node `ino` the further name `name`. The answer is about the same node.
+    fn link(&self, _ino: u64, _parent: u64, _name: &OsStr) -> FsResult<NodeAttr> {
+        // What link(2) says of a filesystem without hard links.
+        Err(FsError(libc::EPERM))
+    }
+    /// Change the space of an open file as `fallocate(2)` does with these arguments.
+    fn allocate(
+        &self,
+        _ino: u64,
+        _handle: u64,
+        _offset: u64,
+        _length: u64,
+        _mode: u32,
+    ) -> FsResult<()> {
         Err(FsError(libc::ENOSYS))
     }
     fn unlink(&self, _parent: u64, _name: &OsStr) -> FsResult<()> {
@@ -172,7 +215,13 @@ pub trait NodeFs: Send + Sync + std::fmt::Debug {
     ) -> FsResult<()> {
         Err(FsError(libc::ENOSYS))
     }
-    fn symlink(&self, _parent: u64, _name: &OsStr, _target: &OsStr) -> FsResult<NodeAttr> {
+    fn symlink(
+        &self,
+        _parent: u64,
+        _name: &OsStr,
+        _target: &OsStr,
+        _owner: Option<Owner>,
+    ) -> FsResult<NodeAttr> {
         Err(FsError(libc::ENOSYS))
     }
     /// The target of a symbolic link, as the bytes the kernel resolves.
@@ -193,10 +242,18 @@ pub enum Op<'a> {
     Symlink {
         name: &'a OsStr,
         target: &'a OsStr,
+        owner: Option<Owner>,
     },
     MkDir {
         name: &'a OsStr,
         mode: u32,
+        owner: Option<Owner>,
+    },
+    MkNod {
+        name: &'a OsStr,
+        mode: u32,
+        device: u32,
+        owner: Option<Owner>,
     },
     Unlink {
         name: &'a OsStr,
@@ -217,6 +274,7 @@ pub enum Op<'a> {
         name: &'a OsStr,
         mode: u32,
         flags: i32,
+        owner: Option<Owner>,
     },
     Read {
         handle: u64,
@@ -249,8 +307,17 @@ pub enum Op<'a> {
     ReleaseDir {
         handle: u64,
     },
-    /// Give a file a second name.
-    Link,
+    /// Give the node `node` a further name, in the directory that the request is about.
+    Link {
+        node: u64,
+        name: &'a OsStr,
+    },
+    Allocate {
+        handle: u64,
+        offset: u64,
+        length: u64,
+        mode: u32,
+    },
     Usage,
     /// The request needs no action.
     Accept,
@@ -359,8 +426,27 @@ impl Server {
             Op::GetAttr => fs.getattr(ino).map(Reply::Attr),
             Op::SetAttr(change) => fs.setattr(ino, &change).map(Reply::Attr),
             Op::ReadLink => fs.read_link(ino).map(Reply::Data),
-            Op::Symlink { name, target } => fs.symlink(ino, name, target).map(Reply::Entry),
-            Op::MkDir { name, mode } => fs.mkdir(ino, name, mode).map(Reply::Entry),
+            Op::Symlink {
+                name,
+                target,
+                owner,
+            } => fs.symlink(ino, name, target, owner).map(Reply::Entry),
+            Op::MkDir { name, mode, owner } => fs.mkdir(ino, name, mode, owner).map(Reply::Entry),
+            Op::MkNod {
+                name,
+                mode,
+                device,
+                owner,
+            } => fs.mknod(ino, name, mode, device, owner).map(Reply::Entry),
+            Op::Link { node, name } => fs.link(node, ino, name).map(Reply::Entry),
+            Op::Allocate {
+                handle,
+                offset,
+                length,
+                mode,
+            } => fs
+                .allocate(ino, handle, offset, length, mode)
+                .map(|()| Reply::Done),
             Op::Unlink { name } => fs.unlink(ino, name).map(|()| Reply::Done),
             Op::RmDir { name } => fs.rmdir(ino, name).map(|()| Reply::Done),
             Op::Rename {
@@ -372,8 +458,13 @@ impl Server {
                 .rename(ino, name, new_parent, new_name, flags)
                 .map(|()| Reply::Done),
             Op::Open { flags } => fs.open(ino, flags).map(Reply::Opened),
-            Op::Create { name, mode, flags } => fs
-                .create(ino, name, mode, flags)
+            Op::Create {
+                name,
+                mode,
+                flags,
+                owner,
+            } => fs
+                .create(ino, name, mode, flags, owner)
                 .map(|(attr, handle)| Reply::Created(attr, handle)),
             Op::Read {
                 handle,
@@ -411,8 +502,6 @@ impl Server {
                     .remove(&handle);
                 Ok(Reply::Done)
             }
-            // What link(2) says of a filesystem without hard links.
-            Op::Link => Err(FsError(libc::EPERM)),
             Op::Usage => fs.usage().map(Reply::Usage),
             Op::Accept => Ok(Reply::Done),
             Op::Unsupported => Err(FsError(libc::ENOSYS)),
@@ -430,7 +519,9 @@ impl Op<'_> {
             | Self::RmDir { .. }
             | Self::Rename { .. }
             | Self::Create { .. }
-            | Self::Link
+            | Self::MkNod { .. }
+            | Self::Link { .. }
+            | Self::Allocate { .. }
             | Self::Write { .. } => true,
             Self::Open { flags } => opens_for_writing(*flags),
             _ => false,
@@ -509,9 +600,29 @@ mod tests {
         let changes = [
             WRITE,
             Op::SetAttr(SetAttr::default()),
-            Op::Symlink { name, target: name },
-            Op::MkDir { name, mode: 0 },
-            Op::Link,
+            Op::Symlink {
+                name,
+                target: name,
+                owner: None,
+            },
+            Op::MkDir {
+                name,
+                mode: 0,
+                owner: None,
+            },
+            Op::MkNod {
+                name,
+                mode: 0,
+                device: 0,
+                owner: None,
+            },
+            Op::Link { node: 3, name },
+            Op::Allocate {
+                handle: 1,
+                offset: 0,
+                length: 1,
+                mode: 0,
+            },
             Op::Unlink { name },
             Op::RmDir { name },
             Op::Rename {
@@ -524,6 +635,7 @@ mod tests {
                 name,
                 mode: 0,
                 flags: 0,
+                owner: None,
             },
             Op::Open {
                 flags: libc::O_WRONLY,

@@ -7,7 +7,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::time::Duration;
 
 use crate::node_fs::{
-    FsError, NewTime, NodeAttr, NodeEntry, Op, Reply, SetAttr, Timestamp, Usage, position_after,
+    FsError, NewTime, NodeAttr, NodeEntry, Op, Owner, Reply, SetAttr, Timestamp, Usage,
+    position_after,
 };
 
 /// Size of `struct fuse_out_header`.
@@ -22,6 +23,7 @@ mod opcode {
     pub const SETATTR: u32 = 4;
     pub const READLINK: u32 = 5;
     pub const SYMLINK: u32 = 6;
+    pub const MKNOD: u32 = 8;
     pub const MKDIR: u32 = 9;
     pub const UNLINK: u32 = 10;
     pub const RMDIR: u32 = 11;
@@ -40,6 +42,7 @@ mod opcode {
     pub const FSYNCDIR: u32 = 30;
     pub const CREATE: u32 = 35;
     pub const DESTROY: u32 = 38;
+    pub const FALLOCATE: u32 = 43;
     pub const RENAME2: u32 = 45;
 }
 
@@ -137,7 +140,12 @@ fn decode_setattr(input: &[u8]) -> Option<SetAttr> {
     })
 }
 
-fn decode_op<'a>(opcode: u32, input: &[u8], payload: &'a [u8]) -> Option<Op<'a>> {
+fn decode_op(raw: RawRequest<'_>) -> Option<Op<'_>> {
+    let (opcode, input, payload) = (u32_at(raw.header, 4)?, raw.op_header, raw.payload);
+    let owner = Some(Owner {
+        uid: u32_at(raw.header, 24)?,
+        gid: u32_at(raw.header, 28)?,
+    });
     let name = || split_name(payload).map(|(name, _)| name);
     Some(match opcode {
         opcode::LOOKUP => Op::Lookup { name: name()? },
@@ -147,11 +155,22 @@ fn decode_op<'a>(opcode: u32, input: &[u8], payload: &'a [u8]) -> Option<Op<'a>>
         opcode::SYMLINK => {
             let (name, rest) = split_name(payload)?;
             let (target, _) = split_name(rest)?;
-            Op::Symlink { name, target }
+            Op::Symlink {
+                name,
+                target,
+                owner,
+            }
         }
         opcode::MKDIR => Op::MkDir {
             mode: u32_at(input, 0)? & !u32_at(input, 4)?,
             name: name()?,
+            owner,
+        },
+        opcode::MKNOD => Op::MkNod {
+            mode: u32_at(input, 0)? & !u32_at(input, 8)?,
+            device: u32_at(input, 4)?,
+            name: name()?,
+            owner,
         },
         opcode::UNLINK => Op::Unlink { name: name()? },
         opcode::RMDIR => Op::RmDir { name: name()? },
@@ -176,6 +195,7 @@ fn decode_op<'a>(opcode: u32, input: &[u8], payload: &'a [u8]) -> Option<Op<'a>>
             flags: u32_at(input, 0)?.cast_signed(),
             mode: u32_at(input, 4)? & !u32_at(input, 8)?,
             name: name()?,
+            owner,
         },
         opcode::READ => Op::Read {
             handle: u64_at(input, 0)?,
@@ -206,7 +226,16 @@ fn decode_op<'a>(opcode: u32, input: &[u8], payload: &'a [u8]) -> Option<Op<'a>>
         opcode::RELEASEDIR => Op::ReleaseDir {
             handle: u64_at(input, 0)?,
         },
-        opcode::LINK => Op::Link,
+        opcode::LINK => Op::Link {
+            node: u64_at(input, 0)?,
+            name: name()?,
+        },
+        opcode::FALLOCATE => Op::Allocate {
+            handle: u64_at(input, 0)?,
+            offset: u64_at(input, 8)?,
+            length: u64_at(input, 16)?,
+            mode: u32_at(input, 24)?,
+        },
         opcode::STATFS => Op::Usage,
         opcode::FSYNCDIR | opcode::DESTROY => Op::Accept,
         _ => Op::Unsupported,
@@ -225,7 +254,7 @@ pub fn decode(raw: RawRequest<'_>) -> Option<Request<'_>> {
     Some(Request {
         unique: u64_at(raw.header, 8)?,
         ino: u64_at(raw.header, 16)?,
-        op: decode_op(opcode, raw.op_header, raw.payload)?,
+        op: decode_op(raw)?,
         listing,
     })
 }

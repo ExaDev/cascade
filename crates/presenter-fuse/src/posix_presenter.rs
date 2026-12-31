@@ -8,7 +8,7 @@ use std::time::Duration;
 use fabric_traits::{CasLeaseStore, FabricError, FabricResult};
 
 use crate::host_tree::{HostTree, HostTreeOptions};
-use crate::mount::{FuseMount, MountPlan, detach};
+use crate::mount::{Audience, FuseMount, MountPlan, detach};
 use crate::tree_presenter::{TreeMounter, TreePresenter};
 
 /// How long the kernel may reuse what it learned of a presentation, which nothing but the mount changes.
@@ -35,6 +35,7 @@ impl TreeMounter for FuseMounter {
             mount_point: mount_point.to_path_buf(),
             name: "cascade".to_owned(),
             read_only,
+            audience: Audience::OwnUser,
             io_uring: true,
             passthrough: read_only,
         };

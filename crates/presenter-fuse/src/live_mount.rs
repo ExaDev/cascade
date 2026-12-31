@@ -22,8 +22,8 @@ use crate::io_uring_recall::{
     ProcessDescriptor, QueuedFuseOp, RecallQuiesceReport, TaskFreezeState,
 };
 use crate::node_fs::{
-    FsError, FsResult, NodeAttr, NodeEntry, NodeFs, S_IFDIR, S_IFREG, SetAttr, Timestamp, Usage,
-    opens_for_writing,
+    FsError, FsResult, NodeAttr, NodeEntry, NodeFs, Owner, S_IFDIR, S_IFREG, SetAttr, Timestamp,
+    Usage, opens_for_writing,
 };
 use crate::ops::{current_gid, current_uid};
 use crate::split_dax::{DaxBacking, SplitDaxError, SplitDaxManager};
@@ -505,6 +505,7 @@ impl NodeFs for CasFuseState {
         name: &OsStr,
         mode: u32,
         flags: i32,
+        _owner: Option<Owner>,
     ) -> FsResult<(NodeAttr, u64)> {
         let name = root_name(parent, name).map_err(|_| FsError(libc::EINVAL))?;
         let mode = permissions(mode)?;
@@ -633,6 +634,7 @@ pub fn mount_live_cas_fuse(
         mount_point: config.mount_point.clone(),
         name: config.fs_name.clone(),
         read_only: config.read_only,
+        audience: crate::mount::Audience::OwnUser,
         io_uring: config.enable_io_uring,
         passthrough: config.enable_passthrough,
     };
@@ -712,7 +714,7 @@ mod tests {
     fn files_are_read_and_written_by_range() {
         let state = CasFuseState::new(true).unwrap();
         let (made, handle) = state
-            .create(ROOT_INODE, OsStr::new("a"), 0o640, libc::O_RDWR)
+            .create(ROOT_INODE, OsStr::new("a"), 0o640, libc::O_RDWR, None)
             .unwrap();
         assert_eq!(made.mode, S_IFREG | 0o640);
         assert_eq!(state.write(made.ino, handle, 2, b"xyz"), Ok(3));

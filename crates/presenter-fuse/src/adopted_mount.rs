@@ -10,7 +10,7 @@ use fabric_traits::{
 };
 
 use crate::host_tree::{HostTree, HostTreeOptions};
-use crate::mount::{FuseMount, MountPlan};
+use crate::mount::{Audience, FuseMount, MountPlan};
 use crate::tree_presenter::blocking;
 
 /// A mount in lockstep with a directory of the host: a change that either side makes is what the other side reads next.
@@ -56,6 +56,7 @@ impl AdoptedMount {
             mount_point: mount_point.into(),
             name: "cascade".to_owned(),
             read_only: false,
+            audience: Audience::OwnUser,
             io_uring: true,
             passthrough: false,
         };
