@@ -201,6 +201,8 @@ jobs:
         run: cargo build -p cascade-engine --no-default-features --features portable,p2p
       - name: Build (portable,exec)
         run: cargo build -p cascade-engine --no-default-features --features portable,exec
+      - name: Clippy (FUSE mount without the engine)
+        run: cargo clippy -p cascade-presenter-fuse --no-default-features --all-targets -- -D warnings
 
   source-length:
     name: Source file length

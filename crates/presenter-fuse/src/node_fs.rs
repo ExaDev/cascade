@@ -14,6 +14,34 @@ pub const S_IFMT: u32 = 0o170_000;
 pub const S_IFDIR: u32 = 0o040_000;
 pub const S_IFREG: u32 = 0o100_000;
 
+/// The number of the root of every filesystem, which FUSE defines.
+pub const ROOT_INODE: u64 = 1;
+
+/// Resolve the calling process's effective UID. On Windows there is no
+/// equivalent concept so the crate (which is a no-op outside Linux)
+/// reports 0.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) fn current_uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) fn current_gid() -> u32 {
+    unsafe { libc::getgid() }
+}
+
+#[cfg(not(unix))]
+pub(crate) const fn current_uid() -> u32 {
+    0
+}
+
+#[cfg(not(unix))]
+pub(crate) const fn current_gid() -> u32 {
+    0
+}
+
 /// The error number a request fails with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FsError(pub i32);

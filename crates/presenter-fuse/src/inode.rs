@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use cascade_engine::types::ItemId;
 
 /// The root inode number, always mapped to the neutral VFS root path.
-pub const ROOT_INODE: u64 = 1;
+pub use crate::node_fs::ROOT_INODE;
 
 /// The neutral VFS root path. The root inode resolves to this path; every other
 /// inode resolves to a VFS-absolute path beneath it.

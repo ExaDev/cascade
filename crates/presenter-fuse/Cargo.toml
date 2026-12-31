@@ -3,15 +3,20 @@ name = "cascade-presenter-fuse"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["vfs"]
+# Presents the VFS tree of the engine. A program that only serves a directory of its own turns it off and links nothing of the engine.
+vfs = ["dep:cascade-engine", "dep:dirs"]
+
 [dependencies]
-cascade-engine = { path = "../engine" }
+cascade-engine = { path = "../engine", optional = true }
 async-trait.workspace = true
 blake3 = "1.5"
 tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 libc = "0.2"
-dirs.workspace = true
+dirs = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = "0.17"
@@ -36,6 +41,10 @@ cascade-leasefs = { path = "../leasefs" }
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 fabric-adopt = { git = "https://github.com/ExaDev/fabric.git", rev = "40e90da7d2a3db60086acb404dfcbee41755589e" }
 minicbor = { version = "=2.3.1", default-features = false, features = ["alloc"] }
+
+[[test]]
+name = "linux_dataplane"
+required-features = ["vfs"]
 
 [lints]
 workspace = true
